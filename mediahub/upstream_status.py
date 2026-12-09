@@ -1,6 +1,7 @@
 """CreatorHub readiness and safe startup progress, without exposing raw output."""
 from __future__ import annotations
 import json
+import http.client
 import threading
 import time
 from urllib.request import build_opener, ProxyHandler
@@ -11,7 +12,7 @@ def probe(port):
     try:
         with build_opener(ProxyHandler({}),NoRedirect()).open(url,timeout=2) as r:
             return r.status==200 and json.loads(r.read(4096))=={"status":"ok"}
-    except (OSError,ValueError):
+    except (OSError,ValueError,http.client.HTTPException):
         return False
 
 class UpstreamStatus:

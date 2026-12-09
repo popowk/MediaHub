@@ -139,6 +139,30 @@ class UnifiedGatewayTest(unittest.TestCase):
                         self.assertEqual(err.exception.code,404)
                     self.close_logs(wb)
 
+    def test_gateway_unexpected_readiness_error_has_http_response_and_safe_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=self.make_workbench(Path(tmp),65534)
+            with running(create_server(wb,0)) as base:
+                with patch.object(wb.upstream_status,"status",side_effect=RuntimeError("secret internal value")):
+                    for path in ("/api/settings/engine","/api/douyin/open-cli/status","/api/settings/transport-matrix","/api/matrix/overview?platform=douyin","/api/dm/inbox?account_id=secret"):
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(base+"/creatorhub"+path,timeout=5)
+                        self.assertEqual(err.exception.code,502)
+                        data=json.load(err.exception)
+                        self.assertEqual(data["diagnostics"]["exception"],"RuntimeError")
+                        self.assertNotIn("secret",str(data))
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(Request(base+"/creatorhub/api/announcements/refresh?force=0",method="POST",data=b"{}",headers={"Origin":base}),timeout=5)
+                    self.assertEqual(err.exception.code,502)
+                with patch.object(wb.upstream_status,"status",return_value={"ready":False}):
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/creatorhub/api/settings/engine",timeout=5)
+                    self.assertEqual(err.exception.code,503)
+                log="\n".join(wb.logs.read())
+                self.assertIn("GET /api/settings/engine",log)
+                self.assertIn("RuntimeError",log)
+                self.assertNotIn("secret",log)
+
     def test_rewrite_only_root_urls(self):
         raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'
         result=adapt_text(raw,"text/javascript")

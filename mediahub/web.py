@@ -205,6 +205,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         def log_message(self, format, *args):
             pass
 
+        def send_response(self, code, message=None):
+            self._response_started=True
+            super().send_response(code,message)
+
         def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None, cookie=None):
             if not isinstance(body, bytes):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")

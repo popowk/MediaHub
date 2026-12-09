@@ -9,6 +9,7 @@ import json
 import re
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,unquote
+from .diagnostics import record,display
 
 PREFIX="/creatorhub"
 MAX_BODY=128*1024*1024
@@ -21,7 +22,7 @@ ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|g
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
 # Known route words only; never write query strings, credentials, arbitrary
 # IDs or upstream response bodies to the shared application log.
-ROUTE_WORDS=set("api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin".split())
+ROUTE_WORDS=set("api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh".split())
 
 def safe_route(path):
     return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
@@ -66,6 +67,28 @@ def embed_document(raw):
     return raw.replace(marker,b'<style id="mediahub-embed-style">'+style+b'</style>'+marker,1)
 
 def native_request(handler,wb,access):
+    if not handler.path.startswith(PREFIX+"/"):
+        return False
+    # Include admission, readiness probing and connection construction in the
+    # error boundary; exceptions before send_response otherwise drop the socket.
+    try:
+        return _native_request(handler,wb,access)
+    except (BrokenPipeError,ConnectionResetError):
+        handler.close_connection=True
+        return True
+    except Exception as exc:
+        try:
+            route=safe_route(unquote(urlsplit(handler.path).path[len(PREFIX):]))
+        except ValueError:
+            route="/:invalid"
+        detail=record(wb.logger,exc,"CreatorHub","网关请求处理",host="127.0.0.1",
+                      stage=handler.command+" "+route)
+        if not getattr(handler,"_response_started",False):
+            handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},502)
+        handler.close_connection=True
+        return True
+
+def _native_request(handler,wb,access):
     parts=urlsplit(handler.path)
     if not parts.path.startswith(PREFIX+"/"):
         return False
@@ -195,10 +218,11 @@ def native_request(handler,wb,access):
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
-        if not sent:
-            gateway_error(handler,wb,decoded,502,"CreatorHub 转发失败："+type(exc).__name__)
-        elif not isinstance(exc,(BrokenPipeError,ConnectionResetError)):
-            gateway_log(wb,handler.command,decoded,502,"响应传输中断："+type(exc).__name__)
+        if not isinstance(exc,(BrokenPipeError,ConnectionResetError)) or not sent:
+            detail=record(wb.logger,exc,"CreatorHub","网关转发",host="127.0.0.1",
+                          stage=handler.command+" "+safe_route(decoded))
+            if not sent and not getattr(handler,"_response_started",False):
+                handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},502)
         handler.close_connection=True
     finally:
         connection.close()

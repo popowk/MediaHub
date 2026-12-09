@@ -14,6 +14,10 @@ class UpstreamStatusTest(unittest.TestCase):
             self.assertFalse(probe(8000))
             op.return_value.open.side_effect=ConnectionRefusedError()
             self.assertFalse(probe(8000))
+            from http.client import IncompleteRead
+            op.return_value.open.side_effect=None
+            r.read.side_effect=IncompleteRead(b'partial',12)
+            self.assertFalse(probe(8000))
 
     def test_startup_status_retry_and_secret_exclusion(self):
         s=UpstreamStatus(8000)
