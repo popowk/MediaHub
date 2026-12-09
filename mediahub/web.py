@@ -12,7 +12,9 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
-from .ai import ModelConfig, generate
+from .ai import generate
+from .history import History, markdown_bytes
+from .settings import ModelSettings
 from .metrics import Store
 from .report import build_report, export_csv
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
@@ -28,7 +30,8 @@ class Workbench:
         self.store = Store(destination)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
-        self.model = ModelConfig.from_env()
+        self.settings = ModelSettings(destination.parent / "model.json")
+        self.history = History(destination.parent / "reports.sqlite")
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -116,7 +119,23 @@ def create_server(workbench: Workbench, port: int):
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port,
-                                   "ai_enabled": workbench.model.enabled})
+                                   "ai_enabled": workbench.settings.get().enabled})
+                elif parts.path == "/api/model":
+                    self.response(workbench.settings.public())
+                elif parts.path == "/api/history":
+                    self.response(workbench.history.list())
+                elif parts.path.startswith("/api/history/"):
+                    record_id = parts.path.split("/")[3]
+                    record = workbench.history.get(record_id)
+                    if record is None:
+                        self.response({"error": "报告不存在"}, 404)
+                    elif parts.path == f"/api/history/{record_id}/export":
+                        self.response(markdown_bytes(record), content_type="text/markdown; charset=utf-8",
+                                      filename="mediahub-report.md")
+                    elif parts.path == f"/api/history/{record_id}":
+                        self.response(record)
+                    else:
+                        self.response({"error": "not found"}, 404)
                 elif parts.path in ("/api/report", "/api/export"):
                     report = workbench.report(parse_qs(parts.query))
                     if parts.path == "/api/export":
@@ -133,6 +152,14 @@ def create_server(workbench: Workbench, port: int):
                 workbench.logger.error("request failed incident=%s exception=%s", incident, type(exc).__name__)
                 self.response({"error": "读取失败", "incident": incident}, 500)
 
+        def json_body(self):
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                raise ValueError("expected JSON")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 16384:
+                raise ValueError("invalid body length")
+            return json.loads(self.rfile.read(length))
+
         def do_POST(self):
             if not self.allowed(write=True):
                 return
@@ -140,10 +167,23 @@ def create_server(workbench: Workbench, port: int):
             if parts.path == "/api/sync":
                 self.response(workbench.refresh())
                 return
+            if parts.path == "/api/model":
+                try:
+                    self.response(workbench.settings.update(self.json_body()))
+                except (ValueError, TypeError, UnicodeError):
+                    self.response({"error": "模型配置无效；远程地址须为 HTTPS"}, 400)
+                except OSError:
+                    self.response({"error": "配置保存失败"}, 500)
+                return
+            if parts.path.startswith("/api/history/") and parts.path.endswith("/delete"):
+                record_id = parts.path.split("/")[3]
+                self.response({"deleted": workbench.history.delete(record_id)})
+                return
             if parts.path != "/api/ai-report":
                 self.response({"error": "not found"}, 404)
                 return
-            if not workbench.model.enabled:
+            model = workbench.settings.get()
+            if not model.enabled:
                 self.response({"error": "尚未配置 AI 模型"}, 400)
                 return
             if not workbench.ai_lock.acquire(blocking=False):
@@ -154,9 +194,8 @@ def create_server(workbench: Workbench, port: int):
                 if not any(m["covered"] for m in report["totals"].values()):
                     self.response({"error": "缺少可比较的历史快照"}, 400)
                     return
-                self.response({"markdown": generate(report, workbench.model),
-                               "model": workbench.model.model,
-                               "start": report["start"], "end": report["end"]})
+                record = workbench.history.save(report, model.model, generate(report, model))
+                self.response(record)
             except Exception as exc:
                 incident = uuid.uuid4().hex[:12]
                 workbench.logger.error("AI report failed incident=%s exception=%s", incident, type(exc).__name__)
