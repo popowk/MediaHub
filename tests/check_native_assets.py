@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
-from mediahub.native_gateway import adapt_text
+from mediahub.native_gateway import adapt_text,embed_document
 
 class Assets(HTMLParser):
     def __init__(self):
@@ -24,7 +24,9 @@ def main():
     original=Assets()
     original.feed(raw.decode("utf-8"))
     adapted=Assets()
-    adapted.feed(adapt_text(raw,"text/html").decode("utf-8"))
+    transformed=embed_document(adapt_text(raw,"text/html"))
+    assert b"mediahub-embed-style" in transformed and b"CreatorHub" in transformed
+    adapted.feed(transformed.decode("utf-8"))
     assert original.urls and len(original.urls)==len(adapted.urls)
     for before,after in zip(original.urls,adapted.urls):
         if before.startswith("/static/"):

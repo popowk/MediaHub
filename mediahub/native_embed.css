@@ -1,0 +1,17 @@
+/* Applied only inside the MediaHub shell. Original CreatorHub branding remains. */
+:root[data-mediahub-embedded] header .brand-sub,
+:root[data-mediahub-embedded] header .engine,
+:root[data-mediahub-embedded] #theme-cycle-btn {display:none!important}
+:root[data-mediahub-embedded] header .header-inner{column-gap:10px}
+:root[data-mediahub-embedded] header .header-actions{gap:6px}
+:root[data-mediahub-embedded] .page-context .page-desc{display:none!important}
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="media-hub"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="remix-studio"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="monitors"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="comments"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="danmaku"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="tiktok-tools"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="youtube-tools"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="publish"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="autocomment"],
+:root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="share-download"]{display:none!important}

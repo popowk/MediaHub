@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,unquote
 
 PREFIX="/creatorhub"
@@ -36,6 +37,15 @@ def adapt_text(raw,mime):
             return PREFIX+v if is_root_url(v) else v
         return json.dumps(adapt(json.loads(text)),ensure_ascii=False,separators=(",",":")).encode("utf-8")
     return ROOT_LITERAL.sub(lambda m:m["lead"]+PREFIX+m["root"],text).encode("utf-8")
+
+def embed_document(raw):
+    # Style only the root HTML document. Do not alter source files, licenses,
+    # branding, upstream app state or API permissions.
+    marker=b"</head>"
+    if marker not in raw:
+        return raw
+    style=Path(__file__).with_name("native_embed.css").read_bytes()
+    return raw.replace(marker,b'<style id="mediahub-embed-style">'+style+b'</style>'+marker,1)
 
 def native_request(handler,wb,access):
     parts=urlsplit(handler.path)
@@ -110,6 +120,8 @@ def native_request(handler,wb,access):
                 raise ValueError("unexpected compressed native text")
             if raw:
                 adapted=adapt_text(raw,mime)
+                if mime=="text/html" and relative=="/":
+                    adapted=embed_document(adapted)
             else:
                 adapted=b""
         handler.send_response(response.status)

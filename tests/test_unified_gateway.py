@@ -11,7 +11,7 @@ from urllib.request import Request,build_opener,ProxyHandler
 from mediahub.web import Workbench,create_server
 from mediahub.shared_ai import PREFIX,CHANNEL_NAME
 from mediahub.ai import ModelConfig,NoRedirect
-from mediahub.native_gateway import adapt_text
+from mediahub.native_gateway import adapt_text,embed_document
 from mediahub.access import Access
 
 OPENER=build_opener(ProxyHandler({}),NoRedirect())
@@ -41,7 +41,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.path=="/health":
             self.output({"status":"ok"})
         elif self.path=="/":
-            self.output(b'<html><head><script src="/static/app.js"></script></head><body>CreatorHub<input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>',content_type="text/html")
+            self.output(b'<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button></nav><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>',content_type="text/html")
         elif self.path=="/static/app.js":
             self.output(b'document.addEventListener("DOMContentLoaded",()=>{document.querySelector("#go").onclick=async()=>{const r=await fetch("/api/settings");document.querySelector("#result").textContent=(await r.json()).path;};});',content_type="text/javascript")
         else:
@@ -89,7 +89,10 @@ class UnifiedGatewayTest(unittest.TestCase):
                     self.assertEqual(redirect.exception.code,302)
                     self.assertEqual(redirect.exception.headers["Location"],"/?view=creatorhub")
                     with OPENER.open(base+"/creatorhub/",timeout=5) as r:
-                        self.assertIn(b"/creatorhub/static/app.js",r.read())
+                        raw=r.read()
+                        self.assertIn(b"/creatorhub/static/app.js",raw)
+                        self.assertIn(b"mediahub-embed-style",raw)
+                        self.assertIn(b"CreatorHub",raw)
                         self.assertEqual(r.headers["X-Frame-Options"],"SAMEORIGIN")
                     with OPENER.open(base+"/creatorhub/static/app.js",timeout=5) as r:
                         self.assertIn(b'fetch("/creatorhub/api/settings")',r.read())
@@ -117,6 +120,10 @@ class UnifiedGatewayTest(unittest.TestCase):
         self.assertIn(b"https://example.com/api/test",result)
         self.assertNotIn(b"/creatorhub/creatorhub",result)
         self.assertFalse(Access().native_lan)
+        html=b"<html><head></head><body>CreatorHub</body></html>"
+        self.assertIn(b"mediahub-embed-style",embed_document(html))
+        self.assertIn(b"CreatorHub",embed_document(html))
+        self.assertEqual(embed_document(b"not html"),b"not html")
 
     def test_bridge_auth_actual_model_and_streaming(self):
         with tempfile.TemporaryDirectory() as tmp:
