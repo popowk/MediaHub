@@ -6,4 +6,4 @@ if ! command -v python3 >/dev/null 2>&1; then
   read -r -p "Press Enter to close."
   exit 1
 fi
-python3 launch.py "$@" || { code=$?; read -r -p "Startup failed. Press Enter to close."; exit "$code"; }
+python3 launch.py --tray "$@" || { code=$?; read -r -p "Startup failed. Press Enter to close."; exit "$code"; }
