@@ -83,8 +83,8 @@ def run(no_open=False):
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("macOS menu bar must run on the main thread")
     from AppKit import (NSApplication, NSApplicationActivationPolicyAccessory,
-                        NSStatusBar, NSVariableStatusItemLength, NSMenu, NSMenuItem)
-    from Foundation import NSObject, NSTimer
+                        NSStatusBar, NSVariableStatusItemLength, NSMenu, NSMenuItem, NSImage)
+    from Foundation import NSObject, NSTimer, NSRunLoop, NSRunLoopCommonModes
     import objc
 
     supervisor = Supervisor()
@@ -106,9 +106,20 @@ def run(no_open=False):
             self.worker = worker
             self.quitting = False
             self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
-            self.item.button().setTitle_("M")
-            self.item.button().setToolTip_("MediaHub")
+            self.item.setVisible_(True)
+            button=self.item.button()
+            if button is None:
+                raise RuntimeError("macOS status item has no button")
+            image = NSImage.imageWithSystemSymbolName_accessibilityDescription_("chart.bar.xaxis", "MediaHub") if hasattr(NSImage,"imageWithSystemSymbolName_accessibilityDescription_") else None
+            if image is not None:
+                image.setTemplate_(True)
+                button.setImage_(image)
+            else:
+                button.setTitle_("M")
+            button.setToolTip_("MediaHub")
+            logger.info("macOS status item created: visible=%s",self.item.isVisible())
             self.menu = NSMenu.alloc().initWithTitle_("MediaHub")
+            self.menu.setAutoenablesItems_(False)
             self.status_line = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("MediaHub · 正在启动", None, "")
             self.status_line.setEnabled_(False)
             self.menu.addItem_(self.status_line)
@@ -131,8 +142,9 @@ def run(no_open=False):
             self.message_line.setHidden_(True)
             self.menu.addItem_(self.message_line)
             self.item.setMenu_(self.menu)
-            self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            self.timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
                 0.5, self, "drainEvents:", None, True)
+            NSRunLoop.mainRunLoop().addTimer_forMode_(self.timer, NSRunLoopCommonModes)
 
         def selectAction_(self, sender):
             if self.quitting:
@@ -173,12 +185,15 @@ def run(no_open=False):
 
     with instance_lock(supervisor.root / "data" / "tray"):
         app = NSApplication.sharedApplication()
-        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+        if not app.setActivationPolicy_(NSApplicationActivationPolicyAccessory):
+            raise RuntimeError("unable to activate macOS accessory application")
+        app.finishLaunching()
         controller = MediaHubMenuController.alloc().init()
         controller.configure(app)
         thread = threading.Thread(target=worker.run, name="MediaHubServiceWorker", daemon=True)
         thread.start()
         try:
+            logger.info("macOS menu bar event loop started")
             app.run()
         finally:
             controller.timer.invalidate()
