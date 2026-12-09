@@ -9,6 +9,7 @@ import sys
 import threading
 import webbrowser
 from pathlib import Path
+from mediahub.instance import instance_lock
 
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
@@ -72,23 +73,24 @@ def main() -> int:
         from mediahub.access import Access
         from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
         cmd.append("--no-open")
-        workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
-        access = Access.from_env()
-        with create_server(workbench, args.analytics_port, access) as server:
-            worker = threading.Thread(target=server.serve_forever, daemon=True)
-            worker.start()
-            workbench.worker.start()
-            url = access.origin(args.analytics_port)
-            print(f"MediaHub: {url}", flush=True)
-            if not args.no_open:
-                webbrowser.open(url)
-            try:
-                return subprocess.call(cmd, cwd=source)
-            finally:
-                workbench.stop_event.set()
-                server.shutdown()
-                worker.join(timeout=5)
-                workbench.worker.join(timeout=3)
+        with instance_lock(DEFAULT_STORE.parent):
+            workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
+            access = Access.from_env()
+            with create_server(workbench, args.analytics_port, access) as server:
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                workbench.worker.start()
+                url = access.origin(args.analytics_port)
+                print(f"MediaHub: {url}", flush=True)
+                if not args.no_open:
+                    webbrowser.open(url)
+                try:
+                    return subprocess.call(cmd, cwd=source)
+                finally:
+                    workbench.stop_event.set()
+                    server.shutdown()
+                    worker.join(timeout=5)
+                    workbench.worker.join(timeout=3)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
