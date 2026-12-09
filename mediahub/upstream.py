@@ -41,6 +41,7 @@ def sync(source: Path, destination: Path) -> dict:
     fields = ", ".join(FIELD_MAP)
     store = Store(destination)
     processed = skipped = 0
+    pending = []
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute(
@@ -62,9 +63,15 @@ def sync(source: Path, destination: Path) -> dict:
                 metric: row[field] if type(row[field]) is int and row[field] > 0 else None
                 for field, metric in FIELD_MAP.items()
             }
-            store.observe(row["platform"], str(row["account_id"]), row["item_id"],
-                          when, values, "creatorhub_accountwork")
-            processed += 1
+            pending.append((row["platform"], str(row["account_id"]), row["item_id"],
+                            when, values, "creatorhub_accountwork"))
+            if len(pending)>=200:
+                store.observe_batch(pending)
+                processed+=len(pending)
+                pending.clear()
+        if pending:
+            store.observe_batch(pending)
+            processed+=len(pending)
     return {"processed": processed, "skipped": skipped, "zero_policy": "unknown"}
 
 

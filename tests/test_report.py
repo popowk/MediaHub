@@ -109,3 +109,21 @@ class ReportTest(unittest.TestCase):
             self.assertIn("分组1",encoded)
             empty=build_comparison(s,day(2),day(3),account_keys=set(),directory=directory)
             self.assertEqual(empty["work_count"],0)
+
+    def test_large_scope_and_tied_top_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            rows=[]
+            for n in range(40):
+                item=f"work-{n:03d}"
+                rows.extend([("douyin","a",item,day(1),{"plays":1},"source"),
+                             ("douyin","a",item,day(2),{"plays":2},"source")])
+            store.observe_batch(rows)
+            keys={("douyin",str(n)) for n in range(1500)}|{("douyin","a")}
+            r=build_comparison(store,day(1),day(2),mode="previous",account_keys=keys)
+            self.assertEqual(r["work_count"],40)
+            self.assertEqual(r["totals"]["plays"]["delta"],40)
+            top=r["rankings"]["plays"]
+            self.assertEqual(top["eligible"],40)
+            self.assertEqual([x["item_id"] for x in top["rows"]],[f"work-{n:03d}" for n in range(20)])
+            self.assertEqual(build_report(store,day(1),day(2),account_keys=set())["work_count"],0)

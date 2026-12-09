@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS observation (
   source TEXT NOT NULL,
   PRIMARY KEY(platform, account_id, item_id, observed_at, metric)
 );
+CREATE INDEX IF NOT EXISTS observation_metric_boundary ON observation(platform,account_id,item_id,metric,observed_at);
 """
 
 
@@ -42,9 +43,9 @@ class Store:
         db.row_factory = sqlite3.Row
         return db
 
-    def observe(self, platform: str, account_id: str, item_id: str,
-                when: datetime, values: Mapping[str, int | None],
-                source: str) -> None:
+    @staticmethod
+    def observation_rows(platform: str, account_id: str, item_id: str,
+                         when: datetime, values: Mapping[str, int | None], source: str):
         if platform not in PLATFORMS or not all(
             isinstance(s, str) and s.strip() for s in (account_id, item_id, source)
         ):
@@ -52,11 +53,29 @@ class Store:
         if set(values) - set(METRICS) or not values:
             raise ValueError("unknown or empty metrics")
         rows = []
+        stamp = instant(when)
         for name, value in values.items():
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError("metric must be a nonnegative integer or null")
-            rows.append((platform, account_id, item_id, instant(when), name, value, source))
+            rows.append((platform, account_id, item_id, stamp, name, value, source))
+        return rows
+
+    def observe(self, platform: str, account_id: str, item_id: str,
+                when: datetime, values: Mapping[str, int | None], source: str) -> None:
+        self.observe_batch([(platform,account_id,item_id,when,values,source)])
+
+    def observe_batch(self, observations):
+        # Bounded batches keep write transactions short and validate all
+        # identities before acquiring the write lock. Duplicates remain immutable.
+        rows=[]
+        for args in observations:
+            rows.extend(self.observation_rows(*args))
+            if len(rows)>7000:
+                raise ValueError("observation batch too large")
+        if not rows:
+            return
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             for row in rows:
                 previous = db.execute(
                     "SELECT value, source FROM observation WHERE platform=? AND account_id=? "
@@ -64,7 +83,8 @@ class Store:
                 ).fetchone()
                 if previous is not None and tuple(previous) != row[5:]:
                     raise ValueError("conflicting duplicate observation")
-                db.execute("INSERT OR IGNORE INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+                if previous is None:
+                    db.execute("INSERT INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)", row)
 
     def interval(self, platform: str, account_id: str, item_id: str,
                  start: datetime, end: datetime) -> dict:

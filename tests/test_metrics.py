@@ -50,6 +50,18 @@ class MetricsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.add(2, {"plays": -1})
 
+    def test_batch_atomic_and_duplicate(self):
+        from contextlib import closing
+        first=("douyin","a","v1",day(1),{"plays":10},"official")
+        second=("douyin","a","v2",day(1),{"plays":20},"official")
+        self.store.observe_batch([first,second,first])
+        with self.assertRaises(ValueError):
+            self.store.observe_batch([("douyin","a","v3",day(1),{"plays":1},"official"),
+                                      ("douyin","a","v1",day(1),{"plays":99},"official")])
+        with closing(self.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],2)
+            self.assertIn("observation_metric_boundary",[r[1] for r in db.execute("PRAGMA index_list(observation)")])
+
     def test_naive_timestamp(self):
         with self.assertRaises(ValueError):
             self.store.observe("douyin", "a", "video", datetime(2026,12,1),

@@ -7,43 +7,57 @@ import csv
 from datetime import datetime, timedelta
 import calendar
 import io
+import heapq
 from .metrics import METRICS, PLATFORMS, Store, instant
 
 
 def build_report(store: Store, start: datetime, end: datetime,
-                 platform: str = "", account: str = "", account_keys=None, directory=None) -> dict:
+                 platform: str = "", account: str = "", account_keys=None, directory=None, *, _db=None, _rank=True) -> dict:
+    if _db is None:
+        with closing(store.connect()) as db:
+            return build_report(store,start,end,platform,account,account_keys,directory,_db=db,_rank=_rank)
     a, b = instant(start), instant(end)
     if a >= b:
         raise ValueError("start must precede end")
     if platform and platform not in PLATFORMS:
         raise ValueError("unknown platform")
-    # A single read statement fixes the report's view of concurrently collected data.
-    with closing(store.connect()) as db:
-        raw = db.execute("""
-            WITH boundary AS (
-              SELECT platform, account_id, item_id, metric,
-                MAX(CASE WHEN observed_at <= ? THEN observed_at END) AS first_at,
-                MAX(observed_at) AS last_at
-              FROM observation
-              WHERE observed_at <= ?
-                AND (? = '' OR platform = ?)
-                AND (? = '' OR account_id = ?)
-              GROUP BY platform, account_id, item_id, metric
-            )
-            SELECT k.*, f.value AS first_value, f.source AS first_source,
-              l.value AS last_value, l.source AS last_source
-            FROM boundary k
-            LEFT JOIN observation f ON f.platform=k.platform AND f.account_id=k.account_id
-              AND f.item_id=k.item_id AND f.metric=k.metric AND f.observed_at=k.first_at
-            JOIN observation l ON l.platform=k.platform AND l.account_id=k.account_id
-              AND l.item_id=k.item_id AND l.metric=k.metric AND l.observed_at=k.last_at
-            ORDER BY k.platform, k.account_id, k.item_id, k.metric
-        """, (a, b, platform, platform, account, account)).fetchall()
+    # Use equality predicates for selected scopes, instead of OR-with-empty
+    # parameters which inhibit index use. A temporary key table also avoids
+    # SQLite variable limits for large account groups.
+    filters=["observed_at <= ?"]
+    args=[a,b]
+    if platform:
+        filters.append("platform = ?")
+        args.append(platform)
+    if account:
+        filters.append("account_id = ?")
+        args.append(account)
+    if account_keys is not None:
+        _db.execute("CREATE TEMP TABLE IF NOT EXISTS report_scope(platform TEXT, account_id TEXT, PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
+        _db.execute("DELETE FROM report_scope")
+        _db.executemany("INSERT OR IGNORE INTO report_scope VALUES (?,?)",account_keys)
+        filters.append("(platform,account_id) IN (SELECT platform,account_id FROM report_scope)")
+    raw = _db.execute("""
+        WITH boundary AS (
+          SELECT platform, account_id, item_id, metric,
+            MAX(CASE WHEN observed_at <= ? THEN observed_at END) AS first_at,
+            MAX(observed_at) AS last_at
+          FROM observation
+          WHERE """+" AND ".join(filters)+"""
+          GROUP BY platform, account_id, item_id, metric
+        )
+        SELECT k.*, f.value AS first_value, f.source AS first_source,
+          l.value AS last_value, l.source AS last_source
+        FROM boundary k
+        LEFT JOIN observation f ON f.platform=k.platform AND f.account_id=k.account_id
+          AND f.item_id=k.item_id AND f.metric=k.metric AND f.observed_at=k.first_at
+        JOIN observation l ON l.platform=k.platform AND l.account_id=k.account_id
+          AND l.item_id=k.item_id AND l.metric=k.metric AND l.observed_at=k.last_at
+        ORDER BY k.platform, k.account_id, k.item_id, k.metric
+    """, args)
     items = {}
     for r in raw:
         key = (r["platform"], r["account_id"], r["item_id"])
-        if account_keys is not None and key[:2] not in account_keys:
-            continue
         item = items.setdefault(key, {"platform": key[0], "account_id": key[1],
                                        "item_id": key[2], "metrics": {}})
         delta, status = None, "missing"
@@ -103,7 +117,7 @@ def build_report(store: Store, start: datetime, end: datetime,
         "account_groups": [{"group":g,"account_count":len({(w["platform"],w["account_id"]) for w in rows}),
                             "work_count":len(rows),"metrics":summarize(rows)}
                            for g,rows in sorted(group_rows.items(),key=lambda pair:(pair[0] is None,pair[0] or ""))],
-        "rankings": rankings(works),
+        "rankings": rankings(works) if _rank else {},
         "works": works,
     }
 
@@ -199,8 +213,12 @@ def compare_reports(current,previous,mode):
                             "matched":len(pairs),"common_works":len(keys)}
         return result
     account_groups={}
+    account_scopes={}
+    platform_scopes={}
     account_meta={(row["platform"],row["account_id"]):row for row in current["accounts"]}
     for k in common:
+        account_scopes.setdefault(k[:2],set()).add(k)
+        platform_scopes.setdefault(k[0],set()).add(k)
         meta=account_meta.get(k[:2],{})
         if "group" in meta:
             account_groups.setdefault(meta["group"],set()).add(k)
@@ -208,20 +226,23 @@ def compare_reports(current,previous,mode):
             "current_work_count":len(a),"previous_work_count":len(b),"common_works":len(common),
             "method":"仅比较两个期间均有有效且非负累计变化的同一作品；排除缺失、回落、来源变化及无新观测，基期为0时不计算增长率。",
             "totals":summarize(common),
-            "accounts":[{"platform":p,"account_id":acc,"metrics":summarize({k for k in common if k[:2]==(p,acc)})}
-                        for p,acc in sorted({k[:2] for k in common})],
+            "accounts":[{"platform":p,"account_id":acc,"metrics":summarize(keys)}
+                        for (p,acc),keys in sorted(account_scopes.items())],
             "account_groups":[{"group":g,"metrics":summarize(keys)} for g,keys in sorted(account_groups.items(),key=lambda pair:(pair[0] is None,pair[0] or ""))],
-            "platforms":[{"platform":p,"metrics":summarize({k for k in common if k[0]==p})}
-                         for p in sorted({k[0] for k in common})]}
+            "platforms":[{"platform":p,"metrics":summarize(keys)}
+                         for p,keys in sorted(platform_scopes.items())]}
 
 
 def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None):
-    report=build_report(store,start,end,platform,account,account_keys,directory)
-    if mode:
-        a,b=comparison_window(start,end,mode)
-        previous=build_report(store,a,b,platform,account,account_keys,directory)
-        report["comparison"]=compare_reports(report,previous,mode)
-    return report
+    # Pin current and prior periods to the same read transaction under WAL.
+    with closing(store.connect()) as db:
+        db.execute("BEGIN")
+        report=build_report(store,start,end,platform,account,account_keys,directory,_db=db)
+        if mode:
+            a,b=comparison_window(start,end,mode)
+            previous=build_report(store,a,b,platform,account,account_keys,directory,_db=db,_rank=False)
+            report["comparison"]=compare_reports(report,previous,mode)
+        return report
 
 def interaction_rate(row):
     """Interaction events per incremental play, only with aligned observations."""
@@ -240,14 +261,19 @@ def interaction_rate(row):
 def rankings(works,limit=20):
     result={}
     for metric in ("plays","likes","comments","shares","favorites","interaction_rate"):
-        rows=[]
-        for row in works:
-            value=interaction_rate(row) if metric=="interaction_rate" else (
-                row["metrics"][metric]["delta"] if row["metrics"][metric]["status"]=="observed" else None)
-            if value is not None:
-                rows.append({"platform":row["platform"],"account_id":row["account_id"],
-                             "item_id":row["item_id"],"value":value,
-                             "plays":row["metrics"]["plays"]["delta"] if row["metrics"]["plays"]["status"]=="observed" else None})
-        rows.sort(key=lambda r:(-r["value"],r["platform"],r["account_id"],r["item_id"]))
-        result[metric]={"eligible":len(rows),"total":len(works),"rows":rows[:limit]}
+        eligible=0
+        def candidates():
+            nonlocal eligible
+            for row in works:
+                value=interaction_rate(row) if metric=="interaction_rate" else (
+                    row["metrics"][metric]["delta"] if row["metrics"][metric]["status"]=="observed" else None)
+                if value is not None:
+                    eligible+=1
+                    yield {"platform":row["platform"],"account_id":row["account_id"],
+                           "item_id":row["item_id"],"value":value,
+                           "plays":row["metrics"]["plays"]["delta"] if row["metrics"]["plays"]["status"]=="observed" else None}
+        # Retain only the best K rows, with the same deterministic tie breaker.
+        top=heapq.nsmallest(max(1,limit),candidates(),
+                           key=lambda r:(-r["value"],r["platform"],r["account_id"],r["item_id"]))
+        result[metric]={"eligible":eligible,"total":len(works),"rows":top if limit>0 else []}
     return result
