@@ -1,0 +1,47 @@
+import base64
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mediahub.access import Access
+from mediahub.logs import Logs
+from mediahub.autostart import launch_plist
+
+
+class AccessLogsTest(unittest.TestCase):
+    def test_local_default_and_lan_validation(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(Access.from_env().lan)
+        for host in ("0.0.0.0","8.8.8.8","127.0.0.1","192.168.1.10"):
+            with patch.dict(os.environ,{"MEDIAHUB_LAN_HOST":host},clear=True):
+                with self.assertRaises(ValueError):
+                    Access.from_env()
+        access = Access("192.168.1.10","cert","key","long-secure-password")
+        self.assertFalse(access.authenticated(None))
+        self.assertFalse(access.authenticated("Basic invalid"))
+        good = base64.b64encode(b"admin:long-secure-password").decode()
+        self.assertTrue(access.authenticated("Basic "+good))
+        self.assertEqual(access.origin(8001),"https://192.168.1.10:8001")
+
+    def test_log_filter_and_pruning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            active=root/"workbench.log"
+            active.write_text("2026 INFO sync done\n2026 ERROR incident=abc\n",encoding="utf-8")
+            old=root/"workbench.log.1"
+            old.write_text("old",encoding="utf-8")
+            os.utime(old,(1,1))
+            (root/"secret.txt").write_text("secret",encoding="utf-8")
+            logs=Logs(root)
+            self.assertEqual(logs.read("abc","ERROR"),["2026 ERROR incident=abc"])
+            self.assertEqual(logs.prune(),1)
+            self.assertTrue(active.exists())
+            self.assertTrue((root/"secret.txt").exists())
+
+    def test_login_plist(self):
+        root=Path("/test/mediahub")
+        p=launch_plist(root,"python3")
+        self.assertEqual(p["ProgramArguments"],["python3",str(root/"bootstrap.py"),"--no-open"])
+        self.assertTrue(p["RunAtLoad"])
