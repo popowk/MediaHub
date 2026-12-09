@@ -169,3 +169,36 @@ class MaintenanceTest(unittest.TestCase):
                 self.assertFalse(release("dev")["available"])
             with patch("mediahub.updates.current_version",return_value="0.1.130"):
                 self.assertFalse(release("dev")["available"])
+
+    def test_cleanup_keeps_latest_and_never_removes_unknown_files(self):
+        from mediahub.backup import cleanup_backups
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=sqlite3.connect(root/"metrics.sqlite")
+            db.execute("CREATE TABLE data (value TEXT)")
+            db.execute("INSERT INTO data VALUES ('current')")
+            db.commit()
+            db.close()
+            for n in range(1,6):
+                ident=f"2026120{n}T000000Z-{'a'*8}"
+                folder=root/"backups"/ident
+                folder.mkdir(parents=True)
+                (folder/"manifest.json").write_text(json.dumps({"id":ident,"files":[]}))
+            unsafe=root/"backups"/"20261201T000000Z-aaaaaaaa"
+            (unsafe/"user.txt").write_text("preserve")
+            r=cleanup_backups(root)
+            self.assertEqual(r["removed"],["20261202T000000Z-aaaaaaaa"])
+            self.assertEqual(r["skipped"],["20261201T000000Z-aaaaaaaa"])
+            self.assertEqual(r["remaining"],4)
+            self.assertTrue((unsafe/"user.txt").exists())
+            with self.assertRaises(ValueError):
+                cleanup_backups(root,"20261205T000000Z-aaaaaaaa")
+            with self.assertRaises(ValueError):
+                cleanup_backups(root,"../metrics.sqlite")
+            self.assertEqual(cleanup_backups(root,"20261203T000000Z-aaaaaaaa")["remaining"],3)
+            db=sqlite3.connect(root/"metrics.sqlite")
+            try:
+                self.assertEqual(db.execute("SELECT value FROM data").fetchone()[0],"current")
+            finally:
+                db.close()

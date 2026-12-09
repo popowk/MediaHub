@@ -14,11 +14,14 @@ import os
 import tempfile
 
 FILES = ("metrics.sqlite", "reports.sqlite", "notifications.sqlite")
+BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 
 def backup(directory: Path, automatic=False):
     directory = Path(directory).resolve()
     root = directory / "backups"
     root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError("invalid backup directory")
     name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     staging = root / (name + ".partial")
     staging.mkdir()
@@ -53,16 +56,63 @@ def backup(directory: Path, automatic=False):
 def list_backups(directory: Path, limit=100):
     root = Path(directory)/"backups"
     result = []
+    if root.is_symlink():
+        return result
     for path in sorted(root.glob("*/manifest.json"),reverse=True):
-        if path.parent.is_symlink() or path.is_symlink():
+        if not BACKUP_ID.fullmatch(path.parent.name) or path.parent.is_symlink() or path.is_symlink():
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data["id"] == path.parent.name:
+            if isinstance(data,dict) and data.get("id")==path.parent.name and isinstance(data.get("files"),list) and all(isinstance(entry,dict) and entry.get("file") in FILES for entry in data["files"]):
                 result.append(data)
-        except (OSError,ValueError,KeyError):
+        except (OSError,ValueError,KeyError,TypeError):
             continue
     return result[:limit] if limit is not None else result
+
+def delete_backup(directory,ident):
+    """Delete a known snapshot only; never follow links or unknown files."""
+    if not isinstance(ident,str) or not BACKUP_ID.fullmatch(ident):
+        raise ValueError("invalid backup ID")
+    root=Path(directory)/"backups"
+    folder=root/ident
+    if root.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        raise ValueError("invalid backup directory")
+    manifest_path=folder/"manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("invalid backup manifest")
+    manifest=json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest,dict) or manifest.get("id")!=ident or not isinstance(manifest.get("files"),list):
+        raise ValueError("invalid backup manifest")
+    entries=manifest["files"]
+    if any(not isinstance(e,dict) or e.get("file") not in FILES for e in entries):
+        raise ValueError("invalid backup manifest")
+    expected={"manifest.json",*(e["file"] for e in entries)}
+    for path in folder.iterdir():
+        if path.name not in expected or path.is_symlink() or not path.is_file():
+            raise ValueError("unsafe backup contents")
+    shutil.rmtree(folder)
+    return ident
+
+def cleanup_backups(directory, ident=None):
+    snapshots=list_backups(directory,limit=None)
+    if ident is not None:
+        if not isinstance(ident,str) or not any(b["id"]==ident for b in snapshots):
+            raise ValueError("invalid backup ID")
+        if snapshots[0]["id"]==ident:
+            raise ValueError("keep newest backup")
+        targets=[ident]
+    else:
+        targets=[b["id"] for b in snapshots[3:]]
+    removed=[]
+    skipped=[]
+    for target in targets:
+        try:
+            removed.append(delete_backup(directory,target))
+        except (OSError,ValueError):
+            if ident is not None:
+                raise
+            skipped.append(target)
+    return {"removed":removed,"skipped":skipped,"remaining":len(list_backups(directory,limit=None))}
 
 def file_digest(path):
     h=hashlib.sha256()
@@ -75,8 +125,9 @@ def file_digest(path):
 def verified_backup(directory, ident):
     if not isinstance(ident,str) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}",ident):
         raise ValueError("invalid backup ID")
-    folder=Path(directory)/"backups"/ident
-    if folder.is_symlink() or (folder/"manifest.json").is_symlink():
+    root=Path(directory)/"backups"
+    folder=root/ident
+    if root.is_symlink() or folder.is_symlink() or (folder/"manifest.json").is_symlink():
         raise ValueError("invalid backup directory")
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
     if manifest.get("id")!=ident or not isinstance(manifest.get("files"),list):
@@ -159,7 +210,7 @@ class BackupSchedule:
         self.write(state)
         return state
 
-    def tick(self,now=None):
+    def tick(self,now=None,protected=None):
         now=time.time() if now is None else now
         state=self.read()
         if not state["enabled"] or now-state["last"]<86400:
@@ -171,10 +222,8 @@ class BackupSchedule:
         automatic=[x for x in list_backups(self.directory,limit=None) if x.get("automatic") is True]
         for old in automatic[14:]:
             ident=old["id"]
-            if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}",ident):
-                path=self.directory/"backups"/ident
-                if not path.is_symlink():
-                    shutil.rmtree(path)
+            if ident!=protected and BACKUP_ID.fullmatch(ident):
+                delete_backup(self.directory,ident)
         return result
 
 

@@ -19,7 +19,7 @@ from .ai import generate
 from . import catalog
 from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
-from .backup import backup, list_backups, BackupSchedule
+from .backup import backup, list_backups, BackupSchedule, cleanup_backups
 from .maintenance_handoff import Handoff, TOKEN_ENV
 from .updates import release, stage as stage_update, current_version, UpdatePreferences
 from .diagnostics import record as log_error, display as error_text, service_host
@@ -136,7 +136,9 @@ class Workbench:
                 next_prune = time.monotonic() + 86400
             if time.monotonic() >= next_backup_check and self.maintenance_lock.acquire(blocking=False):
                 try:
-                    saved = self.backup_schedule.tick()
+                    pending=self.handoff.status() or {}
+                    protected=pending.get("target") if pending.get("action")=="restore" and pending.get("state") in ("queued","running","restarting") else None
+                    saved = self.backup_schedule.tick(protected=protected)
                     if saved:
                         self.logger.info("automatic backup completed id=%s",saved["id"])
                     next_backup_check = time.monotonic()+300
@@ -289,9 +291,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     else:
                         self.response(workbench.network.public(self.server.server_address[1]))
                 elif parts.path == "/api/maintenance":
+                    backups=list_backups(workbench.destination.parent,limit=None)
                     self.response({"version": current_version(), "update": workbench.last_update,
                                    "update_preferences":workbench.update_preferences.read(),
-                                   "backups": list_backups(workbench.destination.parent), "schedule": workbench.backup_schedule.read(),
+                                   "backups": backups[:100], "backup_total":len(backups), "can_delete_backups":not access.lan, "schedule": workbench.backup_schedule.read(),
                                    "managed": bool(workbench.supervisor_token) and not access.lan,
                                    "maintenance": workbench.handoff.status()})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
@@ -457,6 +460,33 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"自动运营报告","计划配置")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 500)
+                return
+            if parts.path in ("/api/maintenance/backup-delete","/api/maintenance/backup-cleanup"):
+                if access.lan:
+                    self.response({"error":"仅本机可清理备份"},403)
+                    return
+                if not workbench.maintenance_lock.acquire(blocking=False):
+                    self.response({"error":"已有维护任务正在运行"},409)
+                    return
+                try:
+                    pending=workbench.handoff.status() or {}
+                    if pending.get("state") in ("queued","running","restarting"):
+                        self.response({"error":"更新或恢复任务尚未完成，暂不能清理备份"},409)
+                        return
+                    payload=self.json_body()
+                    if not isinstance(payload,dict) or payload.get("confirm") is not True:
+                        raise ValueError("maintenance confirmation required")
+                    ident=payload.get("id") if parts.path.endswith("/backup-delete") else None
+                    if parts.path.endswith("/backup-delete") and not isinstance(ident,str):
+                        raise ValueError("invalid backup ID")
+                    result=cleanup_backups(workbench.destination.parent,ident)
+                    workbench.logger.info("backup cleanup removed=%d skipped=%d",len(result["removed"]),len(result["skipped"]))
+                    self.response(result)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"系统维护","清理历史备份")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 500)
+                finally:
+                    workbench.maintenance_lock.release()
                 return
             if parts.path in ("/api/maintenance/install", "/api/maintenance/restore", "/api/maintenance/schedule"):
                 if not workbench.maintenance_lock.acquire(blocking=False):
