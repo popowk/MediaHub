@@ -19,14 +19,16 @@ class ModelSettings:
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             config = ModelConfig(str(saved.get("base_url", "")), str(saved.get("model", "")),
-                                 self.current.api_key if saved.get("base_url") == self.current.base_url else "")
+                                 self.current.api_key if saved.get("base_url") == self.current.base_url else "",
+                                 saved.get("reasoning_effort", ""), saved.get("report_style", "standard"))
             if config.enabled:
                 config.endpoint()
             self.current = config
         if self.vault and self.vault.available:
             saved_key = self.vault.read("model-key")
             if saved_key and saved_key.get("base_url") == self.current.base_url and not self.current.api_key:
-                self.current = ModelConfig(self.current.base_url, self.current.model, saved_key.get("api_key", ""))
+                self.current = ModelConfig(self.current.base_url, self.current.model, saved_key.get("api_key", ""),
+                                           self.current.reasoning_effort, self.current.report_style)
 
     def get(self):
         with self.lock:
@@ -36,6 +38,7 @@ class ModelSettings:
         config = self.get()
         return {"base_url": config.base_url, "model": config.model,
                 "has_key": bool(config.api_key), "enabled": config.enabled,
+                "reasoning_effort": config.reasoning_effort, "report_style": config.report_style,
                 "secure_storage": bool(self.vault and self.vault.available)}
 
     def update(self, payload):
@@ -55,7 +58,11 @@ class ModelSettings:
         with self.lock:
             old = self.current
             secret = key if key is not None else (old.api_key if base == old.base_url else "")
-            candidate = ModelConfig(base, model, secret)
+            effort = payload.get("reasoning_effort", old.reasoning_effort)
+            style = payload.get("report_style", old.report_style)
+            if effort not in ("","low","medium","high") or style not in ("standard","brief","action"):
+                raise ValueError("invalid report preferences")
+            candidate = ModelConfig(base, model, secret, effort, style)
             if bool(base) != bool(model):
                 raise ValueError("base URL and model are both required")
             if candidate.enabled:
@@ -64,7 +71,7 @@ class ModelSettings:
             fd, temporary = tempfile.mkstemp(prefix=".model-", dir=self.path.parent)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"base_url": base, "model": model}, f, ensure_ascii=False)
+                    json.dump({"base_url": base, "model": model, "reasoning_effort": effort, "report_style": style}, f, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(temporary, self.path)
