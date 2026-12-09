@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .logs import Logs
 from .vault import Vault
@@ -69,10 +70,9 @@ class Workbench:
                 self.state = {"status": "ok", "time": stamp, **result}
                 self.logger.info("sync processed=%d skipped=%d", result["processed"], result["skipped"])
         except Exception as exc:
-            incident = uuid.uuid4().hex[:12]
-            self.logger.error("sync failed incident=%s exception=%s", incident, type(exc).__name__)
+            detail = log_error(self.logger, exc, "SQLite", "同步作品快照", stage="上游数据库读取及写入")
             self.state = {"status": "error", "time": datetime.now(timezone.utc).isoformat(),
-                          "incident": incident, "message": type(exc).__name__}
+                          "incident": detail["incident"], "message": error_text(detail), "detail": detail}
         finally:
             self.lock.release()
         return dict(self.state)
@@ -94,7 +94,7 @@ class Workbench:
                     if added or sent:
                         self.logger.info("dm queued=%d sent=%d", added, sent)
                 except Exception as exc:
-                    self.logger.error("dm scan failed incident=%s exception=%s", uuid.uuid4().hex[:12], type(exc).__name__)
+                    log_error(self.logger, exc, "私信通知", "扫描或处理通知队列", stage="后台任务")
                 finally:
                     self.notify_lock.release()
             self.stop_event.wait(min(30, self.interval))
@@ -208,12 +208,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         self.response(report)
                 else:
                     self.response({"error": "not found"}, 404)
-            except (ValueError, OverflowError):
-                self.response({"error": "日期区间或筛选条件无效"}, 400)
+            except (ValueError, OverflowError) as exc:
+                detail = log_error(workbench.logger, exc, "Web", "查询或导出", stage="参数校验")
+                self.response({"error": error_text(detail), "detail": detail}, 400)
             except Exception as exc:
-                incident = uuid.uuid4().hex[:12]
-                workbench.logger.error("request failed incident=%s exception=%s", incident, type(exc).__name__)
-                self.response({"error": "读取失败", "incident": incident}, 500)
+                detail = log_error(workbench.logger, exc, "Web", "查询或导出")
+                self.response({"error": error_text(detail), "detail": detail}, 500)
 
         def json_body(self):
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
@@ -231,8 +231,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 try:
                     workbench.logs.clear(workbench.logger)
                     self.response({"cleared": True})
-                except OSError:
-                    self.response({"error": "日志清理失败"}, 500)
+                except OSError as exc:
+                    detail = log_error(workbench.logger, exc, "日志", "清理日志")
+                    self.response({"error": error_text(detail), "detail": detail}, 500)
                 return
             if parts.path == "/api/sync":
                 self.response(workbench.refresh())
@@ -268,22 +269,22 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                             workbench.notify_lock.release()
                     else:
                         self.response({"error": "not found"}, 404)
-                except (ValueError, TypeError, UnicodeError):
-                    self.response({"error": "通知配置无效或未选择目标"}, 400)
+                except (ValueError, TypeError, UnicodeError) as exc:
+                    detail = log_error(workbench.logger, exc, "飞书", "通知配置", stage="参数校验")
+                    self.response({"error": error_text(detail), "detail": detail}, 400)
                 except Exception as exc:
-                    incident = uuid.uuid4().hex[:12]
-                    workbench.logger.error("notification failed incident=%s exception=%s", incident, type(exc).__name__)
-                    self.response({"error": "推送失败 · " + incident}, 502)
+                    detail = log_error(workbench.logger, exc, "飞书", "通知操作")
+                    self.response({"error": error_text(detail), "detail": detail}, 502)
                 return
             if parts.path == "/api/model":
                 try:
                     self.response(workbench.settings.update(self.json_body()))
-                except (ValueError, TypeError, UnicodeError):
-                    self.response({"error": "模型配置无效；远程地址须为 HTTPS"}, 400)
+                except (ValueError, TypeError, UnicodeError) as exc:
+                    detail = log_error(workbench.logger, exc, "AI", "保存模型设置", stage="参数校验")
+                    self.response({"error": error_text(detail), "detail": detail}, 400)
                 except Exception as exc:
-                    incident = uuid.uuid4().hex[:12]
-                    workbench.logger.error("model save failed incident=%s exception=%s", incident, type(exc).__name__)
-                    self.response({"error": "配置保存失败 · " + incident}, 500)
+                    detail = log_error(workbench.logger, exc, "AI", "保存模型设置", stage="本地配置或凭据库")
+                    self.response({"error": error_text(detail), "detail": detail}, 500)
                 return
             if parts.path.startswith("/api/history/") and parts.path.endswith("/delete"):
                 record_id = parts.path.split("/")[3]
@@ -304,12 +305,13 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 if not any(m["covered"] for m in report["totals"].values()):
                     self.response({"error": "缺少可比较的历史快照"}, 400)
                     return
-                record = workbench.history.save(report, model.model, generate(report, model))
+                markdown = generate(report, model)
+                record = workbench.history.save(report, model.model, markdown)
                 self.response(record)
             except Exception as exc:
-                incident = uuid.uuid4().hex[:12]
-                workbench.logger.error("AI report failed incident=%s exception=%s", incident, type(exc).__name__)
-                self.response({"error": "AI 报告生成失败 · " + incident}, 502)
+                detail = log_error(workbench.logger, exc, "AI", "生成运营报告",
+                                   stage="模型请求或保存报告", host=service_host(model.base_url), model=model.model)
+                self.response({"error": error_text(detail), "detail": detail}, 502)
             finally:
                 workbench.ai_lock.release()
 
