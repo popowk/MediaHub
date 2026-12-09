@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MediaHub · 运营工作台</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--text:#182339;--muted:#68778b;--line:#e0e5ec;--accent:#2867d5;--soft:#eaf1ff}*{box-sizing:border-box}@media(prefers-color-scheme:dark){:root{--bg:#111722;--panel:#192231;--text:#e5ecf7;--muted:#9baabd;--line:#354052;--accent:#76a6ff;--soft:#253a59}}
+body{margin:0;font:14px system-ui,-apple-system,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}header{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line);z-index:2}.bar{max-width:1440px;margin:auto;padding:14px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}.brand{font-size:21px;font-weight:750;letter-spacing:-.5px}.sub,.muted{color:var(--muted)}.spacer{flex:1}main{max-width:1440px;margin:auto;padding:24px}h1{font-size:23px;margin:0 0 14px}h2{font-size:16px;margin:0 0 12px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}.filters{display:flex;align-items:end;flex-wrap:wrap;gap:12px}label{display:grid;gap:6px;color:var(--muted);font-size:12px}button,input,select,a.button{font:inherit;padding:8px 11px;min-height:36px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);text-decoration:none}button,a.button{cursor:pointer;white-space:nowrap}button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin-bottom:16px}.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px}.number{font-size:25px;font-weight:650;margin:6px 0;font-variant-numeric:tabular-nums}.small{font-size:12px}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}th,td{padding:11px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}th{color:var(--muted);font-size:12px;font-weight:600}td:last-child{max-width:300px;overflow:hidden;text-overflow:ellipsis}.notice{margin-top:10px;color:var(--muted);font-size:12px;line-height:1.7}.actions{display:flex;gap:8px;flex-wrap:wrap}.error{color:#d65d5d}.hide{display:none}#status{font-size:12px;max-width:420px}details{margin-top:10px}pre{white-space:pre-wrap;overflow-wrap:anywhere}@media(max-width:700px){main{padding:12px}.bar{padding:12px}.panel{padding:12px}.filters label{flex:1;min-width:140px}.filters input,.filters select{width:100%}.sub{display:none}}
+</style></head>
+<body>
+<header><div class="bar"><span class="brand">MediaHub</span><span class="sub">运营工作台 · 开发版</span><span class="spacer"></span><span id="status" role="status">正在连接</span><a class="button" id="upstream" target="_blank" rel="noopener noreferrer" href="http://127.0.0.1:8000">账号与采集（CreatorHub）</a><button id="sync">同步快照</button></div></header>
+<main>
+<h1>运营报告</h1>
+<section class="panel"><form id="filters" class="filters">
+<label>开始时间<input id="start" type="datetime-local" required></label><label>结束时间<input id="end" type="datetime-local" required></label>
+<label>平台<select id="platform"><option value="">全平台</option><option value="douyin">抖音</option><option value="shipinhao">视频号</option><option value="xhs">小红书</option><option value="kuaishou">快手</option><option value="tiktok">TikTok</option></select></label>
+<label>账号 ID<input id="account" placeholder="全部账号"></label>
+<button class="primary" type="submit">查询</button><button type="button" id="week">近7天</button><button type="button" id="month">近30天</button><button type="button" id="export">导出 CSV</button>
+</form><div class="notice">仅统计已采集到的自有作品。区间变化按起止时间之前最近的观测值计算；无基线或无新观测时不计入增量。覆盖率不足不代表零增长。</div><div id="error" class="error" role="alert"></div></section>
+<section id="cards" class="cards"></section>
+<section class="panel"><h2>账号汇总</h2><div class="table-wrap"><table><thead><tr><th>平台</th><th>账号 ID</th><th>作品数</th><th>播放变化</th><th>点赞变化</th><th>评论变化</th><th>分享变化</th><th>收藏变化</th></tr></thead><tbody id="accounts"></tbody></table></div></section>
+<section class="panel"><h2>作品明细 <span id="count" class="small muted"></span></h2><div class="table-wrap"><table><thead><tr><th>平台</th><th>账号 ID</th><th>作品 ID</th><th>期末播放</th><th>播放变化</th><th>点赞变化</th><th>评论变化</th><th>分享变化</th><th>收藏变化</th><th>观测情况</th></tr></thead><tbody id="works"></tbody></table></div><div class="actions" style="margin-top:12px"><button id="prev">上一页</button><span id="page" class="muted"></span><button id="next">下一页</button></div></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const names={plays:"播放",impressions:"曝光",reads:"阅读",likes:"点赞",comments:"评论",shares:"分享",favorites:"收藏"};
+const platforms={douyin:"抖音",shipinhao:"视频号",xhs:"小红书",kuaishou:"快手",tiktok:"TikTok"};
+const statuses={observed:"已观测",decreased:"累计回落",missing:"数据缺失",source_changed:"来源变化",no_new_observation:"无新观测"};
+const fmt=x=>x===null||x===undefined?"—":Number(x).toLocaleString("zh-CN");
+let current=null, currentQuery="", page=0;const pageSize=50;
+function localDate(d){return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
+function range(days){const end=new Date();end.setSeconds(0,0);$("end").value=localDate(end);const start=new Date(end);start.setDate(start.getDate()-days);$("start").value=localDate(start);}
+function query(){return new URLSearchParams({start:new Date($("start").value).toISOString(),end:new Date($("end").value).toISOString(),platform:$("platform").value,account:$("account").value.trim()}).toString();}
+async function request(url,options){const res=await fetch(url,options);const data=await res.json();if(!res.ok)throw new Error(data.error||"请求失败");return data;}
+function el(tag,text,cls){const node=document.createElement(tag);node.textContent=text;if(cls)node.className=cls;return node;}
+function tr(parent,values){const row=document.createElement("tr");for(const v of values)row.append(el("td",v));parent.append(row);}
+function renderWorks(){const tbody=$("works");tbody.replaceChildren();const rows=current?.works||[];for(const row of rows.slice(page*pageSize,(page+1)*pageSize)){const m=row.metrics;tr(tbody,[platforms[row.platform]||row.platform,row.account_id,row.item_id,fmt(m.plays.end),...["plays","likes","comments","shares","favorites"].map(k=>fmt(m[k].delta)),statuses[m.plays.status]||m.plays.status]);}if(!rows.length)tr(tbody,["暂无数据","—","—","—","—","—","—","—","—","—"]);$("count").textContent=rows.length+" 条";$("page").textContent=(page+1)+" / "+Math.max(1,Math.ceil(rows.length/pageSize));$("prev").disabled=page===0;$("next").disabled=(page+1)*pageSize>=rows.length;}
+function render(r){current=r;page=0;const cards=$("cards");cards.replaceChildren();for(const [k,v] of Object.entries(r.totals)){const card=el("div","","kpi");card.append(el("div",names[k]+"变化","muted"),el("div",fmt(v.delta),"number"),el("div","覆盖 "+v.covered+" / "+v.total+" 条作品","small muted"));cards.append(card);}const rows=$("accounts");rows.replaceChildren();for(const a of r.accounts){tr(rows,[platforms[a.platform]||a.platform,a.account_id,a.work_count,...["plays","likes","comments","shares","favorites"].map(k=>fmt(a.metrics[k].delta)+" ("+a.metrics[k].covered+"/"+a.metrics[k].total+")")]);}if(!r.accounts.length)tr(rows,["暂无数据","—","—","—","—","—","—","—"]);renderWorks();}
+async function load(){try{$("error").textContent="";const q=query();const r=await request("/api/report?"+q);currentQuery=q;render(r);}catch(e){$("error").textContent=e.message;}}
+async function status(){try{const s=await request("/api/status");$("upstream").href="http://127.0.0.1:"+s.upstream_port;const time=s.time?new Date(s.time).toLocaleString():"";$("status").textContent=s.status==="ok"?"最近同步 "+time+" · "+s.processed+" 条":s.status==="error"?"同步失败 · "+s.incident:s.status==="waiting"?"等待账号作品同步":"正在同步";}catch(e){$("status").textContent="服务连接失败";}}
+$("filters").addEventListener("submit",e=>{e.preventDefault();load();});$("week").onclick=()=>{range(7);load();};$("month").onclick=()=>{range(30);load();};$("export").onclick=()=>{if(currentQuery)location.href="/api/export?"+currentQuery;};$("prev").onclick=()=>{page--;renderWorks();};$("next").onclick=()=>{page++;renderWorks();};
+$("sync").onclick=async()=>{$("sync").disabled=true;try{const r=await request("/api/sync",{method:"POST"});if(r.status==="error")$("error").textContent="同步失败 · "+r.incident;await status();if(r.status==="ok")await load();}catch(e){$("error").textContent=e.message;}finally{$("sync").disabled=false;}};
+range(7);load();status();setInterval(status,15000);
+</script></body></html>
