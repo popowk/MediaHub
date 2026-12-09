@@ -85,7 +85,14 @@ def generate(report: dict, config: ModelConfig) -> str:
     if len(raw) > 2 * 1024 * 1024:
         raise ValueError("AI response too large")
     parsed = json.loads(raw)
-    result = parsed["choices"][0]["message"]["content"]
+    choices = parsed.get("choices") if isinstance(parsed, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("AI response missing choices")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(message, dict) or "content" not in message:
+        raise ValueError("AI response missing message content")
+    result = message["content"]
     if not isinstance(result, str) or not result.strip():
         raise ValueError("empty AI response")
     return result.strip()
