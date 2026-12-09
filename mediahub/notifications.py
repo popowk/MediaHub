@@ -91,6 +91,32 @@ class Notifications:
             self.persist(targets)
         return self.public()
 
+    def bind_report_targets(self, names):
+        with self.lock:
+            result = {}
+            for name in dict.fromkeys(names):
+                item=self.targets.get(name)
+                if not item or not item.get("route_id"):
+                    raise ValueError("unknown destination")
+                result[name]=item["route_id"]
+            return result
+
+    def send_bound(self, bindings, message):
+        results=[]
+        for name, route_id in bindings.items():
+            with self.lock:
+                target=self.targets.get(name)
+                if not target or target.get("route_id")!=route_id:
+                    results.append({"name":name,"status":"failed","reason":"推送目标已删除或变更，请重新配置报告计划"})
+                    continue
+                try:
+                    deliver(target,message)
+                    results.append({"name":name,"status":"sent"})
+                except Exception as exc:
+                    detail=describe(exc,"飞书","定时报告推送",host=service_host(target["url"]))
+                    results.append({"name":name,"status":"failed","reason":display(detail)})
+        return results
+
     def send(self, names, message):
         if (not isinstance(names, list) or not names or len(names) > 20
                 or not all(isinstance(x, str) for x in names)):
