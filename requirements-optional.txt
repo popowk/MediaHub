@@ -1,0 +1,2 @@
+# macOS Keychain / Windows Credential Manager
+keyring>=25,<26
