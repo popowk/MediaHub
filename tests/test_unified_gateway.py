@@ -44,6 +44,21 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.output('<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button><button class="navitem" data-tab="collections">关键词采集</button><button class="navitem" data-tab="notifications">通知渠道</button></nav><section data-panel="notifications"><div data-section="webhooks">Webhook</div></section><section data-panel="collections">采集</section><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>'.encode("utf-8"),content_type="text/html")
         elif self.path=="/api/settings/failure?token=secret":
             self.output({"detail":"private secret body"},500)
+        elif self.path=="/api/thumb?fixture=short":
+            self.send_response(200)
+            self.send_header("Content-Type","image/jpeg")
+            self.send_header("Content-Length","20")
+            self.end_headers()
+            self.wfile.write(b"short")
+        elif self.path=="/api/thumb?fixture=chunked":
+            self.send_response(200)
+            self.send_header("Content-Type","image/jpeg")
+            self.send_header("Transfer-Encoding","chunked")
+            self.send_header("Content-Length","999")
+            self.end_headers()
+            self.wfile.write(b"4\r\nfake\r\n3\r\njpg\r\n0\r\n\r\n")
+        elif self.path=="/api/thumb?fixture=ok":
+            self.output(b"fakejpg",content_type="image/jpeg")
         elif self.path=="/api/browser-runtimes":
             self.output({"runtimes":[]})
         elif self.path=="/static/submissions.js":
@@ -324,6 +339,24 @@ class UnifiedGatewayTest(unittest.TestCase):
                 err.exception.close()
             with OPENER.open(base+"/health",timeout=5) as response:
                 self.assertEqual(response.status,200)
+
+    def test_thumbnail_length_is_verified_before_response(self):
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        upstream=self.fixture()
+        with running(upstream):
+            wb=self.make_workbench(Path(temporary.name),upstream.server_address[1])
+            with running(create_server(wb,0)) as base:
+                with self.assertRaises(HTTPError) as err:
+                    OPENER.open(base+"/creatorhub/api/thumb?fixture=short",timeout=5)
+                self.assertEqual(err.exception.code,502)
+                self.assertEqual(json.load(err.exception)["diagnostics"]["exception"],"IncompleteRead")
+                err.exception.close()
+                for fixture in ("ok","chunked"):
+                    with OPENER.open(base+"/creatorhub/api/thumb?fixture="+fixture,timeout=5) as response:
+                        self.assertEqual(response.status,200)
+                        self.assertEqual(response.headers.get("Content-Length"),"7")
+                        self.assertEqual(response.read(),b"fakejpg")
 
     def test_rewrite_only_root_urls(self):
         raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'
