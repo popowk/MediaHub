@@ -69,14 +69,16 @@ def main() -> int:
         cmd = [sys.executable, str(source / "creatorhub.py"),
                "start", "--host", "127.0.0.1", "--port", str(args.port), "--skip-node"]
         from mediahub.web import Workbench, create_server
+        from mediahub.access import Access
         from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
         cmd.append("--no-open")
         workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
-        with create_server(workbench, args.analytics_port) as server:
+        access = Access.from_env()
+        with create_server(workbench, args.analytics_port, access) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             workbench.worker.start()
-            url = f"http://127.0.0.1:{args.analytics_port}"
+            url = access.origin(args.analytics_port)
             print(f"MediaHub: {url}", flush=True)
             if not args.no_open:
                 webbrowser.open(url)
@@ -89,7 +91,7 @@ def main() -> int:
                 workbench.worker.join(timeout=3)
     except KeyboardInterrupt:
         return 130
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1
 
