@@ -73,9 +73,6 @@ def native_request(handler,wb,access):
     # error boundary; exceptions before send_response otherwise drop the socket.
     try:
         return _native_request(handler,wb,access)
-    except (BrokenPipeError,ConnectionResetError):
-        handler.close_connection=True
-        return True
     except Exception as exc:
         try:
             route=safe_route(unquote(urlsplit(handler.path).path[len(PREFIX):]))
@@ -84,7 +81,10 @@ def native_request(handler,wb,access):
         detail=record(wb.logger,exc,"CreatorHub","网关请求处理",host="127.0.0.1",
                       stage=handler.command+" "+route)
         if not getattr(handler,"_response_started",False):
-            handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},502)
+            try:
+                handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},502)
+            except (BrokenPipeError,ConnectionResetError):
+                pass
         handler.close_connection=True
         return True
 

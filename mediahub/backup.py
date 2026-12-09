@@ -67,6 +67,18 @@ def list_backups(directory: Path, limit=100):
                 result.append(data)
         except (OSError,ValueError,KeyError,TypeError):
             continue
+    def order(item):
+        try:
+            when=datetime.fromisoformat(item["created_at"])
+            if when.tzinfo is None:
+                when=when.replace(tzinfo=timezone.utc)
+        except (KeyError,TypeError,ValueError):
+            try:
+                when=datetime.strptime(item["id"][:16],"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            except ValueError:
+                when=datetime.min.replace(tzinfo=timezone.utc)
+        return when,item["id"]
+    result.sort(key=order,reverse=True)
     return result[:limit] if limit is not None else result
 
 def delete_backup(directory,ident):

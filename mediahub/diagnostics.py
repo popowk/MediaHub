@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import re
 from pathlib import Path
@@ -204,6 +205,12 @@ def describe(exc, component, operation, **context):
         message = "网络请求超时：服务未在规定时间内响应"
     elif isinstance(reason, ConnectionRefusedError):
         message = "连接被拒绝：检查服务是否启动及端口"
+    elif isinstance(reason,http.client.RemoteDisconnected):
+        message = "上游在发送 HTTP 响应前关闭连接"
+    elif isinstance(reason,http.client.IncompleteRead):
+        message = "上游 HTTP 响应正文不完整，连接提前中断"
+    elif isinstance(reason,http.client.HTTPException):
+        message = "上游 HTTP 协议或响应格式异常"
     elif isinstance(reason, ConnectionResetError):
         message = "连接被远端重置"
     elif isinstance(exc, json.JSONDecodeError):

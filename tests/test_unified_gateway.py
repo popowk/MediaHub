@@ -140,28 +140,67 @@ class UnifiedGatewayTest(unittest.TestCase):
                     self.close_logs(wb)
 
     def test_gateway_unexpected_readiness_error_has_http_response_and_safe_log(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            wb=self.make_workbench(Path(tmp),65534)
-            with running(create_server(wb,0)) as base:
-                with patch.object(wb.upstream_status,"status",side_effect=RuntimeError("secret internal value")):
-                    for path in ("/api/settings/engine","/api/douyin/open-cli/status","/api/settings/transport-matrix","/api/matrix/overview?platform=douyin","/api/dm/inbox?account_id=secret"):
-                        with self.assertRaises(HTTPError) as err:
-                            OPENER.open(base+"/creatorhub"+path,timeout=5)
-                        self.assertEqual(err.exception.code,502)
-                        data=json.load(err.exception)
-                        self.assertEqual(data["diagnostics"]["exception"],"RuntimeError")
-                        self.assertNotIn("secret",str(data))
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        tmp=temporary.name
+        wb=self.make_workbench(Path(tmp),65534)
+        with running(create_server(wb,0)) as base:
+            with patch.object(wb.upstream_status,"status",side_effect=RuntimeError("secret internal value")):
+                for path in ("/api/settings/engine","/api/douyin/open-cli/status","/api/settings/transport-matrix","/api/matrix/overview?platform=douyin","/api/dm/inbox?account_id=secret"):
                     with self.assertRaises(HTTPError) as err:
-                        OPENER.open(Request(base+"/creatorhub/api/announcements/refresh?force=0",method="POST",data=b"{}",headers={"Origin":base}),timeout=5)
+                        OPENER.open(base+"/creatorhub"+path,timeout=5)
                     self.assertEqual(err.exception.code,502)
-                with patch.object(wb.upstream_status,"status",return_value={"ready":False}):
-                    with self.assertRaises(HTTPError) as err:
-                        OPENER.open(base+"/creatorhub/api/settings/engine",timeout=5)
-                    self.assertEqual(err.exception.code,503)
-                log="\n".join(wb.logs.read())
-                self.assertIn("GET /api/settings/engine",log)
-                self.assertIn("RuntimeError",log)
-                self.assertNotIn("secret",log)
+                    data=json.load(err.exception)
+                    self.assertEqual(data["diagnostics"]["exception"],"RuntimeError")
+                    self.assertNotIn("secret",str(data))
+                with self.assertRaises(HTTPError) as err:
+                    OPENER.open(Request(base+"/creatorhub/api/announcements/refresh?force=0",method="POST",data=b"{}",headers={"Origin":base}),timeout=5)
+                self.assertEqual(err.exception.code,502)
+            with patch.object(wb.upstream_status,"status",return_value={"ready":False}):
+                with self.assertRaises(HTTPError) as err:
+                    OPENER.open(base+"/creatorhub/api/settings/engine",timeout=5)
+                self.assertEqual(err.exception.code,503)
+            log="\n".join(wb.logs.read())
+            self.assertIn("GET /api/settings/engine",log)
+            self.assertIn("RuntimeError",log)
+            self.assertNotIn("secret",log)
+
+    def test_backup_cleanup_http_requires_confirmation_and_preserves_latest(self):
+        from mediahub.backup import list_backups
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root=Path(temporary.name)
+        wb=self.make_workbench(root,65534)
+        for n in range(1,6):
+            ident=f"2026120{n}T000000Z-aaaaaaaa"
+            folder=wb.destination.parent/"backups"/ident
+            folder.mkdir(parents=True)
+            (folder/"manifest.json").write_text(json.dumps({"id":ident,"created_at":f"2026-12-0{n}T00:00:00+00:00","files":[]}))
+        with running(create_server(wb,0)) as base:
+            def post(path,payload):
+                req=Request(base+path,method="POST",data=json.dumps(payload).encode(),
+                            headers={"Origin":base,"Content-Type":"application/json"})
+                with OPENER.open(req,timeout=5) as r:
+                    return json.load(r)
+            with self.assertRaises(HTTPError) as err:
+                post("/api/maintenance/backup-cleanup",{})
+            self.assertEqual(err.exception.code,400)
+            self.assertEqual(len(list_backups(wb.destination.parent)),5)
+            with patch.object(wb.handoff,"status",return_value={"state":"queued","action":"restore"}):
+                with self.assertRaises(HTTPError) as err:
+                    post("/api/maintenance/backup-cleanup",{"confirm":True})
+                self.assertEqual(err.exception.code,409)
+            result=post("/api/maintenance/backup-cleanup",{"confirm":True})
+            self.assertEqual(result["remaining"],3)
+            self.assertEqual(len(result["removed"]),2)
+            result=post("/api/maintenance/backup-delete",{"confirm":True,"id":"20261203T000000Z-aaaaaaaa"})
+            self.assertEqual(result["remaining"],2)
+            with self.assertRaises(HTTPError) as err:
+                post("/api/maintenance/backup-delete",{"confirm":True,"id":"20261205T000000Z-aaaaaaaa"})
+            self.assertEqual(err.exception.code,400)
+            self.assertTrue(wb.destination.is_file())
+            with OPENER.open(base+"/api/maintenance",timeout=5) as response:
+                self.assertEqual(json.load(response)["backup_total"],2)
 
     def test_rewrite_only_root_urls(self):
         raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'
