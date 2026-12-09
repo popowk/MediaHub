@@ -1,0 +1,120 @@
+name: Desktop starter kits
+on:
+  workflow_run:
+    workflows: ["Source release"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing published MediaHub release tag"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mediahub-desktop-kits
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUEST_TAG: ${{ inputs.tag }}
+      EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$REQUEST_TAG"
+          if [[ -z "$tag" ]]; then tag="v0.1.0-dev.${EXPECTED_SHA:0:12}"; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft > release.json; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then exit 0; else exit 1; fi
+          fi
+          jq -e '.isDraft == false' release.json
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download and validate published payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p payload out
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern mediahub-source.zip --dir .
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.assets[] | select(.name=="mediahub-source.zip") | .digest')
+          export EXPECTED_DIGEST="$digest"
+          python - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          p=pathlib.Path("mediahub-source.zip")
+          assert "sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()==os.environ["EXPECTED_DIGEST"]
+          from mediahub.updates import inspect_archive
+          inspect_archive(p)
+          with zipfile.ZipFile(p) as z:
+              z.extractall("payload")
+          PY
+      - name: Build Mac DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash packaging/build_macos.sh "$PWD/payload" "$PWD/out/MediaHub-macOS.dmg"
+      - name: Build Windows EXE
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DAppVersion=0.1.0" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$pwd\out\MediaHub-Windows-Setup.exe")) { throw "Installer not created" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: out/*
+          if-no-files-found: error
+  publish:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: out
+      - shell: bash
+        run: |
+          set -euo pipefail
+          ls -l out
+          gh release upload "$RELEASE_TAG" out/MediaHub-macOS.dmg out/MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
