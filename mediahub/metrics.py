@@ -1,0 +1,99 @@
+"""Local append-only observations; no platform credentials or message content."""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+from typing import Mapping
+
+PLATFORMS = frozenset({"douyin", "shipinhao", "xhs", "kuaishou", "tiktok"})
+METRICS = ("plays", "impressions", "reads", "likes", "comments", "shares", "favorites")
+DDL = """
+CREATE TABLE IF NOT EXISTS observation (
+  platform TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  value INTEGER CHECK(value >= 0 OR value IS NULL),
+  source TEXT NOT NULL,
+  PRIMARY KEY(platform, account_id, item_id, observed_at, metric)
+);
+"""
+
+
+def instant(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamp must include a timezone")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+class Store:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(DDL)
+
+    def connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=15)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def observe(self, platform: str, account_id: str, item_id: str,
+                when: datetime, values: Mapping[str, int | None],
+                source: str) -> None:
+        if platform not in PLATFORMS or not all(
+            isinstance(s, str) and s.strip() for s in (account_id, item_id, source)
+        ):
+            raise ValueError("invalid identity or source")
+        if set(values) - set(METRICS) or not values:
+            raise ValueError("unknown or empty metrics")
+        rows = []
+        for name, value in values.items():
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("metric must be a nonnegative integer or null")
+            rows.append((platform, account_id, item_id, instant(when), name, value, source))
+        with closing(self.connect()) as db, db:
+            for row in rows:
+                previous = db.execute(
+                    "SELECT value, source FROM observation WHERE platform=? AND account_id=? "
+                    "AND item_id=? AND observed_at=? AND metric=?", row[:5]
+                ).fetchone()
+                if previous is not None and tuple(previous) != row[5:]:
+                    raise ValueError("conflicting duplicate observation")
+                db.execute("INSERT OR IGNORE INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+
+    def interval(self, platform: str, account_id: str, item_id: str,
+                 start: datetime, end: datetime) -> dict:
+        a, b = instant(start), instant(end)
+        if a >= b:
+            raise ValueError("start must precede end")
+        result = {}
+        with closing(self.connect()) as db, db:
+            for metric in METRICS:
+                endpoints = []
+                for boundary in (a, b):
+                    row = db.execute(
+                        "SELECT observed_at, value, source FROM observation "
+                        "WHERE platform=? AND account_id=? AND item_id=? AND metric=? "
+                        "AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
+                        (platform, account_id, item_id, metric, boundary),
+                    ).fetchone()
+                    endpoints.append(dict(row) if row else None)
+                first, last = endpoints
+                status, delta = "missing", None
+                if first and last and first["value"] is not None and last["value"] is not None:
+                    if first["observed_at"] == last["observed_at"]:
+                        status = "no_new_observation"
+                    elif first["source"] != last["source"]:
+                        status = "source_changed"
+                    else:
+                        delta = last["value"] - first["value"]
+                        status = "decreased" if delta < 0 else "observed"
+                result[metric] = {"start": first, "end": last, "delta": delta, "status": status}
+        return {"platform": platform, "account_id": account_id, "item_id": item_id,
+                "requested_start": a, "requested_end": b, "metrics": result,
+                "method": "latest observation at or before each boundary"}
