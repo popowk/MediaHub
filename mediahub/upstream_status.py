@@ -21,6 +21,8 @@ class UpstreamStatus:
         self.message="正在等待 CreatorHub 后台启动"
         self.exit_code=None
         self.managed=False
+        self.retry=threading.Event()
+        self.exited=False
 
     def set(self,phase,message,exit_code=None):
         with self.lock:
@@ -52,15 +54,17 @@ class UpstreamStatus:
     def status(self):
         ready=probe(self.port)
         with self.lock:
-            if ready:
+            if ready and not (self.managed and self.exited):
                 phase,message="ready","CreatorHub 后台已就绪"
+                self.phase,self.message=phase,message
+                self.exit_code=None
             elif self.phase=="ready":
                 phase,message="offline","CreatorHub 后台连接中断"
             else:
                 phase,message=self.phase,self.message
-            return {"ready":ready,"phase":phase,"message":message,
+            return {"ready":phase=="ready" and ready,"phase":phase,"message":message,
                     "host":"127.0.0.1","port":self.port,"exit_code":self.exit_code,
-                    "managed":self.managed}
+                    "managed":self.managed,"can_retry":self.managed and self.exited and not self.retry.is_set()}
 
     def require(self):
         state=self.status()
