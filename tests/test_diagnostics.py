@@ -48,3 +48,17 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertEqual(detail["stack"][-1]["file"],"test_diagnostics.py")
             self.assertNotIn("secret-value",str(logs.output))
             self.assertIn("RuntimeError",display(detail))
+
+    def test_unbound_local_variable_diagnostic(self):
+        def broken():
+            if False:
+                stage=None
+            return stage
+        try:
+            broken()
+        except UnboundLocalError as exc:
+            detail=describe(exc,"系统维护","stage")
+        self.assertEqual(detail["variable"],"stage")
+        self.assertIn("赋值前",display(detail))
+        unsafe=describe(UnboundLocalError("secret-token"),"test","test")
+        self.assertNotIn("secret-token",json.dumps(unsafe))
