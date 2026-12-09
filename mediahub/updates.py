@@ -48,7 +48,13 @@ def release(channel="stable"):
     releases = get_json(API+"?per_page=100")
     if not isinstance(releases,list):
         raise ValueError("invalid release metadata")
-    for item in releases:
+    # GitHub listing order is not a reliable version order.
+    # Stable releases prefer semantic version; dev releases prefer publication time.
+    def rank(item):
+        version = version_tuple(item.get("tag_name","")) or (0,0,0)
+        published = item.get("published_at") or item.get("created_at") or ""
+        return (published,version) if channel=="dev" else (version,published)
+    for item in sorted((x for x in releases if isinstance(x,dict)),key=rank,reverse=True):
         if item.get("draft") or bool(item.get("prerelease")) != (channel=="dev"):
             continue
         tag = item.get("tag_name","")
