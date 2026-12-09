@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from mediahub.exports import printable_html, xlsx_bytes, docx_bytes
-from mediahub.history import History
+from mediahub.history import History, markdown_bytes
 from mediahub.metrics import Store
 from mediahub.report import build_report
 
@@ -24,6 +24,12 @@ class ExportsTest(unittest.TestCase):
             html = printable_html(record).decode()
             self.assertIn("&lt;script&gt;",html)
             self.assertNotIn("<script>",html)
+            md=markdown_bytes(record).decode("utf-8")
+            for title in ("核心指标","平台表现","账号表现","统计依据"):
+                self.assertIn(title,html)
+                self.assertIn(title,md)
+            self.assertIn("| 播放 | 10 | 1/1 |",md)
+            self.assertNotIn("=2+2",md)
             try:
                 from openpyxl import load_workbook
                 from docx import Document
@@ -33,5 +39,5 @@ class ExportsTest(unittest.TestCase):
             self.assertEqual(wb.sheetnames,["运营汇总","账号汇总","作品明细"])
             self.assertEqual(wb["作品明细"]["C2"].data_type,"s")
             doc = Document(BytesIO(docx_bytes(record)))
-            self.assertEqual(len(doc.tables),1)
+            self.assertEqual(len(doc.tables),3)
             self.assertTrue(any("AI 运营报告" in p.text for p in doc.paragraphs))

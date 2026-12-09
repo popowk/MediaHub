@@ -78,12 +78,12 @@ SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测�
 所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
 曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。仅在 comparison 存在时分析周期对比，明确同作品匹配范围，不把匹配范围当成全平台增长。
 覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。
-无证据的建议只能写成待验证假设。报告用 Markdown，不输出 HTML。"""
+无证据的建议只能写成待验证假设。区分事实与假设，不编造目标值、受众画像或作品主题。使用 Markdown 二级标题和短段落，不输出 HTML，不重复完整数据表。"""
 
 
 REPORT_STYLES = {
-    "standard": "按总体表现、账号表现、数据限制、后续建议组织报告。",
-    "brief": "简洁总结关键指标、异常及三条待验证的下一步行动。",
+    "standard": "按「核心结论」「平台与账号表现」「周期变化」「数据质量与限制」「下一步行动」组织报告；无周期证据时省略周期变化。行动写清优先级、操作和验证指标。",
+    "brief": "按「核心结论」「值得关注的变化」「下一步行动」组织；最多三条可验证行动，避免重复统计表。",
     "action": "重点列出可执行的运营行动、优先级及验证指标；不编造原因和目标值。",
 }
 
@@ -124,6 +124,8 @@ def generate(report: dict, config: ModelConfig) -> str:
     message = first.get("message") if isinstance(first, dict) else None
     if not isinstance(message, dict) or "content" not in message:
         raise ValueError("AI response missing message content")
+    if first.get("finish_reason")=="length":
+        raise ValueError("AI report was truncated")
     result = message["content"]
     if not isinstance(result, str) or not result.strip():
         raise ValueError("empty AI response")

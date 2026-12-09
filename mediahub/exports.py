@@ -6,6 +6,7 @@ from io import BytesIO
 import re
 
 from .report import safe_cell, comparison_scopes
+from .report_format import sections, notes
 
 LABELS = {"plays":"播放","impressions":"曝光","reads":"阅读","likes":"点赞",
           "comments":"评论","shares":"分享","favorites":"收藏"}
@@ -81,65 +82,70 @@ def xlsx_bytes(report):
 
 def docx_bytes(record):
     from docx import Document
-    from docx.shared import Pt
-    doc = Document()
+    from docx.shared import Pt, Inches, RGBColor
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    doc=Document()
+    section=doc.sections[0]
+    section.top_margin=section.bottom_margin=Inches(.7)
+    section.left_margin=section.right_margin=Inches(.7)
+    normal=doc.styles["Normal"]
+    normal.font.name="Arial"
+    normal.font.size=Pt(10)
+    normal.paragraph_format.space_after=Pt(6)
+    for name in ("Heading 1","Heading 2"):
+        doc.styles[name].font.color.rgb=RGBColor.from_string("24476A")
     doc.add_heading("AI 运营报告",0)
     for k,v in (("模型",record["model"]),("区间（UTC）",record["start"]+" — "+record["end"]),
                 ("生成时间",record["created_at"])):
         doc.add_paragraph(k+"："+clean(v))
     doc.add_heading("统计依据",1)
-    doc.add_paragraph(clean(record["evidence"]["method"]))
-    table = doc.add_table(rows=1,cols=4)
-    table.style = "Table Grid"
-    for c,v in zip(table.rows[0].cells,["指标","变化","有效作品","总作品"]):
-        c.text = v
-    for key,value in record["evidence"]["totals"].items():
-        for c,v in zip(table.add_row().cells,[LABELS.get(key,key),value["delta"],value["covered"],value["total"]]):
-            c.text = "未知" if v is None else str(v)
-    comp=record["evidence"].get("comparison")
-    if comp:
-        doc.add_heading("周期对比",1)
-        doc.add_paragraph(comp["start"]+" — "+comp["end"])
-        doc.add_paragraph(comp["method"])
-        table=doc.add_table(rows=1,cols=6)
+    for line in notes(record["evidence"]):
+        doc.add_paragraph(clean(line))
+    for title,headers,rows in sections(record["evidence"]):
+        doc.add_heading(title,1)
+        table=doc.add_table(rows=1,cols=len(headers))
         table.style="Table Grid"
-        for c,v in zip(table.rows[0].cells,["指标","本期","基期","差额","增长率(%)","匹配作品"]):
+        repeat=OxmlElement("w:tblHeader")
+        table.rows[0]._tr.get_or_add_trPr().append(repeat)
+        for c,v in zip(table.rows[0].cells,headers):
             c.text=v
-        for k,m in comp["totals"].items():
-            for c,v in zip(table.add_row().cells,[LABELS.get(k,k),m["current"],m["previous"],m["difference"],m["percent"],m["matched"]]):
-                c.text="未知" if v is None else str(v)
+            shade=OxmlElement("w:shd")
+            shade.set(qn("w:fill"),"24476A")
+            c._tc.get_or_add_tcPr().append(shade)
+            for run in c.paragraphs[0].runs:
+                run.bold=True
+                run.font.color.rgb=RGBColor.from_string("FFFFFF")
+        for row in rows:
+            for c,v in zip(table.add_row().cells,row):
+                c.text=clean(str(v))
     doc.add_heading("AI 分析",1)
     for line in clean(record["markdown"]).splitlines():
-        if line.startswith("#"):
+        if re.match(r"^#{1,6}\s",line):
             doc.add_heading(line.lstrip("#").strip(),2)
-        else:
+        elif line.strip():
             doc.add_paragraph(line)
-    out = BytesIO()
+    out=BytesIO()
     doc.save(out)
     return out.getvalue()
 
 
 def printable_html(record):
-    def esc(value):
-        return escape(str(value if value is not None else "未知"))
-    rows = "".join("<tr>"+"".join("<td>"+esc(v)+"</td>" for v in
-                   [LABELS.get(k,k),m["delta"],m["covered"],m["total"]])+"</tr>"
-                   for k,m in record["evidence"]["totals"].items())
-    comparison=""
-    comp=record["evidence"].get("comparison")
-    if comp:
-        pairs="".join("<tr>"+"".join("<td>"+esc(v)+"</td>" for v in
-                       [LABELS.get(k,k),m["current"],m["previous"],m["difference"],m["percent"],m["matched"]])+"</tr>"
-                      for k,m in comp["totals"].items())
-        comparison=("<h2>周期对比</h2><p>"+esc(comp["start"])+" — "+esc(comp["end"])+"</p><p>"+esc(comp["method"])+"</p>"
-                    "<table><thead><tr><th>指标</th><th>本期</th><th>基期</th><th>差额</th><th>增长率(%)</th><th>匹配作品</th></tr></thead><tbody>"+pairs+"</tbody></table>")
-    return ("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>MediaHub AI 运营报告</title>"
-            "<style>body{font:15px system-ui,sans-serif;max-width:850px;margin:30px auto;padding:20px;color:#17243a}"
-            "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:8px;text-align:left}"
-            "pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.8}"
-            "@media print{button{display:none}body{margin:0;max-width:none}}</style>"
-            "<button onclick='window.print()'>打印 / 保存 PDF</button><h1>AI 运营报告</h1>"
-            "<p>模型："+esc(record["model"])+"</p><p>区间（UTC）："+esc(record["start"])+" — "+esc(record["end"])+"</p>"
-            "<h2>统计依据</h2><p>"+esc(record["evidence"]["method"])+"</p>"
-            "<table><thead><tr><th>指标</th><th>变化</th><th>有效作品</th><th>总作品</th></tr></thead><tbody>"
-            +rows+"</tbody></table>"+comparison+"<h2>AI 分析</h2><pre>"+esc(record["markdown"])+"</pre></html>").encode("utf-8")
+    def esc(v):
+        return escape(str(v))
+    parts=["<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>MediaHub AI 运营报告</title>",
+           "<style>body{font:14px/1.7 system-ui,sans-serif;max-width:940px;margin:24px auto;padding:20px;color:#17243a}"
+           "h1,h2{color:#24476a}h2{margin-top:24px;font-size:18px}table{border-collapse:collapse;width:100%;margin:10px 0;font-size:12px}"
+           "td,th{border:1px solid #d7e0e9;padding:7px;text-align:left;overflow-wrap:anywhere}th{background:#edf2f8}"
+           "pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.8}button{padding:8px 14px}"
+           "@media print{button{display:none}body{margin:0;max-width:none;padding:0}thead{display:table-header-group}tr{break-inside:avoid}h2{break-after:avoid}}</style>",
+           "<button onclick='window.print()'>打印 / 保存 PDF</button><h1>AI 运营报告</h1>",
+           "<p>模型："+esc(record["model"])+"</p><p>区间（UTC）："+esc(record["start"])+" — "+esc(record["end"])+"</p>",
+           "<p>生成时间："+esc(record["created_at"])+"</p><h2>统计依据</h2>"]
+    parts.extend("<p>"+esc(line)+"</p>" for line in notes(record["evidence"]))
+    for title,headers,rows in sections(record["evidence"]):
+        parts.append("<h2>"+esc(title)+"</h2><table><thead><tr>"+"".join("<th>"+esc(v)+"</th>" for v in headers)+"</tr></thead><tbody>")
+        parts.extend("<tr>"+"".join("<td>"+esc(v)+"</td>" for v in row)+"</tr>" for row in rows)
+        parts.append("</tbody></table>")
+    parts.append("<h2>AI 分析</h2><pre>"+esc(record["markdown"])+"</pre></html>")
+    return "".join(parts).encode("utf-8")

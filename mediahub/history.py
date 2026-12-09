@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 
 from .ai import evidence
+from .report_format import markdown_sections
 
 
 class History:
@@ -63,4 +64,5 @@ def markdown_bytes(record):
             + "模型：" + record["model"] + "\n\n"
             + "区间（UTC）：" + record["start"] + " — " + record["end"] + "\n\n"
             + "生成时间：" + record["created_at"] + "\n\n"
+            + markdown_sections(record["evidence"]) + "\n\n## AI 分析\n\n"
             + record["markdown"] + "\n").encode("utf-8")
