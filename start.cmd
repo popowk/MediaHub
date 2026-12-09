@@ -2,7 +2,7 @@
 cd /d "%~dp0"
 where py >nul 2>&1
 if errorlevel 1 (
-  python bootstrap.py %*
+  python launch.py %*
 ) else (
-  py -3 bootstrap.py %*
+  py -3 launch.py %*
 )
