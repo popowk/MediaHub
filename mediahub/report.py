@@ -1,0 +1,111 @@
+"""Deterministic period reports based on locally collected observations."""
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import closing
+import csv
+from datetime import datetime
+import io
+from .metrics import METRICS, PLATFORMS, Store, instant
+
+
+def build_report(store: Store, start: datetime, end: datetime,
+                 platform: str = "", account: str = "") -> dict:
+    a, b = instant(start), instant(end)
+    if a >= b:
+        raise ValueError("start must precede end")
+    if platform and platform not in PLATFORMS:
+        raise ValueError("unknown platform")
+    # A single read statement fixes the report's view of concurrently collected data.
+    with closing(store.connect()) as db:
+        raw = db.execute("""
+            WITH boundary AS (
+              SELECT platform, account_id, item_id, metric,
+                MAX(CASE WHEN observed_at <= ? THEN observed_at END) AS first_at,
+                MAX(observed_at) AS last_at
+              FROM observation
+              WHERE observed_at <= ?
+                AND (? = '' OR platform = ?)
+                AND (? = '' OR account_id = ?)
+              GROUP BY platform, account_id, item_id, metric
+            )
+            SELECT k.*, f.value AS first_value, f.source AS first_source,
+              l.value AS last_value, l.source AS last_source
+            FROM boundary k
+            LEFT JOIN observation f ON f.platform=k.platform AND f.account_id=k.account_id
+              AND f.item_id=k.item_id AND f.metric=k.metric AND f.observed_at=k.first_at
+            JOIN observation l ON l.platform=k.platform AND l.account_id=k.account_id
+              AND l.item_id=k.item_id AND l.metric=k.metric AND l.observed_at=k.last_at
+            ORDER BY k.platform, k.account_id, k.item_id, k.metric
+        """, (a, b, platform, platform, account, account)).fetchall()
+    items = {}
+    for r in raw:
+        key = (r["platform"], r["account_id"], r["item_id"])
+        item = items.setdefault(key, {"platform": key[0], "account_id": key[1],
+                                       "item_id": key[2], "metrics": {}})
+        delta, status = None, "missing"
+        if r["first_value"] is not None and r["last_value"] is not None:
+            if r["first_at"] == r["last_at"]:
+                status = "no_new_observation"
+            elif r["first_source"] != r["last_source"]:
+                status = "source_changed"
+            else:
+                delta = r["last_value"] - r["first_value"]
+                status = "decreased" if delta < 0 else "observed"
+        item["metrics"][r["metric"]] = {
+            "start": r["first_value"], "end": r["last_value"], "delta": delta,
+            "start_at": r["first_at"], "end_at": r["last_at"], "status": status,
+        }
+    missing = {"start": None, "end": None, "delta": None,
+               "start_at": None, "end_at": None, "status": "missing"}
+    for item in items.values():
+        for metric in METRICS:
+            item["metrics"].setdefault(metric, missing.copy())
+
+    def summarize(rows):
+        result = {}
+        for metric in METRICS:
+            entries = [row["metrics"][metric] for row in rows]
+            values = [x["delta"] for x in entries if x["delta"] is not None]
+            result[metric] = {
+                "delta": sum(values) if values else None,
+                "covered": len(values), "total": len(entries),
+                "status_counts": dict(Counter(x["status"] for x in entries)),
+            }
+        return result
+
+    works = list(items.values())
+    groups = {}
+    for row in works:
+        groups.setdefault((row["platform"], row["account_id"]), []).append(row)
+    return {
+        "start": a, "end": b, "platform": platform, "account": account,
+        "work_count": len(works), "account_count": len(groups),
+        "method": "区间两端之前最近的观测值之差；仅合计有可比较观测的作品，覆盖不足不得视为全量。",
+        "totals": summarize(works),
+        "accounts": [{"platform": p, "account_id": acc, "work_count": len(rows),
+                      "metrics": summarize(rows)} for (p, acc), rows in groups.items()],
+        "works": works,
+    }
+
+
+def safe_cell(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def export_csv(report: dict) -> bytes:
+    out = io.StringIO(newline="")
+    w = csv.writer(out)
+    w.writerow(["平台", "账号ID", "作品ID", "指标", "期初", "期末", "变化",
+                "状态", "实际期初观测UTC", "实际期末观测UTC",
+                "请求开始UTC", "请求结束UTC"])
+    for row in report["works"]:
+        for metric, entry in row["metrics"].items():
+            w.writerow([safe_cell(x) for x in (
+                row["platform"], row["account_id"], row["item_id"], metric,
+                entry["start"], entry["end"], entry["delta"], entry["status"],
+                entry["start_at"], entry["end_at"], report["start"], report["end"],
+            )])
+    return out.getvalue().encode("utf-8-sig")
