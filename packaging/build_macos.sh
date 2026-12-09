@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+PAYLOAD="$1"
+OUTPUT="$2"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APPDIR="$(mktemp -d)"
+trap 'rm -rf "$APPDIR"' EXIT
+APP="$APPDIR/MediaHub.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/payload"
+ditto "$PAYLOAD" "$APP/Contents/Resources/payload"
+cp "$HERE/macos-launch.sh" "$APP/Contents/MacOS/MediaHub"
+chmod +x "$APP/Contents/MacOS/MediaHub" "$APP/Contents/Resources/payload/setup.command"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.mediahub.local</string>
+<key>CFBundleName</key><string>MediaHub</string>
+<key>CFBundleExecutable</key><string>MediaHub</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+PLIST
+plutil -lint "$APP/Contents/Info.plist"
+codesign --force --sign - "$APP"
+hdiutil create -volname MediaHub -srcfolder "$APPDIR" -format UDZO -ov "$OUTPUT"
+hdiutil verify "$OUTPUT"
