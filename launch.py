@@ -70,7 +70,12 @@ def main():
             print("MediaHub dependency environment is ready.",flush=True)
             return 0
         if args.tray:
-            return subprocess.call([str(python),"-m","mediahub.tray",*forward],cwd=ROOT)
+            command = [str(python),"-m","mediahub.tray",*forward]
+            if sys.platform == "darwin":
+                # Do not keep a second Python launcher alive for the menu-bar app.
+                os.chdir(ROOT)
+                os.execv(str(python), command)
+            return subprocess.call(command,cwd=ROOT)
         return subprocess.call([str(python),str(ROOT/"bootstrap.py"),*forward],cwd=ROOT)
     except (OSError,RuntimeError,subprocess.CalledProcessError) as exc:
         print(f"MediaHub setup failed: {type(exc).__name__}: {exc}",file=sys.stderr,flush=True)
