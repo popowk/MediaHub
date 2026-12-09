@@ -30,6 +30,7 @@ from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .schedules import Schedules
+from .account_sync import AccountSync
 from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_comparison, export_csv
@@ -61,6 +62,7 @@ class Workbench:
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
+        self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
@@ -109,6 +111,10 @@ class Workbench:
         next_prune = 0.0
         next_backup_check = 0.0
         while not self.stop_event.is_set():
+            try:
+                self.account_sync.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","定时作品同步")
             if time.monotonic() >= next_prune:
                 self.logs.prune()
                 next_prune = time.monotonic() + 86400
@@ -230,6 +236,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         self.response(catalog.results(workbench.source, int(param("job"))))
                     else:
                         self.response({"error":"not found"},404)
+                elif parts.path == "/api/account-sync":
+                    self.response(workbench.account_sync.public())
                 elif parts.path == "/api/schedules":
                     self.response({"plans":workbench.schedules.public(),"runs":workbench.schedules.runs()})
                 elif parts.path == "/api/model":
@@ -417,6 +425,16 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     detail = log_error(workbench.logger, exc, "CreatorHub", "账号登录或分组设置", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
+            if parts.path == "/api/account-sync/configure":
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("invalid payload")
+                    self.response(workbench.account_sync.configure(workbench.source,payload.get("account_id"),payload.get("hours"),payload.get("enabled")))
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"CreatorHub","配置定时作品同步")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
+                return
             if parts.path in ("/api/catalog/sync-account", "/api/catalog/create-keyword"):
                 try:
                     payload = self.json_body()
@@ -424,7 +442,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         raise ValueError("invalid payload")
                     workbench.upstream_status.require()
                     if parts.path.endswith("/sync-account"):
-                        result = catalog.sync_account(workbench.source, workbench.upstream_port, payload.get("account_id"))
+                        result = workbench.account_sync.submit(workbench, payload.get("account_id"))
                     else:
                         result = catalog.keyword_task(workbench.source, workbench.upstream_port, payload)
                     self.response(result)

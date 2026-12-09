@@ -84,7 +84,9 @@ def sync_account(source, port, account_id):
         raise ValueError("invalid account ID")
     if not any(r["id"]==account_id and r["status"]=="active" for r in accounts(source)):
         raise ValueError("account missing or inactive")
-    call(port,f"/api/accounts/{account_id}/works/sync?async_mode=true",{})
+    result=call(port,f"/api/accounts/{account_id}/works/sync?async_mode=true",{})
+    if not isinstance(result,dict) or result.get("ok") is not True or result.get("queued") is not True or result.get("task_key")!=f"works_sync:{account_id}":
+        raise ValueError("invalid upstream sync response")
     return {"accepted":True}
 
 def keyword_task(source,port,payload):
