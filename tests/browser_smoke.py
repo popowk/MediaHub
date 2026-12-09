@@ -70,6 +70,8 @@ def main():
                 expect(page.locator("#settings-model")).not_to_be_visible()
                 expect(page.locator("#update-stage")).to_have_text("检查并下载")
                 expect(page.locator("#version")).not_to_be_empty()
+                expect(page.locator("#update-stage")).to_be_enabled()
+                expect(page.locator("#update-install")).to_be_disabled()
                 page.screenshot(path=str(out/"settings-maintenance.png"),full_page=True)
                 page.locator('.nav-button[data-tab="notify-view"]').click()
                 expect(page.locator("#notify-feishu")).to_be_visible()
