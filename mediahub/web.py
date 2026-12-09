@@ -30,7 +30,7 @@ from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .notifications import Notifications, report_summary
 from .metrics import Store
-from .report import build_report, export_csv
+from .report import build_comparison, export_csv
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
 
 PAGE = Path(__file__).with_name("workbench.html")
@@ -127,9 +127,9 @@ class Workbench:
     def report(self, query):
         def get(name, default=""):
             return query.get(name, [default])[0]
-        return build_report(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
+        return build_comparison(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
                             datetime.fromisoformat(get("end").replace("Z", "+00:00")),
-                            get("platform"), get("account"))
+                            get("platform"), get("account"), get("compare"))
 
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None):
