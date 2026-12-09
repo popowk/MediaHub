@@ -17,7 +17,7 @@ def launch_plist(root: Path, python: str):
     logs = root / "data" / "logs"
     return {
         "Label": LABEL,
-        "ProgramArguments": [python, str(root/"bootstrap.py"), "--no-open"],
+        "ProgramArguments": [python, str(root/"launch.py"), "--no-open"],
         "WorkingDirectory": str(root),
         "RunAtLoad": True,
         "StandardOutPath": str(logs/"launcher.log"),
@@ -37,7 +37,7 @@ def install():
         print("已添加登录启动项，下次登录生效。")
     elif os.name == "nt":
         # Task Scheduler runs in the interactive user's session, not SYSTEM.
-        command = subprocess.list2cmdline([sys.executable,str(ROOT/"bootstrap.py"),"--no-open"])
+        command = subprocess.list2cmdline([sys.executable,str(ROOT/"launch.py"),"--no-open"])
         subprocess.run(["schtasks","/Create","/TN",TASK,"/TR",command,
                         "/SC","ONLOGON","/IT","/RL","LIMITED","/F"],check=True)
         print("已添加登录启动项，下次登录生效。")
