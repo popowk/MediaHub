@@ -143,4 +143,4 @@ Git 检出目录不允许通过该命令覆盖，使用 Git 更新。更新不�
 
 ### macOS 菜单栏启动
 
-新版 DMG 中的 MediaHub.app 使用 LSUIElement 与 AppKit accessory 激活策略，正常运行仅显示顶部菜单栏 M 图标，不主动打开 Terminal 或保留独立 Python 启动器。原生菜单的创建、状态及菜单更新均在主线程执行；启停、重启和维护任务由独立工作线程处理。启动日志位于 data/logs/desktop-launch.log，托盘错误位于 data/logs/tray.log。既有安装需先更新程序代码并退出旧托盘，再用新版 DMG 的 MediaHub.app 替换旧 App（应用数据目录不会被覆盖）；双击 setup.command 属于终端调试入口，仍会显示终端。登录启动项亦采用菜单栏模式。macOS 27/Python 3.15 实机效果仍待验证；新装建议使用 Python 3.12。
+新版 DMG 中的 MediaHub.app 使用 LSUIElement 与 AppKit accessory 激活策略，正常运行仅显示顶部菜单栏 M 图标，不主动打开 Terminal 或保留独立 Python 启动器。原生菜单的创建、状态及菜单更新均在主线程执行；启停、重启和维护任务由独立工作线程处理。启动日志位于 data/logs/desktop-launch.log，托盘错误位于 data/logs/tray.log。既有安装应先退出旧托盘、停止服务，再用新版 DMG 的 MediaHub.app 替换旧 App；检测到缺少原生菜单栏模块时，会提示并经确认联网校验内置源码包、备份后迁移旧代码（应用数据目录不会被覆盖）；双击 setup.command 属于终端调试入口，仍会显示终端。登录启动项亦采用菜单栏模式。macOS 27/Python 3.15 实机效果仍待验证；新装建议使用 Python 3.12。
