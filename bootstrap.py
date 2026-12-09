@@ -97,7 +97,7 @@ def main() -> int:
                 url = f"http://127.0.0.1:{server.server_address[1]}"
                 if workbench.network.active["enabled"]:
                     print("LAN: "+workbench.network.active["url"],flush=True)
-                print(f"MediaHub: {url}", flush=True)
+                print(f"MediaHub: {url}; PID={os.getpid()}; CreatorHub loopback port={upstream_port}", flush=True)
                 if not args.no_open:
                     webbrowser.open(url)
                 proc = None
@@ -133,7 +133,15 @@ def main() -> int:
                                         state.output(line)
                             reader = threading.Thread(target=read_output, args=(proc,), daemon=True)
                             reader.start()
-                            code = proc.wait()
+                            while proc.poll() is None:
+                                if not worker.is_alive():
+                                    workbench.logger.error("Public HTTP listener stopped; exiting for supervisor recovery")
+                                    return 1
+                                try:
+                                    proc.wait(timeout=2)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                            code = proc.returncode
                             reader.join(timeout=3)
                             if state.phase != "failed":
                                 state.set("failed", "CreatorHub 后台已退出，请检查启动日志", code)
@@ -147,7 +155,9 @@ def main() -> int:
                         workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, upstream_port, state.exit_code)
                         # Keep the workbench available for diagnostics and explicit retry.
                         while not workbench.stop_event.is_set() and not state.retry.wait(1):
-                            pass
+                            if not worker.is_alive():
+                                workbench.logger.error("Public HTTP listener stopped while waiting for upstream; exiting for supervisor recovery")
+                                return 1
                 finally:
                     workbench.stop_event.set()
                     if proc is not None and proc.poll() is None:
