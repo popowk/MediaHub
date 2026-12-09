@@ -49,5 +49,14 @@ class MacTrayTest(unittest.TestCase):
         launcher=(ROOT/"packaging"/"macos-launch.sh").read_text(encoding="utf-8")
         self.assertIn("<key>LSUIElement</key><true/>",build)
         self.assertNotIn("open -a Terminal",launcher)
-        self.assertIn('exec "$PYTHON" "$DEST/launch.py" --tray',launcher)
+        self.assertIn('"$PYTHON" "$DEST/launch.py" --tray',launcher)
+        self.assertIn("NEEDS_UPDATE",launcher)
+        self.assertIn("菜单栏程序未能启动",launcher)
         self.assertIn("desktop-launch.log",launcher)
+
+    def test_native_icon_visibility_and_main_loop(self):
+        source=(ROOT/"mediahub"/"macos_tray.py").read_text(encoding="utf-8")
+        self.assertIn("setVisible_(True)",source)
+        self.assertIn("setTemplate_(True)",source)
+        self.assertIn("NSRunLoopCommonModes",source)
+        self.assertIn("finishLaunching()",source)
