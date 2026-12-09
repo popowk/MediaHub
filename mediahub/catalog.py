@@ -1,0 +1,109 @@
+"""Restricted CreatorHub integration: safe local catalog and two authorized read tasks."""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+from urllib.request import Request, build_opener, ProxyHandler
+from urllib.error import HTTPError
+from .ai import NoRedirect
+from .metrics import PLATFORMS
+
+def rows(source, sql, params=()):
+    source = Path(source).resolve()
+    if not source.is_file():
+        return []
+    with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
+        db.row_factory=sqlite3.Row
+        return [dict(r) for r in db.execute(sql,params)]
+
+def filter_platform(platform):
+    if platform and platform not in PLATFORMS:
+        raise ValueError("unknown platform")
+    return platform
+
+def accounts(source, platform=""):
+    filter_platform(platform)
+    return rows(source, """SELECT id,platform,nickname,alias,group_name,status,account_role,
+                           follower_count,aweme_count FROM douyinaccount
+                           WHERE platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
+                           AND (?='' OR platform=?) ORDER BY group_name,id LIMIT 2000""",
+                (platform,platform))
+
+def works(source, platform="", account="", search="", offset=0):
+    filter_platform(platform)
+    offset=max(0,int(offset))
+    return rows(source, """SELECT platform,account_id,item_id,desc,media_type,create_time,
+                           fetched_at,status,play_count,like_count,comment_count,share_count,collect_count
+                           FROM accountwork WHERE platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
+                           AND (?='' OR platform=?) AND (?='' OR CAST(account_id AS TEXT)=?)
+                           AND (?='' OR instr(desc,?)>0 OR item_id=?)
+                           ORDER BY create_time DESC,id DESC LIMIT 101 OFFSET ?""",
+                (platform,platform,account,account,search,search,search,offset))
+
+def snapshots(store, platform, account, item):
+    filter_platform(platform)
+    if not platform or not account or not item:
+        raise ValueError("invalid identity or source")
+    with closing(store.connect()) as db:
+        return [dict(r) for r in db.execute("""
+            SELECT observed_at,metric,value,source FROM observation
+            WHERE platform=? AND account_id=? AND item_id=?
+            ORDER BY observed_at DESC,metric LIMIT 2100""",(platform,account,item))]
+
+def jobs(source, platform=""):
+    filter_platform(platform)
+    return rows(source, """SELECT id,platform,account_id,keywords,status,current_step,content_count,
+                           comment_count,error_count,created_at,finished_at FROM keywordcollectionjob
+                           WHERE source_type='keyword' AND platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
+                           AND (?='' OR platform=?) ORDER BY id DESC LIMIT 100""",(platform,platform))
+
+def results(source, job_id):
+    return rows(source, """SELECT c.platform,c.keyword,c.aweme_id,c.desc,c.author_name,c.media_type,
+                            c.create_time,c.like_count,c.comment_count,c.collected_comment_count
+                            FROM keywordcollectioncontent c JOIN keywordcollectionjob j ON j.id=c.job_id
+                            WHERE j.id=? AND j.source_type='keyword'
+                            AND j.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
+                            ORDER BY c.id DESC LIMIT 200""",(int(job_id),))
+
+def call(port, path, payload):
+    # No arbitrary URLs, external requests, redirects, or inherited proxy settings.
+    req=Request(f"http://127.0.0.1:{int(port)}"+path,
+                data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type":"application/json","Accept":"application/json"},method="POST")
+    with build_opener(ProxyHandler({}),NoRedirect()).open(req,timeout=25) as response:
+        raw=response.read(1024*1024+1)
+    if len(raw)>1024*1024:
+        raise ValueError("upstream response too large")
+    return json.loads(raw)
+
+def sync_account(source, port, account_id):
+    if type(account_id) is not int or account_id<=0:
+        raise ValueError("invalid account ID")
+    if not any(r["id"]==account_id and r["status"]=="active" for r in accounts(source)):
+        raise ValueError("account missing or inactive")
+    call(port,f"/api/accounts/{account_id}/works/sync?async_mode=true",{})
+    return {"accepted":True}
+
+def keyword_task(source,port,payload):
+    platform=filter_platform(payload.get("platform",""))
+    if not platform:
+        raise ValueError("unknown platform")
+    account=payload.get("account_id")
+    keywords=payload.get("keywords")
+    limit=payload.get("limit",20)
+    if not isinstance(keywords,list) or not 1<=len(keywords)<=20 or any(
+            not isinstance(k,str) or not 1<=len(k.strip())<=80 for k in keywords):
+        raise ValueError("invalid keywords")
+    if type(limit) is not int or not 1<=limit<=100:
+        raise ValueError("invalid keyword limit")
+    if not (platform=="shipinhao" and account is None):
+        if type(account) is not int or not any(r["id"]==account and r["status"]=="active"
+                and r["account_role"]!="publish" for r in accounts(source,platform)):
+            raise ValueError("account missing or inactive")
+    result=call(port,"/api/collections",{"platform":platform,"account_id":account,
+                "source_type":"keyword","keywords":list(dict.fromkeys(k.strip() for k in keywords)),
+                "max_contents_per_keyword":limit,"max_comments_per_content":0,
+                "include_replies":False,"download_media":False,"download_keywords":[]})
+    return {"accepted":True,"job_id":result.get("id") if isinstance(result,dict) else None}
