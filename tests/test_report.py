@@ -83,3 +83,29 @@ class ReportTest(unittest.TestCase):
             self.assertEqual([x["item_id"] for x in r["rankings"]["plays"]["rows"]],["missing","full"])
             self.assertEqual(r["rankings"]["interaction_rate"]["eligible"],1)
             self.assertAlmostEqual(r["rankings"]["interaction_rate"]["rows"][0]["value"],17.0)
+
+    def test_group_and_multi_account_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s=Store(Path(tmp)/"m.db")
+            directory={("douyin","1"):{"alias":"private-account","group_name":"private-group"},
+                       ("xhs","2"):{"alias":"other","group_name":"private-group"},
+                       ("douyin","3"):{"group_name":"unselected"}}
+            for p,a,vals in [("douyin","1",[100,120,160]),("xhs","2",[10,20,50]),("douyin","3",[1,10,1000])]:
+                for i,v in enumerate(vals,1):
+                    s.observe(p,a,"work",day(i),{"plays":v},"official")
+            keys={("douyin","1"),("xhs","2")}
+            r=build_comparison(s,day(2),day(3),mode="previous",account_keys=keys,directory=directory)
+            self.assertEqual(r["account_count"],2)
+            self.assertEqual(r["totals"]["plays"]["delta"],70)
+            self.assertEqual(r["account_groups"][0]["metrics"]["plays"]["delta"],70)
+            self.assertEqual(r["comparison"]["account_groups"][0]["metrics"]["plays"]["previous"],30)
+            self.assertEqual(len(r["comparison"]["accounts"]),2)
+            self.assertIn("private-group",export_csv(r).decode("utf-8-sig"))
+            from mediahub.ai import evidence
+            import json
+            encoded=json.dumps(evidence(r),ensure_ascii=False)
+            self.assertNotIn("private-",encoded)
+            self.assertNotIn("account_id",encoded)
+            self.assertIn("分组1",encoded)
+            empty=build_comparison(s,day(2),day(3),account_keys=set(),directory=directory)
+            self.assertEqual(empty["work_count"],0)

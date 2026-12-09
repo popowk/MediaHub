@@ -89,6 +89,8 @@ KNOWN = {
     "report schedule not found": "报告计划不存在",
     "report delivery cancelled": "报告已保存，计划已停用或服务停止，取消推送",
     "invalid custom prompt": "自定义报告要求无效或超过4000字符",
+    "invalid account comparison scope": "账号对比范围无效，最多选择100个账号",
+    "unknown account group": "账号分组不存在，请刷新账号列表",
     "invalid comparison mode": "不支持的周期比较方式",
     "account missing or inactive": "账号不存在、登录状态失效或当前角色不允许执行此任务",
     "invalid keywords": "请填写1至20个关键词，每个关键词最多80个字符",
