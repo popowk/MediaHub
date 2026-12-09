@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from . import catalog
 from .instance import instance_lock
 from .backup import backup, list_backups
 from .updates import release, stage, current_version
@@ -173,6 +174,24 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
                     else:
                         self.response(lines)
+                elif parts.path.startswith("/api/catalog/"):
+                    q = parse_qs(parts.query)
+                    def param(key, default=""):
+                        return q.get(key, [default])[0]
+                    platform = param("platform")
+                    if parts.path == "/api/catalog/accounts":
+                        self.response(catalog.accounts(workbench.source, platform))
+                    elif parts.path == "/api/catalog/works":
+                        found = catalog.works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")))
+                        self.response({"rows": found[:100], "has_more": len(found)>100})
+                    elif parts.path == "/api/catalog/snapshots":
+                        self.response(catalog.snapshots(workbench.store, platform, param("account"), param("item")))
+                    elif parts.path == "/api/catalog/keywords":
+                        self.response(catalog.jobs(workbench.source, platform))
+                    elif parts.path == "/api/catalog/keyword-results":
+                        self.response(catalog.results(workbench.source, int(param("job"))))
+                    else:
+                        self.response({"error":"not found"},404)
                 elif parts.path == "/api/model":
                     self.response(workbench.settings.public())
                 elif parts.path == "/api/notifications/log":
@@ -259,6 +278,20 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     self.response({"error": error_text(detail), "detail": detail}, 502)
                 finally:
                     workbench.maintenance_lock.release()
+                return
+            if parts.path in ("/api/catalog/sync-account", "/api/catalog/create-keyword"):
+                try:
+                    payload = self.json_body()
+                    if not isinstance(payload, dict):
+                        raise ValueError("invalid payload")
+                    if parts.path.endswith("/sync-account"):
+                        result = catalog.sync_account(workbench.source, workbench.upstream_port, payload.get("account_id"))
+                    else:
+                        result = catalog.keyword_task(workbench.source, workbench.upstream_port, payload)
+                    self.response(result)
+                except Exception as exc:
+                    detail = log_error(workbench.logger, exc, "CreatorHub", "自有作品同步或关键词任务", host="127.0.0.1")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path == "/api/logs/clear":
                 try:
