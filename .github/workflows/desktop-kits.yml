@@ -80,7 +80,7 @@ jobs:
       - name: Build Mac DMG
         if: runner.os == 'macOS'
         shell: bash
-        run: bash packaging/build_macos.sh "$PWD/payload" "$PWD/out/MediaHub-macOS.dmg"
+        run: bash packaging/build_macos.sh "$PWD/payload" "$PWD/out/MediaHub-macOS.dmg" "$PWD/mediahub-source.zip"
       - name: Build Windows EXE
         if: runner.os == 'Windows'
         shell: pwsh
