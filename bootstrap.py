@@ -61,11 +61,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="MediaHub 本地开发版启动器")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--no-open", action="store_true")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--analytics-port", type=int, default=8001)
+    parser.add_argument("--port", "--analytics-port", dest="analytics_port", type=int, default=8001, help="统一网页端口")
+    parser.add_argument("--upstream-port", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not all(1 <= p <= 65535 for p in (args.port, args.analytics_port)) or args.port == args.analytics_port:
-        parser.error("两个端口必须不同，范围：1–65535")
+    if not 1 <= args.analytics_port <= 65535 or not 0 <= args.upstream_port <= 65535 or args.upstream_port==args.analytics_port:
+        parser.error("网页端口范围：1–65535")
     if sys.version_info < (3, 10):
         parser.error("需要 Python 3.10+")
     try:
@@ -80,7 +80,13 @@ def main() -> int:
         env.pop("MEDIAHUB_SUPERVISOR_TOKEN", None)
         env.pop("DY_CONFIG_PATH", None)
         with instance_lock(DEFAULT_STORE.parent):
-            workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
+            # Dynamic internal loopback listener; only the workbench port is fixed.
+            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as reserved:
+                reserved.bind(("127.0.0.1",args.upstream_port))
+                upstream_port=reserved.getsockname()[1]
+                if upstream_port==args.analytics_port:
+                    raise RuntimeError("internal port conflicts with workbench")
+            workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, upstream_port)
             access = Access.from_env()
             workbench.upstream_status.managed = True
             with create_server(workbench, args.analytics_port, access) as server:
@@ -106,13 +112,13 @@ def main() -> int:
                             print(json.dumps({"upstream": SOURCE, "revision": REVISION,
                                               "directory": str(source)}, ensure_ascii=False), flush=True)
                             cmd = [sys.executable, str(source / "creatorhub.py"), "start",
-                                   "--host", "127.0.0.1", "--port", str(args.port),
+                                   "--host", "127.0.0.1", "--port", str(upstream_port),
                                    "--skip-node", "--no-open"]
                             stage = "创建进程"
                             state.set("starting", "正在启动 CreatorHub；首次运行可能需要安装依赖和浏览器")
                             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                                 sock.settimeout(0.5)
-                                if sock.connect_ex(("127.0.0.1", args.port)) == 0:
+                                if sock.connect_ex(("127.0.0.1", upstream_port)) == 0:
                                     raise RuntimeError("CreatorHub port already occupied")
                             proc = subprocess.Popen(cmd, cwd=source, env=env,
                                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -136,7 +142,7 @@ def main() -> int:
                             detail = record(workbench.logger, exc, "CreatorHub", "启动后台", stage=stage)
                             state.set("failed", display(detail))
                         state.exited = True
-                        workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, args.port, state.exit_code)
+                        workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, upstream_port, state.exit_code)
                         # Keep the workbench available for diagnostics and explicit retry.
                         while not workbench.stop_event.is_set() and not state.retry.wait(1):
                             pass

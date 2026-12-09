@@ -127,7 +127,7 @@ class Supervisor:
                 verify(archive)
             self.stop()
             stopped = True
-            for port in (8000,8001):
+            for port in (8001,):
                 with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
                     sock.settimeout(0.5)
                     if sock.connect_ex(("127.0.0.1",port)) == 0:

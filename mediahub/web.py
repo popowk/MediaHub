@@ -30,6 +30,8 @@ from .dm_queue import DMQueue
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
+from .shared_ai import SharedAI,bridge_request
+from .native_gateway import native_request
 from .schedules import Schedules
 from .account_sync import AccountSync
 from .alerts import Alerts
@@ -62,6 +64,7 @@ class Workbench:
         self.login_tasks = {}
         self.vault = Vault(destination.parent)
         self.settings = ModelSettings(destination.parent / "model.json", self.vault)
+        self.shared_ai = SharedAI(self)
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
@@ -116,6 +119,10 @@ class Workbench:
         next_prune = 0.0
         next_backup_check = 0.0
         while not self.stop_event.is_set():
+            try:
+                self.shared_ai.tick()
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","共享模型同步")
             try:
                 self.account_sync.tick(self)
             except Exception as exc:
@@ -217,11 +224,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             return True
 
         def do_GET(self):
+            if not access.lan and bridge_request(self,workbench.shared_ai):
+                return
+            if native_request(self,workbench,access):
+                return
             if not self.allowed():
                 return
             parts = urlsplit(self.path)
             try:
-                if parts.path == "/":
+                if parts.path == "/creatorhub" and not access.lan:
+                    self.send_response(302)
+                    self.send_header("Location",f"http://localhost:{self.server.server_address[1]}/")
+                    self.send_header("Content-Length","0")
+                    self.send_header("Cache-Control","no-store")
+                    self.end_headers()
+                elif parts.path == "/":
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
@@ -274,7 +291,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 elif parts.path == "/api/schedules":
                     self.response({"plans":workbench.schedules.public(),"runs":workbench.schedules.runs()})
                 elif parts.path == "/api/model":
-                    self.response(workbench.settings.public())
+                    self.response({**workbench.settings.public(),"shared_ai":workbench.shared_ai.public()})
                 elif parts.path == "/api/notifications/log":
                     self.response(workbench.dm_queue.list())
                 elif parts.path == "/api/notifications":
@@ -332,6 +349,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             return json.loads(self.rfile.read(length))
 
         def do_POST(self):
+            if not access.lan and bridge_request(self,workbench.shared_ai):
+                return
+            if native_request(self,workbench,access):
+                return
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
@@ -575,7 +596,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 return
             if parts.path == "/api/model":
                 try:
-                    self.response(workbench.settings.update(self.json_body()))
+                    result=workbench.settings.update(self.json_body())
+                    workbench.shared_ai.invalidate()
+                    self.response({**result,"shared_ai":workbench.shared_ai.public()})
                 except (ValueError, TypeError, UnicodeError) as exc:
                     detail = log_error(workbench.logger, exc, "AI", "保存模型设置", stage="参数校验")
                     self.response({"error": error_text(detail), "detail": detail}, 400)
@@ -615,8 +638,41 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             finally:
                 workbench.ai_lock.release()
 
-    server = ThreadingHTTPServer((access.host, port), Handler)
+        def native_only(self):
+            if not native_request(self,workbench,access):
+                self.response({"error":"method not allowed"},405)
+        do_PUT=do_PATCH=do_DELETE=do_HEAD=native_only
+
+    class LocalServer(ThreadingHTTPServer):
+        bridge_server=None
+        bridge_thread=None
+        def server_close(self):
+            if self.bridge_server:
+                self.bridge_server.shutdown()
+                self.bridge_server.server_close()
+                self.bridge_thread.join(timeout=3)
+                self.bridge_server=None
+            super().server_close()
+
+    server = LocalServer((access.host, port), Handler)
     try:
+        workbench.shared_ai.public_port=server.server_address[1]
+        if access.lan:
+            # LAN listener stays authenticated/TLS-only. Internal model traffic
+            # uses a separate, ephemeral loopback-only listener.
+            class BridgeHandler(BaseHTTPRequestHandler):
+                def log_message(self,*args):
+                    pass
+                def do_GET(self):
+                    if not bridge_request(self,workbench.shared_ai):
+                        self.send_error(404)
+                do_POST=do_GET
+            server.bridge_server=ThreadingHTTPServer(("127.0.0.1",0),BridgeHandler)
+            workbench.shared_ai.configure(server.bridge_server.server_address[1])
+            server.bridge_thread=threading.Thread(target=server.bridge_server.serve_forever,daemon=True)
+            server.bridge_thread.start()
+        else:
+            workbench.shared_ai.configure(server.server_address[1])
         return access.wrap(server)
     except Exception:
         server.server_close()
