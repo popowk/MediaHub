@@ -75,6 +75,7 @@ def native_request(handler,wb,access):
     try:
         return _native_request(handler,wb,access)
     except Exception as exc:
+        handler.trace_stage("gateway_exception",error=type(exc).__name__)
         try:
             route=safe_route(unquote(urlsplit(handler.path).path[len(PREFIX):]))
         except ValueError:
@@ -132,6 +133,7 @@ def _native_request(handler,wb,access):
     except ValueError:
         handler.response({"error":"invalid body length"},413)
         return True
+    handler.trace_stage("upstream_health")
     if not wb.upstream_status.status(max_age=2)["ready"]:
         gateway_error(handler,wb,decoded,503,"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态")
         return True
@@ -151,8 +153,11 @@ def _native_request(handler,wb,access):
                 raise OSError("incomplete body")
             headers["Content-Length"]=str(length)
         path=urlunsplit(("","",relative,parts.query,""))
+        handler.trace_stage("upstream_request")
         connection.request(handler.command,path,body=body,headers=headers)
+        handler.trace_stage("upstream_headers")
         response=connection.getresponse()
+        handler.trace_stage("upstream_body",expected=response.length)
         if response.status>=400:
             gateway_log(wb,handler.command,decoded,response.status,"上游接口返回错误")
         mime=response.getheader("Content-Type","").split(";",1)[0].strip().lower()
@@ -172,6 +177,7 @@ def _native_request(handler,wb,access):
             if expected is not None and expected>limit:
                 raise ValueError("native response exceeds buffer limit")
             raw=response.read(limit+1)
+            handler.trace_stage("upstream_body",upstream=len(raw))
             if len(raw)>limit:
                 raise ValueError("native response exceeds buffer limit")
             if expected is not None and len(raw)!=expected:
@@ -194,6 +200,7 @@ def _native_request(handler,wb,access):
                     adapted=embed_document(adapted)
             else:
                 adapted=b""
+        handler.trace_stage("downstream_headers")
         handler.send_response(response.status)
         for key,value in response.getheaders():
             low=key.lower()
@@ -230,8 +237,10 @@ def _native_request(handler,wb,access):
         sent=True
         handler.close_connection=True
         if has_body:
+            handler.trace_stage("downstream_body")
             if buffered:
                 handler.wfile.write(adapted)
+                handler.trace_stage("downstream_body",written=len(adapted))
             else:
                 transferred=0
                 while True:
@@ -241,10 +250,14 @@ def _native_request(handler,wb,access):
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
                     transferred+=len(chunk)
+                    handler._trace_bytes=transferred
+                handler.trace_stage("downstream_body",written=transferred)
                 if expected is not None and transferred!=expected:
                     gateway_log(wb,handler.command,decoded,502,f"stream truncated: expected={expected} received={transferred}")
                     raise http.client.IncompleteRead(b"",expected-transferred)
+        handler.trace_stage("complete")
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
+        handler.trace_stage(handler._trace_stage,error=type(exc).__name__)
         if not isinstance(exc,(BrokenPipeError,ConnectionResetError)) or not sent:
             detail=record(wb.logger,exc,"CreatorHub","网关转发",host="127.0.0.1",
                           stage=handler.command+" "+safe_route(decoded))
