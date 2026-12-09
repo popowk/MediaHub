@@ -89,9 +89,21 @@ class DMQueue:
 
     def drain(self, notifications, limit=10):
         now = int(time.time())
-        with closing(self.connect()) as db:
-            rows = db.execute("SELECT * FROM dm_delivery WHERE status='pending' AND due_at<=? "
-                              "ORDER BY event_time LIMIT ?", (now,limit)).fetchall()
+        routes = notifications.routes()
+        ids = [r["route_id"] for r in routes.values()]
+        with closing(self.connect()) as db, db:
+            if notifications.secure_storage:
+                if ids:
+                    marks = ",".join("?" for _ in ids)
+                    db.execute(f"UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' "
+                               f"WHERE status='pending' AND route_id NOT IN ({marks})", ids)
+                else:
+                    db.execute("UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' WHERE status='pending'")
+            if not ids:
+                return 0
+            marks = ",".join("?" for _ in ids)
+            rows = db.execute(f"SELECT * FROM dm_delivery WHERE status='pending' AND due_at<=? "
+                              f"AND route_id IN ({marks}) ORDER BY event_time LIMIT ?", (now,*ids,limit)).fetchall()
         count = 0
         for r in rows:
             key = (r["route_id"],r["event_id"])
