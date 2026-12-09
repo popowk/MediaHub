@@ -33,6 +33,32 @@ class WebTest(unittest.TestCase):
                 with urlopen(base + "/", timeout=5) as response:
                     self.assertIn(b"MediaHub", response.read())
                     self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+                # A top-level link from another site or extension may open
+                # the shell, but it must never gain cross-origin API access.
+                for site in ("cross-site","same-site"):
+                    navigation={"Sec-Fetch-Site":site,"Sec-Fetch-Mode":"navigate","Sec-Fetch-Dest":"document"}
+                    for path in ("/","/?view=creatorhub"):
+                        with urlopen(Request(base+path,headers=navigation),timeout=5) as response:
+                            self.assertEqual(response.status,200)
+                            self.assertEqual(response.headers["X-Frame-Options"],"DENY")
+                    for path,headers in (
+                        ("/api/status",navigation),
+                        ("/creatorhub/api/accounts",navigation),
+                        ("/",{**navigation,"Sec-Fetch-Dest":"iframe"}),
+                        ("/",{**navigation,"Sec-Fetch-Mode":"cors"}),
+                        ("/",{**navigation,"Origin":"https://other.example"}),
+                        ("/",{**navigation,"Host":"other.example"}),
+                    ):
+                        with self.assertRaises(HTTPError) as denied:
+                            urlopen(Request(base+path,headers=headers),timeout=5)
+                        self.assertEqual(denied.exception.code,403)
+                        denied.exception.close()
+                    with self.assertRaises(HTTPError) as denied:
+                        urlopen(Request(base+"/api/sync",method="POST",headers={**navigation,"Origin":base}),timeout=5)
+                    self.assertEqual(denied.exception.code,403)
+                    denied.exception.close()
+                with urlopen(base+"/api/http-diagnostics",timeout=5) as response:
+                    self.assertGreaterEqual(json.load(response)["access_denied"],14)
                 with self.assertRaises(HTTPError) as exc:
                     urlopen(Request(base + "/api/sync", method="POST"), timeout=5)
                 self.assertEqual(exc.exception.code, 403)
