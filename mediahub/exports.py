@@ -45,13 +45,25 @@ def xlsx_bytes(report):
             append(works,[row["platform"],row["account_id"],row["item_id"],LABELS.get(key,key),
                           value["start"],value["end"],value["delta"],value["status"],
                           value["start_at"],value["end_at"]])
-    for ws,header in ((summary,4),(accounts,1),(works,1)):
+    sheets=[(summary,4),(accounts,1),(works,1)]
+    if report.get("comparison"):
+        comp=report["comparison"]
+        ws=wb.create_sheet("周期对比")
+        append(ws,["基期开始 UTC",comp["start"]])
+        append(ws,["基期结束 UTC",comp["end"]])
+        append(ws,["统计口径",comp["method"]])
+        append(ws,["范围","指标","本期","基期","差额","增长率(%)","匹配作品","共同作品"])
+        for scope in [{"platform":"全平台","metrics":comp["totals"]},*comp["platforms"]]:
+            for key,m in scope["metrics"].items():
+                append(ws,[scope["platform"],LABELS.get(key,key),m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
+        sheets.append((ws,4))
+    for ws,header in sheets:
         for cell in ws[header]:
             cell.font = Font(color="FFFFFF",bold=True)
             cell.fill = PatternFill("solid",fgColor="24476A")
         ws.freeze_panes = "A"+str(header+1)
         if ws is not summary:
-            ws.auto_filter.ref = ws.dimensions
+            ws.auto_filter.ref = f"A{header}:{get_column_letter(ws.max_column)}{ws.max_row}"
         for col in ws.columns:
             length = max(len(str(c.value or "")) for c in col)
             ws.column_dimensions[get_column_letter(col[0].column)].width = min(70,max(14,length+4))
@@ -77,6 +89,18 @@ def docx_bytes(record):
     for key,value in record["evidence"]["totals"].items():
         for c,v in zip(table.add_row().cells,[LABELS.get(key,key),value["delta"],value["covered"],value["total"]]):
             c.text = "未知" if v is None else str(v)
+    comp=record["evidence"].get("comparison")
+    if comp:
+        doc.add_heading("周期对比",1)
+        doc.add_paragraph(comp["start"]+" — "+comp["end"])
+        doc.add_paragraph(comp["method"])
+        table=doc.add_table(rows=1,cols=6)
+        table.style="Table Grid"
+        for c,v in zip(table.rows[0].cells,["指标","本期","基期","差额","增长率(%)","匹配作品"]):
+            c.text=v
+        for k,m in comp["totals"].items():
+            for c,v in zip(table.add_row().cells,[LABELS.get(k,k),m["current"],m["previous"],m["difference"],m["percent"],m["matched"]]):
+                c.text="未知" if v is None else str(v)
     doc.add_heading("AI 分析",1)
     for line in clean(record["markdown"]).splitlines():
         if line.startswith("#"):
@@ -94,6 +118,14 @@ def printable_html(record):
     rows = "".join("<tr>"+"".join("<td>"+esc(v)+"</td>" for v in
                    [LABELS.get(k,k),m["delta"],m["covered"],m["total"]])+"</tr>"
                    for k,m in record["evidence"]["totals"].items())
+    comparison=""
+    comp=record["evidence"].get("comparison")
+    if comp:
+        pairs="".join("<tr>"+"".join("<td>"+esc(v)+"</td>" for v in
+                       [LABELS.get(k,k),m["current"],m["previous"],m["difference"],m["percent"],m["matched"]])+"</tr>"
+                      for k,m in comp["totals"].items())
+        comparison=("<h2>周期对比</h2><p>"+esc(comp["start"])+" — "+esc(comp["end"])+"</p><p>"+esc(comp["method"])+"</p>"
+                    "<table><thead><tr><th>指标</th><th>本期</th><th>基期</th><th>差额</th><th>增长率(%)</th><th>匹配作品</th></tr></thead><tbody>"+pairs+"</tbody></table>")
     return ("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>MediaHub AI 运营报告</title>"
             "<style>body{font:15px system-ui,sans-serif;max-width:850px;margin:30px auto;padding:20px;color:#17243a}"
             "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:8px;text-align:left}"
@@ -103,4 +135,4 @@ def printable_html(record):
             "<p>模型："+esc(record["model"])+"</p><p>区间（UTC）："+esc(record["start"])+" — "+esc(record["end"])+"</p>"
             "<h2>统计依据</h2><p>"+esc(record["evidence"]["method"])+"</p>"
             "<table><thead><tr><th>指标</th><th>变化</th><th>有效作品</th><th>总作品</th></tr></thead><tbody>"
-            +rows+"</tbody></table><h2>AI 分析</h2><pre>"+esc(record["markdown"])+"</pre></html>").encode("utf-8")
+            +rows+"</tbody></table>"+comparison+"<h2>AI 分析</h2><pre>"+esc(record["markdown"])+"</pre></html>").encode("utf-8")
