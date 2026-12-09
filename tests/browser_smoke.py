@@ -126,6 +126,10 @@ def main():
                 frame.locator("#draft").fill("keep-state")
                 frame.locator("#go").click()
                 expect(frame.locator("#result")).to_have_text("/creatorhub/api/settings")
+                # Computed root paths must not escape into MediaHub API routes.
+                native=page.frames[-1]
+                assert native.evaluate("async()=>{const r=await fetch(['','api','settings'].join('/'));return (await r.json()).path;}")=="/creatorhub/api/settings"
+                assert native.evaluate("async()=>{const r=await fetch(new Request(location.origin+['','api','settings'].join('/')));return (await r.json()).path;}")=="/creatorhub/api/settings"
                 expect(page.locator("header")).to_be_visible()
                 expect(page.locator("#upstream")).to_have_text("MediaHub ⇄")
                 page.screenshot(path=str(out/"creatorhub-switch.png"))

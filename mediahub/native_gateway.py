@@ -19,6 +19,21 @@ EXACT=("/api","/static","/guide","/health")
 # /api/ portion of an external URL. Preserve quoting and original source.
 ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|guide)(?=/|["'\x60)?#])|/health(?=["'\x60)?#]))""")
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
+# Known route words only; never write query strings, credentials, arbitrary
+# IDs or upstream response bodies to the shared application log.
+ROUTE_WORDS=set("api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin".split())
+
+def safe_route(path):
+    return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
+
+def gateway_log(wb,method,path,status,reason):
+    # Only static reason strings or exception class names are passed here.
+    wb.logger.warning("CreatorHub 网关 · %s %s · HTTP %s · %s",method,safe_route(path),status,reason)
+
+def gateway_error(handler,wb,path,status,reason):
+    gateway_log(wb,handler.command,path,status,reason)
+    handler.response({"detail":reason,"error":reason},status)
+
 
 def is_root_url(value):
     return isinstance(value,str) and (value.startswith(ROOTS) or value in EXACT or value.startswith(("/health?","/api?")))
@@ -45,6 +60,9 @@ def embed_document(raw):
     if marker not in raw:
         return raw
     style=Path(__file__).with_name("native_embed.css").read_bytes()
+    transport=Path(__file__).with_name("native_transport.js").read_bytes()
+    # Run before upstream scripts, not after deferred initialization.
+    raw=re.sub(br"<head(?:\s[^>]*)?>",lambda m:m.group(0)+b'<script id="mediahub-native-transport">'+transport+b'</script>',raw,count=1,flags=re.I)
     return raw.replace(marker,b'<style id="mediahub-embed-style">'+style+b'</style>'+marker,1)
 
 def native_request(handler,wb,access):
@@ -68,13 +86,17 @@ def native_request(handler,wb,access):
             or any(c in (".","..") for c in decoded.split("/"))
             or any(ord(c)<32 or ord(c)==127 for c in decoded)
             or not (relative=="/" or relative in EXACT or relative.startswith(ROOTS))):
-        handler.response({"error":"invalid native route"},404)
+        gateway_error(handler,wb,decoded,404,"CreatorHub 子路径无效")
         return True
     # The original tool remains an administrator console; even when opted into
     # LAN, operations that open a host-side browser/login window stay local.
-    if access.lan and (relative.startswith(("/api/login/","/api/browser/","/api/browser-runtimes"))
-                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser)(?:/|$)",relative)):
-        handler.response({"detail":"此操作需要在运行 MediaHub 的电脑上进行"},403)
+    # The read-only runtime catalog is needed by the original accounts UI.
+    # Retain the host-side operation restrictions, including encoded paths.
+    runtime_catalog=decoded=="/api/browser-runtimes" and handler.command in ("GET","HEAD")
+    if access.lan and (decoded.startswith(("/api/login/","/api/browser/"))
+                       or (decoded.startswith("/api/browser-runtimes") and not runtime_catalog)
+                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser)(?:/|$)",decoded)):
+        gateway_error(handler,wb,decoded,403,"此操作需要在运行 MediaHub 的电脑上进行")
         return True
     if handler.headers.get("Upgrade") or handler.headers.get("Transfer-Encoding"):
         handler.response({"error":"unsupported transport"},400)
@@ -87,13 +109,13 @@ def native_request(handler,wb,access):
         handler.response({"error":"invalid body length"},413)
         return True
     if not wb.upstream_status.status(max_age=2)["ready"]:
-        handler.response({"error":"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态"},503)
+        gateway_error(handler,wb,decoded,503,"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态")
         return True
     target=f"127.0.0.1:{wb.upstream_port}"
     connection=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=120)
     sent=False
     try:
-        headers={k:handler.headers[k] for k in ("Accept","Content-Type","Range","Last-Event-ID") if handler.headers.get(k)}
+        headers={k:handler.headers[k] for k in ("Accept","Content-Type","Range","Last-Event-ID","X-CreatorHub-Admin-Token","X-CreatorHub-Actor","Idempotency-Key") if handler.headers.get(k)}
         headers["Host"]=target
         headers["Accept-Encoding"]="identity"
         if handler.headers.get("Origin"):
@@ -107,6 +129,8 @@ def native_request(handler,wb,access):
         path=urlunsplit(("","",relative,parts.query,""))
         connection.request(handler.command,path,body=body,headers=headers)
         response=connection.getresponse()
+        if response.status>=400:
+            gateway_log(wb,handler.command,decoded,response.status,"上游接口返回错误")
         mime=response.getheader("Content-Type","").split(";",1)[0].strip().lower()
         disposition=response.getheader("Content-Disposition","").lower()
         rewrite=(mime in TEXT_MIMES and response.status!=206
@@ -120,6 +144,10 @@ def native_request(handler,wb,access):
                 raise ValueError("unexpected compressed native text")
             if raw:
                 adapted=adapt_text(raw,mime)
+                if relative=="/static/submissions.js":
+                    # The upstream idempotency helper tests unprefixed routes
+                    # with regexes; normalize only its matching input.
+                    adapted=adapted.replace(b"function supports(path, options) {",b"function supports(path, options) { if (path.startsWith('/creatorhub/')) path=path.slice(11);",1)
                 if mime=="text/html" and relative=="/":
                     adapted=embed_document(adapted)
             else:
@@ -163,9 +191,11 @@ def native_request(handler,wb,access):
                         break
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
-    except (OSError,http.client.HTTPException,ValueError,UnicodeError):
+    except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
         if not sent:
-            handler.response({"error":"CreatorHub 页面转发失败，请返回 MediaHub 查看后台状态"},502)
+            gateway_error(handler,wb,decoded,502,"CreatorHub 转发失败："+type(exc).__name__)
+        elif not isinstance(exc,(BrokenPipeError,ConnectionResetError)):
+            gateway_log(wb,handler.command,decoded,502,"响应传输中断："+type(exc).__name__)
         handler.close_connection=True
     finally:
         connection.close()

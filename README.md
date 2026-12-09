@@ -51,3 +51,5 @@
 CreatorHub 来源：[3441293738/creatorhub](https://github.com/3441293738/creatorhub)。固定版本由引导器从原仓库下载，保留原名称、版权和许可，不在本仓库分发上游源码。原版许可为 source-available，并非通用开源许可；商业使用、再分发等须遵循原作者许可。
 
 架构与边界见 [docs/architecture.md](docs/architecture.md)。
+
+CreatorHub 子路径网关兼容动态 fetch/XHR 路由及原版认证、防重复提交请求头。局域网原版账号界面允许读取运行时目录，但仍禁止相关主机侧操作。转发失败在任务日志中记录安全路由及 HTTP 状态，不记录请求参数、令牌或响应正文。

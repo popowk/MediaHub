@@ -42,6 +42,12 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.output({"status":"ok"})
         elif self.path=="/":
             self.output('<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button></nav><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>'.encode("utf-8"),content_type="text/html")
+        elif self.path=="/api/settings/failure?token=secret":
+            self.output({"detail":"private secret body"},500)
+        elif self.path=="/api/browser-runtimes":
+            self.output({"runtimes":[]})
+        elif self.path=="/static/submissions.js":
+            self.output(b"function supports(path, options) { return /^\\/api\\//.test(path); }",content_type="text/javascript")
         elif self.path=="/static/app.js":
             self.output(b'document.addEventListener("DOMContentLoaded",()=>{document.querySelector("#go").onclick=async()=>{const r=await fetch("/api/settings");document.querySelector("#result").textContent=(await r.json()).path;};});',content_type="text/javascript")
         else:
@@ -49,6 +55,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         body=json.loads(self.rfile.read(int(self.headers.get("Content-Length","0"))))
         self.server.received.append((self.path,body,self.headers.get("Authorization"),self.headers.get("Origin")))
+        self.server.forwarded={k:self.headers.get(k) for k in ("X-CreatorHub-Admin-Token","X-CreatorHub-Actor","Idempotency-Key")}
         if self.path.endswith("/chat/completions"):
             if body.get("stream"):
                 self.output(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',content_type="text/event-stream")
@@ -92,6 +99,7 @@ class UnifiedGatewayTest(unittest.TestCase):
                         raw=r.read()
                         self.assertIn(b"/creatorhub/static/app.js",raw)
                         self.assertIn(b"mediahub-embed-style",raw)
+                        self.assertIn(b"mediahub-native-transport",raw)
                         self.assertIn(b"CreatorHub",raw)
                         self.assertEqual(r.headers["X-Frame-Options"],"SAMEORIGIN")
                     with OPENER.open(base+"/creatorhub/static/app.js",timeout=5) as r:
@@ -99,10 +107,21 @@ class UnifiedGatewayTest(unittest.TestCase):
                     with OPENER.open(base+"/creatorhub/api/settings",timeout=5) as r:
                         self.assertEqual(json.load(r)["path"],"/creatorhub/api/settings")
                     req=Request(base+"/creatorhub/api/settings",method="PUT",data=b'{}',
-                                headers={"Origin":base,"Content-Type":"application/json"})
+                                headers={"Origin":base,"Content-Type":"application/json","X-CreatorHub-Admin-Token":"local-token","X-CreatorHub-Actor":"creatorhub-web","Idempotency-Key":"a"*32})
                     with OPENER.open(req,timeout=5) as r:
                         self.assertTrue(json.load(r)["ok"])
                     self.assertEqual(upstream.received[-1][3],"http://127.0.0.1:"+str(wb.upstream_port))
+                    self.assertEqual(upstream.forwarded,{"X-CreatorHub-Admin-Token":"local-token","X-CreatorHub-Actor":"creatorhub-web","Idempotency-Key":"a"*32})
+                    with OPENER.open(base+"/creatorhub/static/submissions.js",timeout=5) as r:
+                        self.assertIn(b"path=path.slice(11)",r.read())
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/creatorhub/api/settings/failure?token=secret",timeout=5)
+                    self.assertEqual(err.exception.code,500)
+                    log="\n".join(wb.logs.read())
+                    self.assertIn("GET /api/settings/:id",log)
+                    self.assertIn("HTTP 500",log)
+                    self.assertNotIn("secret",log)
+                    self.assertNotIn("local-token",log)
                     for headers in ({"Origin":"https://evil.example"},{"Host":"evil.example"},{"Sec-Fetch-Site":"cross-site"}):
                         with self.assertRaises(HTTPError) as err:
                             OPENER.open(Request(base+"/creatorhub/api/settings",headers=headers),timeout=5)
@@ -226,6 +245,11 @@ class UnifiedGatewayTest(unittest.TestCase):
                         if enabled:
                             with OPENER.open(req,timeout=5) as r:
                                 self.assertIn(b"CreatorHub",r.read())
+                            with OPENER.open(Request(base+"/creatorhub/api/browser-runtimes",headers={"Authorization":authorization}),timeout=5) as r:
+                                self.assertEqual(json.load(r)["runtimes"],[])
+                            with self.assertRaises(HTTPError) as err:
+                                OPENER.open(Request(base+"/creatorhub/api/browser-runtimes",method="POST",data=b"{}",headers={"Authorization":authorization,"Origin":base}),timeout=5)
+                            self.assertEqual(err.exception.code,403)
                         else:
                             with self.assertRaises(HTTPError) as err:
                                 OPENER.open(req,timeout=5)
