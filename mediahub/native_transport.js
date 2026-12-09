@@ -12,7 +12,24 @@
     } catch (_) {return value;}
   }
   const originalFetch=window.fetch;
-  window.fetch=function(input,options){return originalFetch.call(this,scoped(input),options);};
+  window.fetch=async function(input,options){
+    const target=scoped(input);
+    const method=String(options?.method||(target instanceof Request?target.method:"GET")).toUpperCase();
+    let local=false;
+    try {const u=new URL(target instanceof Request?target.url:target,location.href);
+      local=u.origin===location.origin&&u.pathname.startsWith(prefix+"/api/");
+    } catch (_) {}
+    const signal=options?.signal||(target instanceof Request?target.signal:null);
+    // Network failures before any response: retry only local GET requests.
+    // Never replay submissions, aborts, external calls or HTTP error responses.
+    for(let attempt=0;;attempt++){
+      try{return await originalFetch.call(this,target,options);}
+      catch(error){
+        if(!local||method!=="GET"||attempt>=2||signal?.aborted||!(error instanceof TypeError))throw error;
+        await new Promise(resolve=>setTimeout(resolve,180*(attempt+1)+Math.random()*120));
+      }
+    }
+  };
   const originalOpen=XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open=function(method,url,...args){return originalOpen.call(this,method,scoped(url),...args);};
 })();

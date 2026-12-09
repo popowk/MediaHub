@@ -67,7 +67,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 class UnifiedGatewayTest(unittest.TestCase):
     def fixture(self):
-        server=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
+        class BurstFixture(ThreadingHTTPServer):
+            request_queue_size=128
+        server=BurstFixture(("127.0.0.1",0),FixtureHandler)
         server.received=[]
         return server
 
@@ -201,6 +203,45 @@ class UnifiedGatewayTest(unittest.TestCase):
             self.assertTrue(wb.destination.is_file())
             with OPENER.open(base+"/api/maintenance",timeout=5) as response:
                 self.assertEqual(json.load(response)["backup_total"],2)
+
+    def test_concurrent_workspaces_and_global_dispatch_exception(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import sqlite3
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root=Path(temporary.name)
+        upstream=self.fixture()
+        with running(upstream):
+            wb=self.make_workbench(root,upstream.server_address[1])
+            db=sqlite3.connect(wb.source)
+            try:
+                db.execute("CREATE TABLE douyinaccount(id INTEGER,platform TEXT,nickname TEXT,alias TEXT,group_name TEXT,status TEXT,account_role TEXT,follower_count INTEGER,aweme_count INTEGER)")
+                db.execute("INSERT INTO douyinaccount VALUES(1,'douyin','test','','','active','hybrid',10,1)")
+                db.commit()
+            finally:
+                db.close()
+            server=create_server(wb,0)
+            self.assertGreaterEqual(server.request_queue_size,128)
+            with running(server) as base:
+                # Exercise both workspaces in a burst, not sequentially.
+                paths=["/api/catalog/accounts","/health","/creatorhub/api/settings/engine",
+                       "/creatorhub/api/settings/transport-matrix","/creatorhub/api/accounts",
+                       "/creatorhub/api/matrix/accounts"]*6
+                def read(path):
+                    with build_opener(ProxyHandler({}),NoRedirect()).open(base+path,timeout=15) as r:
+                        return r.status,json.load(r)
+                with ThreadPoolExecutor(max_workers=24) as pool:
+                    results=list(pool.map(read,paths))
+                self.assertTrue(all(status==200 for status,data in results))
+                self.assertEqual(results[0][1][0]["id"],1)
+                with patch("mediahub.web.bridge_request",side_effect=RuntimeError("private test payload")):
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/api/catalog/accounts",timeout=5)
+                    self.assertEqual(err.exception.code,500)
+                    data=json.load(err.exception)
+                    self.assertEqual(data["detail"]["exception"],"RuntimeError")
+                    self.assertNotIn("private test payload",str(data))
+                self.assertEqual(read("/api/catalog/accounts")[1][0]["id"],1)
 
     def test_rewrite_only_root_urls(self):
         raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'

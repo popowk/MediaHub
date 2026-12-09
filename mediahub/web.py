@@ -8,6 +8,7 @@ import json
 import os
 import logging
 import sqlite3
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import threading
@@ -33,7 +34,7 @@ from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .shared_ai import SharedAI,bridge_request
-from .native_gateway import native_request
+from .native_gateway import native_request, safe_route
 from .schedules import Schedules
 from .account_sync import AccountSync
 from .alerts import Alerts
@@ -206,6 +207,31 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
+
+        # Every request, including auth, shared-model dispatch and URL parsing,
+        # must return an HTTP error instead of silently dropping a connection.
+        timeout=120
+
+        def handle_one_request(self):
+            self._response_started=False
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError,ConnectionResetError):
+                self.close_connection=True
+            except Exception as exc:
+                detail=log_error(workbench.logger,exc,"Web","HTTP 请求处理",
+                                 stage=self.request_context())
+                self.close_connection=True
+                if not self._response_started and getattr(self,"request_version","HTTP/0.9")!="HTTP/0.9":
+                    try:
+                        self.response({"error":error_text(detail),"detail":detail},500)
+                    except OSError:
+                        pass
+
+        def request_context(self):
+            # Do not record arbitrary query values, raw URLs or headers.
+            path=getattr(self,"path","").split("?",1)[0]
+            return str(getattr(self,"command","") or "")[:12]+" "+safe_route(path)
 
         def send_response(self, code, message=None):
             self._response_started=True
@@ -741,8 +767,16 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         do_PUT=do_PATCH=do_DELETE=do_HEAD=native_only
 
     class LocalServer(ThreadingHTTPServer):
+        # Browser startup can issue dozens of parallel requests. Do not rely on
+        # the small default socketserver backlog of older Python versions.
+        request_queue_size=128
         bridge_server=None
         bridge_thread=None
+        def handle_error(self,request,client_address):
+            exc=sys.exc_info()[1]
+            if exc is not None and not isinstance(exc,(BrokenPipeError,ConnectionResetError)):
+                log_error(workbench.logger,exc,"Web","HTTP 连接处理",stage="统一网页监听")
+
         def server_close(self):
             if self.bridge_server:
                 self.bridge_server.shutdown()
