@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
@@ -25,21 +26,46 @@ def validate_url(url):
 
 class Notifications:
     """Secrets are memory-only; each destination is independent."""
-    def __init__(self):
+    def __init__(self, vault=None):
         self.lock = threading.RLock()
-        self.targets = {}
+        self.vault = vault
+        self.targets = (vault.read("webhooks") or {}) if vault and vault.available else {}
+
+    def persist(self, targets):
+        if self.vault and self.vault.available:
+            self.vault.write("webhooks", targets)
+        self.targets = targets
+
+    @property
+    def secure_storage(self):
+        return bool(self.vault and self.vault.available)
+
+    def routes(self):
+        with self.lock:
+            return {name: dict(item) for name, item in self.targets.items() if item.get("dm_enabled")}
+
+    def route_target(self, name, route_id):
+        with self.lock:
+            target = self.targets.get(name)
+            if target and target.get("dm_enabled") and target.get("route_id") == route_id:
+                return dict(target)
+            return None
 
     def public(self):
         with self.lock:
-            return [{"name": name, "signed": bool(item["secret"])}
+            return [{"name": name, "signed": bool(item["secret"]),
+                     "dm_enabled": bool(item.get("dm_enabled")), "platform": item.get("platform", ""),
+                     "account": item.get("account", ""), "secure_storage": self.secure_storage}
                     for name, item in self.targets.items()]
 
-    def add(self, name, url, secret=""):
+    def add(self, name, url, secret="", dm_enabled=False, platform="", account=""):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
             raise ValueError("invalid destination name")
         if not isinstance(url, str) or not isinstance(secret, str) or len(secret) > 512:
             raise ValueError("invalid destination")
         name = name.strip()
+        if type(dm_enabled) is not bool or platform not in ("", "douyin", "shipinhao", "xhs", "kuaishou", "tiktok") or not isinstance(account, str) or len(account) > 100:
+            raise ValueError("invalid DM filter")
         validate_url(url)
         with self.lock:
             if name not in self.targets and len(self.targets) >= 20:
