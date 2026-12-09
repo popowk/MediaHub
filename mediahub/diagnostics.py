@@ -53,6 +53,7 @@ KNOWN = {
     "start must precede end": "开始时间必须早于结束时间",
     "unknown platform": "不支持的平台标识",
     "invalid log level": "日志级别无效",
+    "MediaHub workbench is not ready": "MediaHub 网页尚未就绪；请启动服务或查看启动日志，再打开工作台",
     "CreatorHub port already occupied": "CreatorHub 所需端口已被占用；请停止占用该端口的服务或更换端口",
     "managed tray is required": "请使用托盘模式启动 MediaHub",
     "maintenance request already pending": "已有维护任务等待处理",

@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from mediahub.supervisor import Supervisor
+from mediahub.supervisor import Supervisor, open_workbench
 from mediahub.instance import instance_lock
 
 
@@ -48,3 +48,17 @@ class SupervisorTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     s.start()
                 spawn.assert_not_called()
+
+    def test_open_workbench_waits_for_listener(self):
+        with patch("mediahub.supervisor.workbench_ready",side_effect=[False,True]), patch(
+                "mediahub.supervisor.time.sleep") as sleep, patch(
+                "mediahub.supervisor.browser_address",return_value="http://127.0.0.1:8001"), patch(
+                "mediahub.supervisor.webbrowser.open") as browser:
+            open_workbench()
+            sleep.assert_called_once()
+            browser.assert_called_once_with("http://127.0.0.1:8001")
+        with patch("mediahub.supervisor.workbench_ready",return_value=False), patch(
+                "mediahub.supervisor.webbrowser.open") as browser:
+            with self.assertRaises(RuntimeError):
+                open_workbench(timeout=0)
+            browser.assert_not_called()

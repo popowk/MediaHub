@@ -11,6 +11,9 @@ import sys
 import threading
 import time
 import webbrowser
+import json
+from urllib.request import build_opener, ProxyHandler
+from .ai import NoRedirect
 from .instance import instance_lock
 from .maintenance_handoff import Handoff, TOKEN_ENV
 from .diagnostics import describe, display
@@ -194,5 +197,32 @@ def browser_address():
     return Access.from_env().origin(8001)
 
 
-def open_workbench():
-    webbrowser.open(browser_address())
+def workbench_ready():
+    from .access import Access
+    access = Access.from_env()
+    if access.lan:
+        # The browser handles HTTPS certificate trust and authentication.
+        try:
+            with socket.create_connection((access.host, 8001), timeout=0.5):
+                return True
+        except OSError:
+            return False
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(
+                access.origin(8001)+"/health", timeout=1) as response:
+            return response.status==200 and json.loads(response.read(4096))=={
+                "service":"MediaHub","status":"ok"}
+    except (OSError, ValueError):
+        return False
+
+
+def open_workbench(timeout=15):
+    deadline = time.monotonic()+timeout
+    while True:
+        if workbench_ready():
+            webbrowser.open(browser_address())
+            return
+        if time.monotonic()>=deadline:
+            raise RuntimeError("MediaHub workbench is not ready")
+        time.sleep(0.25)
+

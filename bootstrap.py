@@ -69,17 +69,12 @@ def main() -> int:
     if sys.version_info < (3, 10):
         parser.error("需要 Python 3.10+")
     try:
-        source = prepare()
-        print(json.dumps({"upstream": SOURCE, "revision": REVISION,
-                          "directory": str(source)}, ensure_ascii=False), flush=True)
         if args.prepare_only:
+            prepare()
             return 0
-        cmd = [sys.executable, str(source / "creatorhub.py"),
-               "start", "--host", "127.0.0.1", "--port", str(args.port), "--skip-node"]
         from mediahub.web import Workbench, create_server
         from mediahub.access import Access
         from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
-        cmd.append("--no-open")
         # Ignore inherited config-path overrides; keep the checked-out service and DB aligned.
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         env.pop("MEDIAHUB_SUPERVISOR_TOKEN", None)
@@ -104,8 +99,17 @@ def main() -> int:
                     while not workbench.stop_event.is_set():
                         state.retry.clear()
                         state.exited = False
-                        state.set("starting", "正在启动 CreatorHub；首次运行可能需要安装依赖和浏览器")
+                        state.set("starting", "正在检查 CreatorHub 源码；首次运行需要联网下载")
+                        stage = "准备源码"
                         try:
+                            source = prepare()
+                            print(json.dumps({"upstream": SOURCE, "revision": REVISION,
+                                              "directory": str(source)}, ensure_ascii=False), flush=True)
+                            cmd = [sys.executable, str(source / "creatorhub.py"), "start",
+                                   "--host", "127.0.0.1", "--port", str(args.port),
+                                   "--skip-node", "--no-open"]
+                            stage = "创建进程"
+                            state.set("starting", "正在启动 CreatorHub；首次运行可能需要安装依赖和浏览器")
                             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                                 sock.settimeout(0.5)
                                 if sock.connect_ex(("127.0.0.1", args.port)) == 0:
@@ -127,9 +131,9 @@ def main() -> int:
                                 state.set("failed", "CreatorHub 后台已退出，请检查启动日志", code)
                             else:
                                 state.set("failed", state.message, code)
-                        except (OSError, RuntimeError) as exc:
+                        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
                             from mediahub.diagnostics import record, display
-                            detail = record(workbench.logger, exc, "CreatorHub", "启动后台", stage="创建进程")
+                            detail = record(workbench.logger, exc, "CreatorHub", "启动后台", stage=stage)
                             state.set("failed", display(detail))
                         state.exited = True
                         workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, args.port, state.exit_code)

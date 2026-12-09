@@ -191,6 +191,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             try:
                 if parts.path == "/":
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
+                elif parts.path == "/health":
+                    self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(),
                                    "ai_enabled": workbench.settings.get().enabled,
