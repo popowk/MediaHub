@@ -115,6 +115,16 @@ class Supervisor:
         # Recheck all file names in the child updater; never execute a supplied command.
         stopped = False
         try:
+            if request["action"]=="update":
+                # An older staged release may have been deleted by release retention.
+                # Check before stopping the usable service; installer rechecks on apply.
+                from .maintenance_handoff import validate
+                from .install_update import verify
+                validate("update",request["target"])
+                archive=self.root/"data"/"updates"/request["target"]
+                if not archive.is_file() or archive.is_symlink():
+                    raise ValueError("update archive is missing or unsafe")
+                verify(archive)
             self.stop()
             stopped = True
             for port in (8000,8001):
@@ -148,7 +158,7 @@ class Supervisor:
             reason=display(describe(exc,"系统维护","执行维护任务"))
             # An incomplete install/restore requires operator inspection; do not
             # blindly run possibly inconsistent code or data.
-            self.handoff.write_status(request,"failed",reason+"；请查看维护日志并手动启动")
+            self.handoff.write_status(request,"failed",reason+("；请查看维护日志并手动启动" if stopped else "；服务未停止，请重新检查更新或查看维护日志"))
             if stopped:
                 self.wanted=False
 

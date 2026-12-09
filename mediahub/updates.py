@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 from . import __version__
+from .maintenance_handoff import atomic
 
 API = "https://api.github.com/repos/popowk/MediaHub/releases"
 DOWNLOAD = "https://github.com/popowk/MediaHub/releases/download/"
@@ -41,6 +42,38 @@ def get_json(url):
         raise ValueError("release metadata too large")
     return json.loads(raw)
 
+def default_channel():
+    return "dev" if "-dev" in current_version() else "stable"
+
+
+class UpdatePreferences:
+    """Non-secret local updater configuration, independent of the code version."""
+    def __init__(self, directory):
+        self.path = Path(directory)/"update-settings.json"
+
+    def read(self):
+        try:
+            data=json.loads(self.path.read_text(encoding="utf-8"))
+            return self.validate(data.get("channel"), data.get("proxy", ""))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {"channel":default_channel(),"proxy":""}
+
+    @staticmethod
+    def validate(channel, proxy):
+        if channel not in ("stable","dev"):
+            raise ValueError("invalid update channel")
+        if not isinstance(proxy,str) or len(proxy)>500 or any(ord(c)<32 for c in proxy):
+            raise ValueError("update proxy must be an HTTPS prefix")
+        proxy=proxy.strip().rstrip("/")
+        transfer_url(DOWNLOAD,proxy)
+        return {"channel":channel,"proxy":proxy}
+
+    def save(self, channel, proxy):
+        data=self.validate(channel,proxy)
+        atomic(self.path,data)
+        return data
+
+
 def release(channel="stable"):
     if channel not in ("stable","dev"):
         raise ValueError("invalid update channel")
@@ -49,7 +82,7 @@ def release(channel="stable"):
     if not isinstance(releases,list):
         raise ValueError("invalid release metadata")
     # GitHub listing order is not a reliable version order.
-    # Stable releases prefer semantic version; dev releases prefer publication time.
+    # Prefer numerical version, then publication time for legacy hash tags.
     def rank(item):
         version = version_tuple(item.get("tag_name","")) or (0,0,0)
         published = item.get("published_at") or item.get("created_at") or ""
@@ -58,7 +91,7 @@ def release(channel="stable"):
         if item.get("draft") or bool(item.get("prerelease")) != (channel=="dev"):
             continue
         tag = item.get("tag_name","")
-        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?|dev-latest",tag):
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-dev(?:\.[0-9a-f]{12})?)?",tag):
             continue
         for asset in item.get("assets",[]):
             if asset.get("name") != ASSET:
@@ -72,16 +105,18 @@ def release(channel="stable"):
                 continue
             if version_tuple(tag) < version_tuple(current):
                 continue
+            if version_tuple(tag)==version_tuple(current) and channel=="dev" and "-dev" not in current:
+                continue
             return {"current":current,"tag":tag,"channel":channel,"size":size,
                     "digest":digest.lower(),"url":url,"published_at":item.get("published_at"),
                     "available":tag.lstrip("v")!=current}
-    return {"current":current,"channel":channel,"available":False,"message":"没有带有效校验信息的发布包"}
+    return {"current":current,"channel":channel,"available":False,"message":"所选渠道没有可用的新版本；请检查更新渠道"}
 
 def transfer_url(url, proxy=""):
     if not proxy:
         return url
     p = urlsplit(proxy)
-    if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment:
+    if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment or any(c.isspace() for c in proxy):
         raise ValueError("update proxy must be an HTTPS prefix")
     return proxy.rstrip("/")+"/"+url
 

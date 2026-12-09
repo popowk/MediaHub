@@ -71,6 +71,8 @@ KNOWN = {
     "invalid upstream login task": "上游未返回有效的登录任务或状态",
     "unknown login task": "登录任务不存在或已过期，请重新发起",
     "invalid account metadata": "账号备注或分组格式无效（最多60字/40字）",
+    "invalid update channel": "请选择正式版或测试版更新渠道",
+    "update proxy must be an HTTPS prefix": "下载代理必须为有效 HTTPS 前缀，不含账号密码、查询参数或空白字符",
     "invalid report preferences": "报告类型或模型思考强度无效",
     "invalid report schedule": "报告周期、时区、时间或筛选条件无效",
     "too many report schedules": "最多支持20个定时报告计划",

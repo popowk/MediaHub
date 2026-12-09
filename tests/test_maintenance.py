@@ -9,7 +9,7 @@ import zipfile
 
 from mediahub.backup import backup, list_backups, BackupSchedule, restore
 from mediahub.maintenance_handoff import Handoff
-from mediahub.updates import release, stage, inspect_archive, transfer_url, DOWNLOAD, ASSET
+from mediahub.updates import release, stage, inspect_archive, transfer_url, DOWNLOAD, ASSET, UpdatePreferences
 
 
 def archive(files):
@@ -145,3 +145,27 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual(request["target"],target)
             self.assertIsNone(handoff.take(token))
             self.assertEqual(handoff.status()["state"],"running")
+
+    def test_update_preferences_follow_channel_and_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs=UpdatePreferences(Path(tmp))
+            with patch("mediahub.updates.current_version",return_value="0.1.129-dev"):
+                self.assertEqual(prefs.read(),{"channel":"dev","proxy":""})
+            prefs.save("stable","https://mirror.example/")
+            self.assertEqual(UpdatePreferences(Path(tmp)).read(),{"channel":"stable","proxy":"https://mirror.example"})
+            with self.assertRaises(ValueError):
+                prefs.save("dev","https://example.com/?key=secret")
+            self.assertEqual(prefs.read()["channel"],"stable")
+
+    def test_numeric_dev_updates_never_downgrade(self):
+        def item(tag):
+            return {"tag_name":tag,"draft":False,"prerelease":True,
+                    "assets":[{"name":ASSET,"size":100,"digest":"sha256:"+"a"*64,
+                               "browser_download_url":DOWNLOAD+tag+"/"+ASSET}]}
+        with patch("mediahub.updates.get_json",return_value=[item("v0.1.9-dev"),item("v0.1.129-dev"),item("v0.1.130-dev")]):
+            with patch("mediahub.updates.current_version",return_value="0.1.129-dev"):
+                self.assertEqual(release("dev")["tag"],"v0.1.130-dev")
+            with patch("mediahub.updates.current_version",return_value="0.1.131-dev"):
+                self.assertFalse(release("dev")["available"])
+            with patch("mediahub.updates.current_version",return_value="0.1.130"):
+                self.assertFalse(release("dev")["available"])

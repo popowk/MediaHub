@@ -20,7 +20,7 @@ from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
 from .backup import backup, list_backups, BackupSchedule
 from .maintenance_handoff import Handoff, TOKEN_ENV
-from .updates import release, stage, current_version
+from .updates import release, stage, current_version, UpdatePreferences
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .logs import Logs
@@ -49,6 +49,7 @@ class Workbench:
         self.ai_lock = threading.Lock()
         self.maintenance_lock = threading.Lock()
         self.last_update = None
+        self.update_preferences = UpdatePreferences(destination.parent)
         self.backup_schedule = BackupSchedule(destination.parent)
         self.handoff = Handoff(destination.parent)
         self.supervisor_token = os.getenv(TOKEN_ENV, "")
@@ -199,6 +200,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                                    "secure_storage": workbench.vault.available, "lan": access.lan})
                 elif parts.path == "/api/maintenance":
                     self.response({"version": current_version(), "update": workbench.last_update,
+                                   "update_preferences":workbench.update_preferences.read(),
                                    "backups": list_backups(workbench.destination.parent), "schedule": workbench.backup_schedule.read(),
                                    "managed": bool(workbench.supervisor_token) and not access.lan,
                                    "maintenance": workbench.handoff.status()})
@@ -342,7 +344,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 finally:
                     workbench.maintenance_lock.release()
                 return
-            if parts.path in ("/api/maintenance/backup", "/api/maintenance/check", "/api/maintenance/stage"):
+            if parts.path in ("/api/maintenance/backup", "/api/maintenance/check", "/api/maintenance/stage", "/api/maintenance/preferences"):
                 if not workbench.maintenance_lock.acquire(blocking=False):
                     self.response({"error": "已有维护任务正在运行"}, 409)
                     return
@@ -353,12 +355,18 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         payload = self.json_body()
                         if not isinstance(payload, dict):
                             raise ValueError("invalid payload")
-                        channel = payload.get("channel", "stable")
-                        if parts.path.endswith("/check"):
-                            result = release(channel)
+                        defaults=workbench.update_preferences.read()
+                        preferences=workbench.update_preferences.save(payload.get("channel",defaults["channel"]),
+                                                                     payload.get("proxy",defaults["proxy"]))
+                        workbench.last_update=None
+                        if parts.path.endswith("/preferences"):
+                            result=preferences
+                        elif parts.path.endswith("/check"):
+                            result=release(preferences["channel"])
+                            workbench.last_update=result
                         else:
-                            result = stage(workbench.destination.parent, channel, payload.get("proxy", ""))
-                        workbench.last_update = result
+                            result=stage(workbench.destination.parent, preferences["channel"], preferences["proxy"])
+                            workbench.last_update=result
                     workbench.logger.info("maintenance completed operation=%s", parts.path.rsplit("/",1)[-1])
                     self.response(result)
                 except Exception as exc:
