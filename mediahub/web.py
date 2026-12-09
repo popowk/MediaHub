@@ -14,6 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from .backup import backup, list_backups
+from .updates import release, stage
+from . import __version__
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .logs import Logs
@@ -38,6 +41,8 @@ class Workbench:
         self.store = Store(destination)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
+        self.maintenance_lock = threading.Lock()
+        self.last_update = None
         self.vault = Vault(destination.parent)
         self.settings = ModelSettings(destination.parent / "model.json", self.vault)
         self.history = History(destination.parent / "reports.sqlite")
@@ -157,6 +162,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port,
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan})
+                elif parts.path == "/api/maintenance":
+                    self.response({"version": __version__, "update": workbench.last_update,
+                                   "backups": list_backups(workbench.destination.parent)})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
                     q = parse_qs(parts.query)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
@@ -227,6 +235,31 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path in ("/api/maintenance/backup", "/api/maintenance/check", "/api/maintenance/stage"):
+                if not workbench.maintenance_lock.acquire(blocking=False):
+                    self.response({"error": "已有维护任务正在运行"}, 409)
+                    return
+                try:
+                    if parts.path.endswith("/backup"):
+                        result = backup(workbench.destination.parent)
+                    else:
+                        payload = self.json_body()
+                        if not isinstance(payload, dict):
+                            raise ValueError("invalid payload")
+                        channel = payload.get("channel", "stable")
+                        if parts.path.endswith("/check"):
+                            result = release(channel)
+                        else:
+                            result = stage(workbench.destination.parent, channel, payload.get("proxy", ""))
+                        workbench.last_update = result
+                    workbench.logger.info("maintenance completed operation=%s", parts.path.rsplit("/",1)[-1])
+                    self.response(result)
+                except Exception as exc:
+                    detail = log_error(workbench.logger, exc, "系统维护", parts.path.rsplit("/",1)[-1])
+                    self.response({"error": error_text(detail), "detail": detail}, 502)
+                finally:
+                    workbench.maintenance_lock.release()
+                return
             if parts.path == "/api/logs/clear":
                 try:
                     workbench.logs.clear(workbench.logger)
