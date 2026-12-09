@@ -8,6 +8,7 @@ import json
 import os
 import logging
 import sqlite3
+import socket
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -210,7 +211,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
 
         # Every request, including auth, shared-model dispatch and URL parsing,
         # must return an HTTP error instead of silently dropping a connection.
-        timeout=120
+        # Idle browser connections must not retain workers for two minutes.
+        timeout=15
 
         def handle_one_request(self):
             self._response_started=False
@@ -224,6 +226,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 self.close_connection=True
                 if not self._response_started and getattr(self,"request_version","HTTP/0.9")!="HTTP/0.9":
                     try:
+                        self._headers_buffer=[]
                         self.response({"error":error_text(detail),"detail":detail},500)
                     except OSError:
                         pass
@@ -233,9 +236,23 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             path=getattr(self,"path","").split("?",1)[0]
             return str(getattr(self,"command","") or "")[:12]+" "+safe_route(path)
 
-        def send_response(self, code, message=None):
-            self._response_started=True
-            super().send_response(code,message)
+        def flush_headers(self):
+            # A buffered status line has not reached the socket yet.
+            if getattr(self,"_headers_buffer",None):
+                self._response_started=True
+            super().flush_headers()
+
+        def dispatch_native(self):
+            if not self.path.startswith("/creatorhub/"):
+                return False
+            if not self.server.native_slots.acquire(blocking=False):
+                self.server.note("native_busy")
+                self.response({"error":"CreatorHub 请求繁忙，请稍后刷新"},503)
+                return True
+            try:
+                return native_request(self,workbench,access)
+            finally:
+                self.server.native_slots.release()
 
         def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None, cookie=None):
             if not isinstance(body, bytes):
@@ -244,6 +261,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.close_connection=True
             if status == 401 and not sessions:
                 self.send_header("WWW-Authenticate", 'Basic realm="MediaHub", charset="UTF-8"')
             if cookie is not None:
@@ -284,7 +303,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         def do_GET(self):
             if not access.lan and bridge_request(self,workbench.shared_ai):
                 return
-            if native_request(self,workbench,access):
+            if self.dispatch_native():
                 return
             if not self.allowed():
                 return
@@ -305,6 +324,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
+                elif parts.path == "/api/http-diagnostics":
+                    if access.lan:
+                        self.response({"error":"仅本机可查看 HTTP 诊断"},403)
+                    else:
+                        self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "ai_enabled": workbench.settings.get().enabled,
@@ -439,7 +463,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 return
             if not access.lan and bridge_request(self,workbench.shared_ai):
                 return
-            if native_request(self,workbench,access):
+            if self.dispatch_native():
                 return
             if not self.allowed(write=True):
                 return
@@ -762,9 +786,25 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 workbench.ai_lock.release()
 
         def native_only(self):
-            if not native_request(self,workbench,access):
+            if not self.dispatch_native():
                 self.response({"error":"method not allowed"},405)
-        do_PUT=do_PATCH=do_DELETE=do_HEAD=native_only
+        # The stdlib silently catches TimeoutError from do_*.
+        def guarded(method):
+            def dispatch(self):
+                self.connection.settimeout(120)
+                try:
+                    return method(self)
+                except TimeoutError as exc:
+                    self.server.note("dispatch_timeout")
+                    detail=log_error(workbench.logger,exc,"Web","HTTP 请求超时",stage=self.request_context())
+                    if not self._response_started:
+                        self._headers_buffer=[]
+                        self.response({"error":error_text(detail),"detail":detail},504)
+                    self.close_connection=True
+            return dispatch
+        do_GET=guarded(do_GET)
+        do_POST=guarded(do_POST)
+        do_PUT=do_PATCH=do_DELETE=do_HEAD=guarded(native_only)
 
     class LocalServer(ThreadingHTTPServer):
         # Browser startup can issue dozens of parallel requests. Do not rely on
@@ -772,6 +812,59 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         request_queue_size=128
         bridge_server=None
         bridge_thread=None
+        max_workers=64
+        max_native=16
+
+        def __init__(self,*args,**kwargs):
+            self.worker_slots=threading.BoundedSemaphore(self.max_workers)
+            self.native_slots=threading.BoundedSemaphore(self.max_native)
+            self.stats_lock=threading.Lock()
+            self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"dispatch_timeout":0}
+            super().__init__(*args,**kwargs)
+
+        def note(self,key,delta=1):
+            with self.stats_lock:
+                self.stats[key]+=delta
+
+        def listener_stats(self):
+            with self.stats_lock:
+                return {**self.stats,"max_workers":self.max_workers,"max_native":self.max_native}
+
+        def reject_connection(self,request):
+            # No handler could be started; make a bounded best-effort HTTP reply.
+            raw=b'HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\nRetry-After: 2\r\n\r\n{"error":"busy"}'
+            try:
+                request.settimeout(0.25)
+                request.sendall(raw)
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+
+        def process_request(self,request,client_address):
+            self.note("accepted")
+            if not self.worker_slots.acquire(blocking=False):
+                self.note("rejected")
+                self.reject_connection(request)
+                return
+            self.note("active")
+            try:
+                super().process_request(request,client_address)
+            except (RuntimeError,OSError) as exc:
+                self.note("active",-1)
+                self.worker_slots.release()
+                self.note("thread_errors")
+                self.reject_connection(request)
+                log_error(workbench.logger,exc,"Web","无法启动 HTTP 请求线程",stage="统一网页监听")
+
+        def process_request_thread(self,request,client_address):
+            try:
+                super().process_request_thread(request,client_address)
+            finally:
+                self.note("active",-1)
+                self.worker_slots.release()
+
         def handle_error(self,request,client_address):
             exc=sys.exc_info()[1]
             if exc is not None and not isinstance(exc,(BrokenPipeError,ConnectionResetError)):
