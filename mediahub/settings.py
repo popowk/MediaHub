@@ -11,8 +11,9 @@ from .ai import ModelConfig
 
 
 class ModelSettings:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, vault=None):
         self.path = Path(path)
+        self.vault = vault
         self.lock = threading.RLock()
         self.current = ModelConfig.from_env()
         if self.path.exists():
@@ -22,6 +23,10 @@ class ModelSettings:
             if config.enabled:
                 config.endpoint()
             self.current = config
+        if self.vault and self.vault.available:
+            saved_key = self.vault.read("model-key")
+            if saved_key and saved_key.get("base_url") == self.current.base_url and not self.current.api_key:
+                self.current = ModelConfig(self.current.base_url, self.current.model, saved_key.get("api_key", ""))
 
     def get(self):
         with self.lock:
@@ -30,7 +35,8 @@ class ModelSettings:
     def public(self):
         config = self.get()
         return {"base_url": config.base_url, "model": config.model,
-                "has_key": bool(config.api_key), "enabled": config.enabled}
+                "has_key": bool(config.api_key), "enabled": config.enabled,
+                "secure_storage": bool(self.vault and self.vault.available)}
 
     def update(self, payload):
         if not isinstance(payload, dict):
@@ -65,5 +71,7 @@ class ModelSettings:
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
+            if self.vault and self.vault.available:
+                self.vault.write("model-key", {"base_url": base, "api_key": secret})
             self.current = candidate
             return self.public()
