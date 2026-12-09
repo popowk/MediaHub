@@ -2,12 +2,14 @@
 set -euo pipefail
 PAYLOAD="$1"
 OUTPUT="$2"
+ARCHIVE="$3"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APPDIR="$(mktemp -d)"
 trap 'rm -rf "$APPDIR"' EXIT
 APP="$APPDIR/MediaHub.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/payload"
 ditto "$PAYLOAD" "$APP/Contents/Resources/payload"
+cp "$ARCHIVE" "$APP/Contents/Resources/mediahub-source.zip"
 cp "$HERE/macos-launch.sh" "$APP/Contents/MacOS/MediaHub"
 chmod +x "$APP/Contents/MacOS/MediaHub" "$APP/Contents/Resources/payload/setup.command"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
