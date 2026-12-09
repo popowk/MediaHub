@@ -16,6 +16,7 @@ import uuid
 
 from .ai import generate
 from . import catalog
+from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
 from .backup import backup, list_backups, BackupSchedule
 from .maintenance_handoff import Handoff, TOKEN_ENV
@@ -41,6 +42,7 @@ class Workbench:
     def __init__(self, source: Path, destination: Path, upstream_port: int, interval: int = 900):
         self.source, self.destination = source, destination
         self.upstream_port = upstream_port
+        self.upstream_status = UpstreamStatus(upstream_port)
         self.interval = interval
         self.store = Store(destination)
         self.lock = threading.Lock()
@@ -190,7 +192,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 if parts.path == "/":
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/api/status":
-                    self.response({**workbench.state, "upstream_port": workbench.upstream_port,
+                    self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(),
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan})
                 elif parts.path == "/api/maintenance":
@@ -363,11 +365,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 finally:
                     workbench.maintenance_lock.release()
                 return
+            if parts.path == "/api/upstream/retry":
+                state = workbench.upstream_status
+                with state.lock:
+                    if not state.managed or not state.exited or state.retry.is_set():
+                        self.response({"error":"后台正在启动或运行，或由其他程序管理"},409)
+                        return
+                    state.retry.set()
+                self.response({"accepted":True})
+                return
             if parts.path in ("/api/catalog/login-start", "/api/catalog/login-poll", "/api/catalog/account-meta"):
                 try:
                     payload = self.json_body()
                     if not isinstance(payload, dict):
                         raise ValueError("invalid payload")
+                    workbench.upstream_status.require()
                     if parts.path.endswith("/account-meta"):
                         self.response(catalog.account_meta(workbench.source, workbench.upstream_port, payload))
                         return
@@ -389,8 +401,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                             if result["status"] in ("confirmed","error","expired"):
                                 workbench.login_tasks.pop(task,None)
                         self.response(result)
+                except UpstreamUnavailable as exc:
+                    self.response({"error":str(exc),"upstream":exc.state},503)
                 except Exception as exc:
-                    detail = log_error(workbench.logger, exc, "CreatorHub", "账号登录或分组设置", host="127.0.0.1")
+                    detail = log_error(workbench.logger, exc, "CreatorHub", "账号登录或分组设置", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path in ("/api/catalog/sync-account", "/api/catalog/create-keyword"):
@@ -398,13 +412,16 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     payload = self.json_body()
                     if not isinstance(payload, dict):
                         raise ValueError("invalid payload")
+                    workbench.upstream_status.require()
                     if parts.path.endswith("/sync-account"):
                         result = catalog.sync_account(workbench.source, workbench.upstream_port, payload.get("account_id"))
                     else:
                         result = catalog.keyword_task(workbench.source, workbench.upstream_port, payload)
                     self.response(result)
+                except UpstreamUnavailable as exc:
+                    self.response({"error":str(exc),"upstream":exc.state},503)
                 except Exception as exc:
-                    detail = log_error(workbench.logger, exc, "CreatorHub", "自有作品同步或关键词任务", host="127.0.0.1")
+                    detail = log_error(workbench.logger, exc, "CreatorHub", "自有作品同步或关键词任务", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path == "/api/logs/clear":
