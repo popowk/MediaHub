@@ -521,6 +521,7 @@ def main():
         access = Access.from_env()
         with create_server(workbench, args.port, access) as server:
             workbench.worker.start()
+            workbench.report_worker.start()
             print("MediaHub: " + access.origin(args.port), flush=True)
             try:
                 server.serve_forever()
