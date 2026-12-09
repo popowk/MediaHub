@@ -4,7 +4,8 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import closing
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
+import calendar
 import io
 from .metrics import METRICS, PLATFORMS, Store, instant
 
@@ -76,8 +77,10 @@ def build_report(store: Store, start: datetime, end: datetime,
 
     works = list(items.values())
     groups = {}
+    platforms = {}
     for row in works:
         groups.setdefault((row["platform"], row["account_id"]), []).append(row)
+        platforms.setdefault(row["platform"], []).append(row)
     return {
         "start": a, "end": b, "platform": platform, "account": account,
         "work_count": len(works), "account_count": len(groups),
@@ -85,6 +88,8 @@ def build_report(store: Store, start: datetime, end: datetime,
         "totals": summarize(works),
         "accounts": [{"platform": p, "account_id": acc, "work_count": len(rows),
                       "metrics": summarize(rows)} for (p, acc), rows in groups.items()],
+        "platforms": [{"platform": p, "work_count": len(rows), "metrics": summarize(rows)}
+                      for p, rows in platforms.items()],
         "works": works,
     }
 
@@ -109,3 +114,53 @@ def export_csv(report: dict) -> bytes:
                 entry["start_at"], entry["end_at"], report["start"], report["end"],
             )])
     return out.getvalue().encode("utf-8-sig")
+
+def previous_year(value):
+    year=value.year-1
+    return value.replace(year=year,day=min(value.day,calendar.monthrange(year,value.month)[1]))
+
+
+def comparison_window(start,end,mode):
+    if mode=="previous":
+        return start-(end-start),start
+    if mode=="year":
+        return previous_year(start),previous_year(end)
+    raise ValueError("invalid comparison mode")
+
+
+def compare_reports(current,previous,mode):
+    """Compare only matched works with comparable observations in both periods."""
+    def keyed(report):
+        return {(r["platform"],r["account_id"],r["item_id"]):r for r in report["works"]}
+    a,b=keyed(current),keyed(previous)
+    common=set(a)&set(b)
+    def summarize(keys):
+        result={}
+        for metric in METRICS:
+            pairs=[]
+            for k in keys:
+                x,y=a[k]["metrics"][metric],b[k]["metrics"][metric]
+                if x["status"]=="observed" and y["status"]=="observed":
+                    pairs.append((x["delta"],y["delta"]))
+            now=sum(x for x,y in pairs) if pairs else None
+            before=sum(y for x,y in pairs) if pairs else None
+            result[metric]={"current":now,"previous":before,
+                            "difference":now-before if pairs else None,
+                            "percent":round((now-before)/before*100,2) if pairs and before>0 else None,
+                            "matched":len(pairs),"common_works":len(keys)}
+        return result
+    return {"mode":mode,"start":previous["start"],"end":previous["end"],
+            "current_work_count":len(a),"previous_work_count":len(b),"common_works":len(common),
+            "method":"仅比较两个期间均有有效且非负累计变化的同一作品；排除缺失、回落、来源变化及无新观测，基期为0时不计算增长率。",
+            "totals":summarize(common),
+            "platforms":[{"platform":p,"metrics":summarize({k for k in common if k[0]==p})}
+                         for p in sorted({k[0] for k in common})]}
+
+
+def build_comparison(store,start,end,platform="",account="",mode=""):
+    report=build_report(store,start,end,platform,account)
+    if mode:
+        a,b=comparison_window(start,end,mode)
+        previous=build_report(store,a,b,platform,account)
+        report["comparison"]=compare_reports(report,previous,mode)
+    return report
