@@ -24,6 +24,7 @@ from .maintenance_handoff import Handoff, TOKEN_ENV
 from .updates import release, stage as stage_update, current_version, UpdatePreferences
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
+from .network import NetworkSettings, network_servers
 from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
@@ -64,6 +65,7 @@ class Workbench:
         self.login_tasks = {}
         self.vault = Vault(destination.parent)
         self.settings = ModelSettings(destination.parent / "model.json", self.vault)
+        self.network = NetworkSettings(destination.parent)
         self.shared_ai = SharedAI(self)
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
@@ -184,7 +186,7 @@ class Workbench:
                             get("platform"), get("account"), get("compare"),keys,directory)
 
 
-def create_server(workbench: Workbench, port: int, access: Access | None = None):
+def create_server(workbench: Workbench, port: int, access: Access | None = None, *, configure_bridge=True):
     access = access or Access()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -246,7 +248,13 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(),
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
-                                   "native_available":not access.lan or access.native_lan})
+                                   "native_available":not access.lan or access.native_lan,
+                                   "network_configurable":not access.lan})
+                elif parts.path == "/api/network":
+                    if access.lan:
+                        self.response({"error":"仅本机可管理网络设置"},403)
+                    else:
+                        self.response(workbench.network.public(self.server.server_address[1]))
                 elif parts.path == "/api/maintenance":
                     self.response({"version": current_version(), "update": workbench.last_update,
                                    "update_preferences":workbench.update_preferences.read(),
@@ -357,6 +365,17 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path == "/api/network":
+                if access.lan:
+                    self.response({"error":"仅本机可管理网络设置"},403)
+                    return
+                try:
+                    result=workbench.network.save(self.json_body(),self.server.server_address[1])
+                    self.response(result)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"网络访问","保存局域网设置")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,(ValueError,OSError)) else 500)
+                return
             if parts.path in ("/api/alerts/create","/api/alerts/enable","/api/alerts/delete"):
                 try:
                     payload=self.json_body()
@@ -657,6 +676,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
 
     server = LocalServer((access.host, port), Handler)
     try:
+        if not configure_bridge:
+            return access.wrap(server)
         workbench.shared_ai.public_port=server.server_address[1]
         if access.lan:
             # LAN listener stays authenticated/TLS-only. Internal model traffic
@@ -689,11 +710,10 @@ def main():
     args = parser.parse_args()
     with instance_lock(args.destination.parent):
         workbench = Workbench(args.source, args.destination, args.upstream_port)
-        access = Access.from_env()
-        with create_server(workbench, args.port, access) as server:
+        with network_servers(workbench,args.port) as server:
             workbench.worker.start()
             workbench.report_worker.start()
-            print("MediaHub: " + access.origin(args.port), flush=True)
+            print("MediaHub: http://127.0.0.1:" + str(server.server_address[1]), flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

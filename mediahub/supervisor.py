@@ -203,23 +203,13 @@ class Supervisor:
 
 
 def browser_address():
-    from .access import Access
-    return Access.from_env().origin(8001)
+    return "http://127.0.0.1:8001"
 
 
 def workbench_ready():
-    from .access import Access
-    access = Access.from_env()
-    if access.lan:
-        # The browser handles HTTPS certificate trust and authentication.
-        try:
-            with socket.create_connection((access.host, 8001), timeout=0.5):
-                return True
-        except OSError:
-            return False
     try:
         with build_opener(ProxyHandler({}), NoRedirect()).open(
-                access.origin(8001)+"/health", timeout=1) as response:
+                browser_address()+"/health", timeout=1) as response:
             return response.status==200 and json.loads(response.read(4096))=={
                 "service":"MediaHub","status":"ok"}
     except (OSError, ValueError):

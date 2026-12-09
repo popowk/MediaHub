@@ -72,8 +72,8 @@ def main() -> int:
         if args.prepare_only:
             prepare()
             return 0
-        from mediahub.web import Workbench, create_server
-        from mediahub.access import Access
+        from mediahub.web import Workbench
+        from mediahub.network import network_servers
         from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
         # Ignore inherited config-path overrides; keep the checked-out service and DB aligned.
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
@@ -87,14 +87,15 @@ def main() -> int:
                 if upstream_port==args.analytics_port:
                     raise RuntimeError("internal port conflicts with workbench")
             workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, upstream_port)
-            access = Access.from_env()
             workbench.upstream_status.managed = True
-            with create_server(workbench, args.analytics_port, access) as server:
+            with network_servers(workbench,args.analytics_port) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 workbench.worker.start()
                 workbench.report_worker.start()
-                url = access.origin(args.analytics_port)
+                url = f"http://127.0.0.1:{server.server_address[1]}"
+                if workbench.network.active["enabled"]:
+                    print("LAN: "+workbench.network.active["url"],flush=True)
                 print(f"MediaHub: {url}", flush=True)
                 if not args.no_open:
                     webbrowser.open(url)

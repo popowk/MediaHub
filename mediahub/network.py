@@ -1,0 +1,157 @@
+"""Persistent, opt-in network access. A failed LAN listener never removes loopback."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import threading
+
+from .access import Access, private_ipv4
+from .diagnostics import record,display
+from .maintenance_handoff import atomic
+
+ITERATIONS=600_000
+
+def verifier(password,salt=None):
+    if not isinstance(password,str) or not 16<=len(password)<=128 or any(ord(c)<32 or ord(c)==127 for c in password):
+        raise ValueError("invalid LAN password")
+    salt=secrets.token_bytes(16) if salt is None else salt
+    digest=hashlib.pbkdf2_hmac("sha256",password.encode("utf-8"),salt,ITERATIONS)
+    return salt.hex()+":"+digest.hex()
+
+def check_password(password,stored):
+    try:
+        if not isinstance(password,str) or len(password)>128:
+            return False
+        salt,digest=stored.split(":")
+        if len(salt)!=32 or len(digest)!=64:
+            return False
+        return hmac.compare_digest(verifier(password,bytes.fromhex(salt)),stored)
+    except (ValueError,TypeError,AttributeError):
+        return False
+
+class NetworkSettings:
+    def __init__(self,directory):
+        self.path=Path(directory)/"network.json"
+        self.lock=threading.RLock()
+        self.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
+
+    def read(self):
+        if not self.path.exists():
+            return None
+        values=json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(values,dict) or type(values.get("enabled")) is not bool:
+            raise ValueError("invalid LAN settings")
+        return values
+
+    def access(self):
+        with self.lock:
+            cfg=self.read()
+            if cfg is None:
+                return Access.from_env()
+            if not cfg["enabled"]:
+                return Access()
+            host=private_ipv4(cfg.get("host",""))
+            if type(cfg.get("native")) is not bool:
+                raise ValueError("invalid LAN settings")
+            saved=cfg.get("verifier","")
+            if not isinstance(saved,str) or len(saved)!=97:
+                raise ValueError("invalid LAN password")
+            return Access(host=host,cert=cfg.get("cert",""),key=cfg.get("key",""),
+                          native_lan=cfg["native"],password_verifier=saved)
+
+    def public(self,port):
+        with self.lock:
+            try:
+                cfg=self.read()
+                if cfg is None:
+                    legacy=Access.from_env()
+                    cfg={"enabled":legacy.lan,"host":legacy.host if legacy.lan else "",
+                         "cert":legacy.cert,"key":legacy.key,"native":legacy.native_lan}
+                    has_password=bool(legacy.password)
+                else:
+                    has_password=bool(cfg.get("verifier"))
+                public={k:cfg.get(k,False if k in ("enabled","native") else "") for k in ("enabled","host","cert","key","native")}
+                public["has_password"]=has_password
+                public["config_error"]=""
+            except (OSError,ValueError,TypeError):
+                public={"enabled":False,"host":"","cert":"","key":"","native":False,
+                        "has_password":False,"config_error":"网络配置无效，请重新保存"}
+            return {**public,"port":port,"active":dict(self.active)}
+
+    def save(self,payload,port):
+        if not isinstance(payload,dict) or type(payload.get("enabled")) is not bool or type(payload.get("native")) is not bool:
+            raise ValueError("invalid LAN settings")
+        with self.lock:
+            try:
+                previous=self.read() or {}
+            except (OSError,ValueError,TypeError):
+                previous={}
+            if not payload["enabled"]:
+                # Preserve the last usable settings, but no LAN socket is opened
+                # on the next start. This explicit file overrides legacy env.
+                atomic(self.path,{**previous,"enabled":False,"native":False})
+                return self.public(port)
+            host=private_ipv4(payload.get("host",""))
+            cert,key=payload.get("cert",""),payload.get("key","")
+            if any(not isinstance(p,str) or not p or len(p)>2048 or any(ord(c)<32 for c in p) for p in (cert,key)):
+                raise ValueError("invalid LAN TLS files")
+            cert,key=str(Path(cert).expanduser().resolve()),str(Path(key).expanduser().resolve())
+            if not Path(cert).is_file() or not Path(key).is_file():
+                raise ValueError("invalid LAN TLS files")
+            password=payload.get("password","")
+            if not isinstance(password,str):
+                raise ValueError("invalid LAN password")
+            stored=verifier(password) if password else previous.get("verifier","")
+            if not stored:
+                # Environment passwords are not imported implicitly.
+                raise ValueError("invalid LAN password")
+            candidate=Access(host=host,cert=cert,key=key,native_lan=payload["native"],password_verifier=stored)
+            candidate.tls_context()
+            # Verify the selected address belongs to this computer, without
+            # competing with an already active listener on the real port.
+            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+                probe.bind((host,0))
+            atomic(self.path,{"enabled":True,"host":host,"cert":cert,"key":key,
+                              "native":payload["native"],"verifier":stored})
+            return self.public(port)
+
+@contextmanager
+def network_servers(workbench,port):
+    from .web import create_server
+    settings=workbench.network
+    # Always retain a passwordless *loopback-only* control plane.
+    with create_server(workbench,port,Access()) as local:
+        actual=local.server_address[1]
+        secondary=None
+        worker=None
+        try:
+            try:
+                lan=settings.access()
+                if lan.lan:
+                    secondary=create_server(workbench,actual,lan,configure_bridge=False)
+                    worker=threading.Thread(target=secondary.serve_forever,daemon=True)
+                    worker.start()
+                    settings.active={"enabled":True,"url":lan.origin(actual),"native":lan.native_lan,"error":"",
+                                     "source":"saved" if settings.path.exists() else "environment"}
+                else:
+                    settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
+            except Exception as exc:
+                if secondary is not None:
+                    secondary.server_close()
+                    secondary=None
+                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="HTTPS 绑定与证书")
+                settings.active={"enabled":False,"url":"","native":False,"error":display(detail),"source":"failed"}
+            yield local
+        finally:
+            if secondary is not None:
+                secondary.shutdown()
+                secondary.server_close()
+                if worker is not None:
+                    worker.join(timeout=5)
