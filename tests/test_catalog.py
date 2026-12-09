@@ -26,12 +26,6 @@ class CatalogTest(unittest.TestCase):
                 INSERT INTO douyinaccount VALUES(3,'youtube','other','','','active','hybrid',1,1,'secret-cookie');
                 CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,media_type TEXT,create_time INTEGER,fetched_at TEXT,status TEXT,play_count INTEGER,like_count INTEGER,comment_count INTEGER,share_count INTEGER,collect_count INTEGER,raw_json TEXT);
                 INSERT INTO accountwork VALUES(1,'douyin',1,'work','camera','video',100,'2026-12-09','',20,2,0,0,0,'secret-payload');
-                CREATE TABLE keywordcollectionjob(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,keywords TEXT,status TEXT,current_step TEXT,content_count INTEGER,comment_count INTEGER,error_count INTEGER,created_at TEXT,finished_at TEXT,source_type TEXT);
-                INSERT INTO keywordcollectionjob VALUES(1,'douyin',1,'["camera"]','done','done',1,0,0,'2026-12-09',NULL,'keyword');
-                INSERT INTO keywordcollectionjob VALUES(2,'douyin',1,'[]','done','done',1,0,0,'2026-12-09',NULL,'creator');
-                CREATE TABLE keywordcollectioncontent(id INTEGER PRIMARY KEY,job_id INTEGER,platform TEXT,keyword TEXT,aweme_id TEXT,desc TEXT,author_name TEXT,media_type TEXT,create_time INTEGER,like_count INTEGER,comment_count INTEGER,collected_comment_count INTEGER,xsec_token TEXT);
-                INSERT INTO keywordcollectioncontent VALUES(1,1,'douyin','camera','work','camera','author','video',100,2,0,0,'secret-token');
-                INSERT INTO keywordcollectioncontent VALUES(2,2,'douyin','camera','work2','camera','author','video',100,2,0,0,'secret-token');
             """)
 
     def test_only_allowlisted_columns_and_platforms(self):
@@ -40,27 +34,8 @@ class CatalogTest(unittest.TestCase):
         self.assertNotIn("secret",str(accounts))
         self.assertEqual(len(catalog.works(self.source,"douyin","1","camera")),1)
         self.assertNotIn("secret",str(catalog.works(self.source)))
-        self.assertEqual(len(catalog.jobs(self.source)),1)
-        self.assertEqual(len(catalog.results(self.source,1)),1)
-        self.assertEqual(catalog.results(self.source,2),[])
-        self.assertNotIn("secret",str(catalog.results(self.source,1)))
         with self.assertRaises(ValueError):
             catalog.accounts(self.source,"youtube")
-
-    def test_keyword_payload_is_restricted(self):
-        with patch("mediahub.catalog.call",return_value={"id":42}) as call:
-            result=catalog.keyword_task(self.source,8000,{"platform":"douyin","account_id":1,
-                "keywords":["camera","camera"],"limit":10,"download_media":True,"source_type":"creator"})
-            self.assertEqual(result["job_id"],42)
-            self.assertEqual(call.call_args.args[1],"/api/collections")
-            sent=call.call_args.args[2]
-            self.assertFalse(sent["download_media"])
-            self.assertEqual(sent["source_type"],"keyword")
-            self.assertEqual(sent["keywords"],["camera"])
-            self.assertEqual(sent["max_comments_per_content"],0)
-            with self.assertRaises(ValueError):
-                catalog.keyword_task(self.source,8000,{"platform":"douyin","account_id":2,"keywords":["camera"]})
-            self.assertEqual(call.call_count,1)
 
     def test_sync_active_own_account_only(self):
         with patch("mediahub.catalog.call",return_value={"ok":True,"queued":True,"task_key":"works_sync:1"}) as call:

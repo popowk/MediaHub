@@ -144,6 +144,9 @@ def native_request(handler,wb,access):
                 raise ValueError("unexpected compressed native text")
             if raw:
                 adapted=adapt_text(raw,mime)
+                if mime in ("text/javascript","application/javascript","application/x-javascript") and relative in ("/static/app.js","/static/workbench.js"):
+                    # Redirect saved bookmarks and internal links to the overview.
+                    adapted=adapted.replace(b"function switchTab(name, pushHistory = false) {",b"function switchTab(name, pushHistory = false) { if (name === 'collections' || name === 'notifications') name = 'overview';",1)
                 if relative=="/static/submissions.js":
                     # The upstream idempotency helper tests unprefixed routes
                     # with regexes; normalize only its matching input.

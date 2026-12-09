@@ -316,10 +316,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response(workbench.work_labels.group(workbench.source,param("group"),int(param("offset","0"))))
                     elif parts.path == "/api/catalog/snapshots":
                         self.response(catalog.snapshots(workbench.store, platform, param("account"), param("item")))
-                    elif parts.path == "/api/catalog/keywords":
-                        self.response(catalog.jobs(workbench.source, platform))
-                    elif parts.path == "/api/catalog/keyword-results":
-                        self.response(catalog.results(workbench.source, int(param("job"))))
                     else:
                         self.response({"error":"not found"},404)
                 elif parts.path == "/api/account-sync":
@@ -595,21 +591,18 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"CreatorHub","配置定时作品同步")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
-            if parts.path in ("/api/catalog/sync-account", "/api/catalog/create-keyword"):
+            if parts.path == "/api/catalog/sync-account":
                 try:
                     payload = self.json_body()
                     if not isinstance(payload, dict):
                         raise ValueError("invalid payload")
                     workbench.upstream_status.require()
-                    if parts.path.endswith("/sync-account"):
-                        result = workbench.account_sync.submit(workbench, payload.get("account_id"))
-                    else:
-                        result = catalog.keyword_task(workbench.source, workbench.upstream_port, payload)
+                    result = workbench.account_sync.submit(workbench, payload.get("account_id"))
                     self.response(result)
                 except UpstreamUnavailable as exc:
                     self.response({"error":str(exc),"upstream":exc.state},503)
                 except Exception as exc:
-                    detail = log_error(workbench.logger, exc, "CreatorHub", "自有作品同步或关键词任务", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
+                    detail = log_error(workbench.logger, exc, "CreatorHub", "自有作品同步", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path == "/api/logs/clear":

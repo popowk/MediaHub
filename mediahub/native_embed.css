@@ -15,3 +15,9 @@
 :root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="publish"],
 :root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="autocomment"],
 :root[data-mediahub-embedded][data-mediahub-nav="focused"] #main-sidebar .navitem[data-tab="share-download"]{display:none!important}
+
+/* Hide duplicate modules even in the full navigation mode. */
+:root[data-mediahub-embedded] #main-sidebar .navitem[data-tab="collections"],
+:root[data-mediahub-embedded] #main-sidebar .navitem[data-tab="notifications"],
+:root[data-mediahub-embedded] [data-panel="collections"],
+:root[data-mediahub-embedded] [data-panel="notifications"]{display:none!important}

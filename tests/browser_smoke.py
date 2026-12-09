@@ -26,7 +26,6 @@ def main():
             CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,media_type TEXT,create_time INTEGER,fetched_at TEXT,status TEXT,play_count INTEGER,like_count INTEGER,comment_count INTEGER,share_count INTEGER,collect_count INTEGER);
             INSERT INTO accountwork VALUES(1,'douyin',1,'demo-1','产品演示','video',1790000000,'2026-12-09','',175,24,4,3,2);
             INSERT INTO accountwork VALUES(2,'xhs',2,'demo-2','产品演示','video',1790000000,'2026-12-09','',140,19,2,1,1);
-            CREATE TABLE keywordcollectionjob(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,keywords TEXT,status TEXT,current_step TEXT,content_count INTEGER,comment_count INTEGER,error_count INTEGER,created_at TEXT,finished_at TEXT,source_type TEXT);
             """)
         upstream=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
         upstream.received=[]
@@ -65,7 +64,7 @@ def main():
                 expect(page.locator("#overview-pane")).not_to_be_visible()
                 page.locator("#tab-overview").click()
                 expect(page.locator("#overview-pane")).to_be_visible()
-                for tab in ("account-list","work-list","keyword-list","notify-view","logs-view","settings-view","report"):
+                for tab in ("account-list","work-list","notify-view","logs-view","settings-view","report"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator("#view-"+tab)).to_be_visible()
                 page.locator('.nav-button[data-tab="settings-view"]').click()
@@ -106,7 +105,10 @@ def main():
                 page.locator("#filters button[type=submit]").click()
                 expect(page.locator("#accounts tr")).to_have_count(1)
                 expect(page.locator("#accounts")).to_contain_text("运营账号 A")
+                expect(page.locator('[data-tab="keyword-list"]')).to_have_count(0)
+                expect(page.locator("#view-keyword-list")).to_have_count(0)
                 expect(page.locator("#upstream")).to_be_enabled()
+                before=page.locator(".workspace-switch").bounding_box()
                 page.locator("#upstream").click()
                 frame=page.frame_locator("#native-frame")
                 expect(frame.locator("body")).to_contain_text("CreatorHub")
@@ -116,6 +118,9 @@ def main():
                 expect(frame.locator('[data-tab="remix-studio"]')).not_to_be_visible()
                 page.locator("#native-nav-mode").click()
                 expect(frame.locator('[data-tab="remix-studio"]')).to_be_visible()
+                expect(frame.locator('[data-tab="collections"]')).not_to_be_visible()
+                expect(frame.locator('[data-tab="notifications"]')).not_to_be_visible()
+                expect(frame.locator('[data-section="webhooks"]')).not_to_be_visible()
                 page.locator("#native-nav-mode").click()
                 expect(frame.locator('[data-tab="remix-studio"]')).not_to_be_visible()
                 page.locator("#theme-choice").select_option("dark")
@@ -131,14 +136,18 @@ def main():
                 assert native.evaluate("async()=>{const r=await fetch(['','api','settings'].join('/'));return (await r.json()).path;}")=="/creatorhub/api/settings"
                 assert native.evaluate("async()=>{const r=await fetch(new Request(location.origin+['','api','settings'].join('/')));return (await r.json()).path;}")=="/creatorhub/api/settings"
                 expect(page.locator("header")).to_be_visible()
-                expect(page.locator("#upstream")).to_have_text("MediaHub ⇄")
+                expect(page.locator("#upstream")).to_have_text("CreatorHub")
+                expect(page.locator("#upstream")).to_have_attribute("aria-pressed","true")
+                expect(page.locator("#workspace-mediahub")).to_have_attribute("aria-pressed","false")
+                after=page.locator(".workspace-switch").bounding_box()
+                assert abs(before["x"]-after["x"])<=1 and abs(before["y"]-after["y"])<=1,(before,after)
                 page.screenshot(path=str(out/"creatorhub-switch.png"))
-                page.locator("#upstream").click()
+                page.locator("#workspace-mediahub").click()
                 expect(page.locator("#mediahub-workspace")).to_be_visible()
                 expect(page.locator("#accounts")).to_contain_text("运营账号 A")
                 page.locator("#upstream").click()
                 expect(frame.locator("#draft")).to_have_value("keep-state")
-                page.locator("#upstream").click()
+                page.locator("#workspace-mediahub").click()
                 page.emulate_media(color_scheme="dark")
                 expect(page.locator("html")).to_have_attribute("data-theme","dark")
                 page.screenshot(path=str(out/"overview-dark.png"),full_page=True)

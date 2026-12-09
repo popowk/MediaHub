@@ -41,7 +41,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.path=="/health":
             self.output({"status":"ok"})
         elif self.path=="/":
-            self.output('<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button></nav><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>'.encode("utf-8"),content_type="text/html")
+            self.output('<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button><button class="navitem" data-tab="collections">关键词采集</button><button class="navitem" data-tab="notifications">通知渠道</button></nav><section data-panel="notifications"><div data-section="webhooks">Webhook</div></section><section data-panel="collections">采集</section><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>'.encode("utf-8"),content_type="text/html")
         elif self.path=="/api/settings/failure?token=secret":
             self.output({"detail":"private secret body"},500)
         elif self.path=="/api/browser-runtimes":
@@ -88,6 +88,13 @@ class UnifiedGatewayTest(unittest.TestCase):
             with running(upstream):
                 wb=self.make_workbench(Path(tmp),upstream.server_address[1])
                 with running(create_server(wb,0)) as base:
+                    for route in ("/api/catalog/keywords","/api/catalog/keyword-results?job=1"):
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(base+route,timeout=5)
+                        self.assertEqual(err.exception.code,404)
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(Request(base+"/api/catalog/create-keyword",method="POST",data=b"{}",headers={"Origin":base}),timeout=5)
+                    self.assertEqual(err.exception.code,404)
                     with OPENER.open(base+"/",timeout=5) as r:
                         self.assertIn(b"MediaHub",r.read())
                         self.assertIn("frame-src 'self'",r.headers["Content-Security-Policy"])

@@ -1,4 +1,4 @@
-"""Restricted CreatorHub integration: safe local catalog and two authorized read tasks."""
+"""Restricted CreatorHub integration: safe local catalog and account work synchronization."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -52,21 +52,6 @@ def snapshots(store, platform, account, item):
             SELECT observed_at,metric,value,source FROM observation
             WHERE platform=? AND account_id=? AND item_id=?
             ORDER BY observed_at DESC,metric LIMIT 2100""",(platform,account,item))]
-
-def jobs(source, platform=""):
-    filter_platform(platform)
-    return rows(source, """SELECT id,platform,account_id,keywords,status,current_step,content_count,
-                           comment_count,error_count,created_at,finished_at FROM keywordcollectionjob
-                           WHERE source_type='keyword' AND platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
-                           AND (?='' OR platform=?) ORDER BY id DESC LIMIT 100""",(platform,platform))
-
-def results(source, job_id):
-    return rows(source, """SELECT c.platform,c.keyword,c.aweme_id,c.desc,c.author_name,c.media_type,
-                            c.create_time,c.like_count,c.comment_count,c.collected_comment_count
-                            FROM keywordcollectioncontent c JOIN keywordcollectionjob j ON j.id=c.job_id
-                            WHERE j.id=? AND j.source_type='keyword'
-                            AND j.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
-                            ORDER BY c.id DESC LIMIT 200""",(int(job_id),))
 
 # CreatorHub's FastAPI errors use {"detail": ...}, rather than the AI API's
 # {"error": ...}. Only known, non-sensitive reasons are retained.
@@ -145,28 +130,6 @@ def sync_account(source, port, account_id):
     if not isinstance(result,dict) or result.get("ok") is not True or result.get("queued") is not True or result.get("task_key")!=f"works_sync:{account_id}":
         raise ValueError("invalid upstream sync response")
     return {"accepted":True}
-
-def keyword_task(source,port,payload):
-    platform=filter_platform(payload.get("platform",""))
-    if not platform:
-        raise ValueError("unknown platform")
-    account=payload.get("account_id")
-    keywords=payload.get("keywords")
-    limit=payload.get("limit",20)
-    if not isinstance(keywords,list) or not 1<=len(keywords)<=20 or any(
-            not isinstance(k,str) or not 1<=len(k.strip())<=80 for k in keywords):
-        raise ValueError("invalid keywords")
-    if type(limit) is not int or not 1<=limit<=100:
-        raise ValueError("invalid keyword limit")
-    if not (platform=="shipinhao" and account is None):
-        if type(account) is not int or not any(r["id"]==account and r["status"]=="active"
-                and r["account_role"]!="publish" for r in accounts(source,platform)):
-            raise ValueError("account missing or inactive")
-    result=call(port,"/api/collections",{"platform":platform,"account_id":account,
-                "source_type":"keyword","keywords":list(dict.fromkeys(k.strip() for k in keywords)),
-                "max_contents_per_keyword":limit,"max_comments_per_content":0,
-                "include_replies":False,"download_media":False,"download_keywords":[]})
-    return {"accepted":True,"job_id":result.get("id") if isinstance(result,dict) else None}
 
 LOGIN_ROUTES = {"douyin":"browser","xhs":"xhs","kuaishou":"kuaishou",
                 "shipinhao":"shipinhao","tiktok":"tiktok"}

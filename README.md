@@ -6,7 +6,7 @@
 
 ## 功能
 
-- 多账号、分组、作品快照、关键词采集、标签及跨平台作品关联。
+- 多账号、分组、作品快照、标签及跨平台作品关联。
 - 区间增量、覆盖率、周期对比、排行榜、AI 运营报告及历史记录。
 - Excel、CSV、Word、Markdown 导出；浏览器打印保存 PDF。
 - 多飞书 Webhook、私信元数据通知、异常提醒、定时同步及报告。
@@ -53,3 +53,5 @@ CreatorHub 来源：[3441293738/creatorhub](https://github.com/3441293738/creato
 架构与边界见 [docs/architecture.md](docs/architecture.md)。
 
 CreatorHub 子路径网关兼容动态 fetch/XHR 路由及原版认证、防重复提交请求头。局域网原版账号界面允许读取运行时目录，但仍禁止相关主机侧操作。转发失败在任务日志中记录安全路由及 HTTP 状态，不记录请求参数、令牌或响应正文。
+
+顶部固定双工作台切换（MediaHub / CreatorHub）；移除 MediaHub 关键词采集页面及专用接口，内嵌 CreatorHub 隐藏关键词采集、通知渠道和 Webhook 入口（包括全部功能模式）。通知统一从 MediaHub 管理；原版历史配置与已有任务不删除、不自动停止，原版后端仍保持原样。
