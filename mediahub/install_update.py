@@ -19,6 +19,7 @@ import uuid
 import zipfile
 
 from .backup import backup
+from .instance import instance_lock
 from .updates import inspect_archive, get_json, API, ASSET, DOWNLOAD, MAX_SIZE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,17 +111,11 @@ def restore(root, folder):
     write_journal(folder,journal)
 
 
-def install(root, archive, verified=False):
+def install(root, archive):
     root=root.resolve()
     if (root/".git").exists():
         raise ValueError("Git checkout: use Git to update; automatic replacement is disabled")
-    if not verified:
-        marker=verify(archive)
-    else:
-        # Internal test path; CLI never bypasses verification.
-        inspect_archive(archive)
-        with zipfile.ZipFile(archive) as z:
-            marker=json.loads(z.read("release-info.json"))
+    marker=verify(archive)
     data=root/"data"
     parent=data/"rollbacks"
     parent.mkdir(parents=True,exist_ok=True)
@@ -172,9 +167,10 @@ def main():
     p.add_argument("id")
     p.add_argument("--stopped",action="store_true",required=True)
     args=parser.parse_args()
-    if args.command=="install":
-        print("Installed; rollback ID:",install(ROOT,args.archive.resolve()))
-    else:
+    with instance_lock(ROOT/"data"):
+        if args.command=="install":
+            print("Installed; rollback ID:",install(ROOT,args.archive.resolve()))
+            return
         import re
         if not re.fullmatch(r"[0-9a-f]{32}",args.id):
             raise ValueError("invalid rollback ID")
