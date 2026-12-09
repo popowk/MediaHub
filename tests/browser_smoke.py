@@ -77,6 +77,11 @@ def main():
                 expect(page.locator("#version")).not_to_be_empty()
                 expect(page.locator("#update-stage")).to_be_enabled()
                 expect(page.locator("#update-install")).to_be_disabled()
+                expect(page.locator("#backup-cleanup")).to_be_disabled()
+                page.locator("#backup-create").click()
+                expect(page.locator("#maintenance-message")).to_contain_text("已备份")
+                expect(page.locator("#backup-list tr")).to_have_count(1)
+                assert page.locator("#maintenance-message").bounding_box()["y"]<page.locator("#backup-list").bounding_box()["y"]
                 page.screenshot(path=str(out/"settings-maintenance.png"),full_page=True)
                 page.locator("#settings-tab-network").click()
                 expect(page.locator("#settings-network")).to_be_visible()
