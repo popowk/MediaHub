@@ -56,9 +56,10 @@ def build_report(store: Store, start: datetime, end: datetime,
         item["metrics"][r["metric"]] = {
             "start": r["first_value"], "end": r["last_value"], "delta": delta,
             "start_at": r["first_at"], "end_at": r["last_at"], "status": status,
+            "source": r["last_source"] if r["first_source"] == r["last_source"] else None,
         }
     missing = {"start": None, "end": None, "delta": None,
-               "start_at": None, "end_at": None, "status": "missing"}
+               "start_at": None, "end_at": None, "status": "missing", "source": None}
     for item in items.values():
         for metric in METRICS:
             item["metrics"].setdefault(metric, missing.copy())
@@ -148,7 +149,8 @@ def compare_reports(current,previous,mode):
             pairs=[]
             for k in keys:
                 x,y=a[k]["metrics"][metric],b[k]["metrics"][metric]
-                if x["status"]=="observed" and y["status"]=="observed":
+                if (x["status"]=="observed" and y["status"]=="observed"
+                        and x.get("source") and x["source"]==y.get("source")):
                     pairs.append((x["delta"],y["delta"]))
             now=sum(x for x,y in pairs) if pairs else None
             before=sum(y for x,y in pairs) if pairs else None
