@@ -34,6 +34,7 @@ from .lan_session import Sessions
 from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
+from .inbox_sync import InboxSync
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
@@ -76,6 +77,7 @@ class Workbench:
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
+        self.inbox_sync = InboxSync()
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
@@ -385,6 +387,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
+                elif parts.path == "/api/inbox-sync":
+                    if access.lan:
+                        self.response({"error":"仅本机可管理私信同步"},403)
+                    else:
+                        self.response(workbench.inbox_sync.public())
                 elif parts.path == "/api/http-diagnostics":
                     if access.lan:
                         self.response({"error":"仅本机可查看 HTTP 诊断"},403)
@@ -529,6 +536,17 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path == "/api/inbox-sync":
+                if access.lan:
+                    self.response({"error":"仅本机可管理私信同步"},403)
+                    return
+                try:
+                    workbench.inbox_sync.start(workbench)
+                    self.response(workbench.inbox_sync.public(),202)
+                except (RuntimeError,OSError) as exc:
+                    detail=log_error(workbench.logger,exc,"CreatorHub","启动聚合私信同步")
+                    self.response({"error":error_text(detail)},503)
+                return
             if parts.path == "/api/http-diagnostics/browser":
                 if access.lan:
                     self.response({"error":"仅本机可上报 HTTP 诊断"},403)
