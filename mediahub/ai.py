@@ -18,6 +18,8 @@ class ModelConfig:
     base_url: str
     model: str
     api_key: str = ""
+    reasoning_effort: str = ""
+    report_style: str = "standard"
 
     @classmethod
     def from_env(cls):
@@ -65,6 +67,12 @@ SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测�
 无证据的建议只能写成待验证假设。报告用 Markdown，不输出 HTML。"""
 
 
+REPORT_STYLES = {
+    "standard": "按总体表现、账号表现、数据限制、后续建议组织报告。",
+    "brief": "简洁总结关键指标、异常及三条待验证的下一步行动。",
+    "action": "重点列出可执行的运营行动、优先级及验证指标；不编造原因和目标值。",
+}
+
 def generate(report: dict, config: ModelConfig) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
@@ -72,10 +80,15 @@ def generate(report: dict, config: ModelConfig) -> str:
         raise ValueError("no work observations available")
     if not any(m["covered"] for m in report["totals"].values()):
         raise ValueError("no comparable observations available")
-    body = json.dumps({"model": config.model, "stream": False, "messages": [
-        {"role": "system", "content": SYSTEM},
+    if config.reasoning_effort not in ("","low","medium","high") or config.report_style not in REPORT_STYLES:
+        raise ValueError("invalid report preferences")
+    payload = {"model": config.model, "stream": False, "messages": [
+        {"role": "system", "content": SYSTEM+"\n"+REPORT_STYLES[config.report_style]},
         {"role": "user", "content": json.dumps(evidence(report), ensure_ascii=False)},
-    ]}, ensure_ascii=False).encode("utf-8")
+    ]}
+    if config.reasoning_effort:
+        payload["reasoning_effort"] = config.reasoning_effort
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if config.api_key:
         headers["Authorization"] = "Bearer " + config.api_key
