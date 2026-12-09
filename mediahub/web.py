@@ -268,6 +268,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
+                elif parts.path == "/api/runtime":
+                    if access.lan:
+                        self.response({"error":"仅本机可检查运行进程"},403)
+                    else:
+                        self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "ai_enabled": workbench.settings.get().enabled,

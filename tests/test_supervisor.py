@@ -62,3 +62,43 @@ class SupervisorTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 open_workbench(timeout=0)
             browser.assert_not_called()
+
+    def test_runtime_matches_version_and_pid(self):
+        from mediahub.supervisor import runtime_ready
+        with patch("mediahub.supervisor.build_opener") as op:
+            response=op.return_value.open.return_value.__enter__.return_value
+            response.status=200
+            response.read.return_value=b'{"service":"MediaHub","pid":123,"version":"0.2.0"}'
+            self.assertTrue(runtime_ready(123,"0.2.0"))
+            self.assertFalse(runtime_ready(124,"0.2.0"))
+            self.assertFalse(runtime_ready(123,"0.1.0"))
+
+    def test_update_health_success_and_rollback(self):
+        import json
+        from unittest.mock import call
+        for fail in (False,True):
+            with self.subTest(fail=fail),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                s=Supervisor(root,python="python")
+                target="v0.2.0-abcdef012345.zip"
+                archive=root/"data"/"updates"/target
+                archive.parent.mkdir(parents=True)
+                archive.touch()
+                folder=root/"data"/"rollbacks"/("a"*32)
+                request={"id":"1"*32,"action":"update","target":target}
+                def command(args,**kwargs):
+                    if "mediahub.install_update" in args:
+                        folder.mkdir(parents=True)
+                        (folder/"journal.json").write_text(json.dumps({"tag":"v0.2.0","status":"installed"}))
+                with patch("mediahub.install_update.verify",return_value={"tag":"v0.2.0"}),patch.object(s,"stop"),patch.object(s,"assert_stopped"),patch.object(s,"start") as start,patch("mediahub.supervisor.subprocess.run",side_effect=command),patch("mediahub.supervisor.restore_code") as rollback,patch.object(s,"await_runtime",side_effect=[RuntimeError("startup error"),None] if fail else [None]) as ready:
+                    s.maintain(request)
+                    state=s.handoff.status()
+                    self.assertEqual(state["state"],"failed" if fail else "completed")
+                    if fail:
+                        rollback.assert_called_once_with(root,folder)
+                        self.assertIn("旧版网页服务已恢复",state["message"])
+                        self.assertEqual(ready.call_args_list,[call("0.2.0"),call()])
+                        self.assertEqual(start.call_count,2)
+                    else:
+                        rollback.assert_not_called()
+                        ready.assert_called_once_with("0.2.0")

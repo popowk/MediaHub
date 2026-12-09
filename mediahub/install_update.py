@@ -201,10 +201,14 @@ def install(root, archive):
                     destination.chmod(0o755)
             for name in removed:
                 checked(root,name).unlink()
-            subprocess.run([sys.executable,"-m","compileall","-q","bootstrap.py","mediahub"],
-                           cwd=root,check=True)
+            # Unknown/local legacy files are not part of the release and must
+            # not prevent installing an otherwise valid managed application.
+            python_files=[name for name in names if name.endswith(".py")]
+            subprocess.run([sys.executable,"-c",
+                            "import json,sys,py_compile; [py_compile.compile(p,doraise=True) for p in json.load(sys.stdin)]"],
+                           input=json.dumps(python_files).encode("utf-8"),cwd=root,check=True,timeout=120)
             subprocess.run([sys.executable,"bootstrap.py","--help"],cwd=root,check=True,
-                           stdout=subprocess.DEVNULL)
+                           stdout=subprocess.DEVNULL,timeout=30)
             journal["status"]="installed"
             write_journal(folder,journal)
         except BaseException:
