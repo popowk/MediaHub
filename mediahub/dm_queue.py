@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 from .metrics import PLATFORMS
 from .notifications import deliver
+from .diagnostics import describe, display, service_host
 
 
 class DMQueue:
@@ -131,13 +132,13 @@ class DMQueue:
                 deliver(target,message)
                 count += 1
             except HTTPError as exc:
-                reason = "HTTP"+str(exc.code)
+                reason = display(describe(exc, "飞书", "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
                 if exc.code == 429 and attempts < 4:
                     status,due = "pending",int(time.time())+min(3600,60*2**(attempts-1))
                 else:
                     status = "uncertain" if exc.code>=500 else "failed"
             except Exception as exc:
-                status,reason = "uncertain",type(exc).__name__
+                status,reason = "uncertain",display(describe(exc, "飞书", "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE route_id=? AND event_id=?",
                            (status,reason,due,*key))
