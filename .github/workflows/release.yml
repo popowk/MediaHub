@@ -59,9 +59,17 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Build source archive
         if: steps.target.outputs.publish == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_SHA: ${{ steps.target.outputs.sha }}
         shell: bash
         run: |
           git archive --format=zip --output=mediahub-source.zip HEAD
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("mediahub-source.zip","a",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"]}))
+          PY
           sha256sum mediahub-source.zip > SHA256SUMS.txt
       - name: Publish tested source package
         if: steps.target.outputs.publish == 'true'
