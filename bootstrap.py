@@ -45,6 +45,9 @@ def prepare() -> Path:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="MediaHub 本地开发版启动器")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--no-open", action="store_true")
