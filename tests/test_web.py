@@ -5,6 +5,7 @@ import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
@@ -59,6 +60,47 @@ class WebTest(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=5)
                 # Release rotating log handles before Windows removes temp dir.
+                for handler in list(service.logger.handlers):
+                    service.logger.removeHandler(handler)
+                    handler.close()
+
+    def test_maintenance_stage_endpoint_and_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            service=Workbench(root/"upstream.db",root/"data"/"metrics.db",8000)
+            server=create_server(service,0)
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            base="http://127.0.0.1:"+str(server.server_address[1])
+            def post(action,payload):
+                request=Request(base+"/api/maintenance/"+action,method="POST",
+                                headers={"Origin":base,"Content-Type":"application/json"},
+                                data=json.dumps(payload).encode())
+                with urlopen(request,timeout=5) as response:
+                    return json.load(response)
+            args={"channel":"dev","proxy":"https://mirror.example"}
+            staged={"available":True,"staged":True,"filename":"v0.1.145-dev-abcdef012345.zip"}
+            try:
+                with patch("mediahub.web.stage_update",side_effect=[RuntimeError("update size mismatch"),staged]) as stage:
+                    with self.assertRaises(HTTPError) as exc:
+                        post("stage",args)
+                    self.assertEqual(exc.exception.code,502)
+                    with exc.exception as response:
+                        error=json.load(response)
+                    self.assertEqual(error["detail"]["exception"],"RuntimeError")
+                    self.assertIsNone(service.last_update)
+                    self.assertEqual(post("stage",args),staged)
+                    stage.assert_called_with(root/"data","dev","https://mirror.example")
+                    self.assertEqual(stage.call_count,2)
+                    self.assertEqual(service.last_update,staged)
+                with patch("mediahub.web.release",return_value={"available":False}) as release:
+                    self.assertEqual(post("check",args),{"available":False})
+                    release.assert_called_once_with("dev")
+                self.assertEqual(post("preferences",args),args)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
                 for handler in list(service.logger.handlers):
                     service.logger.removeHandler(handler)
                     handler.close()
