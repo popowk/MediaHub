@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -51,6 +52,10 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if hasattr(signal, "SIGBREAK"):
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGBREAK, interrupt)
     parser = argparse.ArgumentParser(description="MediaHub 本地开发版启动器")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--no-open", action="store_true")
