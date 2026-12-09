@@ -7,79 +7,198 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Stable tag, e.g. v0.2.0 (must point to tested main HEAD)"
-        required: true
+        description: "Stable tag (vX.Y.Z, points to tested main HEAD); leave empty for dev"
+        required: false
         type: string
 permissions:
-  contents: write
+  contents: read
   actions: read
 concurrency:
-  group: mediahub-source-release
+  group: mediahub-desktop-kits
   cancel-in-progress: false
 jobs:
-  publish:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      sha: ${{ steps.target.outputs.sha }}
+      mode: ${{ steps.target.outputs.mode }}
     env:
       GH_TOKEN: ${{ github.token }}
-      REQUESTED_TAG: ${{ inputs.tag }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+      REQUESTED_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
-      - name: Determine release target
-        id: target
+      - id: target
         shell: bash
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            if [[ "$sha" != "$TESTED_SHA" ]]; then
-              echo "publish=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            tag="v0.1.0-dev.${sha:0:12}"
-            mode=dev
-          else
-            tag="$REQUESTED_TAG"
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$sha" ]] || exit 1
-            gh run list --workflow ci.yml --commit "$sha" --event push --status success --json databaseId --jq 'length' | grep -Eq '^[1-9][0-9]*$'
-            mode=stable
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$sha" != "$TESTED_SHA" ]]; then
+            echo "Skipping superseded commit: $TESTED_SHA"
             exit 0
           fi
-          echo "publish=true" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            gh run list --workflow ci.yml --commit "$sha" --event push --status success --json databaseId --jq 'length' | grep -Eq '^[1-9][0-9]*$'
+          fi
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            tag="$REQUESTED_TAG"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$sha" ]]
+            mode=stable
+          else
+            tag="v0.1.0-dev.${sha:0:12}"
+            mode=dev
+          fi
+          if gh release view "$tag" --json isDraft,assets > existing.json 2>/dev/null; then
+            if jq -e '(.isDraft == false) and ([.assets[].name] | contains(["mediahub-source.zip","SHA256SUMS.txt","MediaHub-macOS.dmg","MediaHub-Windows-Setup.exe"]))' existing.json >/dev/null; then
+              echo "Release already complete: $tag"
+              exit 0
+            fi
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+  source:
+    needs: resolve
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
       - name: Build source archive
-        if: steps.target.outputs.publish == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.target.outputs.tag }}
-          RELEASE_SHA: ${{ steps.target.outputs.sha }}
-        shell: bash
-        run: |
-          git archive --format=zip --output=mediahub-source.zip HEAD
-          python3 - <<'PY'
-          import json, os, zipfile
-          with zipfile.ZipFile("mediahub-source.zip","a",compression=zipfile.ZIP_DEFLATED) as z:
-              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"]}))
-          PY
-          sha256sum mediahub-source.zip > SHA256SUMS.txt
-      - name: Publish tested source package
-        if: steps.target.outputs.publish == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.target.outputs.tag }}
-          RELEASE_SHA: ${{ steps.target.outputs.sha }}
-          RELEASE_MODE: ${{ steps.target.outputs.mode }}
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p out
+          git archive --format=zip --output=out/mediahub-source.zip HEAD
+          python3 - <<'PY'
+          import json, os, zipfile
+          from pathlib import Path
+          from mediahub.updates import inspect_archive
+          p=Path("out/mediahub-source.zip")
+          with zipfile.ZipFile(p,"a",compression=zipfile.ZIP_DEFLATED) as z:
+              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"]}))
+          inspect_archive(p)
+          PY
+          (cd out && sha256sum mediahub-source.zip > source.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-package
+          path: out/*
+          if-no-files-found: error
+  build:
+    needs: [resolve, source]
+    if: needs.resolve.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-package
+          path: source
+      - name: Validate and extract exact source artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p payload out
+          python - <<'PY'
+          import hashlib, pathlib, zipfile
+          from mediahub.updates import inspect_archive
+          p=pathlib.Path("source/mediahub-source.zip")
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==pathlib.Path("source/source.sha256").read_text().split()[0]
+          inspect_archive(p)
+          with zipfile.ZipFile(p) as z:
+              z.extractall("payload")
+          PY
+      - name: Build macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash packaging/build_macos.sh "$PWD/payload" "$PWD/out/MediaHub-macOS.dmg" "$PWD/source/mediahub-source.zip"
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DAppVersion=0.1.0" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$pwd\out\MediaHub-Windows-Setup.exe")) { throw "Installer not created" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: out/*
+          if-no-files-found: error
+  publish:
+    needs: [resolve, source, build]
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      RELEASE_MODE: ${{ needs.resolve.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-package
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: out
+      - name: Publish complete release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c source.sha256
+          for asset in mediahub-source.zip MediaHub-macOS.dmg MediaHub-Windows-Setup.exe; do test -s "$asset"; done
+          sha256sum mediahub-source.zip MediaHub-macOS.dmg MediaHub-Windows-Setup.exe > SHA256SUMS.txt
           args=()
           if [[ "$RELEASE_MODE" == dev ]]; then args+=(--prerelease); fi
-          gh release create "$RELEASE_TAG" mediahub-source.zip SHA256SUMS.txt --target "$RELEASE_SHA" --title "MediaHub $RELEASE_TAG" --notes "CI-tested MediaHub source only. Upstream CreatorHub is downloaded locally. No desktop installers." "${args[@]}"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --draft --title "MediaHub $RELEASE_TAG" --notes "CI-tested source and desktop starter installers. CreatorHub is downloaded locally. Installers require Python and Git." "${args[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" mediahub-source.zip SHA256SUMS.txt MediaHub-macOS.dmg MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > uploaded.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          r=json.loads(pathlib.Path("uploaded.json").read_text())
+          assets={a["name"]:a for a in r["assets"]}
+          for name in ("mediahub-source.zip","SHA256SUMS.txt","MediaHub-macOS.dmg","MediaHub-Windows-Setup.exe"):
+              p=pathlib.Path(name)
+              a=assets[name]
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size
+              assert a["digest"]=="sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()
+          PY
+          if [[ "$RELEASE_MODE" == stable ]]; then latest=true; else latest=false; fi
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest" "${args[@]}"
+      - name: Clean older complete-channel releases
+        run: python packaging/prune_releases.py

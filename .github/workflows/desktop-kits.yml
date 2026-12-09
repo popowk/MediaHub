@@ -1,9 +1,5 @@
-name: Desktop starter kits
+name: Desktop starter kits (manual repair)
 on:
-  workflow_run:
-    workflows: ["Source release"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -17,7 +13,6 @@ concurrency:
   cancel-in-progress: false
 jobs:
   resolve:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.release.outputs.tag }}
@@ -25,17 +20,16 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REQUEST_TAG: ${{ inputs.tag }}
-      EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - id: release
         shell: bash
         run: |
           set -euo pipefail
           tag="$REQUEST_TAG"
-          if [[ -z "$tag" ]]; then tag="v0.1.0-dev.${EXPECTED_SHA:0:12}"; fi
+          [[ -n "$tag" ]]
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft > release.json; then
-            if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then exit 0; else exit 1; fi
+            exit 1
           fi
           jq -e '.isDraft == false' release.json
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
