@@ -30,6 +30,13 @@ class AIReportTest(unittest.TestCase):
                 req = opener.return_value.open.call_args.args[0]
                 self.assertEqual(req.full_url, "http://127.0.0.1:1234/v1/chat/completions")
                 self.assertNotIn(b"private-", req.data)
+                self.assertNotIn("reasoning_effort",json.loads(req.data))
+                generate(r, ModelConfig("http://127.0.0.1:1234/v1","local","", "high","action"))
+                payload=json.loads(opener.return_value.open.call_args.args[0].data)
+                self.assertEqual(payload["reasoning_effort"],"high")
+                self.assertIn("优先级",payload["messages"][0]["content"])
+                with self.assertRaises(ValueError):
+                    generate(r, ModelConfig("http://127.0.0.1:1234/v1","local","","invalid"))
 
     def test_insecure_remote_rejected(self):
         with self.assertRaises(ValueError):
