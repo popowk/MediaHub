@@ -20,8 +20,10 @@ def launch_plist(root: Path, python: str):
         "ProgramArguments": [python, str(root/"launch.py"), "--tray", "--no-open"],
         "WorkingDirectory": str(root),
         "RunAtLoad": True,
-        "StandardOutPath": str(logs/"launcher.log"),
-        "StandardErrorPath": str(logs/"launcher-error.log"),
+        "LimitLoadToSessionType": "Aqua",
+        "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+        "StandardOutPath": str(logs/"autostart.log"),
+        "StandardErrorPath": str(logs/"autostart-error.log"),
     }
 
 
