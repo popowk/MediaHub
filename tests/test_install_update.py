@@ -66,3 +66,35 @@ class InstallTest(unittest.TestCase):
                         pass
             with instance_lock(directory):
                 pass
+
+    def test_obsolete_manifest_files_and_local_changes(self):
+        import hashlib
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"mediahub").mkdir()
+            old={"mediahub/obsolete.py":b"VALUE=1","mediahub/modified.py":b"VALUE=2","start.sh":b"#!/bin/sh\n"}
+            for name,raw in old.items():
+                (root/name).write_bytes(raw)
+            (root/"mediahub/modified.py").write_bytes(b"locally edited")
+            (root/"mediahub/unknown.py").write_bytes(b"local")
+            if os.name!="nt":
+                (root/"start.sh").chmod(0o755)
+            (root/"release-info.json").write_text(json.dumps({"managed_files":{k:hashlib.sha256(v).hexdigest() for k,v in old.items()}}))
+            archive=root/"download.zip"
+            new={"bootstrap.py":b"print('new')","mediahub/__init__.py":b"","start.sh":b"#!/bin/sh\nexit 0\n"}
+            marker={"tag":"v0.2.0","sha":"a"*40,"managed_files":{k:hashlib.sha256(v).hexdigest() for k,v in new.items()}}
+            with zipfile.ZipFile(archive,"w") as z:
+                for name,raw in new.items():
+                    z.writestr(name,raw)
+                z.writestr("release-info.json",json.dumps(marker))
+            with patch("mediahub.install_update.verify",return_value=marker):
+                ident=install(root,archive)
+            self.assertFalse((root/"mediahub/obsolete.py").exists())
+            self.assertEqual((root/"mediahub/modified.py").read_bytes(),b"locally edited")
+            self.assertTrue((root/"mediahub/unknown.py").exists())
+            restore(root,root/"data"/"rollbacks"/ident)
+            self.assertEqual((root/"mediahub/obsolete.py").read_bytes(),old["mediahub/obsolete.py"])
+            self.assertEqual((root/"start.sh").read_bytes(),old["start.sh"])
+            if os.name!="nt":
+                self.assertEqual((root/"start.sh").stat().st_mode & 0o777,0o755)

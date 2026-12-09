@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,38 @@ ROOT = Path(__file__).resolve().parents[1]
 TOP_FILES = {"bootstrap.py", "README.md", "requirements-optional.txt", "release-info.json",
              "start.cmd", "start.sh", "setup.cmd", "setup.command", "launch.py", ".gitignore"}
 PACKAGE_DIRS = {"mediahub", "tests", "docs"}
+
+
+def managed_manifest(marker):
+    values=marker.get("managed_files",{})
+    if not isinstance(values,dict) or len(values)>10000:
+        raise ValueError("invalid update file manifest")
+    for name,digest in values.items():
+        if (not isinstance(name,str) or name=="release-info.json" or not allowed_file(name)
+                or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest)):
+            raise ValueError("invalid update file manifest")
+    return values
+
+
+def obsolete_files(root,new_names):
+    # Only files with a known previous release hash are eligible. Unknown and
+    # locally edited files survive, including installations predating manifests.
+    try:
+        old=json.loads(checked(root,"release-info.json").read_text(encoding="utf-8"))
+        previous=managed_manifest(old)
+    except (OSError,ValueError,TypeError,AttributeError):
+        return []
+    result=[]
+    for name,digest in previous.items():
+        if name in new_names:
+            continue
+        try:
+            path=checked(root,name)
+            if path.is_file() and sha256(path)==digest:
+                result.append(name)
+        except (OSError,ValueError):
+            continue
+    return sorted(result)
 
 
 def allowed_file(name):
@@ -113,6 +147,8 @@ def restore(root, folder):
         if entry["existed"]:
             previous=folder/"previous"/entry["name"]
             atomic_write(path,previous.read_bytes())
+            if os.name!="nt" and "mode" in entry:
+                path.chmod(entry["mode"])
         elif path.exists():
             path.unlink()
     journal["status"]="rolled_back"
@@ -136,7 +172,14 @@ def install(root, archive):
     journal={"tag":marker["tag"],"status":"preparing","files":[],"created_ns":__import__("time").time_ns()}
     with zipfile.ZipFile(archive) as z:
         names=[i.filename for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)]
-        for name in names:
+        manifest=managed_manifest(marker)
+        if "managed_files" in marker:
+            if set(manifest)!=set(names)-{"release-info.json"}:
+                raise ValueError("update file manifest mismatch")
+            if any(hashlib.sha256(z.read(name)).hexdigest()!=digest for name,digest in manifest.items()):
+                raise ValueError("update file manifest mismatch")
+        removed=obsolete_files(root,set(names)) if "managed_files" in marker else []
+        for name in names+removed:
             path=checked(root,name)
             entry={"name":name,"existed":path.is_file()}
             if path.exists() and not path.is_file():
@@ -146,6 +189,7 @@ def install(root, archive):
                 previous.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(path,previous)
                 entry["sha256"]=sha256(previous)
+                entry["mode"]=stat.S_IMODE(path.stat().st_mode)
             journal["files"].append(entry)
         journal["status"]="installing"
         write_journal(folder,journal)
@@ -155,6 +199,8 @@ def install(root, archive):
                 atomic_write(destination,z.read(name))
                 if name in {"start.sh","setup.command"} and os.name!="nt":
                     destination.chmod(0o755)
+            for name in removed:
+                checked(root,name).unlink()
             subprocess.run([sys.executable,"-m","compileall","-q","bootstrap.py","mediahub"],
                            cwd=root,check=True)
             subprocess.run([sys.executable,"bootstrap.py","--help"],cwd=root,check=True,

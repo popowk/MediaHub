@@ -81,12 +81,14 @@ jobs:
           mkdir -p out
           git archive --format=zip --output=out/mediahub-source.zip HEAD
           python3 - <<'PY'
-          import json, os, zipfile
+          import hashlib, json, os, zipfile
           from pathlib import Path
           from mediahub.updates import inspect_archive
+          from mediahub.install_update import allowed_file
           p=Path("out/mediahub-source.zip")
           with zipfile.ZipFile(p,"a",compression=zipfile.ZIP_DEFLATED) as z:
-              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"]}))
+              managed={i.filename:hashlib.sha256(z.read(i.filename)).hexdigest() for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)}
+              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"],"managed_files":managed}))
           inspect_archive(p)
           PY
           (cd out && sha256sum mediahub-source.zip > source.sha256)

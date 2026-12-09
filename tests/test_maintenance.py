@@ -69,7 +69,7 @@ class MaintenanceTest(unittest.TestCase):
     def test_unsafe_archives_and_proxy(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"archive.zip"
-            for name in ("../outside","data/private.sqlite","/absolute","C:/bad"):
+            for name in ("../outside","data/private.sqlite","DATA/private.sqlite","/absolute","C:/bad","mediahub/CON.py","mediahub/foo. ","MediaHub/__init__.py","mediahub/__init__.py/child"):
                 path.write_bytes(archive({"bootstrap.py":"","mediahub/__init__.py":"",name:"bad"}))
                 with self.assertRaises(ValueError):
                     inspect_archive(path)

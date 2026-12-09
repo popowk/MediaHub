@@ -124,17 +124,27 @@ def inspect_archive(path):
     with zipfile.ZipFile(path) as z:
         members=z.infolist()
         names=set()
+        aliases=set()
+        file_paths=set()
+        parent_paths=set()
         total=0
         for info in members:
             name=info.filename
             parts=name.rstrip("/").split("/")
             if not name or name.startswith("/") or "\\" in name or any(x in ("",".","..") for x in parts):
                 raise ValueError("unsafe update archive path")
-            if any(":" in x for x in parts):
+            if any(any(c in x for c in ':<>"|?*\x00') or any(ord(c)<32 for c in x) or x.rstrip(" .")!=x or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?",x,re.I) for x in parts):
                 raise ValueError("unsafe update archive path")
+            alias="/".join(x.casefold() for x in parts)
+            if alias in aliases:
+                raise ValueError("duplicate update archive member")
+            aliases.add(alias)
+            parent_paths.update("/".join(parts[:i]).casefold() for i in range(1,len(parts)))
+            if not info.is_dir():
+                file_paths.add(alias)
             if info.external_attr>>16 & 0o170000 == 0o120000:
                 raise ValueError("update archive contains symlink")
-            if parts[0] in {"data",".upstream",".git","logs",".venv"}:
+            if parts[0].casefold() in {"data",".upstream",".git","logs",".venv"}:
                 raise ValueError("update archive contains protected local data")
             if name in names:
                 raise ValueError("duplicate update archive member")
@@ -142,6 +152,8 @@ def inspect_archive(path):
             total += info.file_size
             if total > 100*1024*1024 or len(names)>10000:
                 raise ValueError("update archive too large")
+        if file_paths & parent_paths:
+            raise ValueError("unsafe update archive path")
         if not {"bootstrap.py","mediahub/__init__.py"}.issubset(names):
             raise ValueError("update archive missing application files")
         if z.testzip() is not None:
