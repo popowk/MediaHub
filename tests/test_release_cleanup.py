@@ -42,3 +42,14 @@ class ReleaseCleanupTest(unittest.TestCase):
         r=item(1,"v0.1.0-dev.111111111111","2026-12-01")
         r["assets"][0]["digest"]=None
         self.assertFalse(prune.complete(r))
+
+    def test_numeric_dev_versions_sort_before_legacy_by_version(self):
+        legacy=item(1,"v0.1.0-dev.111111111111","2026-12-09")
+        new=item(2,"v0.1.195-dev","2026-12-08")
+        keep,remove=prune.cleanup_plan([legacy,new])
+        self.assertEqual([r["id"] for r in keep],[2])
+        self.assertEqual([r["id"] for r in remove],[1])
+        self.assertTrue(prune.is_generated_dev(legacy["tag_name"],"1"*40))
+        self.assertFalse(prune.is_generated_dev(legacy["tag_name"],"2"*40))
+        self.assertTrue(prune.is_generated_dev(new["tag_name"],"2"*40))
+        self.assertFalse(prune.is_generated_dev("v0.1.195","2"*40))

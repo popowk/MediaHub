@@ -12,7 +12,8 @@ ditto "$PAYLOAD" "$APP/Contents/Resources/payload"
 cp "$ARCHIVE" "$APP/Contents/Resources/mediahub-source.zip"
 cp "$HERE/macos-launch.sh" "$APP/Contents/MacOS/MediaHub"
 chmod +x "$APP/Contents/MacOS/MediaHub" "$APP/Contents/Resources/payload/setup.command"
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+VERSION="$(python3 -c 'import json,re,sys; tag=json.load(open(sys.argv[1]))["tag"]; print(re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-dev(?:\.[0-9a-f]{12})?)?",tag).group(1))' "$PAYLOAD/release-info.json")"
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -21,8 +22,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MediaHub</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>CFBundleVersion</key><string>$VERSION</string>
 </dict></plist>
 PLIST
 plutil -lint "$APP/Contents/Info.plist"

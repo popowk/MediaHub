@@ -51,7 +51,7 @@ jobs:
             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$sha" ]]
             mode=stable
           else
-            tag="v0.1.0-dev.${sha:0:12}"
+            tag="v0.1.${GITHUB_RUN_NUMBER}-dev"
             mode=dev
           fi
           if gh release view "$tag" --json isDraft,assets > existing.json 2>/dev/null; then
@@ -141,7 +141,8 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          & $iscc "/DAppVersion=0.1.0" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
+          $version = ("${{ needs.resolve.outputs.tag }}".TrimStart("v") -split "-")[0]
+          & $iscc "/DAppVersion=$version" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "$pwd\out\MediaHub-Windows-Setup.exe")) { throw "Installer not created" }
       - uses: actions/upload-artifact@v4
@@ -164,6 +165,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: source-package

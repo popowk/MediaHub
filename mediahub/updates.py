@@ -53,7 +53,7 @@ def release(channel="stable"):
     def rank(item):
         version = version_tuple(item.get("tag_name","")) or (0,0,0)
         published = item.get("published_at") or item.get("created_at") or ""
-        return (published,version) if channel=="dev" else (version,published)
+        return (version,published)
     for item in sorted((x for x in releases if isinstance(x,dict)),key=rank,reverse=True):
         if item.get("draft") or bool(item.get("prerelease")) != (channel=="dev"):
             continue
@@ -70,7 +70,7 @@ def release(channel="stable"):
                 continue
             if url != DOWNLOAD+tag+"/"+ASSET or type(size) is not int or not 0<size<=MAX_SIZE:
                 continue
-            if channel == "stable" and version_tuple(tag) < version_tuple(current):
+            if version_tuple(tag) < version_tuple(current):
                 continue
             return {"current":current,"tag":tag,"channel":channel,"size":size,
                     "digest":digest.lower(),"url":url,"published_at":item.get("published_at"),
