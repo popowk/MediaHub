@@ -86,6 +86,31 @@
       }
     }
   };
+  // Only entering the explicit Douyin aggregated inbox triggers one read sync.
+  // Never replay POST, never send/reply to messages, keep server-side cooldown.
+  let inboxPending=null;
+  window.MediaHubInbox={
+    ensure(){
+      if(!diagnostics||document.hidden)return Promise.resolve(null);
+      if(inboxPending)return inboxPending;
+      inboxPending=(async()=>{
+        try{
+          const started=await originalFetch.call(window,"/api/inbox-sync",{method:"POST",credentials:"same-origin"});
+          if(!started.ok)return null;
+          let result=await started.json();
+          for(let i=0;result.running&&i<450;i++){
+            await new Promise(resolve=>setTimeout(resolve,4000));
+            try{
+              const response=await originalFetch.call(window,"/api/inbox-sync",{credentials:"same-origin"});
+              if(response.ok)result=await response.json();
+            }catch(_){}
+          }
+          return result;
+        }catch(_){return null;}
+      })().finally(()=>{inboxPending=null;});
+      return inboxPending;
+    }
+  };
   const originalOpen=XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open=function(method,url,...args){return originalOpen.call(this,method,scoped(url),...args);};
 })();
