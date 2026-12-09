@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import webbrowser
+from .instance import instance_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +32,9 @@ class Supervisor:
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 return False
+            # Do not launch over an independently running workbench.
+            with instance_lock(self.root / "data"):
+                pass
             self.wanted = True
             self.failures = 0
             self.retry_at = 0.0
@@ -80,6 +84,12 @@ class Supervisor:
                 self.failures += 1
                 self.retry_at = now + min(60, 5*2**(self.failures-1))
             if self.wanted and self.failures <= self.restart_limit and now >= self.retry_at:
+                try:
+                    with instance_lock(self.root / "data"):
+                        pass
+                except RuntimeError:
+                    self.wanted = False
+                    return
                 self._spawn()
             elif self.failures > self.restart_limit:
                 self.wanted = False
