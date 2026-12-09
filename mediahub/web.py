@@ -32,6 +32,7 @@ from .settings import ModelSettings
 from .schedules import Schedules
 from .account_sync import AccountSync
 from .alerts import Alerts
+from .work_labels import WorkLabels
 from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_comparison, export_csv
@@ -47,6 +48,7 @@ class Workbench:
         self.upstream_status = UpstreamStatus(upstream_port)
         self.interval = interval
         self.store = Store(destination)
+        self.work_labels = WorkLabels(self.store)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
         self.maintenance_lock = threading.Lock()
@@ -229,8 +231,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     if parts.path == "/api/catalog/accounts":
                         self.response(catalog.accounts(workbench.source, platform))
                     elif parts.path == "/api/catalog/works":
-                        found = catalog.works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")))
+                        found = workbench.work_labels.list_works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")),param("tag"),param("group"))
                         self.response({"rows": found[:100], "has_more": len(found)>100})
+                    elif parts.path == "/api/catalog/work-labels":
+                        self.response(workbench.work_labels.get(platform,param("account"),param("item")))
+                    elif parts.path == "/api/catalog/work-label-options":
+                        self.response(workbench.work_labels.options())
+                    elif parts.path == "/api/catalog/work-group":
+                        self.response(workbench.work_labels.group(workbench.source,param("group"),int(param("offset","0"))))
                     elif parts.path == "/api/catalog/snapshots":
                         self.response(catalog.snapshots(workbench.store, platform, param("account"), param("item")))
                     elif parts.path == "/api/catalog/keywords":
@@ -412,6 +420,16 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         return
                     state.retry.set()
                 self.response({"accepted":True})
+                return
+            if parts.path == "/api/catalog/work-labels":
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("invalid payload")
+                    self.response(workbench.work_labels.save(workbench.source,payload))
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"作品数据","保存标签及关联组")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path in ("/api/catalog/login-start", "/api/catalog/login-poll", "/api/catalog/account-meta"):
                 try:
