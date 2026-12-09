@@ -46,6 +46,10 @@ jobs:
       - run: python tests/browser_smoke.py
         env:
           PYTHONPATH: .
+      - name: Synthetic database performance smoke
+        run: python tests/benchmark_database.py
+        env:
+          PYTHONPATH: .
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
