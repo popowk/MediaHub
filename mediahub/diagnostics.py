@@ -53,6 +53,14 @@ KNOWN = {
     "start must precede end": "开始时间必须早于结束时间",
     "unknown platform": "不支持的平台标识",
     "invalid log level": "日志级别无效",
+    "invalid update channel": "更新渠道无效",
+    "update SHA-256 or size mismatch": "更新包大小或 SHA-256 与 GitHub 官方发布记录不符",
+    "update size mismatch": "更新包下载大小与发布记录不符",
+    "unsafe update archive path": "更新包包含不安全的文件路径",
+    "update archive contains protected local data": "更新包包含受保护的本地数据目录",
+    "update archive missing application files": "更新包缺少必需程序文件",
+    "update proxy must be an HTTPS prefix": "更新代理必须使用有效 HTTPS 前缀",
+    "update archive CRC mismatch": "更新包 CRC 校验失败",
 }
 SQL_REASONS = {
     "database is locked": "SQLite 数据库被其他事务锁定",
