@@ -32,8 +32,11 @@ def backup(directory: Path):
                     source.backup(target)
                     if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("backup integrity check failed")
-            entries.append({"file":filename,"size":dst.stat().st_size,
-                            "sha256":hashlib.sha256(dst.read_bytes()).hexdigest()})
+            digest = hashlib.sha256()
+            with dst.open("rb") as f:
+                for chunk in iter(lambda:f.read(1024*1024),b""):
+                    digest.update(chunk)
+            entries.append({"file":filename,"size":dst.stat().st_size,"sha256":digest.hexdigest()})
         manifest = {"id":name,"created_at":datetime.now(timezone.utc).isoformat(),
                     "files":entries,"scope":"MediaHub SQLite databases; excludes upstream and OS credentials"}
         (staging/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
