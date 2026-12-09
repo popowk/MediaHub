@@ -1,0 +1,132 @@
+import base64
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock,patch
+from urllib.error import HTTPError
+from urllib.request import Request
+
+from mediahub.access import Access,private_ipv4
+from mediahub.network import NetworkSettings,check_password,network_servers
+from mediahub.web import Workbench,create_server
+from test_unified_gateway import running,OPENER
+
+class NetworkTest(unittest.TestCase):
+    def test_configuration_hash_and_disable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert=root/"server.pem"
+            key=root/"server.key"
+            cert.touch()
+            key.touch()
+            settings=NetworkSettings(root)
+            password="long-private-password!"
+            payload={"enabled":True,"native":True,"host":"192.168.2.99",
+                     "cert":str(cert),"key":str(key),"password":password}
+            with patch("mediahub.access.Access.tls_context"),patch("mediahub.network.socket.socket"):
+                result=settings.save(payload,8001)
+                stored=json.loads(settings.path.read_text(encoding="utf-8"))
+                self.assertNotIn(password,settings.path.read_text(encoding="utf-8"))
+                self.assertNotIn("verifier",result)
+                self.assertTrue(result["has_password"])
+                self.assertFalse(result["active"]["enabled"])
+                self.assertTrue(check_password(password,stored["verifier"]))
+                self.assertFalse(check_password("wrong-password-123",stored["verifier"]))
+                access=NetworkSettings(root).access()
+                self.assertTrue(access.lan)
+                self.assertTrue(access.native_lan)
+                def auth(value):
+                    return "Basic "+base64.b64encode(value.encode()).decode()
+                self.assertTrue(access.authenticated(auth("admin:"+password)))
+                self.assertTrue(access.authenticated(auth("admin:"+password)))
+                self.assertFalse(access.authenticated(auth("other:"+password)))
+                self.assertFalse(access.authenticated(auth("admin:wrong-password-123")))
+                self.assertFalse(access.authenticated(None))
+                self.assertFalse(access.authenticated("Basic garbage"))
+                settings.save({**payload,"password":"","native":False},8001)
+                self.assertEqual(settings.read()["verifier"],stored["verifier"])
+                settings.save({"enabled":False,"native":False},8001)
+                self.assertFalse(settings.access().lan)
+                self.assertFalse(settings.public(8001)["enabled"])
+
+    def test_validation_never_saves_invalid_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings=NetworkSettings(Path(tmp))
+            for host in ("0.0.0.0","127.0.0.1","169.254.0.1","8.8.8.8","192.0.2.1","bad"):
+                with self.assertRaises(ValueError):
+                    private_ipv4(host)
+            for host in ("10.0.0.4","172.16.0.1","192.168.1.5"):
+                self.assertEqual(private_ipv4(host),host)
+            with self.assertRaises(ValueError):
+                settings.save({"enabled":True,"native":False,"host":"192.168.1.5","cert":"missing","key":"missing","password":"123"},8001)
+            self.assertFalse(settings.path.exists())
+
+    def test_network_http_local_only_and_failed_lan_preserves_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            service=Workbench(root/"source.db",root/"data"/"metrics.sqlite",65534)
+            try:
+                with patch.object(service.network,"access",side_effect=OSError("bind failed")):
+                    with network_servers(service,0) as server:
+                        with running(server) as base:
+                            with OPENER.open(base+"/health",timeout=5) as response:
+                                self.assertEqual(json.load(response)["service"],"MediaHub")
+                            with OPENER.open(base+"/api/network",timeout=5) as response:
+                                config=json.load(response)
+                            self.assertFalse(config["active"]["enabled"])
+                            self.assertTrue(config["active"]["error"])
+                            self.assertEqual(config["port"],server.server_address[1])
+                            with self.assertRaises(HTTPError) as err:
+                                OPENER.open(Request(base+"/api/network",method="POST",data=b'{}',headers={"Origin":"https://evil.example","Content-Type":"application/json"}),timeout=5)
+                            self.assertEqual(err.exception.code,403)
+                            payload=json.dumps({"enabled":False,"native":False}).encode()
+                            with OPENER.open(Request(base+"/api/network",method="POST",data=payload,headers={"Origin":base,"Content-Type":"application/json"}),timeout=5) as response:
+                                self.assertFalse(json.load(response)["enabled"])
+                class TestLan(Access):
+                    @property
+                    def lan(self):
+                        return True
+                    def origin(self,port):
+                        return "http://127.0.0.1:"+str(port)
+                    def wrap(self,server):
+                        return server
+                with running(create_server(service,0,TestLan(password="long-private-password!"))) as base:
+                    auth="Basic "+base64.b64encode(b"admin:long-private-password!").decode()
+                    for method in ("GET","POST"):
+                        req=Request(base+"/api/network",method=method,data=b'{}' if method=="POST" else None,
+                                    headers={"Authorization":auth,"Origin":base,"Content-Type":"application/json"})
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(req,timeout=5)
+                        self.assertEqual(err.exception.code,403)
+            finally:
+                for h in list(service.logger.handlers):
+                    service.logger.removeHandler(h)
+                    h.close()
+
+    def test_second_listener_same_port_and_no_bridge_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            service=Workbench(root/"source.db",root/"data"/"metrics.sqlite",65534)
+            actual_create=create_server
+            secondary=Mock()
+            access=Access(host="192.168.2.99",password="long-private-password!")
+            def create(wb,port,access=None,**kwargs):
+                if access.lan:
+                    self.assertFalse(kwargs["configure_bridge"])
+                    return secondary
+                return actual_create(wb,port,access,**kwargs)
+            try:
+                with patch.object(service.network,"access",return_value=access),patch("mediahub.web.create_server",side_effect=create) as calls:
+                    with network_servers(service,0) as server:
+                        port=server.server_address[1]
+                        self.assertEqual(calls.call_args_list[1].args[1],port)
+                        self.assertEqual(service.network.active["url"],f"https://192.168.2.99:{port}")
+                        self.assertTrue(service.network.active["enabled"])
+                        self.assertIn(f":{port}/",service.shared_ai.base_url)
+                    secondary.shutdown.assert_called_once()
+                    secondary.server_close.assert_called_once()
+            finally:
+                for h in list(service.logger.handlers):
+                    service.logger.removeHandler(h)
+                    h.close()
