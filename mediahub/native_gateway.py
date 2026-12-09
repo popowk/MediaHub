@@ -16,7 +16,7 @@ ROOTS=("/api/","/static/","/guide/")
 EXACT=("/api","/static","/guide","/health")
 # Match a URL beginning at a string/HTML attribute/CSS url token, never the
 # /api/ portion of an external URL. Preserve quoting and original source.
-ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60(])(?P<root>/(?:api|static|guide)(?=/|["'\x60)?#])|/health(?=["'\x60)?#]))""")
+ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|guide)(?=/|["'\x60)?#])|/health(?=["'\x60)?#]))""")
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
 
 def is_root_url(value):

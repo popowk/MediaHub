@@ -190,3 +190,45 @@ class UnifiedGatewayTest(unittest.TestCase):
             self.assertEqual(copy["channel_id"],"shared")
             self.assertEqual(len([c for c in calls if c[2]=="POST" and c[0]=="/api/agent/channels"]),1)
             self.close_logs(wb)
+
+    def test_native_lan_is_explicit_and_authenticated(self):
+        # Exercise gateway admission on the loopback test transport. Production
+        # Access.wrap always requires TLS in actual LAN mode.
+        import base64
+        class TestLan(Access):
+            @property
+            def lan(self):
+                return True
+            def origin(self,port):
+                return "http://127.0.0.1:"+str(port)
+            def wrap(self,server):
+                return server
+        authorization="Basic "+base64.b64encode(b"admin:testing-long-password").decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream=self.fixture()
+            with running(upstream):
+                wb=self.make_workbench(Path(tmp),upstream.server_address[1])
+                for enabled in (False,True):
+                    access=TestLan(password="testing-long-password",native_lan=enabled)
+                    with running(create_server(wb,0,access)) as base:
+                        url=base+"/creatorhub/"
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(url,timeout=5)
+                        self.assertEqual(err.exception.code,401)
+                        req=Request(url,headers={"Authorization":authorization})
+                        if enabled:
+                            with OPENER.open(req,timeout=5) as r:
+                                self.assertIn(b"CreatorHub",r.read())
+                        else:
+                            with self.assertRaises(HTTPError) as err:
+                                OPENER.open(req,timeout=5)
+                            self.assertEqual(err.exception.code,403)
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(Request(base+"/creatorhub/api/login/browser/start",
+                                                method="POST",headers={"Origin":base,"Authorization":authorization}),timeout=5)
+                        self.assertEqual(err.exception.code,403)
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(Request(base+"/creatorhub/api/settings",method="PUT",data=b'{}',
+                                                headers={"Origin":"http://evil.example","Authorization":authorization}),timeout=5)
+                        self.assertEqual(err.exception.code,403)
+                self.close_logs(wb)

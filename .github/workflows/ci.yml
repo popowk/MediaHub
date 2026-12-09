@@ -46,6 +46,24 @@ jobs:
       - run: python tests/browser_smoke.py
         env:
           PYTHONPATH: .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve pinned CreatorHub revision
+        id: native_revision
+        run: echo "sha=$(python -c 'from bootstrap import REVISION; print(REVISION)')" >> "$GITHUB_OUTPUT"
+      - name: Fetch original UI for compatibility checks only
+        uses: actions/checkout@v4
+        with:
+          repository: 3441293738/creatorhub
+          ref: ${{ steps.native_revision.outputs.sha }}
+          path: .native-compat
+          persist-credentials: false
+          sparse-checkout: app/web
+      - name: Validate adapted original assets
+        run: python tests/check_native_assets.py .native-compat/app/web
+        env:
+          PYTHONPATH: .
       - uses: actions/upload-artifact@v4
         if: always()
         with:
