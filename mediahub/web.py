@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from .access import Access
+from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
 from .history import History, markdown_bytes
@@ -47,6 +49,7 @@ class Workbench:
         self.logger.setLevel(logging.INFO)
         log_path = destination.parent / "logs"
         log_path.mkdir(parents=True, exist_ok=True)
+        self.logs = Logs(log_path)
         if not self.logger.handlers:
             handler = RotatingFileHandler(log_path / "workbench.log", maxBytes=1048576,
                                           backupCount=5, encoding="utf-8")
@@ -76,7 +79,11 @@ class Workbench:
 
     def loop(self):
         next_sync = 0.0
+        next_prune = 0.0
         while not self.stop_event.is_set():
+            if time.monotonic() >= next_prune:
+                self.logs.prune()
+                next_prune = time.monotonic() + 86400
             if time.monotonic() >= next_sync:
                 self.refresh()
                 next_sync = time.monotonic() + self.interval
@@ -100,7 +107,8 @@ class Workbench:
                             get("platform"), get("account"))
 
 
-def create_server(workbench: Workbench, port: int):
+def create_server(workbench: Workbench, port: int, access: Access | None = None):
+    access = access or Access()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -112,6 +120,8 @@ def create_server(workbench: Workbench, port: int):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="MediaHub", charset="UTF-8"')
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -122,12 +132,16 @@ def create_server(workbench: Workbench, port: int):
 
         def allowed(self, write=False):
             actual_port = self.server.server_address[1]
-            host = f"127.0.0.1:{actual_port}"
+            host = f"{access.host}:{actual_port}"
             if self.headers.get("Host") != host:
                 self.response({"error": "invalid host"}, 403)
                 return False
+            if not access.authenticated(self.headers.get("Authorization")):
+                self.response({"error": "authentication required"}, 401)
+                return False
             origin = self.headers.get("Origin")
-            if (write and origin != f"http://{host}") or (origin and origin != f"http://{host}"):
+            expected = access.origin(actual_port)
+            if (write and origin != expected) or (origin and origin != expected):
                 self.response({"error": "invalid origin"}, 403)
                 return False
             return True
@@ -142,7 +156,15 @@ def create_server(workbench: Workbench, port: int):
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port,
                                    "ai_enabled": workbench.settings.get().enabled,
-                                   "secure_storage": workbench.vault.available})
+                                   "secure_storage": workbench.vault.available, "lan": access.lan})
+                elif parts.path in ("/api/logs", "/api/logs/export"):
+                    q = parse_qs(parts.query)
+                    lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
+                                                2000 if parts.path.endswith("/export") else 300)
+                    if parts.path.endswith("/export"):
+                        self.response("\\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
+                    else:
+                        self.response(lines)
                 elif parts.path == "/api/model":
                     self.response(workbench.settings.public())
                 elif parts.path == "/api/notifications/log":
@@ -205,6 +227,13 @@ def create_server(workbench: Workbench, port: int):
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path == "/api/logs/clear":
+                try:
+                    workbench.logs.clear(workbench.logger)
+                    self.response({"cleared": True})
+                except OSError:
+                    self.response({"error": "日志清理失败"}, 500)
+                return
             if parts.path == "/api/sync":
                 self.response(workbench.refresh())
                 return
@@ -284,7 +313,12 @@ def create_server(workbench: Workbench, port: int):
             finally:
                 workbench.ai_lock.release()
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer((access.host, port), Handler)
+    try:
+        return access.wrap(server)
+    except Exception:
+        server.server_close()
+        raise
 
 
 def main():
@@ -295,9 +329,10 @@ def main():
     parser.add_argument("--upstream-port", type=int, default=8000)
     args = parser.parse_args()
     workbench = Workbench(args.source, args.destination, args.upstream_port)
-    with create_server(workbench, args.port) as server:
+    access = Access.from_env()
+    with create_server(workbench, args.port, access) as server:
         workbench.worker.start()
-        print(f"MediaHub: http://127.0.0.1:{args.port}", flush=True)
+        print("MediaHub: " + access.origin(args.port), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
