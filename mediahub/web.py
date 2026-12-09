@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, deque
+import http.client
+import re
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -216,11 +219,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
 
         def handle_one_request(self):
             self._response_started=False
+            self._trace_id=""
+            self._trace_started=0
+            self._trace_status=None
+            self._trace_stage="read_request"
+            self._trace_error=""
+            self._trace_bytes=None
+            self._trace_expected=None
+            self._trace_upstream=None
             try:
                 super().handle_one_request()
-            except (BrokenPipeError,ConnectionResetError):
+            except (BrokenPipeError,ConnectionResetError) as exc:
+                self._trace_error=type(exc).__name__
                 self.close_connection=True
             except Exception as exc:
+                self._trace_error=type(exc).__name__
                 detail=log_error(workbench.logger,exc,"Web","HTTP 请求处理",
                                  stage=self.request_context())
                 self.close_connection=True
@@ -228,8 +241,28 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     try:
                         self._headers_buffer=[]
                         self.response({"error":error_text(detail),"detail":detail},500)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        self._trace_error=type(exc).__name__
+            finally:
+                if self._trace_id:
+                    self.server.finish_trace(self)
+
+        def trace_stage(self,stage,*,expected=None,upstream=None,written=None,error=None):
+            self._trace_stage=stage
+            if expected is not None:
+                self._trace_expected=expected
+            if upstream is not None:
+                self._trace_upstream=upstream
+            if written is not None:
+                self._trace_bytes=written
+            if error:
+                self._trace_error=error
+            if self._trace_id:
+                self.server.save_trace(self,False)
+
+        def send_response(self,code,message=None):
+            self._trace_status=code
+            super().send_response(code,message)
 
         def request_context(self):
             # Do not record arbitrary query values, raw URLs or headers.
@@ -276,6 +309,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
             self.wfile.write(body)
+            if self._trace_bytes is None:
+                self._trace_bytes=len(body)
 
         def access_denied(self, reason):
             self.server.note("access_denied")
@@ -354,7 +389,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if access.lan:
                         self.response({"error":"仅本机可查看 HTTP 诊断"},403)
                     else:
-                        self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats()})
+                        self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats(),"transport":self.server.transport_summary()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "ai_enabled": workbench.settings.get().enabled,
@@ -494,6 +529,19 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path == "/api/http-diagnostics/browser":
+                if access.lan:
+                    self.response({"error":"仅本机可上报 HTTP 诊断"},403)
+                    return
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,list) or not 1<=len(payload)<=20:
+                        raise ValueError("invalid browser diagnostics")
+                    self.server.browser_events(payload)
+                    self.response({"ok":True})
+                except (ValueError,TypeError):
+                    self.response({"error":"invalid browser diagnostics"},400)
+                return
             if parts.path == "/api/network":
                 if access.lan:
                     self.response({"error":"仅本机可管理网络设置"},403)
@@ -818,9 +866,15 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         def guarded(method):
             def dispatch(self):
                 self.connection.settimeout(120)
+                trace=self.headers.get("X-MediaHub-Trace","")
+                if re.fullmatch(r"[a-f0-9]{24}",trace) and self.command=="GET" and self.path.startswith("/creatorhub/api/"):
+                    self._trace_id=trace
+                    self._trace_started=time.monotonic()
+                    self.trace_stage("dispatch")
                 try:
                     return method(self)
                 except TimeoutError as exc:
+                    self._trace_error=type(exc).__name__
                     self.server.note("dispatch_timeout")
                     detail=log_error(workbench.logger,exc,"Web","HTTP 请求超时",stage=self.request_context())
                     if not self._response_started:
@@ -846,7 +900,109 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.native_slots=threading.BoundedSemaphore(self.max_native)
             self.stats_lock=threading.Lock()
             self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"dispatch_timeout":0,"access_denied":0}
+            self.trace_lock=threading.Lock()
+            self.traces=OrderedDict()
+            self.browser_history=deque(maxlen=40)
+            self.browser_count=0
+            self.probe_result={}
+            self.probe_running=False
+            self.next_probe=0.0
             super().__init__(*args,**kwargs)
+
+        def save_trace(self,handler,done):
+            entry={"id":handler._trace_id,"route":handler.request_context(),
+                   "stage":handler._trace_stage,"status":handler._trace_status,
+                   "headers_started":handler._response_started,"finished":done,
+                   "elapsed_ms":round((time.monotonic()-handler._trace_started)*1000),
+                   "expected":handler._trace_expected,"upstream_bytes":handler._trace_upstream,
+                   "written_bytes":handler._trace_bytes,"error":handler._trace_error}
+            with self.trace_lock:
+                self.traces[handler._trace_id]=entry
+                self.traces.move_to_end(handler._trace_id)
+                while len(self.traces)>512:
+                    self.traces.popitem(last=False)
+            return entry
+
+        def finish_trace(self,handler):
+            entry=self.save_trace(handler,True)
+            if entry["error"] or not entry["headers_started"]:
+                workbench.logger.warning("HTTP trace %s",json.dumps(entry,ensure_ascii=False))
+
+        def transport_summary(self):
+            with self.trace_lock:
+                return {"browser_events":self.browser_count,"recent":list(self.browser_history)[-20:],
+                        "probe":dict(self.probe_result),"tracked":len(self.traces)}
+
+        def browser_events(self,payload):
+            failed=False
+            events=[]
+            with self.trace_lock:
+                for item in payload:
+                    if not isinstance(item,dict):
+                        continue
+                    ident=item.get("id","")
+                    kind=item.get("kind","")
+                    if not isinstance(ident,str) or not re.fullmatch(r"[a-f0-9]{24}",ident) or kind not in ("network_error","retry_ok","resource_error"):
+                        continue
+                    elapsed=item.get("elapsed_ms",0)
+                    if type(elapsed) not in (int,float) or not 0<=elapsed<=600000:
+                        elapsed=0
+                    route=item.get("route","")
+                    if not isinstance(route,str):
+                        continue
+                    route=safe_route(route.split("?",1)[0][:240])
+                    entry={"id":ident,"kind":kind,"route":route,"elapsed_ms":round(elapsed),
+                           "server":self.traces.get(ident)}
+                    self.browser_history.append(entry)
+                    self.browser_count+=1
+                    events.append(entry)
+                    failed=failed or kind!="retry_ok"
+            for entry in events:
+                workbench.logger.warning("Browser HTTP diagnostic %s",json.dumps(entry,ensure_ascii=False))
+            if failed:
+                self.schedule_probe()
+
+        def schedule_probe(self):
+            # Failure-triggered only, at most once a minute, no UI or data writes.
+            with self.trace_lock:
+                now=time.monotonic()
+                if self.probe_running or now<self.next_probe:
+                    return
+                self.probe_running=True
+                self.next_probe=now+60
+            try:
+                threading.Thread(target=self.probe_transport,daemon=True).start()
+            except (RuntimeError,OSError):
+                with self.trace_lock:
+                    self.probe_running=False
+
+        def probe_transport(self):
+            result={}
+            try:
+                for label,port,path in (
+                    ("gateway_health",self.server_address[1],"/health"),
+                    ("upstream_health",workbench.upstream_port,"/health"),
+                    ("gateway_proxies",self.server_address[1],"/creatorhub/api/proxies"),
+                    ("upstream_proxies",workbench.upstream_port,"/api/proxies")):
+                    start=time.monotonic()
+                    connection=http.client.HTTPConnection("127.0.0.1",port,timeout=3)
+                    try:
+                        connection.request("GET",path,headers={"Connection":"close"})
+                        response=connection.getresponse()
+                        expected=response.length
+                        body=response.read(262145)
+                        result[label]={"status":response.status,"expected":expected,"read":len(body),
+                                       "complete":expected is None or expected==len(body)}
+                    except (OSError,http.client.HTTPException,ValueError) as exc:
+                        result[label]={"error":type(exc).__name__}
+                    finally:
+                        connection.close()
+                    result[label]["elapsed_ms"]=round((time.monotonic()-start)*1000)
+            finally:
+                with self.trace_lock:
+                    self.probe_result=result
+                    self.probe_running=False
+                workbench.logger.warning("Automatic HTTP probe %s",json.dumps(result,ensure_ascii=False))
 
         def note(self,key,delta=1):
             with self.stats_lock:
