@@ -1,0 +1,91 @@
+"""Explicit, aggregate-only AI report generation using an OpenAI-compatible API."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    base_url: str
+    model: str
+    api_key: str = ""
+
+    @classmethod
+    def from_env(cls):
+        return cls(os.getenv("MEDIAHUB_AI_BASE_URL", "").strip(),
+                   os.getenv("MEDIAHUB_AI_MODEL", "").strip(),
+                   os.getenv("MEDIAHUB_AI_API_KEY", ""))
+
+    @property
+    def enabled(self):
+        return bool(self.base_url and self.model)
+
+    def endpoint(self):
+        parsed = urlsplit(self.base_url)
+        if (not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise ValueError("invalid AI base URL")
+        if parsed.scheme != "https" and not (
+            parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        ):
+            raise ValueError("AI endpoint must use HTTPS or local HTTP")
+        return self.base_url.rstrip("/") + "/chat/completions"
+
+
+def evidence(report):
+    # No account IDs, work IDs, titles, private messages, or credentials.
+    # Limit account rows and identify them only by anonymous sequence numbers.
+    return {
+        "start": report["start"], "end": report["end"],
+        "method": report["method"], "work_count": report["work_count"],
+        "account_count": report["account_count"], "totals": report["totals"],
+        "account_rows_included": min(len(report["accounts"]), 100),
+        "accounts": [
+            {"label": f"账号{i}", "platform": row["platform"],
+             "work_count": row["work_count"], "metrics": row["metrics"]}
+            for i, row in enumerate(report["accounts"][:100], 1)
+        ],
+    }
+
+
+SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测数据输出中文运营报告，
+包括总体表现、平台及匿名账号表现、数据覆盖与限制、下一阶段可执行建议。
+所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
+曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。
+覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。
+无证据的建议只能写成待验证假设。报告用 Markdown，不输出 HTML。"""
+
+
+def generate(report: dict, config: ModelConfig) -> str:
+    if not config.enabled:
+        raise ValueError("AI model is not configured")
+    if report["work_count"] == 0:
+        raise ValueError("no work observations available")
+    if not any(m["covered"] for m in report["totals"].values()):
+        raise ValueError("no comparable observations available")
+    body = json.dumps({"model": config.model, "stream": False, "messages": [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": json.dumps(evidence(report), ensure_ascii=False)},
+    ]}, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if config.api_key:
+        headers["Authorization"] = "Bearer " + config.api_key
+    request = Request(config.endpoint(), data=body, headers=headers, method="POST")
+    with build_opener(NoRedirect()).open(request, timeout=90) as response:
+        raw = response.read(2 * 1024 * 1024 + 1)
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("AI response too large")
+    parsed = json.loads(raw)
+    result = parsed["choices"][0]["message"]["content"]
+    if not isinstance(result, str) or not result.strip():
+        raise ValueError("empty AI response")
+    return result.strip()
