@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from mediahub.metrics import Store
-from mediahub.report import build_report, export_csv
+from mediahub.report import build_report, export_csv, build_comparison, comparison_window
 
 
 def day(n):
@@ -42,3 +42,31 @@ class ReportTest(unittest.TestCase):
             r = build_report(Store(Path(tmp) / "m.db"), day(1), day(2))
             self.assertEqual(r["work_count"], 0)
             self.assertIsNone(r["totals"]["plays"]["delta"])
+
+    def test_matched_period_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s=Store(Path(tmp)/"m.db")
+            for n,v in [(1,10),(2,20),(3,40)]:
+                s.observe("douyin","private","matched",day(n),{"plays":v},"source")
+            for n,v in [(1,100),(2,110),(3,105)]:
+                s.observe("douyin","private","decrease",day(n),{"plays":v},"source")
+            for n,v in [(2,10),(3,1000)]:
+                s.observe("xhs","new","new",day(n),{"plays":v},"source")
+            for n,v in [(1,5),(2,5),(3,10)]:
+                s.observe("xhs","old","zero",day(n),{"likes":v},"source")
+            r=build_comparison(s,day(2),day(3),mode="previous")
+            self.assertEqual(r["comparison"]["totals"]["plays"]["matched"],1)
+            self.assertEqual(r["comparison"]["totals"]["plays"]["current"],20)
+            self.assertEqual(r["comparison"]["totals"]["plays"]["previous"],10)
+            self.assertEqual(r["comparison"]["totals"]["plays"]["percent"],100.0)
+            self.assertIsNone(r["comparison"]["totals"]["likes"]["percent"])
+            self.assertEqual(len(r["platforms"]),2)
+            self.assertIn("周期比较",export_csv(r).decode("utf-8-sig"))
+            self.assertNotIn("comparison",build_comparison(s,day(2),day(3)))
+
+    def test_year_comparison_leap_day(self):
+        a=datetime(2024,2,29,tzinfo=timezone.utc)
+        b=datetime(2024,3,1,tzinfo=timezone.utc)
+        x,y=comparison_window(a,b,"year")
+        self.assertEqual(x,datetime(2023,2,28,tzinfo=timezone.utc))
+        self.assertEqual(y,datetime(2023,3,1,tzinfo=timezone.utc))
