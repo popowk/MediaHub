@@ -37,6 +37,40 @@ def gateway_error(handler,wb,path,status,reason):
     handler.response({"detail":reason,"error":reason},status)
 
 
+def dm_sync_result(status, raw):
+    """Return only bounded, non-sensitive collection diagnostics."""
+    result={"http_status":status}
+    try:
+        data=json.loads(raw)
+    except (ValueError,UnicodeError):
+        return {**result,"state":"invalid_response"}
+    if not isinstance(data,dict):
+        return {**result,"state":"invalid_response"}
+    if status>=400:
+        detail=data.get("detail")
+        detail=detail.lower() if isinstance(detail,str) else ""
+        # Never persist the upstream message itself: it may contain private data.
+        result["state"]=("login_required" if any(x in detail for x in ("登录态已失效","logged_out","missing_cookie"))
+                         else "verification_required" if any(x in detail for x in ("verification_required","安全验证"))
+                         else "unsupported" if any(x in detail for x in ("不支持","unsupported"))
+                         else "unavailable" if status in (409,503)
+                         else "upstream_error")
+        return result
+    for key in ("fetched","added","messages"):
+        value=data.get(key)
+        if type(value) is int and 0<=value<=10000000:
+            result[key]=value
+    for key in ("source","configured_mode"):
+        value=data.get(key)
+        if isinstance(value,str) and value in ("api","browser","browser_fallback","hybrid"):
+            result[key]=value
+    result["state"]=("deferred" if data.get("skipped") is True
+                     else "error" if data.get("ok") is not True
+                     else "empty" if result.get("fetched")==0
+                     else "collected" if result.get("fetched",0)>0 else "unknown")
+    return result
+
+
 def is_root_url(value):
     return isinstance(value,str) and (value.startswith(ROOTS) or value in EXACT or value.startswith(("/health?","/api?")))
 
@@ -184,6 +218,11 @@ def _native_request(handler,wb,access):
                 gateway_log(wb,handler.command,decoded,502,f"upstream body truncated: expected={expected} received={len(raw)}")
                 raise http.client.IncompleteRead(b"",expected-len(raw))
             adapted=raw
+        if (buffered and mime=="application/json" and handler.command=="POST"
+                and re.fullmatch(r"/api/accounts/[0-9]+/dm/sync",decoded)):
+            summary=dm_sync_result(response.status,raw)
+            workbench_log=wb.logger.info if summary["state"]=="collected" else wb.logger.warning
+            workbench_log("CreatorHub DM sync %s",json.dumps(summary,ensure_ascii=False))
         if rewrite and has_body:
             if response.getheader("Content-Encoding","identity").lower() not in ("","identity"):
                 raise ValueError("unexpected compressed native text")
