@@ -3,3 +3,7 @@ keyring>=25,<26
 # Native Office exports
 openpyxl>=3.1,<4
 python-docx>=1.1,<2
+
+# Desktop tray and menu bar
+pystray>=0.19,<0.20
+Pillow>=10,<13
