@@ -48,7 +48,7 @@ def setup(root, force=False):
             subprocess.run([str(env_python),"-m","pip","install","--disable-pip-version-check",
                             "--timeout","30","--retries","3","-r",str(root/"requirements-optional.txt")],
                            cwd=root,check=True)
-            subprocess.run([str(env_python),"-c","import keyring, openpyxl, docx"],cwd=root,check=True)
+            subprocess.run([str(env_python),"-c","import keyring, openpyxl, docx, PIL"],cwd=root,check=True)
             temporary = marker.with_suffix(".tmp")
             temporary.write_text(json.dumps({"fingerprint":signature}),encoding="utf-8")
             temporary.replace(marker)
@@ -62,12 +62,15 @@ def main():
     parser = argparse.ArgumentParser(description="MediaHub first-run launcher")
     parser.add_argument("--setup-only",action="store_true")
     parser.add_argument("--repair",action="store_true")
+    parser.add_argument("--tray",action="store_true",help="Run with a desktop tray controller")
     args, forward = parser.parse_known_args()
     try:
         python = setup(ROOT, args.repair)
         if args.setup_only:
             print("MediaHub dependency environment is ready.",flush=True)
             return 0
+        if args.tray:
+            return subprocess.call([str(python),"-m","mediahub.tray",*forward],cwd=ROOT)
         return subprocess.call([str(python),str(ROOT/"bootstrap.py"),*forward],cwd=ROOT)
     except (OSError,RuntimeError,subprocess.CalledProcessError) as exc:
         print(f"MediaHub setup failed: {type(exc).__name__}: {exc}",file=sys.stderr,flush=True)
