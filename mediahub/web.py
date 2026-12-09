@@ -255,6 +255,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 self.server.native_slots.release()
 
         def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None, cookie=None):
+            if not self._response_started:
+                self._headers_buffer=[]
             if not isinstance(body, bytes):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
