@@ -1,2 +1,5 @@
 # macOS Keychain / Windows Credential Manager
 keyring>=25,<26
+# Native Office exports
+openpyxl>=3.1,<4
+python-docx>=1.1,<2
