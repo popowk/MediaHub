@@ -57,3 +57,16 @@ class DmScopeRepairTest(unittest.TestCase):
             target.write_bytes(raw)
             self.assertEqual(repair_dm_scope(root),"skipped_unrecognized_source")
             self.assertEqual(target.read_bytes(),raw)
+
+
+class DmSyncDiagnosticTest(unittest.TestCase):
+    def test_only_safe_counts_and_fixed_status_are_retained(self):
+        from mediahub.native_gateway import dm_sync_result
+        self.assertEqual(dm_sync_result(200,b'{"ok":true,"fetched":0,"added":0,"source":"api","text":"private"}'),
+                         {"http_status":200,"fetched":0,"added":0,"source":"api","state":"empty"})
+        self.assertEqual(dm_sync_result(200,b'{"ok":true,"skipped":true,"fetched":0,"reason":"private"}')["state"],"deferred")
+        self.assertEqual(dm_sync_result(200,b'{"ok":true,"fetched":4,"messages":3}')["state"],"collected")
+        self.assertEqual(dm_sync_result(400,b'{"detail":"logged_out: secret"}'),
+                         {"http_status":400,"state":"login_required"})
+        self.assertEqual(dm_sync_result(503,b'{"detail":"secret"}')["state"],"unavailable")
+        self.assertEqual(dm_sync_result(502,b'invalid')["state"],"invalid_response")
