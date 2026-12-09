@@ -15,6 +15,7 @@ import uuid
 from .ai import generate
 from .history import History, markdown_bytes
 from .settings import ModelSettings
+from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_report, export_csv
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
@@ -32,6 +33,8 @@ class Workbench:
         self.ai_lock = threading.Lock()
         self.settings = ModelSettings(destination.parent / "model.json")
         self.history = History(destination.parent / "reports.sqlite")
+        self.notifications = Notifications()
+        self.notify_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -122,6 +125,8 @@ def create_server(workbench: Workbench, port: int):
                                    "ai_enabled": workbench.settings.get().enabled})
                 elif parts.path == "/api/model":
                     self.response(workbench.settings.public())
+                elif parts.path == "/api/notifications":
+                    self.response(workbench.notifications.public())
                 elif parts.path == "/api/history":
                     self.response(workbench.history.list())
                 elif parts.path.startswith("/api/history/"):
@@ -166,6 +171,43 @@ def create_server(workbench: Workbench, port: int):
             parts = urlsplit(self.path)
             if parts.path == "/api/sync":
                 self.response(workbench.refresh())
+                return
+            if parts.path.startswith("/api/notifications/"):
+                try:
+                    payload = self.json_body()
+                    if not isinstance(payload, dict):
+                        raise ValueError("invalid payload")
+                    if parts.path == "/api/notifications/add":
+                        self.response(workbench.notifications.add(payload.get("name"), payload.get("url"), payload.get("secret", "")))
+                    elif parts.path == "/api/notifications/delete":
+                        self.response(workbench.notifications.delete(payload.get("name")))
+                    elif parts.path in ("/api/notifications/test", "/api/notifications/report"):
+                        if not workbench.notify_lock.acquire(blocking=False):
+                            self.response({"error": "已有推送正在执行"}, 409)
+                            return
+                        try:
+                            message = "MediaHub 飞书通知测试"
+                            if parts.path.endswith("/report"):
+                                record = workbench.history.get(payload.get("report_id"))
+                                if record is None:
+                                    self.response({"error": "请先选择历史报告"}, 404)
+                                    return
+                                message = report_summary(record)
+                            results = workbench.notifications.send(payload.get("names"), message)
+                            workbench.logger.info("notification sent=%d failed=%d",
+                                sum(r["status"] == "sent" for r in results),
+                                sum(r["status"] == "failed" for r in results))
+                            self.response(results)
+                        finally:
+                            workbench.notify_lock.release()
+                    else:
+                        self.response({"error": "not found"}, 404)
+                except (ValueError, TypeError, UnicodeError):
+                    self.response({"error": "通知配置无效或未选择目标"}, 400)
+                except Exception as exc:
+                    incident = uuid.uuid4().hex[:12]
+                    workbench.logger.error("notification failed incident=%s exception=%s", incident, type(exc).__name__)
+                    self.response({"error": "推送失败 · " + incident}, 502)
                 return
             if parts.path == "/api/model":
                 try:
