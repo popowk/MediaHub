@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from mediahub.backup import backup, list_backups
+from mediahub.backup import backup, list_backups, BackupSchedule, restore
+from mediahub.maintenance_handoff import Handoff
 from mediahub.updates import release, stage, inspect_archive, transfer_url, DOWNLOAD, ASSET
 
 
@@ -76,3 +77,71 @@ class MaintenanceTest(unittest.TestCase):
                          "https://mirror.example/https://github.com/example")
         with self.assertRaises(ValueError):
             transfer_url("https://github.com/example","http://mirror.example")
+
+    def test_restore_keeps_notification_delivery_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ("metrics.sqlite","reports.sqlite","notifications.sqlite"):
+                db=sqlite3.connect(root/name)
+                try:
+                    db.execute("CREATE TABLE data (value TEXT)")
+                    db.execute("INSERT INTO data VALUES ('before')")
+                    db.commit()
+                finally:
+                    db.close()
+            snapshot=backup(root)
+            for name in ("metrics.sqlite","reports.sqlite","notifications.sqlite"):
+                db=sqlite3.connect(root/name)
+                try:
+                    db.execute("UPDATE data SET value='after'")
+                    db.commit()
+                finally:
+                    db.close()
+            result=restore(root,snapshot["id"])
+            self.assertEqual(result["restored"],["metrics.sqlite","reports.sqlite"])
+            self.assertNotEqual(result["before_restore"],snapshot["id"])
+            for name in ("metrics.sqlite","reports.sqlite","notifications.sqlite"):
+                db=sqlite3.connect(root/name)
+                try:
+                    self.assertEqual(db.execute("SELECT value FROM data").fetchone()[0],
+                                     "after" if name=="notifications.sqlite" else "before")
+                finally:
+                    db.close()
+            (root/"backups"/snapshot["id"]/"metrics.sqlite").write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                restore(root,snapshot["id"])
+
+    def test_daily_schedule_is_persistent_and_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=sqlite3.connect(root/"metrics.sqlite")
+            db.close()
+            schedule=BackupSchedule(root)
+            self.assertIsNone(schedule.tick(now=100000))
+            schedule.set_enabled(True)
+            self.assertTrue(schedule.tick(now=100000)["automatic"])
+            self.assertIsNone(BackupSchedule(root).tick(now=100001))
+            self.assertTrue(BackupSchedule(root).tick(now=186400)["automatic"])
+            self.assertEqual(len(list_backups(root)),2)
+
+    def test_handoff_scope_and_single_consumption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff=Handoff(Path(tmp))
+            token="a"*64
+            target="v0.1.0-dev.123456789abc-abcdef012345.zip"
+            with self.assertRaises(ValueError):
+                handoff.queue(token,"update","../unsafe.zip")
+            with self.assertRaises(ValueError):
+                handoff.queue("bad","update",target)
+            result=handoff.queue(token,"update",target)
+            self.assertEqual(result["state"],"queued")
+            self.assertNotIn("token",result)
+            with self.assertRaises(ValueError):
+                handoff.queue(token,"update",target)
+            self.assertIsNone(handoff.take("b"*64))
+            self.assertEqual(handoff.status()["state"],"cancelled")
+            handoff.queue(token,"update",target)
+            request=handoff.take(token)
+            self.assertEqual(request["target"],target)
+            self.assertIsNone(handoff.take(token))
+            self.assertEqual(handoff.status()["state"],"running")
