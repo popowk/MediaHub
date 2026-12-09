@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import time
+import socket
 import shutil
 import signal
 import subprocess
@@ -103,8 +103,13 @@ def main() -> int:
                 try:
                     while not workbench.stop_event.is_set():
                         state.retry.clear()
+                        state.exited = False
                         state.set("starting", "正在启动 CreatorHub；首次运行可能需要安装依赖和浏览器")
                         try:
+                            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                                sock.settimeout(0.5)
+                                if sock.connect_ex(("127.0.0.1", args.port)) == 0:
+                                    raise RuntimeError("CreatorHub port already occupied")
                             proc = subprocess.Popen(cmd, cwd=source, env=env,
                                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                                     text=True, encoding="utf-8", errors="replace",
@@ -122,10 +127,11 @@ def main() -> int:
                                 state.set("failed", "CreatorHub 后台已退出，请检查启动日志", code)
                             else:
                                 state.set("failed", state.message, code)
-                        except OSError as exc:
+                        except (OSError, RuntimeError) as exc:
                             from mediahub.diagnostics import record, display
                             detail = record(workbench.logger, exc, "CreatorHub", "启动后台", stage="创建进程")
                             state.set("failed", display(detail))
+                        state.exited = True
                         workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, args.port, state.exit_code)
                         # Keep the workbench available for diagnostics and explicit retry.
                         while not workbench.stop_event.is_set() and not state.retry.wait(1):
