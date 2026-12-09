@@ -162,7 +162,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
                                                 2000 if parts.path.endswith("/export") else 300)
                     if parts.path.endswith("/export"):
-                        self.response("\\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
+                        self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
                     else:
                         self.response(lines)
                 elif parts.path == "/api/model":
