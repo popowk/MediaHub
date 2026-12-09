@@ -8,7 +8,7 @@ import sqlite3
 import uuid
 
 from .metrics import PLATFORMS
-from .report import build_comparison
+from .report import build_comparison, build_report, compare_reports
 from .ai import generate
 from .notifications import report_summary
 from .diagnostics import record as log_error, display
@@ -135,13 +135,23 @@ class Schedules:
                 detail=""
                 try:
                     model=workbench.settings.get()
-                    report=build_comparison(workbench.store,start,end,plan["platform"],plan["account"],plan["compare"])
+                    if plan["frequency"]=="monthly" and plan["compare"]=="previous":
+                        report=build_report(workbench.store,start,end,plan["platform"],plan["account"])
+                        previous_start=(start-timedelta(days=1)).replace(day=1)
+                        previous=build_report(workbench.store,previous_start,start,plan["platform"],plan["account"])
+                        report["comparison"]=compare_reports(report,previous,"previous")
+                    else:
+                        report=build_comparison(workbench.store,start,end,plan["platform"],plan["account"],plan["compare"])
                     markdown=generate(report,model)
                     saved=workbench.history.save(report,model.model,markdown)
                     report_id=saved["id"]
                     state="completed"
                     detail="报告已保存"
                     if plan["targets"]:
+                        with closing(self.connect()) as db:
+                            active=db.execute("SELECT enabled FROM report_plan WHERE id=?",(plan["id"],)).fetchone()
+                        if not active or not active["enabled"] or workbench.stop_event.is_set():
+                            raise RuntimeError("report delivery cancelled")
                         with workbench.notify_lock:
                             results=workbench.notifications.send_bound(plan["targets"],report_summary(saved))
                         state="completed" if all(r["status"]=="sent" for r in results) else "partial"
