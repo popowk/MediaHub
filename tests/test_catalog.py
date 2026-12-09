@@ -64,3 +64,29 @@ class CatalogTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 catalog.sync_account(self.source,8000,3)
             self.assertEqual(call.call_count,1)
+
+    def test_login_whitelist_and_poll_redaction(self):
+        token="a"*32
+        with patch("mediahub.catalog.call",return_value={"task_id":token}) as call:
+            self.assertEqual(catalog.login_start(self.source,8000,{"platform":"douyin","scope":"creator"})["task_id"],token)
+            self.assertEqual(call.call_args.args[1],"/api/login/creator/start")
+            catalog.login_start(self.source,8000,{"account_id":1})
+            self.assertEqual(call.call_args.args[1],"/api/accounts/1/relogin/start?scope=auto")
+            with self.assertRaises(ValueError):
+                catalog.login_start(self.source,8000,{"platform":"youtube"})
+            with self.assertRaises(ValueError):
+                catalog.login_start(self.source,8000,{"platform":"tiktok","scope":"creator"})
+        with patch("mediahub.catalog.call",return_value={"status":"confirmed","profile_status":"ok","cookie":"secret"}) as call:
+            r=catalog.login_poll(8000,token)
+            self.assertEqual(r,{"status":"confirmed","profile_status":"ok"})
+            self.assertEqual(call.call_args.kwargs["method"],"GET")
+            with self.assertRaises(ValueError):
+                catalog.login_poll(8000,"../../private")
+
+    def test_account_metadata_only(self):
+        with patch("mediahub.catalog.call",return_value={"ok":True}) as call:
+            self.assertTrue(catalog.account_meta(self.source,8000,{"account_id":1,"alias":"新备注","group_name":"运营","cookie":"secret","account_role":"publish"})["saved"])
+            self.assertEqual(call.call_args.kwargs["method"],"PUT")
+            self.assertEqual(call.call_args.args[2],{"alias":"新备注","group_name":"运营"})
+            with self.assertRaises(ValueError):
+                catalog.account_meta(self.source,8000,{"account_id":3,"alias":"other"})
