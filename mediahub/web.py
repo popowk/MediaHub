@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -16,7 +17,8 @@ import uuid
 from .ai import generate
 from . import catalog
 from .instance import instance_lock
-from .backup import backup, list_backups
+from .backup import backup, list_backups, BackupSchedule
+from .maintenance_handoff import Handoff, TOKEN_ENV
 from .updates import release, stage, current_version
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
@@ -44,6 +46,9 @@ class Workbench:
         self.ai_lock = threading.Lock()
         self.maintenance_lock = threading.Lock()
         self.last_update = None
+        self.backup_schedule = BackupSchedule(destination.parent)
+        self.handoff = Handoff(destination.parent)
+        self.supervisor_token = os.getenv(TOKEN_ENV, "")
         self.login_lock = threading.Lock()
         self.login_tasks = {}
         self.vault = Vault(destination.parent)
@@ -88,10 +93,22 @@ class Workbench:
     def loop(self):
         next_sync = 0.0
         next_prune = 0.0
+        next_backup_check = 0.0
         while not self.stop_event.is_set():
             if time.monotonic() >= next_prune:
                 self.logs.prune()
                 next_prune = time.monotonic() + 86400
+            if time.monotonic() >= next_backup_check and self.maintenance_lock.acquire(blocking=False):
+                try:
+                    saved = self.backup_schedule.tick()
+                    if saved:
+                        self.logger.info("automatic backup completed id=%s",saved["id"])
+                    next_backup_check = time.monotonic()+300
+                except Exception as exc:
+                    log_error(self.logger,exc,"系统维护","定时备份")
+                    next_backup_check = time.monotonic()+300
+                finally:
+                    self.maintenance_lock.release()
             if time.monotonic() >= next_sync:
                 self.refresh()
                 next_sync = time.monotonic() + self.interval
@@ -167,7 +184,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                                    "secure_storage": workbench.vault.available, "lan": access.lan})
                 elif parts.path == "/api/maintenance":
                     self.response({"version": current_version(), "update": workbench.last_update,
-                                   "backups": list_backups(workbench.destination.parent)})
+                                   "backups": list_backups(workbench.destination.parent), "schedule": workbench.backup_schedule.read(),
+                                   "managed": bool(workbench.supervisor_token) and not access.lan,
+                                   "maintenance": workbench.handoff.status()})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
                     q = parse_qs(parts.query)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
@@ -256,6 +275,40 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path in ("/api/maintenance/install", "/api/maintenance/restore", "/api/maintenance/schedule"):
+                if not workbench.maintenance_lock.acquire(blocking=False):
+                    self.response({"error":"已有维护任务正在运行"},409)
+                    return
+                try:
+                    payload = self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("invalid payload")
+                    if parts.path.endswith("/schedule"):
+                        self.response(workbench.backup_schedule.set_enabled(payload.get("enabled")))
+                        return
+                    if access.lan or not workbench.supervisor_token:
+                        self.response({"error":"请在本机使用托盘模式启动后执行维护"},403)
+                        return
+                    if payload.get("confirm") is not True:
+                        raise ValueError("maintenance confirmation required")
+                    if parts.path.endswith("/install"):
+                        last = workbench.last_update or {}
+                        target = payload.get("filename")
+                        if not last.get("staged") or target != last.get("filename"):
+                            raise ValueError("download and verify update first")
+                        result = workbench.handoff.queue(workbench.supervisor_token,"update",target)
+                    else:
+                        target = payload.get("id")
+                        if not any(b["id"]==target for b in list_backups(workbench.destination.parent)):
+                            raise ValueError("invalid backup ID")
+                        result = workbench.handoff.queue(workbench.supervisor_token,"restore",target)
+                    self.response(result)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"系统维护",parts.path.rsplit("/",1)[-1])
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
+                finally:
+                    workbench.maintenance_lock.release()
+                return
             if parts.path in ("/api/maintenance/backup", "/api/maintenance/check", "/api/maintenance/stage"):
                 if not workbench.maintenance_lock.acquire(blocking=False):
                     self.response({"error": "已有维护任务正在运行"}, 409)
