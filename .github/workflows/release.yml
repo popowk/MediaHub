@@ -187,10 +187,13 @@ jobs:
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --draft --title "MediaHub $RELEASE_TAG" --notes "CI-tested source and desktop starter installers. CreatorHub is downloaded locally. Installers require Python and Git." "${args[@]}"
           fi
           gh release upload "$RELEASE_TAG" mediahub-source.zip SHA256SUMS.txt MediaHub-macOS.dmg MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > uploaded.json
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp | jq -e --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name==$tag)] | if length==1 then .[0] else error("release not unique") end' > uploaded.json
           python3 - <<'PY'
           import hashlib,json,pathlib
+          import os
           r=json.loads(pathlib.Path("uploaded.json").read_text())
+          assert r["tag_name"]==os.environ["RELEASE_TAG"]
+          assert r["prerelease"]==(os.environ["RELEASE_MODE"]=="dev")
           assets={a["name"]:a for a in r["assets"]}
           for name in ("mediahub-source.zip","SHA256SUMS.txt","MediaHub-macOS.dmg","MediaHub-Windows-Setup.exe"):
               p=pathlib.Path(name)
