@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import time
 import shutil
 import signal
 import subprocess
@@ -78,9 +80,14 @@ def main() -> int:
         from mediahub.access import Access
         from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
         cmd.append("--no-open")
+        # Ignore inherited config-path overrides; keep the checked-out service and DB aligned.
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        env.pop("MEDIAHUB_SUPERVISOR_TOKEN", None)
+        env.pop("DY_CONFIG_PATH", None)
         with instance_lock(DEFAULT_STORE.parent):
             workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
             access = Access.from_env()
+            workbench.upstream_status.managed = True
             with create_server(workbench, args.analytics_port, access) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
@@ -90,13 +97,53 @@ def main() -> int:
                 print(f"MediaHub: {url}", flush=True)
                 if not args.no_open:
                     webbrowser.open(url)
+                proc = None
+                reader = None
+                state = workbench.upstream_status
                 try:
-                    return subprocess.call(cmd, cwd=source)
+                    while not workbench.stop_event.is_set():
+                        state.retry.clear()
+                        state.set("starting", "正在启动 CreatorHub；首次运行可能需要安装依赖和浏览器")
+                        try:
+                            proc = subprocess.Popen(cmd, cwd=source, env=env,
+                                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                    text=True, encoding="utf-8", errors="replace",
+                                                    bufsize=1)
+                            def read_output(child):
+                                with child.stdout:
+                                    for line in child.stdout:
+                                        print(line.rstrip(), flush=True)
+                                        state.output(line)
+                            reader = threading.Thread(target=read_output, args=(proc,), daemon=True)
+                            reader.start()
+                            code = proc.wait()
+                            reader.join(timeout=3)
+                            if state.phase != "failed":
+                                state.set("failed", "CreatorHub 后台已退出，请检查启动日志", code)
+                            else:
+                                state.set("failed", state.message, code)
+                        except OSError as exc:
+                            from mediahub.diagnostics import record, display
+                            detail = record(workbench.logger, exc, "CreatorHub", "启动后台", stage="创建进程")
+                            state.set("failed", display(detail))
+                        workbench.logger.error("CreatorHub startup/exit: %s port=%s exit=%s", state.message, args.port, state.exit_code)
+                        # Keep the workbench available for diagnostics and explicit retry.
+                        while not workbench.stop_event.is_set() and not state.retry.wait(1):
+                            pass
                 finally:
                     workbench.stop_event.set()
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
                     server.shutdown()
                     worker.join(timeout=5)
                     workbench.worker.join(timeout=3)
+                    workbench.report_worker.join(timeout=3)
+                return 0
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
