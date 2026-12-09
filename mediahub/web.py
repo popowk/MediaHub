@@ -20,7 +20,7 @@ from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
 from .backup import backup, list_backups, BackupSchedule
 from .maintenance_handoff import Handoff, TOKEN_ENV
-from .updates import release, stage, current_version, UpdatePreferences
+from .updates import release, stage as stage_update, current_version, UpdatePreferences
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .logs import Logs
@@ -373,7 +373,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                             result=release(preferences["channel"])
                             workbench.last_update=result
                         else:
-                            result=stage(workbench.destination.parent, preferences["channel"], preferences["proxy"])
+                            result=stage_update(workbench.destination.parent, preferences["channel"], preferences["proxy"])
                             workbench.last_update=result
                     workbench.logger.info("maintenance completed operation=%s", parts.path.rsplit("/",1)[-1])
                     self.response(result)
@@ -528,20 +528,20 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not workbench.ai_lock.acquire(blocking=False):
                 self.response({"error": "已有报告正在生成"}, 409)
                 return
-            stage = "读取报告统计数据"
+            report_stage = "读取报告统计数据"
             try:
                 report = workbench.report(parse_qs(parts.query))
                 if not any(m["covered"] for m in report["totals"].values()):
                     self.response({"error": "缺少可比较的历史快照"}, 400)
                     return
-                stage = "调用模型接口 /chat/completions"
+                report_stage = "调用模型接口 /chat/completions"
                 markdown = generate(report, model)
-                stage = "保存本地报告"
+                report_stage = "保存本地报告"
                 record = workbench.history.save(report, model.model, markdown)
                 self.response(record)
             except Exception as exc:
                 detail = log_error(workbench.logger, exc, "AI", "生成运营报告",
-                                   stage=stage, host=service_host(model.base_url), model=model.model)
+                                   stage=report_stage, host=service_host(model.base_url), model=model.model)
                 self.response({"error": error_text(detail), "detail": detail}, 502)
             finally:
                 workbench.ai_lock.release()
