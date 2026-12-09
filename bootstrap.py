@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
 REVISION = "91e08f32c4b4d5d728e00ef0984d5fac58003f30"
+DM_SCOPE_ORIGINAL_SHA = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
 
 
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
@@ -59,7 +60,7 @@ def repair_dm_scope(source: Path) -> str:
     unrelated local edits. Accept LF and Windows CRLF checkouts.
     """
     target = source / "app" / "api" / "messages.py"
-    original_sha = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
+    original_sha = DM_SCOPE_ORIGINAL_SHA
     if target.is_symlink() or not target.is_file() or target.resolve() != source.resolve() / "app" / "api" / "messages.py":
         return "skipped_missing_or_unsafe"
     raw = target.read_bytes()
