@@ -340,6 +340,51 @@ class UnifiedGatewayTest(unittest.TestCase):
             with OPENER.open(base+"/health",timeout=5) as response:
                 self.assertEqual(response.status,200)
 
+    def test_browser_trace_correlates_retry_and_truncated_body(self):
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        upstream=self.fixture()
+        with running(upstream):
+            wb=self.make_workbench(Path(temporary.name),upstream.server_address[1])
+            server=create_server(wb,0)
+            with running(server) as base:
+                failed="a"*24
+                succeeded="b"*24
+                headers={"X-MediaHub-Trace":failed}
+                with self.assertRaises(HTTPError) as err:
+                    OPENER.open(Request(base+"/creatorhub/api/thumb?fixture=short",headers=headers),timeout=5)
+                self.assertEqual(err.exception.code,502)
+                err.exception.close()
+                with OPENER.open(Request(base+"/creatorhub/api/proxies?secret=never-log",headers={"X-MediaHub-Trace":succeeded}),timeout=5) as response:
+                    self.assertEqual(response.status,200)
+                events=[{"id":failed,"kind":"network_error","route":"/creatorhub/api/thumb?secret=never-log","elapsed_ms":123},
+                        {"id":succeeded,"kind":"retry_ok","route":"/creatorhub/api/proxies","elapsed_ms":45},
+                        {"id":"c"*24,"kind":"resource_error","route":"/creatorhub/api/thumb","elapsed_ms":0}]
+                def report():
+                    return OPENER.open(Request(base+"/api/http-diagnostics/browser",
+                        data=json.dumps(events).encode(),method="POST",
+                        headers={"Origin":base,"Content-Type":"application/json"}),timeout=5)
+                with patch.object(server,"schedule_probe") as probe:
+                    with report() as response:
+                        self.assertEqual(response.status,200)
+                    probe.assert_called_once()
+                with OPENER.open(base+"/api/http-diagnostics",timeout=5) as response:
+                    transport=json.load(response)["transport"]
+                self.assertEqual(transport["browser_events"],3)
+                failure,retry,resource=transport["recent"]
+                self.assertEqual(failure["server"]["error"],"IncompleteRead")
+                self.assertEqual(failure["server"]["expected"],20)
+                self.assertEqual(failure["server"]["upstream_bytes"],5)
+                self.assertEqual(retry["server"]["status"],200)
+                self.assertEqual(retry["server"]["stage"],"complete")
+                self.assertTrue(resource["candidates"])
+                self.assertNotIn("never-log",json.dumps(transport))
+                with self.assertRaises(HTTPError) as denied:
+                    OPENER.open(Request(base+"/api/http-diagnostics/browser",data=b"[]",method="POST",
+                        headers={"Origin":"https://other.example","Content-Type":"application/json"}),timeout=5)
+                self.assertEqual(denied.exception.code,403)
+                denied.exception.close()
+
     def test_thumbnail_length_is_verified_before_response(self):
         temporary=tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
