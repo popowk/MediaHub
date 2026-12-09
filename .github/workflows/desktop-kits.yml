@@ -108,6 +108,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
           pattern: desktop-*
@@ -118,3 +124,5 @@ jobs:
           set -euo pipefail
           ls -l out
           gh release upload "$RELEASE_TAG" out/MediaHub-macOS.dmg out/MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Retain latest complete release per channel
+        run: python packaging/prune_releases.py
