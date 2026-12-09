@@ -277,17 +277,41 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.end_headers()
             self.wfile.write(body)
 
+        def access_denied(self, reason):
+            self.server.note("access_denied")
+            site=self.headers.get("Sec-Fetch-Site","")
+            mode=self.headers.get("Sec-Fetch-Mode","")
+            dest=self.headers.get("Sec-Fetch-Dest","")
+            # Only known browser metadata; never record Host/Origin values,
+            # query strings, authorization, or cookies.
+            workbench.logger.warning("HTTP access denied: reason=%s route=%s site=%s mode=%s dest=%s",
+                reason,self.request_context(),
+                site if site in ("none","same-origin","same-site","cross-site") else "other",
+                mode if mode in ("navigate","cors","no-cors","same-origin","websocket") else "other",
+                dest if dest in ("document","iframe","empty","image","script") else "other")
+            self.response({"error":reason,"message":"访问校验未通过；请在新标签页直接输入工作台地址，或查看运行日志"},403)
+            return False
+
         def allowed_origin(self, write=False):
             actual_port = self.server.server_address[1]
             host = f"{access.host}:{actual_port}"
             if self.headers.get("Host") != host:
-                self.response({"error": "invalid host"}, 403)
-                return False
+                return self.access_denied("invalid host")
             origin = self.headers.get("Origin")
             expected = access.origin(actual_port)
-            if (write and origin != expected) or (origin and origin != expected) or self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site"):
-                self.response({"error": "invalid origin"}, 403)
-                return False
+            if (write and origin != expected) or (origin and origin != expected):
+                return self.access_denied("invalid origin")
+            # Opening the inert shell from a bookmark, extension or another
+            # origin is ordinary browser navigation. Allow only top-level GET
+            # documents, not iframes, fetch requests, or any API endpoint.
+            # The existing LAN authentication and frame restrictions still apply.
+            parts=urlsplit(self.path)
+            shell_navigation=(not write and self.command=="GET"
+                and not parts.scheme and not parts.netloc and parts.path in ("/","/creatorhub")
+                and self.headers.get("Sec-Fetch-Mode")=="navigate"
+                and self.headers.get("Sec-Fetch-Dest")=="document")
+            if self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site") and not shell_navigation:
+                return self.access_denied("invalid origin")
             return True
 
         def allowed(self,write=False):
@@ -821,7 +845,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.worker_slots=threading.BoundedSemaphore(self.max_workers)
             self.native_slots=threading.BoundedSemaphore(self.max_native)
             self.stats_lock=threading.Lock()
-            self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"dispatch_timeout":0}
+            self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"dispatch_timeout":0,"access_denied":0}
             super().__init__(*args,**kwargs)
 
         def note(self,key,delta=1):
