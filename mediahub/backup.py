@@ -50,7 +50,7 @@ def backup(directory: Path, automatic=False):
         shutil.rmtree(staging,ignore_errors=True)
         raise
 
-def list_backups(directory: Path):
+def list_backups(directory: Path, limit=100):
     root = Path(directory)/"backups"
     result = []
     for path in sorted(root.glob("*/manifest.json"),reverse=True):
@@ -62,7 +62,7 @@ def list_backups(directory: Path):
                 result.append(data)
         except (OSError,ValueError,KeyError):
             continue
-    return result[:100]
+    return result[:limit] if limit is not None else result
 
 def file_digest(path):
     h=hashlib.sha256()
@@ -168,7 +168,7 @@ class BackupSchedule:
         state["last"]=now
         self.write(state)
         # Prune only completed automatic snapshots with valid, known directory IDs.
-        automatic=[x for x in list_backups(self.directory) if x.get("automatic") is True]
+        automatic=[x for x in list_backups(self.directory,limit=None) if x.get("automatic") is True]
         for old in automatic[14:]:
             ident=old["id"]
             if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}",ident):
