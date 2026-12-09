@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PAYLOAD="$HERE/../Resources/payload"
 DEST="$HOME/Library/Application Support/MediaHub"
@@ -11,9 +12,31 @@ if [ ! -e "$DEST" ]; then
   chmod +x "$TEMP/setup.command" "$TEMP/start.sh"
   mv -n "$TEMP" "$DEST"
 fi
-if [ ! -f "$DEST/setup.command" ]; then
+if [ ! -f "$DEST/launch.py" ]; then
   osascript -e 'display alert "MediaHub" message "Existing install is incomplete. Please inspect the application data folder before reinstalling."'
   exit 1
 fi
-chmod +x "$DEST/setup.command"
-open -a Terminal "$DEST/setup.command"
+mkdir -p "$DEST/data/logs"
+cd "$DEST"
+PYTHON=""
+if [ -x "$DEST/.venv/bin/python" ]; then
+  PYTHON="$DEST/.venv/bin/python"
+else
+  for candidate in python3.12 python3.13 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3,10))'; then
+      PYTHON="$(command -v "$candidate")"
+      break
+    fi
+  done
+fi
+if [ -z "$PYTHON" ]; then
+  osascript -e 'display alert "MediaHub" message "Python 3.10 or newer is required. Install Python 3.12 and Git, then reopen MediaHub."'
+  exit 1
+fi
+# Finder/LaunchServices starts this accessory application, not Terminal.
+# All normal output goes to a local file instead of a console window.
+LOG="$DEST/data/logs/desktop-launch.log"
+if [ -f "$LOG" ] && [ "$(stat -f%z "$LOG")" -gt 2097152 ]; then
+  mv -f "$LOG" "$LOG.1"
+fi
+exec "$PYTHON" "$DEST/launch.py" --tray </dev/null >>"$LOG" 2>&1
