@@ -98,12 +98,20 @@ def write_journal(folder,journal):
 
 def restore(root, folder):
     journal=json.loads((folder/"journal.json").read_text(encoding="utf-8"))
+    if journal["status"] not in {"installing","installed","rolling_back"}:
+        raise ValueError("rollback is not available for this record")
+    for entry in journal["files"]:
+        checked(root,entry["name"])
+        if entry["existed"]:
+            previous=folder/"previous"/entry["name"]
+            if not previous.is_file() or previous.is_symlink() or sha256(previous)!=entry["sha256"]:
+                raise ValueError("rollback file checksum mismatch")
+    journal["status"]="rolling_back"
+    write_journal(folder,journal)
     for entry in reversed(journal["files"]):
         path=checked(root,entry["name"])
         if entry["existed"]:
             previous=folder/"previous"/entry["name"]
-            if sha256(previous)!=entry["sha256"]:
-                raise ValueError("rollback file checksum mismatch")
             atomic_write(path,previous.read_bytes())
         elif path.exists():
             path.unlink()
@@ -120,12 +128,12 @@ def install(root, archive):
     parent=data/"rollbacks"
     parent.mkdir(parents=True,exist_ok=True)
     for f in parent.glob("*/journal.json"):
-        if json.loads(f.read_text(encoding="utf-8")).get("status")=="installing":
+        if json.loads(f.read_text(encoding="utf-8")).get("status") in {"installing","rolling_back"}:
             raise ValueError("incomplete update: roll back before installing again")
     backup(data)
     folder=parent/uuid.uuid4().hex
     folder.mkdir()
-    journal={"tag":marker["tag"],"status":"preparing","files":[]}
+    journal={"tag":marker["tag"],"status":"preparing","files":[],"created_ns":__import__("time").time_ns()}
     with zipfile.ZipFile(archive) as z:
         names=[i.filename for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)]
         for name in names:
@@ -177,6 +185,13 @@ def main():
         folder=ROOT/"data"/"rollbacks"/args.id
         if not (folder/"journal.json").is_file():
             raise ValueError("rollback record not found")
+        candidates=[]
+        for p in (ROOT/"data"/"rollbacks").glob("*/journal.json"):
+            j=json.loads(p.read_text(encoding="utf-8"))
+            if j.get("status") in {"installed","installing","rolling_back"}:
+                candidates.append((j.get("created_ns",p.stat().st_mtime_ns),p.parent.name))
+        if not candidates or max(candidates)[1]!=args.id:
+            raise ValueError("rollback must target the latest active update")
         restore(ROOT,folder)
         print("Application files restored. Database backups retained.")
 
