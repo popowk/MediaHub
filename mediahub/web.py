@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from .instance import instance_lock
 from .backup import backup, list_backups
 from .updates import release, stage, current_version
 from .diagnostics import record as log_error, display as error_text, service_host
@@ -368,17 +369,18 @@ def main():
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--upstream-port", type=int, default=8000)
     args = parser.parse_args()
-    workbench = Workbench(args.source, args.destination, args.upstream_port)
-    access = Access.from_env()
-    with create_server(workbench, args.port, access) as server:
-        workbench.worker.start()
-        print("MediaHub: " + access.origin(args.port), flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            workbench.stop_event.set()
+    with instance_lock(args.destination.parent):
+        workbench = Workbench(args.source, args.destination, args.upstream_port)
+        access = Access.from_env()
+        with create_server(workbench, args.port, access) as server:
+            workbench.worker.start()
+            print("MediaHub: " + access.origin(args.port), flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                workbench.stop_event.set()
 
 
 if __name__ == "__main__":
