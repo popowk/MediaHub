@@ -43,5 +43,5 @@ class AccessLogsTest(unittest.TestCase):
     def test_login_plist(self):
         root=Path("/test/mediahub")
         p=launch_plist(root,"python3")
-        self.assertEqual(p["ProgramArguments"],["python3",str(root/"bootstrap.py"),"--no-open"])
+        self.assertEqual(p["ProgramArguments"],["python3",str(root/"launch.py"),"--no-open"])
         self.assertTrue(p["RunAtLoad"])
