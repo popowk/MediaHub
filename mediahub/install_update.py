@@ -24,7 +24,7 @@ from .updates import inspect_archive, get_json, API, ASSET, DOWNLOAD, MAX_SIZE
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP_FILES = {"bootstrap.py", "README.md", "requirements-optional.txt", "release-info.json",
-             "start.cmd", "start.sh", ".gitignore"}
+             "start.cmd", "start.sh", "setup.cmd", "setup.command", "launch.py", ".gitignore"}
 PACKAGE_DIRS = {"mediahub", "tests", "docs"}
 
 
@@ -151,7 +151,10 @@ def install(root, archive):
         write_journal(folder,journal)
         try:
             for name in names:
-                atomic_write(checked(root,name),z.read(name))
+                destination=checked(root,name)
+                atomic_write(destination,z.read(name))
+                if name in {"start.sh","setup.command"} and os.name!="nt":
+                    destination.chmod(0o755)
             subprocess.run([sys.executable,"-m","compileall","-q","bootstrap.py","mediahub"],
                            cwd=root,check=True)
             subprocess.run([sys.executable,"bootstrap.py","--help"],cwd=root,check=True,
