@@ -58,7 +58,7 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(call.call_count,1)
 
     def test_sync_active_own_account_only(self):
-        with patch("mediahub.catalog.call",return_value={}) as call:
+        with patch("mediahub.catalog.call",return_value={"ok":True,"queued":True,"task_key":"works_sync:1"}) as call:
             self.assertTrue(catalog.sync_account(self.source,8000,1)["accepted"])
             self.assertEqual(call.call_args.args[1],"/api/accounts/1/works/sync?async_mode=true")
             with self.assertRaises(ValueError):
