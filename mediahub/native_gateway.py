@@ -14,6 +14,7 @@ from .diagnostics import record,display
 PREFIX="/creatorhub"
 MAX_BODY=128*1024*1024
 MAX_TEXT=16*1024*1024
+MAX_BUFFER=16*1024*1024
 ROOTS=("/api/","/static/","/guide/")
 EXACT=("/api","/static","/guide","/health")
 # Match a URL beginning at a string/HTML attribute/CSS url token, never the
@@ -22,7 +23,7 @@ ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|g
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
 # Known route words only; never write query strings, credentials, arbitrary
 # IDs or upstream response bodies to the shared application log.
-ROUTE_WORDS=set("api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh".split())
+ROUTE_WORDS=set("api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers bitbrowser config".split())
 
 def safe_route(path):
     return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
@@ -158,11 +159,26 @@ def _native_request(handler,wb,access):
         disposition=response.getheader("Content-Disposition","").lower()
         rewrite=(mime in TEXT_MIMES and response.status!=206
                  and not disposition.startswith("attachment") and handler.command!="HEAD")
+        # HTTPResponse.read(n) and read1(n) can return EOF without raising
+        # IncompleteRead. Validate finite bodies before committing downstream
+        # headers; preserve streaming for SSE and larger downloads.
+        expected=response.length
+        has_body=handler.command!="HEAD" and response.status not in (204,304) and not 100<=response.status<200
+        buffered=has_body and (rewrite or mime.startswith("image/") or
+                    (expected is not None and expected<=MAX_BUFFER and mime!="text/event-stream"))
         adapted=None
-        if rewrite:
-            raw=response.read(MAX_TEXT+1)
-            if len(raw)>MAX_TEXT:
-                raise ValueError("native text exceeds limit")
+        if buffered:
+            limit=MAX_TEXT if rewrite else MAX_BUFFER
+            if expected is not None and expected>limit:
+                raise ValueError("native response exceeds buffer limit")
+            raw=response.read(limit+1)
+            if len(raw)>limit:
+                raise ValueError("native response exceeds buffer limit")
+            if expected is not None and len(raw)!=expected:
+                gateway_log(wb,handler.command,decoded,502,f"upstream body truncated: expected={expected} received={len(raw)}")
+                raise http.client.IncompleteRead(b"",expected-len(raw))
+            adapted=raw
+        if rewrite and has_body:
             if response.getheader("Content-Encoding","identity").lower() not in ("","identity"):
                 raise ValueError("unexpected compressed native text")
             if raw:
@@ -184,8 +200,6 @@ def _native_request(handler,wb,access):
             if low in ("content-type","content-disposition","content-range","accept-ranges","content-encoding"):
                 if not rewrite or low not in ("content-range","accept-ranges","content-encoding"):
                     handler.send_header(key,value)
-            elif low=="content-length" and not rewrite:
-                handler.send_header(key,value)
             elif low=="location":
                 redirect=urlsplit(value)
                 if redirect.netloc==target and redirect.scheme=="http":
@@ -195,8 +209,16 @@ def _native_request(handler,wb,access):
                 elif redirect.scheme or redirect.netloc:
                     continue
                 handler.send_header(key,value)
-        if rewrite:
+        # http.client already decodes chunked framing, so never forward the
+        # upstream raw length when it is chunked or when content was rewritten.
+        if buffered:
             handler.send_header("Content-Length",str(len(adapted)))
+        elif has_body and expected is not None:
+            handler.send_header("Content-Length",str(expected))
+        elif handler.command=="HEAD" and not response.chunked:
+            length_header=response.getheader("Content-Length","")
+            if length_header.isascii() and length_header.isdecimal():
+                handler.send_header("Content-Length",length_header)
         handler.send_header("Cache-Control","no-store")
         handler.send_header("X-Content-Type-Options","nosniff")
         # Only our same-origin shell may frame the native page.
@@ -207,16 +229,21 @@ def _native_request(handler,wb,access):
         handler.end_headers()
         sent=True
         handler.close_connection=True
-        if handler.command!="HEAD":
-            if rewrite:
+        if has_body:
+            if buffered:
                 handler.wfile.write(adapted)
             else:
+                transferred=0
                 while True:
                     chunk=response.read1(65536)
                     if not chunk:
                         break
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
+                    transferred+=len(chunk)
+                if expected is not None and transferred!=expected:
+                    gateway_log(wb,handler.command,decoded,502,f"stream truncated: expected={expected} received={transferred}")
+                    raise http.client.IncompleteRead(b"",expected-transferred)
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
         if not isinstance(exc,(BrokenPipeError,ConnectionResetError)) or not sent:
             detail=record(wb.logger,exc,"CreatorHub","网关转发",host="127.0.0.1",
