@@ -6,6 +6,8 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+import webbrowser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -52,9 +54,10 @@ def main() -> int:
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--analytics-port", type=int, default=8001)
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("端口范围：1–65535")
+    if not all(1 <= p <= 65535 for p in (args.port, args.analytics_port)) or args.port == args.analytics_port:
+        parser.error("两个端口必须不同，范围：1–65535")
     if sys.version_info < (3, 10):
         parser.error("需要 Python 3.10+")
     try:
@@ -65,9 +68,25 @@ def main() -> int:
             return 0
         cmd = [sys.executable, str(source / "creatorhub.py"),
                "start", "--host", "127.0.0.1", "--port", str(args.port), "--skip-node"]
-        if args.no_open:
-            cmd.append("--no-open")
-        return subprocess.call(cmd, cwd=source)
+        from mediahub.web import Workbench, create_server
+        from mediahub.upstream import DEFAULT_DB, DEFAULT_STORE
+        cmd.append("--no-open")
+        workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, args.port)
+        with create_server(workbench, args.analytics_port) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            workbench.worker.start()
+            url = f"http://127.0.0.1:{args.analytics_port}"
+            print(f"MediaHub: {url}", flush=True)
+            if not args.no_open:
+                webbrowser.open(url)
+            try:
+                return subprocess.call(cmd, cwd=source)
+            finally:
+                workbench.stop_event.set()
+                server.shutdown()
+                worker.join(timeout=5)
+                workbench.worker.join(timeout=3)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
