@@ -18,7 +18,7 @@ macOS 可运行 `bash setup.command`，Windows 双击 `setup.cmd`。依赖安装
 
 ### 桌面引导安装包
 
-发布流水线新增 MediaHub-macOS.dmg 和 MediaHub-Windows-Setup.exe 的构建流程，基于已经通过 CI 并发布的自有源码包，校验后生成。macOS App 首次运行将源码复制到 ~/Library/Application Support/MediaHub，随后打开 Terminal 启动托盘控制器；Windows 安装到当前用户 LocalAppData/MediaHub。不会覆盖现有安装，后续使用更新功能。两个引导包均不内置 Python/Git 或 CreatorHub 源码，仍需系统满足上述前置条件。macOS 仅临时签名，未完成 Developer ID 签名和公证；Windows 未完成代码签名。自动构建及真实桌面安装效果需验证。
+发布流水线新增 MediaHub-macOS.dmg 和 MediaHub-Windows-Setup.exe 的构建流程，基于已经通过 CI 并发布的自有源码包，校验后生成。macOS App（LSUIElement 菜单栏应用）首次运行将源码复制到 ~/Library/Application Support/MediaHub，直接后台启动菜单栏控制器，不打开 Terminal；Windows 安装到当前用户 LocalAppData/MediaHub。不会覆盖现有安装，后续使用更新功能。两个引导包均不内置 Python/Git 或 CreatorHub 源码，仍需系统满足上述前置条件。macOS 仅临时签名，未完成 Developer ID 签名和公证；Windows 未完成代码签名。自动构建及真实桌面安装效果需验证。
 
 ## 账号、作品与关键词
 
@@ -140,3 +140,7 @@ Git 检出目录不允许通过该命令覆盖，使用 Git 更新。更新不�
 ### 自动运营报告
 
 在运营报告页创建日报、周报（周一）、月报（每月1日）计划，选择执行时间、固定 UTC 偏移、平台及账号筛选、周期对比和零至多个飞书机器人。新计划默认停用；手动启用后会调用当前配置的 AI 模型、保存完整报告，并向已绑定目标发送确定性指标摘要（不发送完整 AI 文本）。统计上一完整日、自然周或自然月，月报上一周期比较上一自然月。服务必须运行；错过时间仅处理最近符合条件的周期，不回补全部历史。每个计划与截止时间只尝试一次，失败或中断不自动重试，以免重复推送。目标删除或变更后需新建计划，避免发送至意外群组。执行记录保存在 notifications.sqlite，恢复作品或报告数据库不会回退调度状态。固定时区偏移不自动适配夏令时。
+
+### macOS 菜单栏启动
+
+新版 DMG 中的 MediaHub.app 使用 LSUIElement 与 AppKit accessory 激活策略，正常运行仅显示顶部菜单栏 M 图标，不主动打开 Terminal 或保留独立 Python 启动器。原生菜单的创建、状态及菜单更新均在主线程执行；启停、重启和维护任务由独立工作线程处理。启动日志位于 data/logs/desktop-launch.log，托盘错误位于 data/logs/tray.log。既有安装需先更新程序代码并退出旧托盘，再用新版 DMG 的 MediaHub.app 替换旧 App（应用数据目录不会被覆盖）；双击 setup.command 属于终端调试入口，仍会显示终端。登录启动项亦采用菜单栏模式。macOS 27/Python 3.15 实机效果仍待验证；新装建议使用 Python 3.12。
