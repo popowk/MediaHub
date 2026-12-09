@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import re
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError
 from .ai import NoRedirect
@@ -67,11 +68,11 @@ def results(source, job_id):
                             AND j.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')
                             ORDER BY c.id DESC LIMIT 200""",(int(job_id),))
 
-def call(port, path, payload):
+def call(port, path, payload=None, method="POST"):
     # No arbitrary URLs, external requests, redirects, or inherited proxy settings.
     req=Request(f"http://127.0.0.1:{int(port)}"+path,
-                data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type":"application/json","Accept":"application/json"},method="POST")
+                data=json.dumps(payload,ensure_ascii=False).encode("utf-8") if payload is not None else None,
+                headers={"Content-Type":"application/json","Accept":"application/json"},method=method)
     with build_opener(ProxyHandler({}),NoRedirect()).open(req,timeout=25) as response:
         raw=response.read(1024*1024+1)
     if len(raw)>1024*1024:
@@ -107,3 +108,55 @@ def keyword_task(source,port,payload):
                 "max_contents_per_keyword":limit,"max_comments_per_content":0,
                 "include_replies":False,"download_media":False,"download_keywords":[]})
     return {"accepted":True,"job_id":result.get("id") if isinstance(result,dict) else None}
+
+LOGIN_ROUTES = {"douyin":"browser","xhs":"xhs","kuaishou":"kuaishou",
+                "shipinhao":"shipinhao","tiktok":"tiktok"}
+CREATOR_ROUTES = {"douyin":"creator","xhs":"xhs-creator","kuaishou":"kuaishou-creator"}
+LOGIN_STATES = {"opening","waiting","verification","persisted","confirmed","expired","error"}
+
+def account_exists(source, account_id):
+    if type(account_id) is not int or account_id<=0:
+        raise ValueError("invalid account ID")
+    if not any(a["id"]==account_id for a in accounts(source)):
+        raise ValueError("account missing or inactive")
+
+def login_start(source,port,payload):
+    account=payload.get("account_id")
+    if account is not None:
+        account_exists(source,account)
+        path=f"/api/accounts/{account}/relogin/start?scope=auto"
+    else:
+        platform=filter_platform(payload.get("platform",""))
+        scope=payload.get("scope","read")
+        if platform not in LOGIN_ROUTES or scope not in ("read","creator"):
+            raise ValueError("invalid login selection")
+        route=CREATOR_ROUTES.get(platform) if scope=="creator" else LOGIN_ROUTES[platform]
+        if route is None:
+            raise ValueError("invalid login selection")
+        path=f"/api/login/{route}/start"
+    result=call(port,path,{})
+    task=result.get("task_id") if isinstance(result,dict) else None
+    if not isinstance(task,str) or not re.fullmatch(r"[0-9a-f]{32}",task):
+        raise ValueError("invalid upstream login task")
+    return {"task_id":task,"status":"opening"}
+
+def login_poll(port,task):
+    if not isinstance(task,str) or not re.fullmatch(r"[0-9a-f]{32}",task):
+        raise ValueError("invalid upstream login task")
+    result=call(port,"/api/login/browser/poll?task_id="+task,method="GET")
+    if not isinstance(result,dict) or result.get("status") not in LOGIN_STATES:
+        raise ValueError("invalid upstream login task")
+    # Do not relay environment, proxy details, cookies or arbitrary upstream error text.
+    state=result["status"]
+    profile=result.get("profile_status")
+    return {"status":state,"profile_status":profile if profile in ("invalid","error","deferred","ok") else ""}
+
+def account_meta(source,port,payload):
+    account=payload.get("account_id")
+    account_exists(source,account)
+    alias=payload.get("alias","")
+    group=payload.get("group_name","")
+    if not isinstance(alias,str) or not isinstance(group,str) or len(alias)>60 or len(group)>40:
+        raise ValueError("invalid account metadata")
+    call(port,f"/api/accounts/{account}/meta",{"alias":alias.strip(),"group_name":group.strip()},method="PUT")
+    return {"saved":True}
