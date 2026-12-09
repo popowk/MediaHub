@@ -243,6 +243,82 @@ class UnifiedGatewayTest(unittest.TestCase):
                     self.assertNotIn("private test payload",str(data))
                 self.assertEqual(read("/api/catalog/accounts")[1][0]["id"],1)
 
+    def test_gateway_capacity_keeps_local_health_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream=self.fixture()
+            with running(upstream):
+                wb=self.make_workbench(Path(tmp),upstream.server_address[1])
+                server=create_server(wb,0)
+                with running(server) as base:
+                    for _ in range(server.max_native):
+                        self.assertTrue(server.native_slots.acquire(blocking=False))
+                    try:
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(base+"/creatorhub/api/matrix/accounts",timeout=5)
+                        self.assertEqual(err.exception.code,503)
+                        err.exception.close()
+                        with OPENER.open(base+"/health",timeout=5) as response:
+                            self.assertEqual(json.load(response)["status"],"ok")
+                        with OPENER.open(base+"/api/http-diagnostics",timeout=5) as response:
+                            self.assertEqual(json.load(response)["native_busy"],1)
+                    finally:
+                        for _ in range(server.max_native):
+                            server.native_slots.release()
+                    with OPENER.open(base+"/creatorhub/api/matrix/accounts",timeout=5) as response:
+                        self.assertEqual(response.status,200)
+
+    def test_worker_exhaustion_returns_http_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=self.make_workbench(Path(tmp),1)
+            server=create_server(wb,0)
+            with running(server) as base:
+                for _ in range(server.max_workers):
+                    self.assertTrue(server.worker_slots.acquire(blocking=False))
+                try:
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/health",timeout=5)
+                    self.assertEqual(err.exception.code,503)
+                    self.assertEqual(json.load(err.exception),{"error":"busy"})
+                    err.exception.close()
+                finally:
+                    for _ in range(server.max_workers):
+                        server.worker_slots.release()
+                with OPENER.open(base+"/health",timeout=5) as response:
+                    self.assertEqual(json.load(response)["status"],"ok")
+                with patch("mediahub.web.threading.Thread.start",side_effect=RuntimeError("test thread limit")):
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/health",timeout=5)
+                    self.assertEqual(err.exception.code,503)
+                    err.exception.close()
+                with OPENER.open(base+"/api/http-diagnostics",timeout=5) as response:
+                    stats=json.load(response)
+                    self.assertEqual(stats["rejected"],1)
+                    self.assertEqual(stats["thread_errors"],1)
+
+    def test_dispatch_timeout_and_buffered_header_failure_return_http(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=self.make_workbench(Path(tmp),1)
+            with running(create_server(wb,0)) as base:
+                with patch("mediahub.web.bridge_request",side_effect=TimeoutError("test timeout")):
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/api/status",timeout=5)
+                    self.assertEqual(err.exception.code,504)
+                    self.assertEqual(json.load(err.exception)["detail"]["exception"],"TimeoutError")
+                    err.exception.close()
+                def fail_after_status(handler,shared):
+                    handler.send_response(200)
+                    handler.send_header("X-Test","discard")
+                    raise RuntimeError("test before headers")
+                with patch("mediahub.web.bridge_request",side_effect=fail_after_status):
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(base+"/api/status",timeout=5)
+                    self.assertEqual(err.exception.code,500)
+                    self.assertIsNone(err.exception.headers.get("X-Test"))
+                    self.assertEqual(json.load(err.exception)["detail"]["exception"],"RuntimeError")
+                    err.exception.close()
+                with OPENER.open(base+"/health",timeout=5) as response:
+                    self.assertEqual(response.status,200)
+
     def test_rewrite_only_root_urls(self):
         raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'
         result=adapt_text(raw,"text/javascript")
