@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import tempfile
 import json
 import os
 import socket
@@ -48,6 +50,47 @@ def prepare() -> Path:
     if git("rev-parse", "HEAD", cwd=UPSTREAM, capture=True) != REVISION:
         raise RuntimeError("上游版本已变化；请勿覆盖已有数据或本地修改")
     return UPSTREAM
+
+
+def repair_dm_scope(source: Path) -> str:
+    """Correct a verified local upstream Python scoping defect only.
+
+    Do not distribute upstream source, modify its repository, or overwrite
+    unrelated local edits. Accept LF and Windows CRLF checkouts.
+    """
+    target = source / "app" / "api" / "messages.py"
+    original_sha = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
+    if target.is_symlink() or not target.is_file() or target.resolve() != source.resolve() / "app" / "api" / "messages.py":
+        return "skipped_missing_or_unsafe"
+    raw = target.read_bytes()
+    lf = raw.replace(b"\r\n", b"\n")
+    old = b"    async def _fetch_conversations():\n        nonlocal source\n"
+    new = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
+
+    def blob_sha(data):
+        return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+    if lf.count(new) == 1 and blob_sha(lf.replace(new,old,1)) == original_sha:
+        return "already_fixed"
+    if blob_sha(lf) != original_sha or lf.count(old) != 1:
+        return "skipped_unrecognized_source"
+    line_end = b"\r\n" if b"\r\n" in raw else b"\n"
+    updated = raw.replace(old.replace(b"\n",line_end),new.replace(b"\n",line_end),1)
+    if updated == raw:
+        return "skipped_unrecognized_source"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-dm-",delete=False) as output:
+            temporary=Path(output.name)
+            output.write(updated)
+        temporary.chmod(target.stat().st_mode & 0o777)
+        if target.read_bytes() != raw:
+            return "skipped_changed_source"
+        os.replace(temporary,target)
+        return "applied"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -111,6 +154,14 @@ def main() -> int:
                         stage = "准备源码"
                         try:
                             source = prepare()
+                            # Personal local compatibility repair, after the pinned revision
+                            # is verified. No upstream data or user settings are changed.
+                            try:
+                                result = repair_dm_scope(source)
+                                workbench.logger.info("CreatorHub DM scope repair: %s",result)
+                            except OSError as exc:
+                                from mediahub.diagnostics import record
+                                record(workbench.logger,exc,"CreatorHub","私信兼容修复")
                             print(json.dumps({"upstream": SOURCE, "revision": REVISION,
                                               "directory": str(source)}, ensure_ascii=False), flush=True)
                             cmd = [sys.executable, str(source / "creatorhub.py"), "start",
