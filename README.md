@@ -26,6 +26,28 @@ python -m mediahub.upstream
 
 从本地上游数据库只读导入作品数据，保存到独立的 data/metrics.sqlite。可重复运行；上游记录中的默认零在没有明确证据时记为未知。若上游数据库使用自定义路径，独立工作台可通过 python -m mediahub.web --source <路径> 启动。自动导入仅记录已由 CreatorHub 同步的作品，不会自行触发平台采集。日志在 data/logs/workbench.log（按大小轮转）。
 
+## AI 运营报告（开发版）
+
+启动前设置 OpenAI 兼容模型参数，例如本机模型（地址和模型名称按实际服务修改）：
+
+macOS：
+
+```sh
+export MEDIAHUB_AI_BASE_URL=http://127.0.0.1:8080/v1
+export MEDIAHUB_AI_MODEL=local-model
+python3 bootstrap.py
+```
+
+Windows PowerShell：
+
+```powershell
+$env:MEDIAHUB_AI_BASE_URL = "http://127.0.0.1:8080/v1"
+$env:MEDIAHUB_AI_MODEL = "local-model"
+py -3 bootstrap.py
+```
+
+远程模型使用 HTTPS；如需认证，通过环境变量 MEDIAHUB_AI_API_KEY 注入密钥，不要提交到仓库。页面查询后点击生成 AI 报告；仅发送匿名汇总指标，缺少可比较快照时拒绝生成。支持 Markdown 下载。暂未提供模型配置界面、报告历史、Word/PDF/Excel 工作簿导出。
+
 ## 目标
 
 - 抖音、视频号、小红书、快手、TikTok，多账号隔离、账号分组、自有作品数据及独立历史快照
@@ -38,4 +60,4 @@ python -m mediahub.upstream
 
 ## 状态
 
-已接入独立本地报表工作台及自动快照导入；AI 生成、局域网、安装包、平台真实采集仍未完成。实际平台数据权限、登录与私信能力均需真机验证。不得将缺失数据视为零。局域网认证未实现前不得对外监听。不得提交账号凭据、浏览器配置、数据库、私信或上游源码。
+已接入独立本地报表工作台及自动快照导入；AI 报告接口和 Markdown 导出已接入，实际模型调用尚待验证；局域网、安装包、平台真实采集仍未完成。实际平台数据权限、登录与私信能力均需真机验证。不得将缺失数据视为零。局域网认证未实现前不得对外监听。不得提交账号凭据、浏览器配置、数据库、私信或上游源码。
