@@ -264,6 +264,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                             workbench.logger.info("notification sent=%d failed=%d",
                                 sum(r["status"] == "sent" for r in results),
                                 sum(r["status"] == "failed" for r in results))
+                            for result in results:
+                                if result.get("detail"):
+                                    workbench.logger.error("failure %s", json.dumps(result["detail"], ensure_ascii=False, separators=(",", ":")))
                             self.response(results)
                         finally:
                             workbench.notify_lock.release()
@@ -300,17 +303,20 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not workbench.ai_lock.acquire(blocking=False):
                 self.response({"error": "已有报告正在生成"}, 409)
                 return
+            stage = "读取报告统计数据"
             try:
                 report = workbench.report(parse_qs(parts.query))
                 if not any(m["covered"] for m in report["totals"].values()):
                     self.response({"error": "缺少可比较的历史快照"}, 400)
                     return
+                stage = "调用模型接口 /chat/completions"
                 markdown = generate(report, model)
+                stage = "保存本地报告"
                 record = workbench.history.save(report, model.model, markdown)
                 self.response(record)
             except Exception as exc:
                 detail = log_error(workbench.logger, exc, "AI", "生成运营报告",
-                                   stage="模型请求或保存报告", host=service_host(model.base_url), model=model.model)
+                                   stage=stage, host=service_host(model.base_url), model=model.model)
                 self.response({"error": error_text(detail), "detail": detail}, 502)
             finally:
                 workbench.ai_lock.release()
