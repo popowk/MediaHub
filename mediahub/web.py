@@ -31,6 +31,7 @@ from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .schedules import Schedules
 from .account_sync import AccountSync
+from .alerts import Alerts
 from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_comparison, export_csv
@@ -63,6 +64,7 @@ class Workbench:
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
+        self.alerts = Alerts(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
@@ -136,6 +138,7 @@ class Workbench:
                 try:
                     added = self.dm_queue.scan(self.source, self.notifications)
                     sent = self.dm_queue.drain(self.notifications)
+                    self.alerts.tick(self)
                     if added or sent:
                         self.logger.info("dm queued=%d sent=%d", added, sent)
                 except Exception as exc:
@@ -238,6 +241,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         self.response({"error":"not found"},404)
                 elif parts.path == "/api/account-sync":
                     self.response(workbench.account_sync.public())
+                elif parts.path == "/api/alerts":
+                    self.response(workbench.alerts.public())
                 elif parts.path == "/api/schedules":
                     self.response({"plans":workbench.schedules.public(),"runs":workbench.schedules.runs()})
                 elif parts.path == "/api/model":
@@ -302,6 +307,22 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path in ("/api/alerts/create","/api/alerts/enable","/api/alerts/delete"):
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("invalid payload")
+                    if parts.path.endswith("/create"):
+                        result=workbench.alerts.create(payload,workbench)
+                    elif parts.path.endswith("/enable"):
+                        result=workbench.alerts.enable(payload.get("id"),payload.get("enabled"))
+                    else:
+                        result=workbench.alerts.delete(payload.get("id"))
+                    self.response(result)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"数据异常提醒","配置规则")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
+                return
             if parts.path in ("/api/schedules/create","/api/schedules/enable","/api/schedules/delete"):
                 try:
                     payload=self.json_body()
