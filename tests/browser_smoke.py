@@ -1,0 +1,85 @@
+"""Exercise the real local HTTP UI in a browser, without external platform access."""
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+
+from playwright.sync_api import sync_playwright, expect
+from mediahub.web import Workbench, create_server
+
+
+def main():
+    out = Path("browser-preview")
+    out.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        source=root/"upstream.sqlite"
+        with closing(sqlite3.connect(source)) as db,db:
+            db.executescript("""
+            CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,nickname TEXT,alias TEXT,group_name TEXT,status TEXT,account_role TEXT,follower_count INTEGER,aweme_count INTEGER);
+            INSERT INTO douyinaccount VALUES(1,'douyin','演示账号','运营账号 A','产品组','active','hybrid',1000,1);
+            INSERT INTO douyinaccount VALUES(2,'xhs','演示账号','运营账号 B','产品组','active','hybrid',800,1);
+            CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,media_type TEXT,create_time INTEGER,fetched_at TEXT,status TEXT,play_count INTEGER,like_count INTEGER,comment_count INTEGER,share_count INTEGER,collect_count INTEGER);
+            INSERT INTO accountwork VALUES(1,'douyin',1,'demo-1','产品演示','video',1790000000,'2026-12-09','',175,24,4,3,2);
+            INSERT INTO accountwork VALUES(2,'xhs',2,'demo-2','产品演示','video',1790000000,'2026-12-09','',140,19,2,1,1);
+            CREATE TABLE keywordcollectionjob(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,keywords TEXT,status TEXT,current_step TEXT,content_count INTEGER,comment_count INTEGER,error_count INTEGER,created_at TEXT,finished_at TEXT,source_type TEXT);
+            """)
+        service=Workbench(source,root/"data"/"metrics.sqlite",65534)
+        now=datetime.now(timezone.utc)
+        for p,a,item,delta in [("douyin","1","demo-1",75),("xhs","2","demo-2",40)]:
+            service.store.observe(p,a,item,now-timedelta(days=8),{"plays":100,"likes":10},"demo")
+            service.store.observe(p,a,item,now-timedelta(days=1),{"plays":100+delta,"likes":20},"demo")
+        server=create_server(service,0)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        errors=[]
+        try:
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch()
+                page=browser.new_page(viewport={"width":1440,"height":1000},color_scheme="light")
+                page.on("pageerror",lambda error: errors.append(str(error)))
+                page.goto("http://127.0.0.1:"+str(server.server_address[1]))
+                expect(page.locator("#cards .kpi")).to_have_count(7)
+                expect(page.locator("#platform-chart .chart-row")).to_have_count(2)
+                expect(page.locator("#platform-chart .chart-value").first).to_have_text("75")
+                expect(page.locator("#report-group option")).to_have_count(2)
+                expect(page.locator("#accounts-platform option")).to_have_count(6)
+                expect(page.locator("#login-platform option")).to_have_count(5)
+                expect(page.locator("#trend-metric option")).to_have_count(7)
+                page.screenshot(path=str(out/"overview-light.png"),full_page=True)
+                page.locator("#platform-chart-metric").select_option("likes")
+                expect(page.locator("#platform-chart .chart-value").first).to_have_text("10")
+                page.locator("#tab-ai").click()
+                expect(page.locator("#ai-pane")).to_be_visible()
+                expect(page.locator("#overview-pane")).not_to_be_visible()
+                page.locator("#tab-overview").click()
+                expect(page.locator("#overview-pane")).to_be_visible()
+                for tab in ("account-list","work-list","keyword-list","notify-view","logs-view","settings-view","report"):
+                    page.locator(f'.nav-button[data-tab="{tab}"]').click()
+                    expect(page.locator("#view-"+tab)).to_be_visible()
+                page.locator("#report-group").select_option("产品组")
+                page.locator("#report-account-summary").click()
+                page.locator("#report-account-options input[value='1']").check()
+                page.locator("#filters button[type=submit]").click()
+                expect(page.locator("#accounts tr")).to_have_count(1)
+                expect(page.locator("#accounts")).to_contain_text("运营账号 A")
+                page.emulate_media(color_scheme="dark")
+                page.screenshot(path=str(out/"overview-dark.png"),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
+                page.screenshot(path=str(out/"overview-mobile.png"),full_page=True)
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "mobile page overflows"
+                assert not errors, errors
+                browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            for handler in list(service.logger.handlers):
+                service.logger.removeHandler(handler)
+                handler.close()
+
+
+if __name__=="__main__":
+    main()
