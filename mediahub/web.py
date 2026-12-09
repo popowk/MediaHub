@@ -452,6 +452,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path in ("/api/catalog/login-start", "/api/catalog/login-poll", "/api/catalog/account-meta"):
+                payload={}
                 try:
                     payload = self.json_body()
                     if not isinstance(payload, dict):
@@ -481,8 +482,17 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 except UpstreamUnavailable as exc:
                     self.response({"error":str(exc),"upstream":exc.state},503)
                 except Exception as exc:
-                    detail = log_error(workbench.logger, exc, "CreatorHub", "账号登录或分组设置", host="127.0.0.1", stage=f"HTTP 127.0.0.1:{workbench.upstream_port}{parts.path}")
-                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
+                    operation={"/api/catalog/login-start":"启动账号登录","/api/catalog/login-poll":"查询登录状态","/api/catalog/account-meta":"保存账号分组"}[parts.path]
+                    context=payload if isinstance(payload,dict) else {}
+                    platform=context.get("platform")
+                    account=context.get("account_id")
+                    scope=context.get("scope")
+                    detail = log_error(workbench.logger, exc, "CreatorHub", operation, host="127.0.0.1",
+                        platform=platform if platform in ("douyin","shipinhao","xhs","kuaishou","tiktok") else "",
+                        account=str(account) if type(account) is int else "",
+                        stage=scope if scope in ("read","creator","auto") else operation)
+                    status=exc.code if isinstance(exc,catalog.HTTPError) and exc.code in (400,401,403,404,409,422,503) else 400 if isinstance(exc,ValueError) else 502
+                    self.response({"error":error_text(detail),"detail":detail},status)
                 return
             if parts.path == "/api/account-sync/configure":
                 try:

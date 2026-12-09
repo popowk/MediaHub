@@ -150,6 +150,17 @@ def describe(exc, component, operation, **context):
     if isinstance(exc, HTTPError):
         detail["http_status"] = exc.code
         message = HTTP_REASONS.get(exc.code, "远端服务返回 HTTP 错误")
+        route=getattr(exc,"creatorhub_route",None)
+        if component=="CreatorHub":
+            message={400:"CreatorHub 拒绝请求",401:"CreatorHub 认证失败",403:"CreatorHub 拒绝访问",404:"CreatorHub 接口或任务不存在",409:"CreatorHub 任务或窗口冲突",422:"CreatorHub 请求参数校验失败",503:"CreatorHub 服务尚未就绪"}.get(exc.code,"CreatorHub 返回 HTTP 错误")
+            if isinstance(route,str):
+                detail["upstream_route"]=route
+                detail["stage"]="HTTP "+route
+                reason=getattr(exc,"creatorhub_reason","")
+                if reason:
+                    message+="："+reason
+                else:
+                    message+="；未返回可安全显示的具体原因，请查看 CreatorHub 日志"
         try:
             data = json.loads(exc.read(16384))
             error = data.get("error", {}) if isinstance(data,dict) else {}

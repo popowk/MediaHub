@@ -1,4 +1,9 @@
 import sqlite3
+import io
+import json
+from urllib.error import HTTPError
+from unittest.mock import MagicMock
+from mediahub.diagnostics import describe
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,6 +75,8 @@ class CatalogTest(unittest.TestCase):
         with patch("mediahub.catalog.call",return_value={"task_id":token}) as call:
             self.assertEqual(catalog.login_start(self.source,8000,{"platform":"douyin","scope":"creator"})["task_id"],token)
             self.assertEqual(call.call_args.args[1],"/api/login/creator/start")
+            self.assertEqual(call.call_args.args,(8000,"/api/login/creator/start"))
+            self.assertEqual(call.call_args.kwargs,{"method":"POST"})
             catalog.login_start(self.source,8000,{"account_id":1})
             self.assertEqual(call.call_args.args[1],"/api/accounts/1/relogin/start?scope=auto")
             with self.assertRaises(ValueError):
@@ -90,3 +97,41 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(call.call_args.args[2],{"alias":"新备注","group_name":"运营"})
             with self.assertRaises(ValueError):
                 catalog.account_meta(self.source,8000,{"account_id":3,"alias":"other"})
+
+    def test_actual_login_request_has_no_fingerprint_body(self):
+        response=MagicMock()
+        response.__enter__.return_value.read.return_value=json.dumps({"task_id":"a"*32}).encode()
+        routes={"douyin":"browser","xhs":"xhs","kuaishou":"kuaishou","shipinhao":"shipinhao","tiktok":"tiktok"}
+        with patch("mediahub.catalog.build_opener") as opener:
+            opener.return_value.open.return_value=response
+            for platform,route in routes.items():
+                for scope in ("read","creator") if platform in ("douyin","xhs","kuaishou") else ("read",):
+                    catalog.login_start(self.source,8000,{"platform":platform,"scope":scope})
+                    req=opener.return_value.open.call_args.args[0]
+                    actual=catalog.CREATOR_ROUTES[platform] if scope=="creator" else route
+                    self.assertEqual(req.full_url,"http://127.0.0.1:8000/api/login/"+actual+"/start")
+                    self.assertEqual(req.get_method(),"POST")
+                    self.assertIsNone(req.data)
+                    self.assertIsNone(req.get_header("Content-type"))
+            catalog.login_start(self.source,8000,{"account_id":1})
+            req=opener.return_value.open.call_args.args[0]
+            self.assertTrue(req.full_url.endswith("/api/accounts/1/relogin/start?scope=auto"))
+            self.assertIsNone(req.data)
+
+    def test_creatorhub_http_errors_show_actual_safe_reason(self):
+        for body,expected in [
+            ({"detail":"仅指纹浏览器环境支持登录前指纹配置"},"普通本地浏览器不接受"),
+            ({"detail":"浏览器环境不可用：/private/secret-path"},"浏览器环境不可用"),
+            ({"detail":"secret-token"},"未返回可安全显示"),
+        ]:
+            exc=HTTPError("http://127.0.0.1:8000/api/login/browser/start",400,"Bad Request",{},io.BytesIO(json.dumps(body).encode()))
+            with patch("mediahub.catalog.build_opener") as opener:
+                opener.return_value.open.side_effect=exc
+                with self.assertRaises(HTTPError) as raised:
+                    catalog.login_start(self.source,8000,{"platform":"douyin","scope":"read"})
+                d=describe(raised.exception,"CreatorHub","启动账号登录")
+                self.assertEqual(d["http_status"],400)
+                self.assertEqual(d["upstream_route"],"POST /api/login/browser/start")
+                self.assertIn(expected,d["message"])
+                self.assertNotIn("模型接口",d["message"])
+                self.assertNotIn("secret",json.dumps(d))
