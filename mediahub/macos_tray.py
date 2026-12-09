@@ -39,7 +39,7 @@ class Worker:
 
     def emit_status(self):
         state = self.supervisor.status()
-        title = "运行中" if state["running"] else "等待重试" if state["wanted"] else "已停止"
+        title = ("网页无响应" if state.get("health_failures",0)>=3 else "运行中") if state["running"] else "等待重试" if state["wanted"] else "已停止"
         self.events.put(("status", title))
 
     def execute(self, command):
