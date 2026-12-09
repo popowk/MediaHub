@@ -15,8 +15,7 @@ import uuid
 
 from .ai import generate
 from .backup import backup, list_backups
-from .updates import release, stage
-from . import __version__
+from .updates import release, stage, current_version
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .logs import Logs
@@ -163,7 +162,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan})
                 elif parts.path == "/api/maintenance":
-                    self.response({"version": __version__, "update": workbench.last_update,
+                    self.response({"version": current_version(), "update": workbench.last_update,
                                    "backups": list_backups(workbench.destination.parent)})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
                     q = parse_qs(parts.query)
