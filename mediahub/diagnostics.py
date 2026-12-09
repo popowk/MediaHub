@@ -1,0 +1,187 @@
+"""Structured, bounded diagnostics without raw external payloads or secrets."""
+from __future__ import annotations
+
+import errno
+import json
+from pathlib import Path
+import socket
+import sqlite3
+import ssl
+import traceback
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+import uuid
+
+HTTP_REASONS = {
+    400: "请求参数或模型接口不兼容", 401: "认证失败：API Key 无效、缺失或过期",
+    403: "服务拒绝访问：权限不足或访问受限", 404: "请求接口或模型不存在",
+    408: "服务端请求超时", 413: "请求内容超过服务限制",
+    422: "请求参数无法被服务处理", 429: "请求频率或额度超限",
+    500: "服务端内部错误", 502: "上游网关响应异常",
+    503: "服务暂不可用", 504: "上游网关超时",
+    522: "代理连接源站超时", 524: "代理等待源站响应超时",
+}
+# Only explicitly recognized application errors may be displayed verbatim.
+KNOWN = {
+    "invalid AI base URL": "AI Base URL 格式无效",
+    "AI endpoint must use HTTPS or local HTTP": "AI 接口必须使用 HTTPS 或本机 HTTP",
+    "AI model is not configured": "尚未配置 AI 模型",
+    "no work observations available": "没有作品观测数据",
+    "no comparable observations available": "缺少可比较的历史快照",
+    "AI response too large": "模型响应超过 2 MiB 限制",
+    "empty AI response": "模型返回的文本为空",
+    "AI response missing choices": "模型响应缺少 choices 数组",
+    "AI response missing message content": "模型响应缺少 message.content",
+    "invalid Feishu webhook URL": "飞书 Webhook 地址不符合官方格式",
+    "invalid destination name": "推送目标名称无效",
+    "invalid destination": "Webhook 或签名配置无效",
+    "invalid DM filter": "私信平台或账号筛选条件无效",
+    "too many destinations": "推送目标数量超过20个",
+    "select destinations": "未选择推送目标",
+    "invalid message": "推送消息为空或超过长度限制",
+    "unknown destination": "推送目标不存在或已删除",
+    "oversized webhook response": "飞书响应超过 64 KiB 限制",
+    "webhook rejected message": "飞书拒绝消息",
+    "invalid model configuration": "模型配置字段无效",
+    "invalid API key": "API Key 格式无效",
+    "configuration too long": "配置字段超过长度限制",
+    "invalid control character": "配置包含不允许的控制字符",
+    "base URL and model are both required": "Base URL 与模型名称必须同时填写",
+    "expected JSON": "请求 Content-Type 必须为 application/json",
+    "invalid body length": "请求正文长度无效",
+    "invalid payload": "请求 JSON 结构无效",
+    "start must precede end": "开始时间必须早于结束时间",
+    "unknown platform": "不支持的平台标识",
+    "invalid log level": "日志级别无效",
+}
+SQL_REASONS = {
+    "database is locked": "SQLite 数据库被其他事务锁定",
+    "database table is locked": "SQLite 数据表被锁定",
+    "unable to open database file": "SQLite 无法打开数据库文件",
+    "attempt to write a readonly database": "SQLite 数据库为只读",
+    "database disk image is malformed": "SQLite 数据库文件损坏",
+    "database or disk is full": "SQLite 数据库或磁盘空间不足",
+    "file is not a database": "文件不是有效的 SQLite 数据库",
+    "no such table: accountwork": "上游数据库缺少 accountwork 作品表",
+    "no such table: dmmessage": "上游数据库缺少 dmmessage 私信表",
+}
+PROVIDER_CODES = {
+    "invalid_api_key": "服务商报告 API Key 无效",
+    "model_not_found": "服务商报告模型不存在",
+    "insufficient_quota": "服务商报告余额或额度不足",
+    "rate_limit_exceeded": "服务商报告请求频率超限",
+    "context_length_exceeded": "服务商报告上下文超限",
+    "invalid_request_error": "服务商报告请求参数错误",
+    "authentication_error": "服务商报告认证失败",
+}
+class ProviderError(RuntimeError):
+    def __init__(self, code):
+        self.code = code if type(code) is int else None
+        super().__init__("webhook rejected message")
+
+def service_host(url):
+    try:
+        p = urlsplit(url)
+        return p.hostname or ""
+    except (ValueError, TypeError):
+        return ""
+
+def describe(exc, component, operation, **context):
+    detail = {"component": component, "operation": operation,
+              "exception": type(exc).__name__, "incident": uuid.uuid4().hex[:12]}
+    # Callers supply only non-secret, bounded metadata. Never include URL paths,
+    # model credentials, private messages, query strings or arbitrary request bodies.
+    for key in ("host", "model", "platform", "account", "stage"):
+        value = context.get(key)
+        if isinstance(value,str) and value:
+            detail[key] = "".join(c for c in value[:160] if c.isprintable())
+    reason = exc.reason if isinstance(exc, URLError) and not isinstance(exc,HTTPError) else exc
+    if isinstance(exc, HTTPError):
+        detail["http_status"] = exc.code
+        message = HTTP_REASONS.get(exc.code, "远端服务返回 HTTP 错误")
+        try:
+            data = json.loads(exc.read(16384))
+            error = data.get("error", {}) if isinstance(data,dict) else {}
+            code = error.get("code") if isinstance(error,dict) else None
+            if isinstance(code,str) and code in PROVIDER_CODES:
+                detail["provider_code"] = code
+                message += "；" + PROVIDER_CODES[code]
+            elif type(code) is int:
+                detail["provider_code"] = code
+        except Exception:
+            pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    elif isinstance(exc, ProviderError):
+        message = "飞书接口拒绝消息"
+        if exc.code is not None:
+            detail["provider_code"] = exc.code
+            message += f"（业务错误码 {exc.code}）"
+    elif isinstance(reason, ssl.SSLCertVerificationError):
+        message = "TLS 证书验证失败：检查证书信任、域名和有效期"
+    elif isinstance(reason, ssl.SSLError):
+        message = "TLS 握手或加密连接失败"
+    elif isinstance(reason, socket.gaierror):
+        message = "DNS 解析失败：无法解析服务地址"
+    elif isinstance(reason, TimeoutError):
+        message = "网络请求超时：服务未在规定时间内响应"
+    elif isinstance(reason, ConnectionRefusedError):
+        message = "连接被拒绝：检查服务是否启动及端口"
+    elif isinstance(reason, ConnectionResetError):
+        message = "连接被远端重置"
+    elif isinstance(exc, json.JSONDecodeError):
+        message = f"响应或配置不是有效 JSON（第 {exc.lineno} 行，第 {exc.colno} 列）"
+    elif isinstance(exc, sqlite3.Error):
+        message = SQL_REASONS.get(str(exc), "SQLite 数据库操作失败")
+        name = getattr(exc,"sqlite_errorname",None)
+        if name:
+            detail["sqlite_error"] = name
+        code = getattr(exc,"sqlite_errorcode",None)
+        if type(code) is int:
+            detail["sqlite_code"] = code
+    elif isinstance(exc, FileNotFoundError):
+        message = "所需文件或目录不存在"
+    elif isinstance(exc, PermissionError):
+        message = "文件或目录访问权限不足"
+    elif isinstance(reason, OSError):
+        code = reason.errno
+        if type(code) is int:
+            detail["errno"] = code
+        message = {errno.ENOSPC:"磁盘空间不足", errno.EACCES:"访问权限不足",
+                   errno.ECONNREFUSED:"连接被拒绝", errno.ETIMEDOUT:"连接超时",
+                   errno.EADDRINUSE:"端口已被占用"}.get(code,"系统或网络 I/O 操作失败")
+    elif isinstance(exc, URLError):
+        message = "网络连接失败：检查代理、网络及服务地址"
+    elif isinstance(exc, (ValueError, RuntimeError)) and str(exc) in KNOWN:
+        message = KNOWN[str(exc)]
+    elif isinstance(exc, KeyError):
+        message = "程序或接口响应缺少必要字段"
+    elif isinstance(exc, (TypeError, IndexError, AttributeError)):
+        message = "程序处理的数据结构与预期不一致"
+    else:
+        message = "未识别的程序异常，请结合异常类型及代码位置排查"
+    detail["message"] = message
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    detail["stack"] = [{"file":Path(f.filename).name,"line":f.lineno,"function":f.name}
+                       for f in frames[-6:]]
+    return detail
+
+def record(logger, exc, component, operation, **context):
+    detail = describe(exc,component,operation,**context)
+    logger.error("failure %s",json.dumps(detail,ensure_ascii=False,separators=(",",":")))
+    return detail
+
+def display(detail):
+    suffix = []
+    if "http_status" in detail:
+        suffix.append("HTTP " + str(detail["http_status"]))
+    if "provider_code" in detail:
+        suffix.append("服务错误码 " + str(detail["provider_code"]))
+    suffix.append(detail["exception"])
+    if detail["stack"]:
+        f = detail["stack"][-1]
+        suffix.append(f"{f['file']}:{f['line']}")
+    return detail["message"] + " · " + " · ".join(suffix)
