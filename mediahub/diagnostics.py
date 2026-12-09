@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+import re
 from pathlib import Path
 import socket
 import sqlite3
@@ -199,6 +200,14 @@ def describe(exc, component, operation, **context):
         message = "网络连接失败：检查代理、网络及服务地址"
     elif isinstance(exc, (ValueError, RuntimeError)) and str(exc) in KNOWN:
         message = KNOWN[str(exc)]
+    elif isinstance(exc, UnboundLocalError):
+        # Only retain a syntactically valid local variable name, never arbitrary exception text.
+        match = re.fullmatch(r"(?:cannot access local variable '([A-Za-z_][A-Za-z0-9_]{0,63})' where it is not associated with a value|local variable '([A-Za-z_][A-Za-z0-9_]{0,63})' referenced before assignment)", str(exc))
+        variable = next((x for x in match.groups() if x), None) if match else None
+        message = "程序局部变量在赋值前被使用"
+        if variable:
+            detail["variable"] = variable
+            message += f"：{variable}"
     elif isinstance(exc, KeyError):
         message = "程序或接口响应缺少必要字段"
     elif isinstance(exc, (TypeError, IndexError, AttributeError)):
