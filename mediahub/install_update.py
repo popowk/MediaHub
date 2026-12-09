@@ -1,0 +1,189 @@
+"""Offline application of a verified source release, with rollback journal.
+
+Run only when MediaHub and CreatorHub are stopped. User data, upstream checkout,
+virtual environments and unknown local files are not replaced.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+import zipfile
+
+from .backup import backup
+from .updates import inspect_archive, get_json, API, ASSET, DOWNLOAD, MAX_SIZE
+
+ROOT = Path(__file__).resolve().parents[1]
+TOP_FILES = {"bootstrap.py", "README.md", "requirements-optional.txt", "release-info.json",
+             "start.cmd", "start.sh", ".gitignore"}
+PACKAGE_DIRS = {"mediahub", "tests", "docs"}
+
+
+def allowed_file(name):
+    p = Path(name)
+    return (not p.is_absolute() and ".." not in p.parts and
+            (name in TOP_FILES or (len(p.parts)>1 and p.parts[0] in PACKAGE_DIRS)))
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024),b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify(path):
+    if not path.is_file() or path.stat().st_size > MAX_SIZE:
+        raise ValueError("update archive is missing or too large")
+    inspect_archive(path)
+    with zipfile.ZipFile(path) as z:
+        marker = json.loads(z.read("release-info.json"))
+    tag = marker["tag"]
+    import re
+    if not isinstance(tag,str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?",tag):
+        raise ValueError("invalid release tag")
+    if not re.fullmatch(r"[0-9a-f]{40}",marker["sha"]):
+        raise ValueError("invalid release commit")
+    item = get_json(API+"/tags/"+tag)
+    if item.get("draft") or item.get("tag_name") != tag or item.get("target_commitish") != marker["sha"]:
+        raise ValueError("release metadata mismatch")
+    asset = next((a for a in item.get("assets",[]) if a.get("name")==ASSET),None)
+    if (not asset or asset.get("browser_download_url") != DOWNLOAD+tag+"/"+ASSET
+        or asset.get("size") != path.stat().st_size
+        or asset.get("digest") != "sha256:"+sha256(path)):
+        raise ValueError("update SHA-256 or size mismatch")
+    return marker
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".update-",delete=False) as f:
+        tmp=Path(f.name)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def checked(root,name):
+    if not allowed_file(name):
+        raise ValueError("invalid application file")
+    path=root/name
+    for part in (path,*path.parents):
+        if part==root:
+            break
+        if part.is_symlink():
+            raise ValueError("application path is a symlink")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("application path escapes root")
+    return path
+
+
+def write_journal(folder,journal):
+    atomic_write(folder/"journal.json",json.dumps(journal,ensure_ascii=False,indent=2).encode())
+
+
+def restore(root, folder):
+    journal=json.loads((folder/"journal.json").read_text(encoding="utf-8"))
+    for entry in reversed(journal["files"]):
+        path=checked(root,entry["name"])
+        if entry["existed"]:
+            previous=folder/"previous"/entry["name"]
+            if sha256(previous)!=entry["sha256"]:
+                raise ValueError("rollback file checksum mismatch")
+            atomic_write(path,previous.read_bytes())
+        elif path.exists():
+            path.unlink()
+    journal["status"]="rolled_back"
+    write_journal(folder,journal)
+
+
+def install(root, archive, verified=False):
+    root=root.resolve()
+    if (root/".git").exists():
+        raise ValueError("Git checkout: use Git to update; automatic replacement is disabled")
+    if not verified:
+        marker=verify(archive)
+    else:
+        # Internal test path; CLI never bypasses verification.
+        inspect_archive(archive)
+        with zipfile.ZipFile(archive) as z:
+            marker=json.loads(z.read("release-info.json"))
+    data=root/"data"
+    parent=data/"rollbacks"
+    parent.mkdir(parents=True,exist_ok=True)
+    for f in parent.glob("*/journal.json"):
+        if json.loads(f.read_text(encoding="utf-8")).get("status")=="installing":
+            raise ValueError("incomplete update: roll back before installing again")
+    backup(data)
+    folder=parent/uuid.uuid4().hex
+    folder.mkdir()
+    journal={"tag":marker["tag"],"status":"preparing","files":[]}
+    with zipfile.ZipFile(archive) as z:
+        names=[i.filename for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)]
+        for name in names:
+            path=checked(root,name)
+            entry={"name":name,"existed":path.is_file()}
+            if path.exists() and not path.is_file():
+                raise ValueError("application path is not a regular file")
+            if entry["existed"]:
+                previous=folder/"previous"/name
+                previous.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(path,previous)
+                entry["sha256"]=sha256(previous)
+            journal["files"].append(entry)
+        journal["status"]="installing"
+        write_journal(folder,journal)
+        try:
+            for name in names:
+                atomic_write(checked(root,name),z.read(name))
+            subprocess.run([sys.executable,"-m","compileall","-q","bootstrap.py","mediahub"],
+                           cwd=root,check=True)
+            subprocess.run([sys.executable,"bootstrap.py","--help"],cwd=root,check=True,
+                           stdout=subprocess.DEVNULL)
+            journal["status"]="installed"
+            write_journal(folder,journal)
+        except BaseException:
+            restore(root,folder)
+            raise
+    return folder.name
+
+
+def main():
+    parser=argparse.ArgumentParser(description="MediaHub offline updater")
+    sub=parser.add_subparsers(dest="command",required=True)
+    p=sub.add_parser("install")
+    p.add_argument("archive",type=Path)
+    p.add_argument("--stopped",action="store_true",required=True,
+                   help="Confirm MediaHub and upstream services are stopped")
+    p=sub.add_parser("rollback")
+    p.add_argument("id")
+    p.add_argument("--stopped",action="store_true",required=True)
+    args=parser.parse_args()
+    if args.command=="install":
+        print("Installed; rollback ID:",install(ROOT,args.archive.resolve()))
+    else:
+        import re
+        if not re.fullmatch(r"[0-9a-f]{32}",args.id):
+            raise ValueError("invalid rollback ID")
+        folder=ROOT/"data"/"rollbacks"/args.id
+        if not (folder/"journal.json").is_file():
+            raise ValueError("rollback record not found")
+        restore(ROOT,folder)
+        print("Application files restored. Database backups retained.")
+
+
+if __name__=="__main__":
+    main()
