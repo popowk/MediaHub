@@ -833,16 +833,48 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 return {**self.stats,"max_workers":self.max_workers,"max_native":self.max_native}
 
         def reject_connection(self,request):
-            # No handler could be started; make a bounded best-effort HTTP reply.
+            # Read the request headers before replying: closing a socket with
+            # unread incoming data can abort the response (WinError 10053).
+            # The accept thread must remain bounded even for idle/slow clients.
             raw=b'HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\nRetry-After: 2\r\n\r\n{"error":"busy"}'
+            deadline=time.monotonic()+0.25
+            headers=bytearray()
             try:
-                request.settimeout(0.25)
-                request.sendall(raw)
-                request.shutdown(socket.SHUT_WR)
+                while b"\r\n\r\n" not in headers and len(headers)<16384:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:
+                        break
+                    request.settimeout(remaining)
+                    chunk=request.recv(min(4096,16384-len(headers)))
+                    if not chunk:
+                        return
+                    headers.extend(chunk)
             except OSError:
                 pass
             finally:
-                self.shutdown_request(request)
+                # No parsing, authentication bypass or application dispatch:
+                # every overload response is the same and contains no data.
+                try:
+                    request.settimeout(0.25)
+                    request.sendall(raw)
+                    request.shutdown(socket.SHUT_WR)
+                    # Half-close first, then drain in-flight bytes with a
+                    # single deadline and byte cap so the peer sees the reply.
+                    deadline=time.monotonic()+0.25
+                    budget=65536
+                    while budget>0:
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:
+                            break
+                        request.settimeout(remaining)
+                        chunk=request.recv(min(4096,budget))
+                        if not chunk:
+                            break
+                        budget-=len(chunk)
+                except OSError:
+                    pass
+                finally:
+                    self.close_request(request)
 
         def process_request(self,request,client_address):
             self.note("accepted")
