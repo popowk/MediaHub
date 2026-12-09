@@ -91,6 +91,7 @@ def build_report(store: Store, start: datetime, end: datetime,
                       "metrics": summarize(rows)} for (p, acc), rows in groups.items()],
         "platforms": [{"platform": p, "work_count": len(rows), "metrics": summarize(rows)}
                       for p, rows in platforms.items()],
+        "rankings": rankings(works),
         "works": works,
     }
 
@@ -174,3 +175,32 @@ def build_comparison(store,start,end,platform="",account="",mode=""):
         previous=build_report(store,a,b,platform,account)
         report["comparison"]=compare_reports(report,previous,mode)
     return report
+
+def interaction_rate(row):
+    """Interaction events per incremental play, only with aligned observations."""
+    metrics=row["metrics"]
+    entries=[metrics[k] for k in ("plays","likes","comments","shares","favorites")]
+    if any(m["status"]!="observed" or not m.get("source") for m in entries):
+        return None
+    if len({(m["source"],m["start_at"],m["end_at"]) for m in entries})!=1:
+        return None
+    plays=entries[0]["delta"]
+    if plays<=0:
+        return None
+    return round(sum(m["delta"] for m in entries[1:])/plays*100,4)
+
+
+def rankings(works,limit=20):
+    result={}
+    for metric in ("plays","likes","comments","shares","favorites","interaction_rate"):
+        rows=[]
+        for row in works:
+            value=interaction_rate(row) if metric=="interaction_rate" else (
+                row["metrics"][metric]["delta"] if row["metrics"][metric]["status"]=="observed" else None)
+            if value is not None:
+                rows.append({"platform":row["platform"],"account_id":row["account_id"],
+                             "item_id":row["item_id"],"value":value,
+                             "plays":row["metrics"]["plays"]["delta"] if row["metrics"]["plays"]["status"]=="observed" else None})
+        rows.sort(key=lambda r:(-r["value"],r["platform"],r["account_id"],r["item_id"]))
+        result[metric]={"eligible":len(rows),"total":len(works),"rows":rows[:limit]}
+    return result
