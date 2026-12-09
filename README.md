@@ -18,7 +18,7 @@ macOS 可运行 `bash setup.command`，Windows 双击 `setup.cmd`。依赖安装
 
 ### 桌面引导安装包
 
-发布流水线新增 MediaHub-macOS.dmg 和 MediaHub-Windows-Setup.exe 的构建流程，基于已经通过 CI 并发布的自有源码包，校验后生成。macOS App 首次运行将源码复制到 ~/Library/Application Support/MediaHub，随后打开 Terminal 启动；Windows 安装到当前用户 LocalAppData/MediaHub。不会覆盖现有安装，后续使用更新功能。两个引导包均不内置 Python/Git 或 CreatorHub 源码，仍需系统满足上述前置条件。macOS 仅临时签名，未完成 Developer ID 签名和公证；Windows 未完成代码签名。自动构建及真实桌面安装效果需验证。
+发布流水线新增 MediaHub-macOS.dmg 和 MediaHub-Windows-Setup.exe 的构建流程，基于已经通过 CI 并发布的自有源码包，校验后生成。macOS App 首次运行将源码复制到 ~/Library/Application Support/MediaHub，随后打开 Terminal 启动托盘控制器；Windows 安装到当前用户 LocalAppData/MediaHub。不会覆盖现有安装，后续使用更新功能。两个引导包均不内置 Python/Git 或 CreatorHub 源码，仍需系统满足上述前置条件。macOS 仅临时签名，未完成 Developer ID 签名和公证；Windows 未完成代码签名。自动构建及真实桌面安装效果需验证。
 
 ## 作品数据快照（开发接口）
 
@@ -76,7 +76,7 @@ macOS 使用 python3，Windows 可使用 py -3。包含系统凭据库及 Word�
 python -m mediahub.autostart install
 ```
 
-取消使用 `python -m mediahub.autostart remove`。macOS 使用 LaunchAgent，Windows 使用任务计划程序。下次登录后自动启动，不自动打开网页；不等于系统未登录时运行的服务。当前未提供托盘控制或进程自动恢复。
+取消使用 `python -m mediahub.autostart remove`。macOS 使用 LaunchAgent，Windows 使用任务计划程序。下次登录后自动启动，不自动打开网页；不等于系统未登录时运行的服务。登录启动项运行托盘控制器；支持有限次数异常退出自动重启（最多3次，5/10/20秒退避，稳定运行5分钟后重置计数）。关闭浏览器不停止服务。托盘可打开工作台、启动、停止、重启、启用或关闭登录启动和退出。仅管理自己启动的进程，不接管独立运行的工作台。
 
 默认仅本机访问。若需要局域网访问运营工作台，可在启动进程前配置以下环境变量：
 
@@ -86,6 +86,10 @@ python -m mediahub.autostart install
 - MEDIAHUB_LAN_PASSWORD：至少16字符的独立强密码
 
 用 https://主机IP:8001 访问，用户名 admin。必须使用可信证书，不建议忽略浏览器证书警告。仅在可信局域网内开放防火墙，不做公网端口转发。原 CreatorHub 登录与采集服务仍仅本机访问。当前为单管理员访问模式，尚未支持多用户角色、局域网配置界面和自动配置证书。登录启动项不会自动保存上述环境变量。
+
+## 托盘管理（开发版）
+
+使用 `python launch.py --tray` 启动 macOS 菜单栏 / Windows 系统托盘控制器；双击 setup.command / setup.cmd 默认使用该模式。登录启动项也使用托盘模式。独立前台运行仍可用 `python launch.py`。托盘异常通知受系统通知权限影响，启动输出在 data/logs/launcher.log；该日志可能含原项目启动输出，不加入网页日志中心。当前托盘只管理默认端口启动的服务，未完成网页一键安装与自动重启，真实桌面及异常退出进程树清理待验证。
 
 ## 日志中心
 
@@ -123,4 +127,4 @@ Git 检出目录不允许通过该命令覆盖，使用 Git 更新。更新不�
 
 ## 状态
 
-已接入独立本地报表工作台及自动快照导入；AI 报告、模型配置、报告历史、Office 导出、多飞书通知及本地私信推送队列已接入，实际模型、飞书调用与系统凭据库仍待真机验证；已加入可选 HTTPS 单管理员局域网模式、登录启动项和日志中心；已接入版本检查、校验下载暂存、SQLite 手动备份和源代码发布工作流；双端引导安装包已配置构建，实际产物及安装待验证；网页一键安装与自动重启、统一采集界面、真实平台采集仍未完成。实际平台数据权限、登录与私信能力均需真机验证。不得将缺失数据视为零。仅在显式配置 HTTPS 与强密码后启用局域网监听。不得提交账号凭据、浏览器配置、数据库、私信或上游源码。
+已接入独立本地报表工作台及自动快照导入；AI 报告、模型配置、报告历史、Office 导出、多飞书通知及本地私信推送队列已接入，实际模型、飞书调用与系统凭据库仍待真机验证；已加入可选 HTTPS 单管理员局域网模式、登录启动项、托盘控制器、有限异常重启和日志中心；已接入版本检查、校验下载暂存、SQLite 手动备份和源代码发布工作流；双端引导安装包已配置构建，实际产物及安装待验证；网页一键安装与自动重启、统一采集界面、真实平台采集仍未完成。实际平台数据权限、登录与私信能力均需真机验证。不得将缺失数据视为零。仅在显式配置 HTTPS 与强密码后启用局域网监听。不得提交账号凭据、浏览器配置、数据库、私信或上游源码。
