@@ -1,0 +1,121 @@
+"""Official GitHub release metadata; optional HTTPS mirror for asset transfer only."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+import zipfile
+
+from . import __version__
+
+API = "https://api.github.com/repos/popowk/MediaHub/releases"
+DOWNLOAD = "https://github.com/popowk/MediaHub/releases/download/"
+ASSET = "mediahub-source.zip"
+MAX_SIZE = 50*1024*1024
+
+def get_json(url):
+    request = Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"MediaHub-Updater"})
+    with urlopen(request,timeout=20) as response:
+        raw = response.read(2*1024*1024+1)
+    if len(raw)>2*1024*1024:
+        raise ValueError("release metadata too large")
+    return json.loads(raw)
+
+def release(channel="stable"):
+    if channel not in ("stable","dev"):
+        raise ValueError("invalid update channel")
+    releases = get_json(API+"?per_page=100")
+    if not isinstance(releases,list):
+        raise ValueError("invalid release metadata")
+    for item in releases:
+        if item.get("draft") or bool(item.get("prerelease")) != (channel=="dev"):
+            continue
+        tag = item.get("tag_name","")
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?|dev-latest",tag):
+            continue
+        for asset in item.get("assets",[]):
+            if asset.get("name") != ASSET:
+                continue
+            digest = asset.get("digest","") or ""
+            url = asset.get("browser_download_url","")
+            size = asset.get("size")
+            if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}",digest):
+                continue
+            if url != DOWNLOAD+tag+"/"+ASSET or type(size) is not int or not 0<size<=MAX_SIZE:
+                continue
+            return {"current":__version__,"tag":tag,"channel":channel,"size":size,
+                    "digest":digest.lower(),"url":url,"published_at":item.get("published_at"),
+                    "available":tag.lstrip("v")!=__version__}
+    return {"current":__version__,"channel":channel,"available":False,"message":"没有带有效校验信息的发布包"}
+
+def transfer_url(url, proxy=""):
+    if not proxy:
+        return url
+    p = urlsplit(proxy)
+    if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment:
+        raise ValueError("update proxy must be an HTTPS prefix")
+    return proxy.rstrip("/")+"/"+url
+
+def inspect_archive(path):
+    with zipfile.ZipFile(path) as z:
+        members=z.infolist()
+        names=set()
+        total=0
+        for info in members:
+            name=info.filename
+            parts=name.rstrip("/").split("/")
+            if not name or name.startswith("/") or "\\" in name or any(x in ("",".","..") for x in parts):
+                raise ValueError("unsafe update archive path")
+            if any(":" in x for x in parts):
+                raise ValueError("unsafe update archive path")
+            if info.external_attr>>16 & 0o170000 == 0o120000:
+                raise ValueError("update archive contains symlink")
+            if parts[0] in {"data",".upstream",".git","logs",".venv"}:
+                raise ValueError("update archive contains protected local data")
+            if name in names:
+                raise ValueError("duplicate update archive member")
+            names.add(name)
+            total += info.file_size
+            if total > 100*1024*1024 or len(names)>10000:
+                raise ValueError("update archive too large")
+        if not {"bootstrap.py","mediahub/__init__.py"}.issubset(names):
+            raise ValueError("update archive missing application files")
+        if z.testzip() is not None:
+            raise ValueError("update archive CRC mismatch")
+
+def stage(directory: Path, channel="stable", proxy=""):
+    info=release(channel)
+    if not info.get("available"):
+        return info
+    root=Path(directory)/"updates"
+    root.mkdir(parents=True,exist_ok=True)
+    target=root/(info["tag"]+"-"+info["digest"][7:19]+".zip")
+    digest=hashlib.sha256()
+    size=0
+    with tempfile.NamedTemporaryFile(dir=root,suffix=".partial",delete=False) as f:
+        temp=Path(f.name)
+    try:
+        request=Request(transfer_url(info["url"],proxy),headers={"User-Agent":"MediaHub-Updater"})
+        with urlopen(request,timeout=30) as response, temp.open("wb") as f:
+            if urlsplit(response.geturl()).scheme!="https":
+                raise ValueError("update transport must remain HTTPS")
+            while True:
+                chunk=response.read(65536)
+                if not chunk:
+                    break
+                size+=len(chunk)
+                if size>info["size"] or size>MAX_SIZE:
+                    raise ValueError("update size mismatch")
+                digest.update(chunk)
+                f.write(chunk)
+        if size!=info["size"] or "sha256:"+digest.hexdigest()!=info["digest"]:
+            raise ValueError("update SHA-256 or size mismatch")
+        inspect_archive(temp)
+        temp.replace(target)
+        return {**info,"staged":True,"filename":target.name}
+    finally:
+        temp.unlink(missing_ok=True)
