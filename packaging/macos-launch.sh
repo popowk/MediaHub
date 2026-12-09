@@ -41,7 +41,18 @@ if [ -f "$LOG" ] && [ "$(stat -f%z "$LOG")" -gt 2097152 ]; then
 fi
 # Old installed source does not acquire the new native tray just by replacing
 # the bundle. Offer a one-time verified migration, never overwrite user data.
-if [ ! -f "$DEST/mediahub/macos_tray.py" ]; then
+NEEDS_UPDATE="$("$PYTHON" - "$DEST" "$PAYLOAD" <<'PY'
+import json, pathlib, re, sys
+def version(root):
+    try:
+        tag=json.loads((pathlib.Path(root)/"release-info.json").read_text())["tag"]
+        return tuple(map(int,re.match(r"^v(\d+)\.(\d+)\.(\d+)",tag).groups()))
+    except (OSError,ValueError,KeyError,AttributeError,TypeError):
+        return (0,0,0)
+print("yes" if version(sys.argv[2])>version(sys.argv[1]) else "no")
+PY
+)"
+if [ ! -f "$DEST/mediahub/macos_tray.py" ] || [ "$NEEDS_UPDATE" = "yes" ]; then
   ARCHIVE="$HERE/../Resources/mediahub-source.zip"
   if [ ! -f "$ARCHIVE" ]; then
     osascript -e 'display alert "MediaHub" message "请先更新程序代码，再启动新版菜单栏应用。"' 
@@ -70,4 +81,11 @@ PY
     exit 1
   fi
 fi
-exec "$PYTHON" "$DEST/launch.py" --tray </dev/null >>"$LOG" 2>&1
+if "$PYTHON" "$DEST/launch.py" --tray </dev/null >>"$LOG" 2>&1; then
+  exit 0
+else
+  CODE=$?
+  printf 'MediaHub menu-bar launcher exited with status %s\n' "$CODE" >>"$LOG"
+  osascript -e 'display alert "MediaHub 启动失败" message "菜单栏程序未能启动。请查看应用数据目录 data/logs/desktop-launch.log（包含具体错误），不要删除原账号数据。"' || true
+  exit "$CODE"
+fi
