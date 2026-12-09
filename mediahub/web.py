@@ -9,10 +9,13 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
+from .vault import Vault
+from .dm_queue import DMQueue
 from .history import History, markdown_bytes
 from .settings import ModelSettings
 from .notifications import Notifications, report_summary
@@ -31,9 +34,11 @@ class Workbench:
         self.store = Store(destination)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
-        self.settings = ModelSettings(destination.parent / "model.json")
+        self.vault = Vault(destination.parent)
+        self.settings = ModelSettings(destination.parent / "model.json", self.vault)
         self.history = History(destination.parent / "reports.sqlite")
-        self.notifications = Notifications()
+        self.notifications = Notifications(self.vault)
+        self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
@@ -69,9 +74,22 @@ class Workbench:
         return dict(self.state)
 
     def loop(self):
+        next_sync = 0.0
         while not self.stop_event.is_set():
-            self.refresh()
-            self.stop_event.wait(self.interval)
+            if time.monotonic() >= next_sync:
+                self.refresh()
+                next_sync = time.monotonic() + self.interval
+            if self.notify_lock.acquire(blocking=False):
+                try:
+                    added = self.dm_queue.scan(self.source, self.notifications)
+                    sent = self.dm_queue.drain(self.notifications)
+                    if added or sent:
+                        self.logger.info("dm queued=%d sent=%d", added, sent)
+                except Exception as exc:
+                    self.logger.error("dm scan failed incident=%s exception=%s", uuid.uuid4().hex[:12], type(exc).__name__)
+                finally:
+                    self.notify_lock.release()
+            self.stop_event.wait(min(30, self.interval))
 
     def report(self, query):
         def get(name, default=""):
@@ -122,9 +140,12 @@ def create_server(workbench: Workbench, port: int):
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port,
-                                   "ai_enabled": workbench.settings.get().enabled})
+                                   "ai_enabled": workbench.settings.get().enabled,
+                                   "secure_storage": workbench.vault.available})
                 elif parts.path == "/api/model":
                     self.response(workbench.settings.public())
+                elif parts.path == "/api/notifications/log":
+                    self.response(workbench.dm_queue.list())
                 elif parts.path == "/api/notifications":
                     self.response(workbench.notifications.public())
                 elif parts.path == "/api/history":
@@ -178,7 +199,8 @@ def create_server(workbench: Workbench, port: int):
                     if not isinstance(payload, dict):
                         raise ValueError("invalid payload")
                     if parts.path == "/api/notifications/add":
-                        self.response(workbench.notifications.add(payload.get("name"), payload.get("url"), payload.get("secret", "")))
+                        self.response(workbench.notifications.add(payload.get("name"), payload.get("url"), payload.get("secret", ""),
+                            payload.get("dm_enabled", False), payload.get("platform", ""), payload.get("account", "")))
                     elif parts.path == "/api/notifications/delete":
                         self.response(workbench.notifications.delete(payload.get("name")))
                     elif parts.path in ("/api/notifications/test", "/api/notifications/report"):
@@ -214,8 +236,10 @@ def create_server(workbench: Workbench, port: int):
                     self.response(workbench.settings.update(self.json_body()))
                 except (ValueError, TypeError, UnicodeError):
                     self.response({"error": "模型配置无效；远程地址须为 HTTPS"}, 400)
-                except OSError:
-                    self.response({"error": "配置保存失败"}, 500)
+                except Exception as exc:
+                    incident = uuid.uuid4().hex[:12]
+                    workbench.logger.error("model save failed incident=%s exception=%s", incident, type(exc).__name__)
+                    self.response({"error": "配置保存失败 · " + incident}, 500)
                 return
             if parts.path.startswith("/api/history/") and parts.path.endswith("/delete"):
                 record_id = parts.path.split("/")[3]
