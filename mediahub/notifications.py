@@ -70,12 +70,24 @@ class Notifications:
         with self.lock:
             if name not in self.targets and len(self.targets) >= 20:
                 raise ValueError("too many destinations")
-            self.targets[name] = {"url": url, "secret": secret}
+            targets = dict(self.targets)
+            previous = targets.get(name, {})
+            route = {"url": url, "secret": secret, "dm_enabled": dm_enabled,
+                     "platform": platform, "account": account.strip()}
+            same = all(previous.get(k) == route[k] for k in route)
+            route["route_id"] = previous.get("route_id") if same else uuid.uuid4().hex
+            route["enabled_at"] = previous.get("enabled_at") if same else int(time.time())
+            targets[name] = route
+            self.persist(targets)
         return self.public()
 
     def delete(self, name):
         with self.lock:
-            self.targets.pop(name, None)
+            if not isinstance(name, str):
+                raise ValueError("invalid destination name")
+            targets = dict(self.targets)
+            targets.pop(name, None)
+            self.persist(targets)
         return self.public()
 
     def send(self, names, message):
