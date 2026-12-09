@@ -1,0 +1,163 @@
+"""Loopback-only analytics workbench; upstream remains a separate local service."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import threading
+from urllib.parse import parse_qs, urlsplit
+import uuid
+
+from .metrics import Store
+from .report import build_report, export_csv
+from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
+
+PAGE = Path(__file__).with_name("workbench.html")
+
+
+class Workbench:
+    def __init__(self, source: Path, destination: Path, upstream_port: int, interval: int = 900):
+        self.source, self.destination = source, destination
+        self.upstream_port = upstream_port
+        self.interval = interval
+        self.store = Store(destination)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.state = {"status": "waiting", "time": None}
+        self.logger = logging.getLogger("mediahub.workbench")
+        self.logger.setLevel(logging.INFO)
+        log_path = destination.parent / "logs"
+        log_path.mkdir(parents=True, exist_ok=True)
+        if not self.logger.handlers:
+            handler = RotatingFileHandler(log_path / "workbench.log", maxBytes=1048576,
+                                          backupCount=5, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            self.logger.addHandler(handler)
+        self.worker = threading.Thread(target=self.loop, daemon=True)
+
+    def refresh(self):
+        if not self.lock.acquire(blocking=False):
+            return {"status": "busy"}
+        try:
+            stamp = datetime.now(timezone.utc).isoformat()
+            if not self.source.is_file():
+                self.state = {"status": "waiting", "time": stamp, "message": "请先在 CreatorHub 登录并同步自己的作品"}
+            else:
+                result = sync(self.source, self.destination)
+                self.state = {"status": "ok", "time": stamp, **result}
+                self.logger.info("sync processed=%d skipped=%d", result["processed"], result["skipped"])
+        except Exception as exc:
+            incident = uuid.uuid4().hex[:12]
+            self.logger.error("sync failed incident=%s exception=%s", incident, type(exc).__name__)
+            self.state = {"status": "error", "time": datetime.now(timezone.utc).isoformat(),
+                          "incident": incident, "message": type(exc).__name__}
+        finally:
+            self.lock.release()
+        return dict(self.state)
+
+    def loop(self):
+        while not self.stop_event.is_set():
+            self.refresh()
+            self.stop_event.wait(self.interval)
+
+    def report(self, query):
+        def get(name, default=""):
+            return query.get(name, [default])[0]
+        return build_report(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
+                            datetime.fromisoformat(get("end").replace("Z", "+00:00")),
+                            get("platform"), get("account"))
+
+
+def create_server(workbench: Workbench, port: int):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None):
+            if not isinstance(body, bytes):
+                body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self, write=False):
+            actual_port = self.server.server_address[1]
+            host = f"127.0.0.1:{actual_port}"
+            if self.headers.get("Host") != host:
+                self.response({"error": "invalid host"}, 403)
+                return False
+            origin = self.headers.get("Origin")
+            if (write and origin != f"http://{host}") or (origin and origin != f"http://{host}"):
+                self.response({"error": "invalid origin"}, 403)
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            parts = urlsplit(self.path)
+            try:
+                if parts.path == "/":
+                    self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
+                elif parts.path == "/api/status":
+                    self.response({**workbench.state, "upstream_port": workbench.upstream_port})
+                elif parts.path in ("/api/report", "/api/export"):
+                    report = workbench.report(parse_qs(parts.query))
+                    if parts.path == "/api/export":
+                        self.response(export_csv(report), content_type="text/csv; charset=utf-8",
+                                      filename="mediahub-report.csv")
+                    else:
+                        self.response(report)
+                else:
+                    self.response({"error": "not found"}, 404)
+            except (ValueError, OverflowError):
+                self.response({"error": "日期区间或筛选条件无效"}, 400)
+            except Exception as exc:
+                incident = uuid.uuid4().hex[:12]
+                workbench.logger.error("request failed incident=%s exception=%s", incident, type(exc).__name__)
+                self.response({"error": "读取失败", "incident": incident}, 500)
+
+        def do_POST(self):
+            if not self.allowed(write=True):
+                return
+            if self.path != "/api/sync":
+                self.response({"error": "not found"}, 404)
+                return
+            self.response(workbench.refresh())
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--destination", type=Path, default=DEFAULT_STORE)
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--upstream-port", type=int, default=8000)
+    args = parser.parse_args()
+    workbench = Workbench(args.source, args.destination, args.upstream_port)
+    with create_server(workbench, args.port) as server:
+        workbench.worker.start()
+        print(f"MediaHub: http://127.0.0.1:{args.port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            workbench.stop_event.set()
+
+
+if __name__ == "__main__":
+    main()
