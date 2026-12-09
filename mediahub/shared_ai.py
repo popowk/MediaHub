@@ -78,7 +78,7 @@ class SharedAI:
                        models=[{"id":cfg.model,"name":cfg.model}],enabled=True,mcp_enabled=False,
                        reasoning_mode="default")
         signature=(self.base_url,cfg.model,self.token)
-        if shared is None or self.signature!=signature or any(shared.get(k)!=payload[k] for k in ("provider","base_url","model","enabled","api_path_mode")):
+        if shared is None or self.signature!=signature or not shared.get("api_key_set",True) or any(shared.get(k)!=payload[k] for k in ("provider","base_url","model","enabled","api_path_mode")):
             path="/api/agent/channels"+("/"+shared["id"] if shared else "")
             saved=catalog.call(port,path,payload,method="PUT" if shared else "POST")
             self.channel_id=saved["channel"]["id"]
@@ -91,9 +91,9 @@ class SharedAI:
         copy=settings.get("ai_config")
         if not isinstance(copy,dict):
             raise ValueError("shared AI upstream settings unavailable")
-        if copy.get("source")!="channel" or copy.get("channel_id")!=self.channel_id or copy.get("model_override"):
+        if copy.get("source")!="channel" or copy.get("channel_id")!=self.channel_id or copy.get("model_override") or copy.get("proxy_mode") not in (None,"direct"):
             values={k:copy[k] for k in COPY_FIELDS if k in copy}
-            values.update(source="channel",channel_id=self.channel_id,model_override="")
+            values.update(source="channel",channel_id=self.channel_id,model_override="",proxy_mode="direct",proxy_url="")
             # Preserve prior enabled flag, custom prompt, presets and old secret.
             catalog.call(port,"/api/settings",{"ai_config":values},method="PUT")
 

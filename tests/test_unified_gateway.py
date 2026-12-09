@@ -1,0 +1,177 @@
+import json
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request,build_opener,ProxyHandler
+from mediahub.web import Workbench,create_server
+from mediahub.shared_ai import PREFIX,CHANNEL_NAME
+from mediahub.ai import ModelConfig,NoRedirect
+
+OPENER=build_opener(ProxyHandler({}),NoRedirect())
+
+@contextmanager
+def running(server):
+    worker=threading.Thread(target=server.serve_forever,daemon=True)
+    worker.start()
+    try:
+        yield "http://127.0.0.1:"+str(server.server_address[1])
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(3)
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+    def output(self,data,status=200,content_type="application/json"):
+        raw=data if isinstance(data,bytes) else json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type",content_type)
+        self.send_header("Content-Length",str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def do_GET(self):
+        if self.path=="/health":
+            self.output({"status":"ok"})
+        elif self.path=="/":
+            self.output(b"<html>CreatorHub</html>",content_type="text/html")
+        else:
+            self.output({"path":self.path,"host":self.headers.get("Host")})
+    def do_POST(self):
+        body=json.loads(self.rfile.read(int(self.headers.get("Content-Length","0"))))
+        self.server.received.append((self.path,body,self.headers.get("Authorization"),self.headers.get("Origin")))
+        if self.path.endswith("/chat/completions"):
+            if body.get("stream"):
+                self.output(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',content_type="text/event-stream")
+            else:
+                self.output({"choices":[{"message":{"content":"ok"}}]})
+        else:
+            self.output({"ok":True})
+    do_PUT=do_POST
+
+class UnifiedGatewayTest(unittest.TestCase):
+    def fixture(self):
+        server=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
+        server.received=[]
+        return server
+
+    def make_workbench(self,root,port):
+        service=Workbench(root/"upstream.db",root/"data"/"metrics.sqlite",port)
+        self.addCleanup(self.close_logs,service)
+        return service
+
+    @staticmethod
+    def close_logs(service):
+        for h in list(service.logger.handlers):
+            service.logger.removeHandler(h)
+            h.close()
+
+    def test_one_public_port_with_separate_local_origins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream=self.fixture()
+            with running(upstream):
+                wb=self.make_workbench(Path(tmp),upstream.server_address[1])
+                with running(create_server(wb,0)) as base:
+                    alias="localhost:"+base.rsplit(":",1)[1]
+                    with OPENER.open(base+"/",timeout=5) as r:
+                        self.assertIn(b"MediaHub",r.read())
+                    with self.assertRaises(HTTPError) as redirect:
+                        OPENER.open(base+"/creatorhub",timeout=5)
+                    self.assertEqual(redirect.exception.code,302)
+                    self.assertEqual(redirect.exception.headers["Location"],"http://"+alias+"/")
+                    with OPENER.open(Request(base+"/",headers={"Host":alias}),timeout=5) as r:
+                        self.assertIn(b"CreatorHub",r.read())
+                    with OPENER.open(Request(base+"/api/settings",headers={"Host":alias}),timeout=5) as r:
+                        self.assertEqual(json.load(r)["path"],"/api/settings")
+                    req=Request(base+"/api/settings",method="PUT",data=b'{}',
+                                headers={"Host":alias,"Origin":"http://"+alias,"Content-Type":"application/json"})
+                    with OPENER.open(req,timeout=5) as r:
+                        self.assertTrue(json.load(r)["ok"])
+                    self.assertEqual(upstream.received[-1][3],"http://127.0.0.1:"+str(wb.upstream_port))
+                    for origin in ("https://evil.example",base):
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(Request(base+"/api/settings",method="PUT",data=b'{}',
+                                               headers={"Host":alias,"Origin":origin}),timeout=5)
+                        self.assertEqual(err.exception.code,403)
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(Request(base+"/api/settings",headers={"Host":"evil.example"}),timeout=5)
+                    self.assertEqual(err.exception.code,403)
+                    self.close_logs(wb)
+
+    def test_bridge_auth_actual_model_and_streaming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provider=self.fixture()
+            with running(provider) as endpoint:
+                wb=self.make_workbench(Path(tmp),65534)
+                with running(create_server(wb,0)) as base,patch.object(wb.settings,"get",return_value=ModelConfig(endpoint+"/v1","chosen-model","real-provider-key","high")):
+                    token=wb.shared_ai.token
+                    url=base+PREFIX
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(url+"/models",timeout=5)
+                    self.assertEqual(err.exception.code,403)
+                    with OPENER.open(Request(url+"/models",headers={"Authorization":"Bearer "+token}),timeout=5) as r:
+                        self.assertEqual(json.load(r)["data"][0]["id"],"chosen-model")
+                    for stream in (False,True):
+                        data={"model":"another-model","messages":[{"role":"user","content":"test"}],"stream":stream}
+                        req=Request(url+"/chat/completions",data=json.dumps(data).encode(),
+                                    headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                        with OPENER.open(req,timeout=5) as r:
+                            raw=r.read()
+                            self.assertIn(b"ok",raw)
+                            if stream:
+                                self.assertIn(b"[DONE]",raw)
+                        path,body,key,origin=provider.received[-1]
+                        self.assertEqual(path,"/v1/chat/completions")
+                        self.assertEqual(body["model"],"chosen-model")
+                        self.assertEqual(body["reasoning_effort"],"high")
+                        self.assertEqual(key,"Bearer real-provider-key")
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(Request(url+"/models",headers={"Authorization":"Bearer "+token,"Origin":base}),timeout=5)
+                    self.assertEqual(err.exception.code,403)
+                    self.close_logs(wb)
+
+    def test_sync_dedicated_channel_preserves_unrelated_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=self.make_workbench(Path(tmp),12345)
+            ai=wb.shared_ai
+            ai.configure(8001)
+            old={"id":"old","display_name":"原模型","base_url":"https://old.example/v1"}
+            current={"active_channel_id":"old","channels":[old]}
+            copy={"enabled":False,"source":"custom","channel_id":"","model_override":"old","custom_prompt":"keep"}
+            calls=[]
+            def fake(port,path,payload=None,method="POST"):
+                calls.append((path,payload,method))
+                if path=="/api/agent/channels" and method=="GET":
+                    return current
+                if path=="/api/agent/channels" and method=="POST":
+                    entry={**payload,"id":"shared"}
+                    current["channels"].append(entry)
+                    return {"channel":entry}
+                if path.endswith("/activate"):
+                    current["active_channel_id"]="shared"
+                    return {}
+                if path=="/api/settings" and method=="GET":
+                    return {"ai_config":copy}
+                if path=="/api/settings" and method=="PUT":
+                    copy.update(payload["ai_config"])
+                    return {}
+                self.fail(path)
+            with patch("mediahub.shared_ai.catalog.call",side_effect=fake):
+                cfg=ModelConfig("https://model.example/v1","model","real-key")
+                ai.sync(cfg)
+                ai.sync(cfg)
+            self.assertEqual(current["active_channel_id"],"shared")
+            self.assertEqual(current["channels"][0],old)
+            self.assertEqual(current["channels"][1]["display_name"],CHANNEL_NAME)
+            self.assertEqual(current["channels"][1]["api_key"],ai.token)
+            self.assertNotIn("real-key",str(calls))
+            self.assertFalse(copy["enabled"])
+            self.assertEqual(copy["custom_prompt"],"keep")
+            self.assertEqual(copy["channel_id"],"shared")
+            self.assertEqual(len([c for c in calls if c[2]=="POST" and c[0]=="/api/agent/channels"]),1)
+            self.close_logs(wb)

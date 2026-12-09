@@ -43,6 +43,8 @@ KNOWN = {
     "unknown destination": "推送目标不存在或已删除",
     "oversized webhook response": "飞书响应超过 64 KiB 限制",
     "webhook rejected message": "飞书拒绝消息",
+    "shared model name too long": "CreatorHub 共享模型 ID 最多160字符",
+    "shared AI upstream settings unavailable": "CreatorHub 未返回默认文案模型设置",
     "invalid model configuration": "模型配置字段无效",
     "invalid API key": "API Key 格式无效",
     "configuration too long": "配置字段超过长度限制",

@@ -13,6 +13,9 @@ def native_request(handler,wb,access):
     port=handler.server.server_address[1]
     if access.lan or handler.headers.get("Host")!=f"localhost:{port}":
         return False
+    if handler.client_address[0]!="127.0.0.1":
+        handler.response({"error":"local access only"},403)
+        return True
     origin=f"http://localhost:{port}"
     path=handler.path
     parts=urlsplit(path)
