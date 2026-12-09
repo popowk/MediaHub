@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from mediahub.metrics import Store
-from mediahub.report import build_report, export_csv, build_comparison, comparison_window
+from mediahub.report import build_report, export_csv, build_comparison, comparison_window, interaction_rate
 
 
 def day(n):
@@ -70,3 +70,16 @@ class ReportTest(unittest.TestCase):
         x,y=comparison_window(a,b,"year")
         self.assertEqual(x,datetime(2023,2,28,tzinfo=timezone.utc))
         self.assertEqual(y,datetime(2023,3,1,tzinfo=timezone.utc))
+
+    def test_rankings_require_aligned_complete_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s=Store(Path(tmp)/"m.db")
+            for item,final in [("full",{"plays":200,"likes":20,"comments":5,"shares":3,"favorites":2}),
+                               ("missing",{"plays":400,"likes":20}),
+                               ("decreased",{"plays":50,"likes":1})]:
+                s.observe("douyin","a",item,day(1),{"plays":100,"likes":10,"comments":1,"shares":1,"favorites":1},"official")
+                s.observe("douyin","a",item,day(2),final,"official")
+            r=build_report(s,day(1),day(2))
+            self.assertEqual([x["item_id"] for x in r["rankings"]["plays"]["rows"]],["missing","full"])
+            self.assertEqual(r["rankings"]["interaction_rate"]["eligible"],1)
+            self.assertAlmostEqual(r["rankings"]["interaction_rate"]["rows"][0]["value"],17.0)
