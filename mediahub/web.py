@@ -17,6 +17,7 @@ from .ai import generate
 from .vault import Vault
 from .dm_queue import DMQueue
 from .history import History, markdown_bytes
+from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .notifications import Notifications, report_summary
 from .metrics import Store
@@ -158,15 +159,29 @@ def create_server(workbench: Workbench, port: int):
                     elif parts.path == f"/api/history/{record_id}/export":
                         self.response(markdown_bytes(record), content_type="text/markdown; charset=utf-8",
                                       filename="mediahub-report.md")
+                    elif parts.path == f"/api/history/{record_id}/word":
+                        try:
+                            self.response(docx_bytes(record), content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                          filename="mediahub-report.docx")
+                        except ImportError:
+                            self.response({"error": "请安装 requirements-optional.txt 后重试"}, 503)
+                    elif parts.path == f"/api/history/{record_id}/print":
+                        self.response(printable_html(record), content_type="text/html; charset=utf-8")
                     elif parts.path == f"/api/history/{record_id}":
                         self.response(record)
                     else:
                         self.response({"error": "not found"}, 404)
-                elif parts.path in ("/api/report", "/api/export"):
+                elif parts.path in ("/api/report", "/api/export", "/api/export/xlsx"):
                     report = workbench.report(parse_qs(parts.query))
                     if parts.path == "/api/export":
                         self.response(export_csv(report), content_type="text/csv; charset=utf-8",
                                       filename="mediahub-report.csv")
+                    elif parts.path == "/api/export/xlsx":
+                        try:
+                            self.response(xlsx_bytes(report), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                          filename="mediahub-report.xlsx")
+                        except ImportError:
+                            self.response({"error": "请安装 requirements-optional.txt 后重试"}, 503)
                     else:
                         self.response(report)
                 else:
