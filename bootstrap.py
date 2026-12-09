@@ -85,6 +85,7 @@ def main() -> int:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 workbench.worker.start()
+                workbench.report_worker.start()
                 url = access.origin(args.analytics_port)
                 print(f"MediaHub: {url}", flush=True)
                 if not args.no_open:
