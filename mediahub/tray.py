@@ -10,7 +10,7 @@ from .supervisor import Supervisor, open_workbench
 from .instance import instance_lock
 from .autostart import install as install_autostart, remove as remove_autostart
 
-def run():
+def run(no_open=False):
     import pystray
     from PIL import Image, ImageDraw
     supervisor=Supervisor()
@@ -58,6 +58,11 @@ def run():
         except Exception as exc:
             notify(icon,f"{type(exc).__name__}: {exc}")
         icon.visible=True
+        if not no_open:
+            try:
+                open_workbench()
+            except Exception as exc:
+                notify(icon, f"{type(exc).__name__}: {exc}")
         threading.Thread(target=loop,args=(icon,),daemon=True).start()
 
     def quit_(icon,item):
@@ -94,8 +99,9 @@ def run():
 
 def main():
     parser=argparse.ArgumentParser(description="MediaHub tray controller")
-    parser.parse_args()
-    run()
+    parser.add_argument("--no-open", action="store_true")
+    args=parser.parse_args()
+    run(args.no_open)
 
 if __name__=="__main__":
     main()
