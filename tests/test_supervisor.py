@@ -73,6 +73,45 @@ class SupervisorTest(unittest.TestCase):
             self.assertFalse(runtime_ready(124,"0.2.0"))
             self.assertFalse(runtime_ready(123,"0.1.0"))
 
+    def test_direct_health_distinguishes_empty_response_and_wrong_process(self):
+        import http.client
+        from mediahub.supervisor import listener_health
+        with patch("mediahub.supervisor.http.client.HTTPConnection") as connect:
+            connection=connect.return_value
+            response=connection.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"service":"MediaHub","pid":123,"version":"test"}'
+            self.assertEqual(listener_health(123),"ready")
+            self.assertEqual(listener_health(124),"process_mismatch")
+            connection.getresponse.side_effect=http.client.RemoteDisconnected()
+            self.assertEqual(listener_health(123),"empty_response")
+            connection.getresponse.side_effect=TimeoutError()
+            self.assertEqual(listener_health(123),"timeout")
+            connection.close.assert_called()
+
+    def test_live_process_health_failure_is_not_mistaken_for_process_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child=Mock(pid=123)
+            child.poll.return_value=None
+            with patch("mediahub.supervisor.subprocess.Popen",return_value=child), patch(
+                    "mediahub.supervisor.time.monotonic",return_value=0) as clock, patch(
+                    "mediahub.supervisor.listener_health",side_effect=["empty_response","empty_response","empty_response","ready"]):
+                s=Supervisor(Path(tmp))
+                s.start()
+                try:
+                    for now in (20,30,40):
+                        clock.return_value=now
+                        s.tick()
+                    self.assertEqual(s.status()["health_failures"],3)
+                    self.assertEqual(s.status()["health"],"empty_response")
+                    self.assertTrue(s.status()["running"])
+                    clock.return_value=50
+                    s.tick()
+                    self.assertEqual(s.status()["health"],"ready")
+                    self.assertEqual(s.status()["health_failures"],0)
+                finally:
+                    s._close_log()
+
     def test_update_health_success_and_rollback(self):
         import json
         from unittest.mock import call
