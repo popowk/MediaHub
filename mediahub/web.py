@@ -867,8 +867,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             def dispatch(self):
                 self.connection.settimeout(120)
                 trace=self.headers.get("X-MediaHub-Trace","")
-                if re.fullmatch(r"[a-f0-9]{24}",trace) and self.command=="GET" and self.path.startswith("/creatorhub/api/"):
-                    self._trace_id=trace
+                if self.command=="GET" and self.path.startswith("/creatorhub/api/"):
+                    # Resource requests (such as images) cannot attach a custom
+                    # fetch header; retain a server-only trace for those too.
+                    self._trace_id=trace if re.fullmatch(r"[a-f0-9]{24}",trace) else uuid.uuid4().hex[:24]
                     self._trace_started=time.monotonic()
                     self.trace_stage("dispatch")
                 try:
@@ -953,6 +955,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     route=safe_route(route.split("?",1)[0][:240])
                     entry={"id":ident,"kind":kind,"route":route,"elapsed_ms":round(elapsed),
                            "server":self.traces.get(ident)}
+                    if kind=="resource_error":
+                        # No exact correlation is possible for image elements.
+                        # Include only recent candidates, never claim a match.
+                        entry["candidates"]=[v for v in reversed(self.traces.values())
+                                             if v["route"]=="GET "+route][:3]
                     self.browser_history.append(entry)
                     self.browser_count+=1
                     events.append(entry)
