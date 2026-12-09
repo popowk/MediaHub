@@ -5,7 +5,7 @@ from html import escape
 from io import BytesIO
 import re
 
-from .report import safe_cell
+from .report import safe_cell, comparison_scopes
 
 LABELS = {"plays":"播放","impressions":"曝光","reads":"阅读","likes":"点赞",
           "comments":"评论","shares":"分享","favorites":"收藏"}
@@ -46,6 +46,13 @@ def xlsx_bytes(report):
                           value["start"],value["end"],value["delta"],value["status"],
                           value["start_at"],value["end_at"]])
     sheets=[(summary,4),(accounts,1),(works,1)]
+    if report.get("account_groups"):
+        groups=wb.create_sheet("分组汇总")
+        append(groups,["当前账号分组","账号数","作品数","指标","变化","有效作品","总作品"])
+        for g in report["account_groups"]:
+            for key,m in g["metrics"].items():
+                append(groups,["未知分组" if g["group"] is None else g["group"] or "未分组",g["account_count"],g["work_count"],LABELS.get(key,key),m["delta"],m["covered"],m["total"]])
+        sheets.append((groups,1))
     if report.get("comparison"):
         comp=report["comparison"]
         ws=wb.create_sheet("周期对比")
@@ -53,9 +60,9 @@ def xlsx_bytes(report):
         append(ws,["基期结束 UTC",comp["end"]])
         append(ws,["统计口径",comp["method"]])
         append(ws,["范围","指标","本期","基期","差额","增长率(%)","匹配作品","共同作品"])
-        for scope in [{"platform":"全平台","metrics":comp["totals"]},*comp["platforms"]]:
-            for key,m in scope["metrics"].items():
-                append(ws,[scope["platform"],LABELS.get(key,key),m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
+        for label,metrics in comparison_scopes(comp):
+            for key,m in metrics.items():
+                append(ws,[label,LABELS.get(key,key),m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
         sheets.append((ws,4))
     for ws,header in sheets:
         for cell in ws[header]:

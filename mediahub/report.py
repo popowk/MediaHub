@@ -11,7 +11,7 @@ from .metrics import METRICS, PLATFORMS, Store, instant
 
 
 def build_report(store: Store, start: datetime, end: datetime,
-                 platform: str = "", account: str = "") -> dict:
+                 platform: str = "", account: str = "", account_keys=None, directory=None) -> dict:
     a, b = instant(start), instant(end)
     if a >= b:
         raise ValueError("start must precede end")
@@ -42,6 +42,8 @@ def build_report(store: Store, start: datetime, end: datetime,
     items = {}
     for r in raw:
         key = (r["platform"], r["account_id"], r["item_id"])
+        if account_keys is not None and key[:2] not in account_keys:
+            continue
         item = items.setdefault(key, {"platform": key[0], "account_id": key[1],
                                        "item_id": key[2], "metrics": {}})
         delta, status = None, "missing"
@@ -82,18 +84,48 @@ def build_report(store: Store, start: datetime, end: datetime,
     for row in works:
         groups.setdefault((row["platform"], row["account_id"]), []).append(row)
         platforms.setdefault(row["platform"], []).append(row)
+    group_rows = {}
+    if directory is not None:
+        for row in works:
+            key=(row["platform"],row["account_id"])
+            meta=directory.get(key)
+            group=(meta.get("group_name") or "") if meta else None
+            group_rows.setdefault(group,[]).append(row)
     return {
         "start": a, "end": b, "platform": platform, "account": account,
         "work_count": len(works), "account_count": len(groups),
         "method": "区间两端之前最近的观测值之差；仅合计有可比较观测的作品，覆盖不足不得视为全量。",
         "totals": summarize(works),
-        "accounts": [{"platform": p, "account_id": acc, "work_count": len(rows),
+        "accounts": [{"platform": p, "account_id": acc, **account_info(directory,p,acc), "work_count": len(rows),
                       "metrics": summarize(rows)} for (p, acc), rows in groups.items()],
         "platforms": [{"platform": p, "work_count": len(rows), "metrics": summarize(rows)}
                       for p, rows in platforms.items()],
+        "account_groups": [{"group":g,"account_count":len({(w["platform"],w["account_id"]) for w in rows}),
+                            "work_count":len(rows),"metrics":summarize(rows)}
+                           for g,rows in sorted(group_rows.items(),key=lambda pair:(pair[0] is None,pair[0] or ""))],
         "rankings": rankings(works),
         "works": works,
     }
+
+
+def account_info(directory,platform,account):
+    if directory is None:
+        return {}
+    meta=directory.get((platform,account))
+    if not meta:
+        return {"account_name":"","group":None}
+    return {"account_name":str(meta.get("alias") or meta.get("nickname") or ""),
+            "group":str(meta.get("group_name") or "")}
+
+
+def comparison_scopes(comp):
+    yield "全范围",comp["totals"]
+    for p in comp["platforms"]:
+        yield p["platform"],p["metrics"]
+    for a in comp.get("accounts",[]):
+        yield a["platform"]+" / "+a["account_id"],a["metrics"]
+    for g in comp.get("account_groups",[]):
+        yield "分组 / "+("未知分组" if g["group"] is None else g["group"] or "未分组"),g["metrics"]
 
 
 def safe_cell(value):
@@ -120,9 +152,15 @@ def export_csv(report: dict) -> bytes:
         w.writerow([])
         w.writerow(["周期比较", comp["mode"], comp["start"], comp["end"], comp["method"]])
         w.writerow(["范围","指标","本期","基期","差额","增长率(%)","匹配作品","共同作品"])
-        for scope in [{"platform":"全平台","metrics":comp["totals"]},*comp["platforms"]]:
-            for metric,m in scope["metrics"].items():
-                w.writerow([scope["platform"],metric,m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
+        for label,metrics in comparison_scopes(comp):
+            for metric,m in metrics.items():
+                w.writerow([safe_cell(label),metric,m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
+    if report.get("account_groups"):
+        w.writerow([])
+        w.writerow(["当前账号分组","账号数","作品数","指标","变化","有效作品","总作品"])
+        for g in report["account_groups"]:
+            for metric,m in g["metrics"].items():
+                w.writerow([safe_cell("未知分组" if g["group"] is None else g["group"] or "未分组"),g["account_count"],g["work_count"],metric,m["delta"],m["covered"],m["total"]])
     return out.getvalue().encode("utf-8-sig")
 
 def previous_year(value):
@@ -160,19 +198,28 @@ def compare_reports(current,previous,mode):
                             "percent":round((now-before)/before*100,2) if pairs and before>0 else None,
                             "matched":len(pairs),"common_works":len(keys)}
         return result
+    account_groups={}
+    account_meta={(row["platform"],row["account_id"]):row for row in current["accounts"]}
+    for k in common:
+        meta=account_meta.get(k[:2],{})
+        if "group" in meta:
+            account_groups.setdefault(meta["group"],set()).add(k)
     return {"mode":mode,"start":previous["start"],"end":previous["end"],
             "current_work_count":len(a),"previous_work_count":len(b),"common_works":len(common),
             "method":"仅比较两个期间均有有效且非负累计变化的同一作品；排除缺失、回落、来源变化及无新观测，基期为0时不计算增长率。",
             "totals":summarize(common),
+            "accounts":[{"platform":p,"account_id":acc,"metrics":summarize({k for k in common if k[:2]==(p,acc)})}
+                        for p,acc in sorted({k[:2] for k in common})],
+            "account_groups":[{"group":g,"metrics":summarize(keys)} for g,keys in sorted(account_groups.items(),key=lambda pair:(pair[0] is None,pair[0] or ""))],
             "platforms":[{"platform":p,"metrics":summarize({k for k in common if k[0]==p})}
                          for p in sorted({k[0] for k in common})]}
 
 
-def build_comparison(store,start,end,platform="",account="",mode=""):
-    report=build_report(store,start,end,platform,account)
+def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None):
+    report=build_report(store,start,end,platform,account,account_keys,directory)
     if mode:
         a,b=comparison_window(start,end,mode)
-        previous=build_report(store,a,b,platform,account)
+        previous=build_report(store,a,b,platform,account,account_keys,directory)
         report["comparison"]=compare_reports(report,previous,mode)
     return report
 

@@ -47,23 +47,34 @@ class ModelConfig:
 def evidence(report):
     # No account IDs, work IDs, titles, private messages, or credentials.
     # Limit account rows and identify them only by anonymous sequence numbers.
+    accounts=report["accounts"][:100]
+    labels={(r["platform"],r["account_id"]):f"账号{i}" for i,r in enumerate(accounts,1)}
+    groups=report.get("account_groups",[])[:50]
+    group_labels={r["group"]:f"分组{i}" for i,r in enumerate(groups,1)}
+    comparison=report.get("comparison")
+    if comparison:
+        comparison={k:v for k,v in comparison.items() if k not in ("accounts","account_groups")}
+        comparison["accounts"]=[{"label":labels[(r["platform"],r["account_id"])],"platform":r["platform"],"metrics":r["metrics"]} for r in report["comparison"].get("accounts",[]) if (r["platform"],r["account_id"]) in labels]
+        comparison["account_groups"]=[{"label":group_labels[r["group"]],"metrics":r["metrics"]} for r in report["comparison"].get("account_groups",[]) if r["group"] in group_labels]
     return {
         "start": report["start"], "end": report["end"],
         "method": report["method"], "work_count": report["work_count"],
         "account_count": report["account_count"], "totals": report["totals"],
         "account_rows_included": min(len(report["accounts"]), 100),
         "platforms": report.get("platforms", []),
-        **({"comparison":report["comparison"]} if "comparison" in report else {}),
+        **({"comparison":comparison} if comparison else {}),
+        "account_groups":[{"label":group_labels[r["group"]],"account_count":r["account_count"],"work_count":r["work_count"],"metrics":r["metrics"]} for r in groups],
         "accounts": [
             {"label": f"账号{i}", "platform": row["platform"],
+             "group_label":group_labels.get(row.get("group")),
              "work_count": row["work_count"], "metrics": row["metrics"]}
-            for i, row in enumerate(report["accounts"][:100], 1)
+            for i, row in enumerate(accounts, 1)
         ],
     }
 
 
 SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测数据输出中文运营报告，
-包括总体表现、平台及匿名账号表现、数据覆盖与限制、下一阶段可执行建议。
+包括总体表现、平台及匿名账号和分组表现、数据覆盖与限制、下一阶段可执行建议。分组按当前配置归类历史观测，不代表历史分组归属。
 所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
 曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。仅在 comparison 存在时分析周期对比，明确同作品匹配范围，不把匹配范围当成全平台增长。
 覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。

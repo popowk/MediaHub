@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import logging
+import sqlite3
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import threading
@@ -152,9 +153,28 @@ class Workbench:
     def report(self, query):
         def get(name, default=""):
             return query.get(name, [default])[0]
+        group=get("group")
+        raw=get("accounts")
+        selected=raw.split(",") if raw else []
+        if len(selected)>100 or any(not x.isascii() or not x.isdigit() or len(x)>30 for x in selected) or len(group)>80:
+            raise ValueError("invalid account comparison scope")
+        try:
+            directory={(a["platform"],str(a["id"])):a for a in catalog.accounts(self.source)}
+        except sqlite3.OperationalError as exc:
+            if group or "no such table" not in str(exc):
+                raise
+            directory={}
+        keys=None
+        if group:
+            if group not in {a.get("group_name") for a in directory.values()}:
+                raise ValueError("unknown account group")
+            keys={k for k,a in directory.items() if a.get("group_name")==group}
+        if selected:
+            selected_keys={(p,a) for p in ("douyin","shipinhao","xhs","kuaishou","tiktok") for a in selected}
+            keys=selected_keys if keys is None else keys&selected_keys
         return build_comparison(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
                             datetime.fromisoformat(get("end").replace("Z", "+00:00")),
-                            get("platform"), get("account"), get("compare"))
+                            get("platform"), get("account"), get("compare"),keys,directory)
 
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None):
