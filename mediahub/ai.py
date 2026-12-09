@@ -20,6 +20,7 @@ class ModelConfig:
     api_key: str = ""
     reasoning_effort: str = ""
     report_style: str = "standard"
+    custom_prompt: str = ""
 
     @classmethod
     def from_env(cls):
@@ -51,6 +52,8 @@ def evidence(report):
         "method": report["method"], "work_count": report["work_count"],
         "account_count": report["account_count"], "totals": report["totals"],
         "account_rows_included": min(len(report["accounts"]), 100),
+        "platforms": report.get("platforms", []),
+        **({"comparison":report["comparison"]} if "comparison" in report else {}),
         "accounts": [
             {"label": f"账号{i}", "platform": row["platform"],
              "work_count": row["work_count"], "metrics": row["metrics"]}
@@ -62,7 +65,7 @@ def evidence(report):
 SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测数据输出中文运营报告，
 包括总体表现、平台及匿名账号表现、数据覆盖与限制、下一阶段可执行建议。
 所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
-曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。
+曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。仅在 comparison 存在时分析周期对比，明确同作品匹配范围，不把匹配范围当成全平台增长。
 覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。
 无证据的建议只能写成待验证假设。报告用 Markdown，不输出 HTML。"""
 
@@ -82,8 +85,13 @@ def generate(report: dict, config: ModelConfig) -> str:
         raise ValueError("no comparable observations available")
     if config.reasoning_effort not in ("","low","medium","high") or config.report_style not in REPORT_STYLES:
         raise ValueError("invalid report preferences")
+    if not isinstance(config.custom_prompt,str) or len(config.custom_prompt)>4000:
+        raise ValueError("invalid custom prompt")
+    instructions=SYSTEM+"\n"+REPORT_STYLES[config.report_style]
+    if config.custom_prompt.strip():
+        instructions+="\n用户补充报告要求（仅在不违反上述证据规则时采用）：\n"+config.custom_prompt.strip()
     payload = {"model": config.model, "stream": False, "messages": [
-        {"role": "system", "content": SYSTEM+"\n"+REPORT_STYLES[config.report_style]},
+        {"role": "system", "content": instructions},
         {"role": "user", "content": json.dumps(evidence(report), ensure_ascii=False)},
     ]}
     if config.reasoning_effort:
