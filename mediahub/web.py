@@ -28,6 +28,7 @@ from .dm_queue import DMQueue
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
+from .schedules import Schedules
 from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_comparison, export_csv
@@ -56,6 +57,7 @@ class Workbench:
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
+        self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
@@ -70,6 +72,7 @@ class Workbench:
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             self.logger.addHandler(handler)
         self.worker = threading.Thread(target=self.loop, daemon=True)
+        self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
 
     def refresh(self):
         if not self.lock.acquire(blocking=False):
@@ -89,6 +92,14 @@ class Workbench:
         finally:
             self.lock.release()
         return dict(self.state)
+
+    def report_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                self.schedules.tick(self)
+            except Exception as exc:
+                log_error(self.logger, exc, "自动运营报告", "计划任务调度")
+            self.stop_event.wait(30)
 
     def loop(self):
         next_sync = 0.0
@@ -213,6 +224,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                         self.response(catalog.results(workbench.source, int(param("job"))))
                     else:
                         self.response({"error":"not found"},404)
+                elif parts.path == "/api/schedules":
+                    self.response({"plans":workbench.schedules.public(),"runs":workbench.schedules.runs()})
                 elif parts.path == "/api/model":
                     self.response(workbench.settings.public())
                 elif parts.path == "/api/notifications/log":
@@ -275,6 +288,22 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path in ("/api/schedules/create","/api/schedules/enable","/api/schedules/delete"):
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("invalid payload")
+                    if parts.path.endswith("/create"):
+                        result=workbench.schedules.create(payload,workbench.notifications)
+                    elif parts.path.endswith("/enable"):
+                        result=workbench.schedules.enable(payload.get("id"),payload.get("enabled"))
+                    else:
+                        result=workbench.schedules.delete(payload.get("id"))
+                    self.response(result)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"自动运营报告","计划配置")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 500)
+                return
             if parts.path in ("/api/maintenance/install", "/api/maintenance/restore", "/api/maintenance/schedule"):
                 if not workbench.maintenance_lock.acquire(blocking=False):
                     self.response({"error":"已有维护任务正在运行"},409)
