@@ -11,6 +11,8 @@ from urllib.request import Request,build_opener,ProxyHandler
 from mediahub.web import Workbench,create_server
 from mediahub.shared_ai import PREFIX,CHANNEL_NAME
 from mediahub.ai import ModelConfig,NoRedirect
+from mediahub.native_gateway import adapt_text
+from mediahub.access import Access
 
 OPENER=build_opener(ProxyHandler({}),NoRedirect())
 
@@ -39,7 +41,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.path=="/health":
             self.output({"status":"ok"})
         elif self.path=="/":
-            self.output(b"<html>CreatorHub</html>",content_type="text/html")
+            self.output(b'<html><head><script src="/static/app.js"></script></head><body>CreatorHub<input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>',content_type="text/html")
+        elif self.path=="/static/app.js":
+            self.output(b'document.addEventListener("DOMContentLoaded",()=>{document.querySelector("#go").onclick=async()=>{const r=await fetch("/api/settings");document.querySelector("#result").textContent=(await r.json()).path;};});',content_type="text/javascript")
         else:
             self.output({"path":self.path,"host":self.headers.get("Host")})
     def do_POST(self):
@@ -71,37 +75,48 @@ class UnifiedGatewayTest(unittest.TestCase):
             service.logger.removeHandler(h)
             h.close()
 
-    def test_one_public_port_with_separate_local_origins(self):
+    def test_one_public_port_with_scoped_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             upstream=self.fixture()
             with running(upstream):
                 wb=self.make_workbench(Path(tmp),upstream.server_address[1])
                 with running(create_server(wb,0)) as base:
-                    alias="localhost:"+base.rsplit(":",1)[1]
                     with OPENER.open(base+"/",timeout=5) as r:
                         self.assertIn(b"MediaHub",r.read())
+                        self.assertIn("frame-src 'self'",r.headers["Content-Security-Policy"])
                     with self.assertRaises(HTTPError) as redirect:
                         OPENER.open(base+"/creatorhub",timeout=5)
                     self.assertEqual(redirect.exception.code,302)
-                    self.assertEqual(redirect.exception.headers["Location"],"http://"+alias+"/")
-                    with OPENER.open(Request(base+"/",headers={"Host":alias}),timeout=5) as r:
-                        self.assertIn(b"CreatorHub",r.read())
-                    with OPENER.open(Request(base+"/api/settings",headers={"Host":alias}),timeout=5) as r:
-                        self.assertEqual(json.load(r)["path"],"/api/settings")
-                    req=Request(base+"/api/settings",method="PUT",data=b'{}',
-                                headers={"Host":alias,"Origin":"http://"+alias,"Content-Type":"application/json"})
+                    self.assertEqual(redirect.exception.headers["Location"],"/?view=creatorhub")
+                    with OPENER.open(base+"/creatorhub/",timeout=5) as r:
+                        self.assertIn(b"/creatorhub/static/app.js",r.read())
+                        self.assertEqual(r.headers["X-Frame-Options"],"SAMEORIGIN")
+                    with OPENER.open(base+"/creatorhub/static/app.js",timeout=5) as r:
+                        self.assertIn(b'fetch("/creatorhub/api/settings")',r.read())
+                    with OPENER.open(base+"/creatorhub/api/settings",timeout=5) as r:
+                        self.assertEqual(json.load(r)["path"],"/creatorhub/api/settings")
+                    req=Request(base+"/creatorhub/api/settings",method="PUT",data=b'{}',
+                                headers={"Origin":base,"Content-Type":"application/json"})
                     with OPENER.open(req,timeout=5) as r:
                         self.assertTrue(json.load(r)["ok"])
                     self.assertEqual(upstream.received[-1][3],"http://127.0.0.1:"+str(wb.upstream_port))
-                    for origin in ("https://evil.example",base):
+                    for headers in ({"Origin":"https://evil.example"},{"Host":"evil.example"},{"Sec-Fetch-Site":"cross-site"}):
                         with self.assertRaises(HTTPError) as err:
-                            OPENER.open(Request(base+"/api/settings",method="PUT",data=b'{}',
-                                               headers={"Host":alias,"Origin":origin}),timeout=5)
+                            OPENER.open(Request(base+"/creatorhub/api/settings",headers=headers),timeout=5)
                         self.assertEqual(err.exception.code,403)
-                    with self.assertRaises(HTTPError) as err:
-                        OPENER.open(Request(base+"/api/settings",headers={"Host":"evil.example"}),timeout=5)
-                    self.assertEqual(err.exception.code,403)
+                    for path in ("/creatorhub/_mediahub_ai/v1/models","/creatorhub/api/%2e%2e/health"):
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(base+path,timeout=5)
+                        self.assertEqual(err.exception.code,404)
                     self.close_logs(wb)
+
+    def test_rewrite_only_root_urls(self):
+        raw=b'fetch("/api/accounts");const u="https://example.com/api/test";const m="/creatorhub/api/accounts";'
+        result=adapt_text(raw,"text/javascript")
+        self.assertIn(b'fetch("/creatorhub/api/accounts")',result)
+        self.assertIn(b"https://example.com/api/test",result)
+        self.assertNotIn(b"/creatorhub/creatorhub",result)
+        self.assertFalse(Access().native_lan)
 
     def test_bridge_auth_actual_model_and_streaming(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,6 +8,8 @@ import threading
 
 from playwright.sync_api import sync_playwright, expect
 from mediahub.web import Workbench, create_server
+from http.server import ThreadingHTTPServer
+from test_unified_gateway import FixtureHandler
 
 
 def main():
@@ -26,7 +28,11 @@ def main():
             INSERT INTO accountwork VALUES(2,'xhs',2,'demo-2','产品演示','video',1790000000,'2026-12-09','',140,19,2,1,1);
             CREATE TABLE keywordcollectionjob(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,keywords TEXT,status TEXT,current_step TEXT,content_count INTEGER,comment_count INTEGER,error_count INTEGER,created_at TEXT,finished_at TEXT,source_type TEXT);
             """)
-        service=Workbench(source,root/"data"/"metrics.sqlite",65534)
+        upstream=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
+        upstream.received=[]
+        upstream_thread=threading.Thread(target=upstream.serve_forever,daemon=True)
+        upstream_thread.start()
+        service=Workbench(source,root/"data"/"metrics.sqlite",upstream.server_address[1])
         now=datetime.now(timezone.utc)
         for p,a,item,delta in [("douyin","1","demo-1",75),("xhs","2","demo-2",40)]:
             service.store.observe(p,a,item,now-timedelta(days=8),{"plays":100,"likes":10},"demo")
@@ -88,6 +94,22 @@ def main():
                 page.locator("#filters button[type=submit]").click()
                 expect(page.locator("#accounts tr")).to_have_count(1)
                 expect(page.locator("#accounts")).to_contain_text("运营账号 A")
+                expect(page.locator("#upstream")).to_be_enabled()
+                page.locator("#upstream").click()
+                frame=page.frame_locator("#native-frame")
+                expect(frame.locator("body")).to_contain_text("CreatorHub")
+                frame.locator("#draft").fill("keep-state")
+                frame.locator("#go").click()
+                expect(frame.locator("#result")).to_have_text("/creatorhub/api/settings")
+                expect(page.locator("header")).to_be_visible()
+                expect(page.locator("#upstream")).to_have_text("MediaHub ⇄")
+                page.screenshot(path=str(out/"creatorhub-switch.png"))
+                page.locator("#upstream").click()
+                expect(page.locator("#mediahub-workspace")).to_be_visible()
+                expect(page.locator("#accounts")).to_contain_text("运营账号 A")
+                page.locator("#upstream").click()
+                expect(frame.locator("#draft")).to_have_value("keep-state")
+                page.locator("#upstream").click()
                 page.emulate_media(color_scheme="dark")
                 page.screenshot(path=str(out/"overview-dark.png"),full_page=True)
                 page.set_viewport_size({"width":390,"height":844})
@@ -99,6 +121,9 @@ def main():
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=5)
             for handler in list(service.logger.handlers):
                 service.logger.removeHandler(handler)
                 handler.close()

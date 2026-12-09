@@ -16,6 +16,7 @@ class Access:
     cert: str = ""
     key: str = ""
     password: str = ""
+    native_lan: bool = False
 
     @classmethod
     def from_env(cls):
@@ -32,7 +33,7 @@ class Access:
             raise ValueError("LAN requires TLS certificate, key and password of at least 16 characters")
         if not Path(cert).is_file() or not Path(key).is_file():
             raise ValueError("LAN TLS files are missing")
-        return cls(host,cert,key,password)
+        return cls(host,cert,key,password,os.getenv("MEDIAHUB_LAN_CREATORHUB","")=="1")
 
     @property
     def lan(self):

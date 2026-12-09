@@ -201,7 +201,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 self.send_header("WWW-Authenticate", 'Basic realm="MediaHub", charset="UTF-8"')
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             if filename:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
@@ -232,9 +232,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 return
             parts = urlsplit(self.path)
             try:
-                if parts.path == "/creatorhub" and not access.lan:
+                if parts.path == "/creatorhub":
                     self.send_response(302)
-                    self.send_header("Location",f"http://localhost:{self.server.server_address[1]}/")
+                    self.send_header("Location","/?view=creatorhub")
                     self.send_header("Content-Length","0")
                     self.send_header("Cache-Control","no-store")
                     self.end_headers()
@@ -245,7 +245,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(),
                                    "ai_enabled": workbench.settings.get().enabled,
-                                   "secure_storage": workbench.vault.available, "lan": access.lan})
+                                   "secure_storage": workbench.vault.available, "lan": access.lan,
+                                   "native_available":not access.lan or access.native_lan})
                 elif parts.path == "/api/maintenance":
                     self.response({"version": current_version(), "update": workbench.last_update,
                                    "update_preferences":workbench.update_preferences.read(),
