@@ -48,7 +48,8 @@ def setup(root, force=False):
             subprocess.run([str(env_python),"-m","pip","install","--disable-pip-version-check",
                             "--timeout","30","--retries","3","-r",str(root/"requirements-optional.txt")],
                            cwd=root,check=True)
-            subprocess.run([str(env_python),"-c","import keyring, openpyxl, docx, PIL"],cwd=root,check=True)
+            smoke = "import keyring, openpyxl, docx, PIL; " + ("import AppKit, Foundation, objc" if sys.platform=="darwin" else "import pystray" if os.name=="nt" else "")
+            subprocess.run([str(env_python),"-c",smoke],cwd=root,check=True)
             temporary = marker.with_suffix(".tmp")
             temporary.write_text(json.dumps({"fingerprint":signature}),encoding="utf-8")
             temporary.replace(marker)
