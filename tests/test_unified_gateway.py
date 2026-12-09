@@ -41,7 +41,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.path=="/health":
             self.output({"status":"ok"})
         elif self.path=="/":
-            self.output(b'<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button></nav><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>',content_type="text/html")
+            self.output('<html><head><script src="/static/app.js"></script></head><body><header><span class="brand-sub">重复说明</span><button id="theme-cycle-btn">主题</button></header>CreatorHub<nav id="main-sidebar"><button class="navitem" data-tab="accounts">账号</button><button class="navitem" data-tab="remix-studio">视频二创</button></nav><input id="draft"><button id="go">Fetch</button><div id="result"></div></body></html>'.encode("utf-8"),content_type="text/html")
         elif self.path=="/static/app.js":
             self.output(b'document.addEventListener("DOMContentLoaded",()=>{document.querySelector("#go").onclick=async()=>{const r=await fetch("/api/settings");document.querySelector("#result").textContent=(await r.json()).path;};});',content_type="text/javascript")
         else:
