@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
 from .ai import NoRedirect
+from .diagnostics import ProviderError, describe, display, service_host
 
 
 def validate_url(url):
@@ -107,7 +108,8 @@ class Notifications:
                 results.append({"name": name, "status": "sent"})
             except Exception as exc:
                 # Never return/log exception strings: they may contain webhook tokens.
-                results.append({"name": name, "status": "failed", "reason": type(exc).__name__})
+                detail = describe(exc, "飞书", "发送通知", host=service_host(target["url"]))
+                results.append({"name": name, "status": "failed", "reason": display(detail), "detail": detail})
         return results
 
 
@@ -126,7 +128,7 @@ def deliver(target, message):
         raise ValueError("oversized webhook response")
     data = json.loads(raw)
     if data.get("code", data.get("StatusCode")) != 0:
-        raise RuntimeError("webhook rejected message")
+        raise ProviderError(data.get("code", data.get("StatusCode")))
 
 
 def report_summary(record):
