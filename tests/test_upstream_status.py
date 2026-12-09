@@ -37,3 +37,23 @@ class UpstreamStatusTest(unittest.TestCase):
             s.require()
         with patch("mediahub.upstream_status.probe",return_value=False):
             self.assertEqual(s.status()["phase"],"offline")
+
+    def test_short_cache_and_explicit_fresh_probe(self):
+        s=UpstreamStatus(8000)
+        with patch("mediahub.upstream_status.probe",return_value=True) as health,patch("mediahub.upstream_status.time.monotonic",return_value=100) as clock:
+            for _ in range(20):
+                self.assertTrue(s.status(max_age=2)["ready"])
+            health.assert_called_once_with(8000)
+            s.require()
+            self.assertEqual(health.call_count,2)
+            clock.return_value=103
+            health.return_value=False
+            self.assertFalse(s.status(max_age=2)["ready"])
+            self.assertEqual(health.call_count,3)
+            health.return_value=True
+            s.set("starting","restart")
+            self.assertTrue(s.status(max_age=2)["ready"])
+            s.managed=True
+            s.exited=True
+            self.assertFalse(s.status(max_age=2)["ready"])
+            self.assertEqual(health.call_count,4)

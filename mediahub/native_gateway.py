@@ -86,7 +86,7 @@ def native_request(handler,wb,access):
     except ValueError:
         handler.response({"error":"invalid body length"},413)
         return True
-    if not wb.upstream_status.status()["ready"]:
+    if not wb.upstream_status.status(max_age=2)["ready"]:
         handler.response({"error":"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态"},503)
         return True
     target=f"127.0.0.1:{wb.upstream_port}"

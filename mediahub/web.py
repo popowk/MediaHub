@@ -89,6 +89,7 @@ class Workbench:
             self.logger.addHandler(handler)
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
+        self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
 
     def refresh(self):
         if not self.lock.acquire(blocking=False):
@@ -147,18 +148,28 @@ class Workbench:
             if time.monotonic() >= next_sync:
                 self.refresh()
                 next_sync = time.monotonic() + self.interval
+            self.stop_event.wait(min(30, self.interval))
+
+    def notification_loop(self):
+        # Slow webhook deliveries must not block account sync or health checks.
+        while not self.stop_event.is_set():
             if self.notify_lock.acquire(blocking=False):
                 try:
-                    added = self.dm_queue.scan(self.source, self.notifications)
-                    sent = self.dm_queue.drain(self.notifications)
-                    self.alerts.tick(self)
-                    if added or sent:
-                        self.logger.info("dm queued=%d sent=%d", added, sent)
-                except Exception as exc:
-                    log_error(self.logger, exc, "私信通知", "扫描或处理通知队列", stage="后台任务")
+                    try:
+                        added=self.dm_queue.scan(self.source,self.notifications)
+                        sent=self.dm_queue.drain(self.notifications)
+                        if added or sent:
+                            self.logger.info("dm queued=%d sent=%d",added,sent)
+                    except Exception as exc:
+                        log_error(self.logger,exc,"私信通知","扫描或处理通知队列",stage="后台任务")
+                    if not self.stop_event.is_set():
+                        try:
+                            self.alerts.tick(self)
+                        except Exception as exc:
+                            log_error(self.logger,exc,"数据异常提醒","计划任务调度")
                 finally:
                     self.notify_lock.release()
-            self.stop_event.wait(min(30, self.interval))
+            self.stop_event.wait(30)
 
     def report(self, query):
         def get(name, default=""):
@@ -258,7 +269,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/status":
-                    self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(),
+                    self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
@@ -747,6 +758,7 @@ def main():
         with network_servers(workbench,args.port) as server:
             workbench.worker.start()
             workbench.report_worker.start()
+            workbench.notify_worker.start()
             print("MediaHub: http://127.0.0.1:" + str(server.server_address[1]), flush=True)
             try:
                 server.serve_forever()

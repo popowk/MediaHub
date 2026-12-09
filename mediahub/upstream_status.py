@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import threading
+import time
 from urllib.request import build_opener, ProxyHandler
 from .ai import NoRedirect
 
@@ -23,10 +24,14 @@ class UpstreamStatus:
         self.managed=False
         self.retry=threading.Event()
         self.exited=False
+        self._probe_lock=threading.Lock()
+        self._probe_at=float("-inf")
+        self._probe_ready=False
 
     def set(self,phase,message,exit_code=None):
         with self.lock:
             self.phase,self.message,self.exit_code=phase,message,exit_code
+            self._probe_at=float("-inf")
 
     def output(self,line):
         # Recognize fixed startup milestones, never publish raw upstream output.
@@ -51,8 +56,21 @@ class UpstreamStatus:
             if fragment in line:
                 self.set(phase,message)
 
-    def status(self):
-        ready=probe(self.port)
+    def status(self, max_age=0):
+        # Concurrent asset/API requests share one short-lived readiness check.
+        # Explicit operations still use a fresh probe through require().
+        with self._probe_lock:
+            with self.lock:
+                exited=self.managed and self.exited
+                cached=max_age>0 and time.monotonic()-self._probe_at<max_age
+                ready=self._probe_ready
+            if exited:
+                ready=False
+            elif not cached:
+                ready=probe(self.port)
+                with self.lock:
+                    self._probe_ready=ready
+                    self._probe_at=time.monotonic()
         with self.lock:
             if ready and not (self.managed and self.exited):
                 phase,message="ready","CreatorHub 后台已就绪"

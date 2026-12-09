@@ -93,6 +93,7 @@ def main() -> int:
                 worker.start()
                 workbench.worker.start()
                 workbench.report_worker.start()
+                workbench.notify_worker.start()
                 url = f"http://127.0.0.1:{server.server_address[1]}"
                 if workbench.network.active["enabled"]:
                     print("LAN: "+workbench.network.active["url"],flush=True)
@@ -160,6 +161,7 @@ def main() -> int:
                     worker.join(timeout=5)
                     workbench.worker.join(timeout=3)
                     workbench.report_worker.join(timeout=3)
+                    workbench.notify_worker.join(timeout=3)
                 return 0
     except KeyboardInterrupt:
         return 130
