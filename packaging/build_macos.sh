@@ -18,11 +18,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>MediaHub</string>
 <key>CFBundleExecutable</key><string>MediaHub</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 </dict></plist>
 PLIST
 plutil -lint "$APP/Contents/Info.plist"
+[[ "$( /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$APP/Contents/Info.plist")" == true ]]
 codesign --force --sign - "$APP"
 hdiutil create -volname MediaHub -srcfolder "$APPDIR" -format UDZO -ov "$OUTPUT"
 hdiutil verify "$OUTPUT"
