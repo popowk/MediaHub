@@ -1,0 +1,81 @@
+"""Read own-account work observations from a local CreatorHub database.
+
+This adapter does not copy upstream code, credentials or raw platform payloads.
+It never modifies the upstream database.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+
+from .metrics import PLATFORMS, Store
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DB = ROOT / ".upstream" / "creatorhub" / "data" / "creatorhub.db"
+DEFAULT_STORE = ROOT / "data" / "metrics.sqlite"
+FIELD_MAP = {
+    "play_count": "plays",
+    "like_count": "likes",
+    "comment_count": "comments",
+    "share_count": "shares",
+    "collect_count": "favorites",
+}
+
+
+def observed_time(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    # Upstream stores naive UTC datetimes.
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
+def sync(source: Path, destination: Path) -> dict:
+    source, destination = source.resolve(), destination.resolve()
+    if source == destination:
+        raise ValueError("source and destination must differ")
+    if not source.is_file():
+        raise FileNotFoundError("upstream database not found; sync own account works first")
+    fields = ", ".join(FIELD_MAP)
+    store = Store(destination)
+    processed = skipped = 0
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            f"SELECT platform, account_id, item_id, fetched_at, {fields} FROM accountwork "
+            "WHERE fetched_at IS NOT NULL"
+        )
+        for row in rows:
+            if row["platform"] not in PLATFORMS or not row["item_id"] or row["account_id"] is None:
+                skipped += 1
+                continue
+            try:
+                when = observed_time(row["fetched_at"])
+            except (TypeError, ValueError):
+                skipped += 1
+                continue
+            # Upstream integer fields default to zero, so zero cannot establish
+            # a genuine observed zero without extra platform-specific evidence.
+            values = {
+                metric: row[field] if type(row[field]) is int and row[field] > 0 else None
+                for field, metric in FIELD_MAP.items()
+            }
+            store.observe(row["platform"], str(row["account_id"]), row["item_id"],
+                          when, values, "creatorhub_accountwork")
+            processed += 1
+    return {"processed": processed, "skipped": skipped, "zero_policy": "unknown"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Import local own-account work observations")
+    parser.add_argument("--source", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--destination", type=Path, default=DEFAULT_STORE)
+    args = parser.parse_args()
+    print(json.dumps(sync(args.source, args.destination)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
