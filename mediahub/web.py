@@ -44,6 +44,8 @@ class Workbench:
         self.ai_lock = threading.Lock()
         self.maintenance_lock = threading.Lock()
         self.last_update = None
+        self.login_lock = threading.Lock()
+        self.login_tasks = {}
         self.vault = Vault(destination.parent)
         self.settings = ModelSettings(destination.parent / "model.json", self.vault)
         self.history = History(destination.parent / "reports.sqlite")
@@ -278,6 +280,36 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None)
                     self.response({"error": error_text(detail), "detail": detail}, 502)
                 finally:
                     workbench.maintenance_lock.release()
+                return
+            if parts.path in ("/api/catalog/login-start", "/api/catalog/login-poll", "/api/catalog/account-meta"):
+                try:
+                    payload = self.json_body()
+                    if not isinstance(payload, dict):
+                        raise ValueError("invalid payload")
+                    if parts.path.endswith("/account-meta"):
+                        self.response(catalog.account_meta(workbench.source, workbench.upstream_port, payload))
+                        return
+                    # The visible login window belongs to the host computer.
+                    if access.lan:
+                        self.response({"error":"请在运行 MediaHub 的主机上完成账号登录"},403)
+                        return
+                    with workbench.login_lock:
+                        now = time.monotonic()
+                        workbench.login_tasks = {k:v for k,v in workbench.login_tasks.items() if now-v<1800}
+                        if parts.path.endswith("/login-start"):
+                            result = catalog.login_start(workbench.source, workbench.upstream_port, payload)
+                            workbench.login_tasks[result["task_id"]] = now
+                        else:
+                            task = payload.get("task_id")
+                            if not isinstance(task,str) or task not in workbench.login_tasks:
+                                raise ValueError("unknown login task")
+                            result = catalog.login_poll(workbench.upstream_port, task)
+                            if result["status"] in ("confirmed","error","expired"):
+                                workbench.login_tasks.pop(task,None)
+                        self.response(result)
+                except Exception as exc:
+                    detail = log_error(workbench.logger, exc, "CreatorHub", "账号登录或分组设置", host="127.0.0.1")
+                    self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 502)
                 return
             if parts.path in ("/api/catalog/sync-account", "/api/catalog/create-keyword"):
                 try:
