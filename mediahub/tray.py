@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import time
 import traceback
@@ -11,6 +12,9 @@ from .instance import instance_lock
 from .autostart import install as install_autostart, remove as remove_autostart
 
 def run(no_open=False):
+    if sys.platform == "darwin":
+        from .macos_tray import run as run_macos
+        return run_macos(no_open)
     import pystray
     from PIL import Image, ImageDraw
     supervisor=Supervisor()
