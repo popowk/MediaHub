@@ -25,6 +25,7 @@ from .updates import release, stage as stage_update, current_version, UpdatePref
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
 from .network import NetworkSettings, network_servers
+from .lan_session import Sessions
 from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
@@ -188,19 +189,22 @@ class Workbench:
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None, *, configure_bridge=True):
     access = access or Access()
+    sessions=Sessions(access) if access.lan and access.session_login else None
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
-        def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None):
+        def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None, cookie=None):
             if not isinstance(body, bytes):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if status == 401:
+            if status == 401 and not sessions:
                 self.send_header("WWW-Authenticate", 'Basic realm="MediaHub", charset="UTF-8"')
+            if cookie is not None:
+                self.send_header("Set-Cookie",cookie)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -209,19 +213,28 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.end_headers()
             self.wfile.write(body)
 
-        def allowed(self, write=False):
+        def allowed_origin(self, write=False):
             actual_port = self.server.server_address[1]
             host = f"{access.host}:{actual_port}"
             if self.headers.get("Host") != host:
                 self.response({"error": "invalid host"}, 403)
                 return False
-            if not access.authenticated(self.headers.get("Authorization")):
-                self.response({"error": "authentication required"}, 401)
-                return False
             origin = self.headers.get("Origin")
             expected = access.origin(actual_port)
-            if (write and origin != expected) or (origin and origin != expected):
+            if (write and origin != expected) or (origin and origin != expected) or self.headers.get("Sec-Fetch-Site") in ("cross-site","same-site"):
                 self.response({"error": "invalid origin"}, 403)
+                return False
+            return True
+
+        def allowed(self,write=False):
+            if not self.allowed_origin(write):
+                return False
+            valid=sessions.valid(self.headers.get("Cookie")) if sessions else access.authenticated(self.headers.get("Authorization"))
+            if not valid:
+                if sessions and self.command=="GET" and urlsplit(self.path).path=="/":
+                    self.response(PAGE.with_name("lan_login.html").read_bytes(),content_type="text/html; charset=utf-8")
+                else:
+                    self.response({"error":"请先登录"},401)
                 return False
             return True
 
@@ -249,7 +262,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
-                                   "network_configurable":not access.lan})
+                                   "network_configurable":not access.lan,"session_login":bool(sessions)})
                 elif parts.path == "/api/network":
                     if access.lan:
                         self.response({"error":"仅本机可管理网络设置"},403)
@@ -358,6 +371,27 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             return json.loads(self.rfile.read(length))
 
         def do_POST(self):
+            route=urlsplit(self.path).path
+            if sessions and route in ("/api/session/login","/api/session/logout"):
+                if not self.allowed_origin(write=True):
+                    return
+                if route.endswith("/logout"):
+                    sessions.logout(self.headers.get("Cookie"))
+                    self.response({"ok":True},cookie=sessions.header(None))
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("invalid payload")
+                    token,status=sessions.login(self.client_address[0],data.get("username"),data.get("password"))
+                    if token:
+                        sessions.logout(self.headers.get("Cookie"))
+                        self.response({"ok":True},cookie=sessions.header(token))
+                    else:
+                        self.response({"error":"尝试次数过多，请稍后重试" if status==429 else "用户名或密码错误"},status)
+                except (ValueError,TypeError):
+                    self.response({"error":"登录请求格式无效"},400)
+                return
             if not access.lan and bridge_request(self,workbench.shared_ai):
                 return
             if native_request(self,workbench,access):

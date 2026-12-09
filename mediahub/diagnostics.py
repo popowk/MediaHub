@@ -46,6 +46,8 @@ KNOWN = {
     "shared model name too long": "CreatorHub 共享模型 ID 最多160字符",
     "shared AI upstream settings unavailable": "CreatorHub 未返回默认文案模型设置",
     "invalid LAN settings": "局域网配置无效",
+    "invalid LAN username": "用户名须为1至64字符，不包含空格或冒号",
+    "no private LAN address": "未检测到本机私有 IPv4，请连接可信局域网后重试",
     "LAN requires a specific private IPv4 address": "请选择本机实际拥有的私有 IPv4 地址（10.x、172.16–31.x、192.168.x）",
     "invalid LAN password": "首次开启请输入16至128字符的管理员密码",
     "invalid LAN TLS files": "请输入本机有效的 PEM 证书及私钥文件路径",

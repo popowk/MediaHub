@@ -18,6 +18,33 @@ from .maintenance_handoff import atomic
 
 ITERATIONS=600_000
 
+
+def username_value(value):
+    if not isinstance(value,str) or not 1<=len(value)<=64 or any(not c.isprintable() or c.isspace() or c==":" for c in value):
+        raise ValueError("invalid LAN username")
+    return value
+
+
+def detect_host():
+    # UDP connect only selects a local route; no packet is sent.
+    candidates=[]
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+            probe.connect(("1.1.1.1",53))
+            candidates.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        candidates.extend(x[4][0] for x in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET,socket.SOCK_STREAM))
+    except OSError:
+        pass
+    for host in dict.fromkeys(candidates):
+        try:
+            return private_ipv4(host)
+        except ValueError:
+            continue
+    raise ValueError("no private LAN address")
+
 def verifier(password,salt=None):
     if not isinstance(password,str) or not 16<=len(password)<=128 or any(ord(c)<32 or ord(c)==127 for c in password):
         raise ValueError("invalid LAN password")
@@ -57,14 +84,15 @@ class NetworkSettings:
                 return Access.from_env()
             if not cfg["enabled"]:
                 return Access()
-            host=private_ipv4(cfg.get("host",""))
+            host=detect_host() if cfg.get("mode")=="http" else private_ipv4(cfg.get("host",""))
             if type(cfg.get("native")) is not bool:
                 raise ValueError("invalid LAN settings")
             saved=cfg.get("verifier","")
             if not isinstance(saved,str) or len(saved)!=97:
                 raise ValueError("invalid LAN password")
-            return Access(host=host,cert=cfg.get("cert",""),key=cfg.get("key",""),
-                          native_lan=cfg["native"],password_verifier=saved)
+            http=cfg.get("mode")=="http"
+            return Access(host=host,cert="" if http else cfg.get("cert",""),key="" if http else cfg.get("key",""),
+                          native_lan=cfg["native"],password_verifier=saved,username=username_value(cfg.get("username","admin")),session_login=http)
 
     def public(self,port):
         with self.lock:
@@ -73,15 +101,15 @@ class NetworkSettings:
                 if cfg is None:
                     legacy=Access.from_env()
                     cfg={"enabled":legacy.lan,"host":legacy.host if legacy.lan else "",
-                         "cert":legacy.cert,"key":legacy.key,"native":legacy.native_lan}
+                         "username":legacy.username,"native":legacy.native_lan,"mode":"https" if legacy.lan else "http"}
                     has_password=bool(legacy.password)
                 else:
                     has_password=bool(cfg.get("verifier"))
-                public={k:cfg.get(k,False if k in ("enabled","native") else "") for k in ("enabled","host","cert","key","native")}
+                public={"enabled":cfg["enabled"],"native":cfg.get("native",False),"username":cfg.get("username","admin"),"mode":cfg.get("mode","https" if cfg["enabled"] else "http")}
                 public["has_password"]=has_password
                 public["config_error"]=""
             except (OSError,ValueError,TypeError):
-                public={"enabled":False,"host":"","cert":"","key":"","native":False,
+                public={"enabled":False,"username":"admin","mode":"http","native":False,
                         "has_password":False,"config_error":"网络配置无效，请重新保存"}
             return {**public,"port":port,"active":dict(self.active)}
 
@@ -98,13 +126,8 @@ class NetworkSettings:
                 # on the next start. This explicit file overrides legacy env.
                 atomic(self.path,{**previous,"enabled":False,"native":False})
                 return self.public(port)
-            host=private_ipv4(payload.get("host",""))
-            cert,key=payload.get("cert",""),payload.get("key","")
-            if any(not isinstance(p,str) or not p or len(p)>2048 or any(ord(c)<32 for c in p) for p in (cert,key)):
-                raise ValueError("invalid LAN TLS files")
-            cert,key=str(Path(cert).expanduser().resolve()),str(Path(key).expanduser().resolve())
-            if not Path(cert).is_file() or not Path(key).is_file():
-                raise ValueError("invalid LAN TLS files")
+            username=username_value(payload.get("username","admin"))
+            host=detect_host()
             password=payload.get("password","")
             if not isinstance(password,str):
                 raise ValueError("invalid LAN password")
@@ -112,13 +135,11 @@ class NetworkSettings:
             if not stored:
                 # Environment passwords are not imported implicitly.
                 raise ValueError("invalid LAN password")
-            candidate=Access(host=host,cert=cert,key=key,native_lan=payload["native"],password_verifier=stored)
-            candidate.tls_context()
             # Verify the selected address belongs to this computer, without
             # competing with an already active listener on the real port.
             with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
                 probe.bind((host,0))
-            atomic(self.path,{"enabled":True,"host":host,"cert":cert,"key":key,
+            atomic(self.path,{"enabled":True,"mode":"http","username":username,
                               "native":payload["native"],"verifier":stored})
             return self.public(port)
 
@@ -146,7 +167,7 @@ def network_servers(workbench,port):
                 if secondary is not None:
                     secondary.server_close()
                     secondary=None
-                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="HTTPS 绑定与证书")
+                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="局域网地址与端口绑定")
                 settings.active={"enabled":False,"url":"","native":False,"error":display(detail),"source":"failed"}
             yield local
         finally:

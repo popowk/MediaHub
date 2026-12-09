@@ -28,6 +28,8 @@ class Access:
     password: str = ""
     native_lan: bool = False
     password_verifier: str = field(default="",repr=False)
+    username: str = "admin"
+    session_login: bool = False
     _verified_header: bytes = field(default=b"",repr=False,compare=False,init=False)
 
     @classmethod
@@ -50,7 +52,7 @@ class Access:
         return self.host != "127.0.0.1"
 
     def origin(self, port):
-        return ("https" if self.lan else "http") + f"://{self.host}:{port}"
+        return ("https" if self.lan and self.cert and self.key else "http") + f"://{self.host}:{port}"
 
     def authenticated(self, header):
         if not self.lan:
@@ -67,11 +69,11 @@ class Access:
                     return True
                 username,sep,password=raw.decode("utf-8").partition(":")
                 from .network import check_password
-                valid=username=="admin" and bool(sep) and check_password(password,self.password_verifier)
+                valid=username==self.username and bool(sep) and check_password(password,self.password_verifier)
                 if valid:
                     object.__setattr__(self,"_verified_header",fingerprint)
                 return valid
-            expected = ("admin:"+self.password).encode("utf-8")
+            expected = (self.username+":"+self.password).encode("utf-8")
             return hmac.compare_digest(raw,expected)
         except (ValueError,UnicodeError):
             return False
@@ -83,6 +85,6 @@ class Access:
         return ctx
 
     def wrap(self, server):
-        if self.lan:
+        if self.lan and self.cert and self.key:
             server.socket = self.tls_context().wrap_socket(server.socket,server_side=True)
         return server

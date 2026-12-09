@@ -22,9 +22,8 @@ class NetworkTest(unittest.TestCase):
             key.touch()
             settings=NetworkSettings(root)
             password="long-private-password!"
-            payload={"enabled":True,"native":True,"host":"192.168.2.99",
-                     "cert":str(cert),"key":str(key),"password":password}
-            with patch("mediahub.access.Access.tls_context"),patch("mediahub.network.socket.socket"):
+            payload={"enabled":True,"native":True,"username":"operator","password":password}
+            with patch("mediahub.network.detect_host",return_value="192.168.2.99"),patch("mediahub.network.socket.socket"):
                 result=settings.save(payload,8001)
                 stored=json.loads(settings.path.read_text(encoding="utf-8"))
                 self.assertNotIn(password,settings.path.read_text(encoding="utf-8"))
@@ -38,10 +37,10 @@ class NetworkTest(unittest.TestCase):
                 self.assertTrue(access.native_lan)
                 def auth(value):
                     return "Basic "+base64.b64encode(value.encode()).decode()
-                self.assertTrue(access.authenticated(auth("admin:"+password)))
-                self.assertTrue(access.authenticated(auth("admin:"+password)))
+                self.assertTrue(access.authenticated(auth("operator:"+password)))
+                self.assertTrue(access.authenticated(auth("operator:"+password)))
                 self.assertFalse(access.authenticated(auth("other:"+password)))
-                self.assertFalse(access.authenticated(auth("admin:wrong-password-123")))
+                self.assertFalse(access.authenticated(auth("operator:wrong-password-123")))
                 self.assertFalse(access.authenticated(None))
                 self.assertFalse(access.authenticated("Basic garbage"))
                 settings.save({**payload,"password":"","native":False},8001)
@@ -58,8 +57,8 @@ class NetworkTest(unittest.TestCase):
                     private_ipv4(host)
             for host in ("10.0.0.4","172.16.0.1","192.168.1.5"):
                 self.assertEqual(private_ipv4(host),host)
-            with self.assertRaises(ValueError):
-                settings.save({"enabled":True,"native":False,"host":"192.168.1.5","cert":"missing","key":"missing","password":"123"},8001)
+            with patch("mediahub.network.detect_host",return_value="192.168.1.5"), self.assertRaises(ValueError):
+                settings.save({"enabled":True,"native":False,"username":"admin","password":"123"},8001)
             self.assertFalse(settings.path.exists())
 
     def test_network_http_local_only_and_failed_lan_preserves_loopback(self):
@@ -121,7 +120,7 @@ class NetworkTest(unittest.TestCase):
                     with network_servers(service,0) as server:
                         port=server.server_address[1]
                         self.assertEqual(calls.call_args_list[1].args[1],port)
-                        self.assertEqual(service.network.active["url"],f"https://192.168.2.99:{port}")
+                        self.assertEqual(service.network.active["url"],f"http://192.168.2.99:{port}")
                         self.assertTrue(service.network.active["enabled"])
                         self.assertIn(f":{port}/",service.shared_ai.base_url)
                     secondary.shutdown.assert_called_once()
