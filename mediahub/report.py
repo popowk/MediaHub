@@ -113,6 +113,14 @@ def export_csv(report: dict) -> bytes:
                 entry["start"], entry["end"], entry["delta"], entry["status"],
                 entry["start_at"], entry["end_at"], report["start"], report["end"],
             )])
+    if report.get("comparison"):
+        comp=report["comparison"]
+        w.writerow([])
+        w.writerow(["周期比较", comp["mode"], comp["start"], comp["end"], comp["method"]])
+        w.writerow(["范围","指标","本期","基期","差额","增长率(%)","匹配作品","共同作品"])
+        for scope in [{"platform":"全平台","metrics":comp["totals"]},*comp["platforms"]]:
+            for metric,m in scope["metrics"].items():
+                w.writerow([scope["platform"],metric,m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
     return out.getvalue().encode("utf-8-sig")
 
 def previous_year(value):
