@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import http.client
 from pathlib import Path
 import signal
 import secrets
@@ -36,6 +37,9 @@ class Supervisor:
         self.retry_at = 0.0
         self.log = None
         self.token = ""
+        self.health = "starting"
+        self.health_failures = 0
+        self.next_health = 0.0
         self.handoff = Handoff(self.root / "data")
 
     def start(self):
@@ -72,6 +76,9 @@ class Supervisor:
             self.wanted = False
             raise
         self.started_at = time.monotonic()
+        self.health = "starting"
+        self.health_failures = 0
+        self.next_health = self.started_at + 20
 
     def _close_log(self):
         if self.log:
@@ -89,6 +96,20 @@ class Supervisor:
             if self.process is not None:
                 code = self.process.poll()
                 if code is None:
+                    if now >= self.next_health:
+                        self.next_health = now + 10
+                        reason = listener_health(self.process.pid)
+                        previous = self.health
+                        self.health = reason
+                        self.health_failures = 0 if reason == "ready" else self.health_failures + 1
+                        # This log is independent of the public HTTP listener and
+                        # does not depend on browser, system proxies or CreatorHub.
+                        if previous != reason and self.log:
+                            try:
+                                self.log.write((f"\nMediaHub HTTP health: pid={self.process.pid} status={reason}\n").encode("ascii"))
+                                self.log.flush()
+                            except OSError:
+                                pass
                     return
                 self.last_exit = code
                 self.process = None
@@ -261,11 +282,40 @@ class Supervisor:
             running = self.process is not None and self.process.poll() is None
             return {"running":running,"wanted":self.wanted,
                     "pid":self.process.pid if running else None,
-                    "last_exit":self.last_exit,"failures":self.failures}
+                    "last_exit":self.last_exit,"failures":self.failures,
+                    "health":self.health if running else "stopped","health_failures":self.health_failures if running else 0}
 
 
 def browser_address():
     return "http://127.0.0.1:8001"
+
+
+def listener_health(pid):
+    # Direct loopback socket; never route through a system/browser proxy.
+    connection = http.client.HTTPConnection("127.0.0.1", 8001, timeout=2)
+    try:
+        connection.request("GET", "/api/runtime", headers={"Connection":"close"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return "http_" + str(response.status)
+        data = json.loads(response.read(4096))
+        if not isinstance(data,dict) or data.get("service") != "MediaHub":
+            return "unexpected_service"
+        return "ready" if data.get("pid") == pid else "process_mismatch"
+    except http.client.RemoteDisconnected:
+        return "empty_response"
+    except TimeoutError:
+        return "timeout"
+    except ConnectionRefusedError:
+        return "refused"
+    except ConnectionResetError:
+        return "connection_reset"
+    except (http.client.HTTPException, ValueError):
+        return "protocol_error"
+    except OSError:
+        return "network_error"
+    finally:
+        connection.close()
 
 
 def workbench_ready():
