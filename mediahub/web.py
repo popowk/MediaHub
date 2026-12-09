@@ -12,6 +12,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from .ai import ModelConfig, generate
 from .metrics import Store
 from .report import build_report, export_csv
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
@@ -26,6 +27,8 @@ class Workbench:
         self.interval = interval
         self.store = Store(destination)
         self.lock = threading.Lock()
+        self.ai_lock = threading.Lock()
+        self.model = ModelConfig.from_env()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -112,7 +115,8 @@ def create_server(workbench: Workbench, port: int):
                 if parts.path == "/":
                     self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/api/status":
-                    self.response({**workbench.state, "upstream_port": workbench.upstream_port})
+                    self.response({**workbench.state, "upstream_port": workbench.upstream_port,
+                                   "ai_enabled": workbench.model.enabled})
                 elif parts.path in ("/api/report", "/api/export"):
                     report = workbench.report(parse_qs(parts.query))
                     if parts.path == "/api/export":
@@ -132,10 +136,33 @@ def create_server(workbench: Workbench, port: int):
         def do_POST(self):
             if not self.allowed(write=True):
                 return
-            if self.path != "/api/sync":
+            parts = urlsplit(self.path)
+            if parts.path == "/api/sync":
+                self.response(workbench.refresh())
+                return
+            if parts.path != "/api/ai-report":
                 self.response({"error": "not found"}, 404)
                 return
-            self.response(workbench.refresh())
+            if not workbench.model.enabled:
+                self.response({"error": "尚未配置 AI 模型"}, 400)
+                return
+            if not workbench.ai_lock.acquire(blocking=False):
+                self.response({"error": "已有报告正在生成"}, 409)
+                return
+            try:
+                report = workbench.report(parse_qs(parts.query))
+                if not any(m["covered"] for m in report["totals"].values()):
+                    self.response({"error": "缺少可比较的历史快照"}, 400)
+                    return
+                self.response({"markdown": generate(report, workbench.model),
+                               "model": workbench.model.model,
+                               "start": report["start"], "end": report["end"]})
+            except Exception as exc:
+                incident = uuid.uuid4().hex[:12]
+                workbench.logger.error("AI report failed incident=%s exception=%s", incident, type(exc).__name__)
+                self.response({"error": "AI 报告生成失败 · " + incident}, 502)
+            finally:
+                workbench.ai_lock.release()
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
