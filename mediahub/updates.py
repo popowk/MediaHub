@@ -16,6 +16,22 @@ API = "https://api.github.com/repos/popowk/MediaHub/releases"
 DOWNLOAD = "https://github.com/popowk/MediaHub/releases/download/"
 ASSET = "mediahub-source.zip"
 MAX_SIZE = 50*1024*1024
+ROOT = Path(__file__).resolve().parents[1]
+
+def current_version():
+    marker = ROOT / "release-info.json"
+    try:
+        tag = json.loads(marker.read_text(encoding="utf-8"))["tag"]
+        if isinstance(tag, str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", tag):
+            return tag.lstrip("v")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return __version__
+
+def version_tuple(tag):
+    match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)",tag)
+    return tuple(map(int,match.groups())) if match else None
+
 
 def get_json(url):
     request = Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"MediaHub-Updater"})
@@ -28,6 +44,7 @@ def get_json(url):
 def release(channel="stable"):
     if channel not in ("stable","dev"):
         raise ValueError("invalid update channel")
+    current = current_version()
     releases = get_json(API+"?per_page=100")
     if not isinstance(releases,list):
         raise ValueError("invalid release metadata")
@@ -47,10 +64,12 @@ def release(channel="stable"):
                 continue
             if url != DOWNLOAD+tag+"/"+ASSET or type(size) is not int or not 0<size<=MAX_SIZE:
                 continue
-            return {"current":__version__,"tag":tag,"channel":channel,"size":size,
+            if channel == "stable" and version_tuple(tag) < version_tuple(current):
+                continue
+            return {"current":current,"tag":tag,"channel":channel,"size":size,
                     "digest":digest.lower(),"url":url,"published_at":item.get("published_at"),
-                    "available":tag.lstrip("v")!=__version__}
-    return {"current":__version__,"channel":channel,"available":False,"message":"没有带有效校验信息的发布包"}
+                    "available":tag.lstrip("v")!=current}
+    return {"current":current,"channel":channel,"available":False,"message":"没有带有效校验信息的发布包"}
 
 def transfer_url(url, proxy=""):
     if not proxy:
