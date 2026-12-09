@@ -70,6 +70,8 @@ KNOWN = {
     "unknown login task": "登录任务不存在或已过期，请重新发起",
     "invalid account metadata": "账号备注或分组格式无效（最多60字/40字）",
     "invalid report preferences": "报告类型或模型思考强度无效",
+    "invalid custom prompt": "自定义报告要求无效或超过4000字符",
+    "invalid comparison mode": "不支持的周期比较方式",
     "account missing or inactive": "账号不存在、登录状态失效或当前角色不允许执行此任务",
     "invalid keywords": "请填写1至20个关键词，每个关键词最多80个字符",
     "invalid keyword limit": "每个关键词采集数量须为1至100",
