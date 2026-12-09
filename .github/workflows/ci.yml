@@ -18,6 +18,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install 'openpyxl>=3.1,<4' 'python-docx>=1.1,<2'
+      - name: Verify native Cocoa dependencies
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install "pyobjc-framework-Cocoa>=10"
+          python -c "import AppKit, Foundation, objc; assert hasattr(AppKit.NSStatusItem, 'setVisible_'); assert hasattr(Foundation, 'NSRunLoopCommonModes')"
+          bash -n packaging/macos-launch.sh
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
