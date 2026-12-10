@@ -61,7 +61,8 @@ class History:
                         ORDER BY created_at DESC,rowid DESC LIMIT 100)""")
         return {"request_id":ident,"prompt":prompt,"start":report["start"],"end":report["end"]}
 
-    def import_manual(self, raw):
+    @staticmethod
+    def parse_manual(raw):
         if not isinstance(raw,str) or not raw.strip() or len(raw)>200000:
             raise ValueError("请粘贴完整 AI 回传 JSON（最多20万字符）")
         raw=raw.strip()
@@ -69,7 +70,14 @@ class History:
         if fenced:
             raw=fenced.group(1)
         try:
-            obj=json.loads(raw)
+            def unique_fields(pairs):
+                result={}
+                for key,value in pairs:
+                    if key in result:
+                        raise ValueError("重复字段")
+                    result[key]=value
+                return result
+            obj=json.loads(raw,object_pairs_hook=unique_fields)
         except (ValueError,RecursionError):
             raise ValueError("回传格式无效，请让 AI 按指定 JSON 格式重新输出") from None
         if not isinstance(obj,dict) or set(obj)!={"schema","request_id","markdown"} or obj.get("schema")!="mediahub.report.v1":
@@ -85,6 +93,26 @@ class History:
             markdown.encode("utf-8")
         except UnicodeError:
             raise ValueError("报告正文含无效字符") from None
+        return ident,markdown
+
+    def preview_manual(self, raw):
+        ident,markdown=self.parse_manual(raw)
+        with closing(self.connect()) as db:
+            snapshot=db.execute("SELECT * FROM manual_reports WHERE id=?",(ident,)).fetchone()
+            if snapshot is None:
+                raise ValueError("找不到原始分析任务，请重新复制分析参数")
+            if snapshot["imported"]:
+                existing=db.execute("SELECT markdown FROM reports WHERE id=?",(ident,)).fetchone()
+                if existing is None:
+                    raise ValueError("该报告已删除，请重新复制分析参数")
+                if existing["markdown"]!=markdown:
+                    raise ValueError("该任务已有报告，请重新复制参数生成新的报告")
+            return {"request_id":ident,"start":snapshot["start"],"end":snapshot["end"],
+                    "platform":snapshot["platform"],"markdown":markdown,
+                    "imported":bool(snapshot["imported"])}
+
+    def import_manual(self, raw):
+        ident,markdown=self.parse_manual(raw)
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             snapshot=db.execute("SELECT * FROM manual_reports WHERE id=?",(ident,)).fetchone()
