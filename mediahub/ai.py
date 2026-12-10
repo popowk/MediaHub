@@ -142,14 +142,15 @@ def json_report(raw):
     return result.strip()
 
 
-def stream_report(response,started):
+def stream_report(response,started,progress=None):
     chunks=[]
     pending=[]
     size=0
     completed=False
     terminal=False
+    characters=0
     def event():
-        nonlocal completed,terminal
+        nonlocal completed,terminal,characters
         raw=b"\n".join(pending)
         pending.clear()
         if raw.strip()==b"[DONE]":
@@ -176,6 +177,11 @@ def stream_report(response,started):
             delta=choice.get("delta",{})
             if isinstance(delta,dict) and isinstance(delta.get("content"),str):
                 chunks.append(delta["content"])
+                characters+=len(delta["content"])
+                if progress is not None:
+                    progress("writing",characters)
+            elif isinstance(delta,dict) and delta.get("reasoning_content") and not characters and progress is not None:
+                progress("reasoning",0)
     while not terminal:
         if time.monotonic()-started>STREAM_DEADLINE:
             raise TimeoutError("AI stream deadline exceeded")
@@ -200,7 +206,7 @@ def stream_report(response,started):
     return result
 
 
-def generate(report: dict, config: ModelConfig) -> str:
+def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
     if not has_report_metrics(report):
@@ -224,9 +230,16 @@ def generate(report: dict, config: ModelConfig) -> str:
         headers["Authorization"] = "Bearer " + config.api_key
     request = Request(config.endpoint(), data=body, headers=headers, method="POST")
     started=time.monotonic()
+    if progress is not None:
+        progress("waiting",0)
     with build_opener(NoRedirect()).open(request, timeout=SOCKET_TIMEOUT) as response:
+        if progress is not None:
+            progress("receiving",0)
         content_type=response.headers.get("Content-Type","")
         if isinstance(content_type,str) and "text/event-stream" in content_type.lower():
-            return stream_report(response,started)
+            return stream_report(response,started,progress)
         # Some compatible services ignore stream=true and return ordinary JSON.
-        return json_report(response.read(MAX_RESPONSE+1))
+        result=json_report(response.read(MAX_RESPONSE+1))
+        if progress is not None:
+            progress("writing",len(result))
+        return result
