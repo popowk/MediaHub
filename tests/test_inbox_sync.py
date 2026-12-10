@@ -176,3 +176,37 @@ class InboxSyncTest(unittest.TestCase):
             self.candidates.assert_not_called()
             self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
             self.assertEqual(connection.call_count,1)
+
+    def test_video_channel_auto_read_is_explicit_persistent_and_bounded(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        accounts=[{"id":5,"platform":"shipinhao","status":"active"},{"id":6,"platform":"kuaishou","status":"active"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            self.assertFalse(task.public()["channels_enabled"])
+            with patch("mediahub.inbox_sync.catalog.accounts",return_value=accounts),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":2,"messages":12,"partial":true,"under_ten":1}'
+                task.run(wb,automatic=True)
+                connection.assert_not_called()
+                task.configure(True,15,True)
+                task=InboxSync(path)
+                self.assertTrue(task.public()["channels_enabled"])
+                task.run(wb,automatic=True)
+                self.assertEqual(connection.call_count,1)
+                self.assertEqual(connection.return_value.request.call_args.args[1],"/api/accounts/5/dm/sync")
+                result=task.public()["accounts"][0]
+                self.assertTrue(result["experimental"])
+                self.assertTrue(result["partial"])
+                self.assertEqual(result["under_ten"],1)
+                self.assertGreaterEqual(result["next_due"]-result["finished"],3600)
+                self.candidates.assert_not_called()
+                task.run(wb,automatic=True)
+                self.assertEqual(connection.call_count,1)
+                task.configure(True,15,False)
+                self.assertFalse(InboxSync(path).public()["channels_enabled"])
+                with self.assertRaises(ValueError):
+                    task.configure(True,15,"yes")
