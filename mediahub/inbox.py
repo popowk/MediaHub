@@ -50,6 +50,36 @@ def conversations(source, ident):
         FROM dmconversation WHERE account_id=? AND platform=?
         ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"]))
 
+def aggregate_conversations(source,ident=None,unread=False,search=""):
+    """Filter before limiting; join on both platform and account identity."""
+    if ident is not None:
+        account(source,ident)
+    if type(unread) is not bool or not isinstance(search,str) or len(search)>100:
+        raise ValueError("无效会话筛选")
+    search=search.strip()
+    return catalog.rows(source,"""SELECT c.account_id,c.platform,c.conv_id,c.peer_nickname,
+        c.last_text,c.last_time,c.unread_count,
+        COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
+        FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
+        WHERE c.platform IN ('douyin','xhs')
+        AND (? IS NULL OR c.account_id=?)
+        AND (?=0 OR c.unread_count>0)
+        AND (?='' OR instr(lower(COALESCE(c.peer_nickname,'')),lower(?))>0
+        OR instr(lower(COALESCE(c.last_text,'')),lower(?))>0
+        OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
+        OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
+        ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
+        (ident,ident,int(unread),search,search,search,search,search))
+
+def mark_read(wb,ident,conv_id):
+    a,c=conversation(wb.source,ident,conv_id)
+    wb.upstream_status.require()
+    result=catalog.call(wb.upstream_port,
+        f"/api/accounts/{ident}/dm/conversations/{quote(c['conv_id'],safe='')}/mark-read",timeout=25)
+    if not isinstance(result,dict) or result.get("ok") is not True:
+        raise ValueError("本地已读状态未确认")
+    return {"ok":True,"scope":"local"}
+
 def conversation(source,ident,conv_id):
     a=account(source,ident)
     if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
