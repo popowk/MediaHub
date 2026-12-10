@@ -67,6 +67,7 @@ class NetworkSettings:
     def __init__(self,directory):
         self.path=Path(directory)/"network.json"
         self.lock=threading.RLock()
+        self.apply_listener=None
         self.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
 
     def read(self):
@@ -112,7 +113,7 @@ class NetworkSettings:
             except (OSError,ValueError,TypeError):
                 public={"enabled":False,"mode":"http","native":False,
                         "host":"","has_password":False,"config_error":"网络配置无效，请重新保存"}
-            return {**public,"port":port,"active":dict(self.active)}
+            return {**public,"port":port,"live_apply":self.apply_listener is not None,"active":dict(self.active)}
 
     def save(self,payload,port):
         if not isinstance(payload,dict) or type(payload.get("enabled")) is not bool or type(payload.get("native")) is not bool:
@@ -150,36 +151,73 @@ class NetworkSettings:
                               "native":payload["native"],"verifier":stored})
             return self.public(port)
 
+    def save_and_apply(self,payload,port):
+        # Serialize saves, listener replacement and public state publication.
+        # Invalid settings never interrupt the existing listener.
+        with self.lock:
+            self.save(payload,port)
+            if self.apply_listener is not None:
+                self.apply_listener()
+            return self.public(port)
+
+
 @contextmanager
 def network_servers(workbench,port):
     from .web import create_server
     settings=workbench.network
-    # Always retain a passwordless *loopback-only* control plane.
     with create_server(workbench,port,Access()) as local:
         actual=local.server_address[1]
         secondary=None
         worker=None
-        try:
-            try:
-                lan=settings.access()
-                if lan.lan:
-                    secondary=create_server(workbench,actual,lan,configure_bridge=False)
-                    worker=threading.Thread(target=secondary.serve_forever,daemon=True)
-                    worker.start()
-                    settings.active={"enabled":True,"url":lan.origin(actual),"native":lan.native_lan,"error":"",
-                                     "source":"saved" if settings.path.exists() else "environment","host":lan.host}
-                else:
-                    settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
-            except Exception as exc:
-                if secondary is not None:
-                    secondary.server_close()
-                    secondary=None
-                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="局域网地址与端口绑定")
-                settings.active={"enabled":False,"url":"","native":False,"error":display(detail),"source":"failed"}
-            yield local
-        finally:
+        current=None
+
+        def stop_secondary():
+            nonlocal secondary,worker,current
             if secondary is not None:
+                secondary.lan_retired=True
                 secondary.shutdown()
                 secondary.server_close()
                 if worker is not None:
                     worker.join(timeout=5)
+            secondary=worker=current=None
+
+        def apply():
+            nonlocal secondary,worker,current
+            try:
+                lan=settings.access()
+                if secondary is not None and lan==current and worker.is_alive():
+                    return
+                # Never leave an old password or a disabled LAN listener active.
+                stop_secondary()
+                if not lan.lan:
+                    settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
+                    return
+                secondary=create_server(workbench,actual,lan,configure_bridge=False)
+                try:
+                    worker=threading.Thread(target=secondary.serve_forever,daemon=True)
+                    worker.start()
+                except Exception:
+                    secondary.server_close()
+                    secondary=worker=None
+                    raise
+                current=lan
+                settings.active={"enabled":True,"url":lan.origin(actual),"native":lan.native_lan,
+                                 "error":"","source":"saved" if settings.path.exists() else "environment",
+                                 "host":lan.host}
+            except Exception as exc:
+                # Fail closed on a changed or invalid configuration; loopback
+                # stays available to correct the address or retry the bind.
+                stop_secondary()
+                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="局域网地址与端口绑定")
+                settings.active={"enabled":False,"url":"","native":False,"error":display(detail),"source":"failed"}
+
+        with settings.lock:
+            settings.apply_listener=apply
+            apply()
+        try:
+            yield local
+        finally:
+            with settings.lock:
+                settings.apply_listener=None
+                stop_secondary()
+                settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
