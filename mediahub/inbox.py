@@ -7,6 +7,32 @@ import re
 
 SUPPORTED=("douyin","xhs")
 
+def account_directory(source,accounts):
+    import sqlite3
+    try:
+        counts=catalog.rows(source,"""SELECT platform,account_id,
+            SUM(CASE WHEN unread_count>0 THEN unread_count ELSE 0 END) AS unread,
+            COUNT(CASE WHEN unread_count>0 THEN 1 END) AS unread_conversations
+            FROM dmconversation WHERE platform IN ('douyin','xhs')
+            GROUP BY platform,account_id""")
+        known=True
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        counts=[]
+        known=False
+    lookup={(r["platform"],r["account_id"]):r for r in counts}
+    result=[]
+    for a in accounts:
+        supported=a["platform"] in SUPPORTED
+        count=lookup.get((a["platform"],a["id"]),{})
+        result.append({"id":a["id"],"platform":a["platform"],
+            "name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"],
+            "supported":supported,"unread":int(count.get("unread",0) or 0) if supported and known else None,
+            "unread_conversations":int(count.get("unread_conversations",0) or 0) if supported and known else None})
+    return result
+
+
 def inbox_accounts(source):
     return [a for a in catalog.accounts(source) if a["platform"] in SUPPORTED]
 
