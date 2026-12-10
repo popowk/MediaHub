@@ -15,9 +15,10 @@ from urllib.parse import urlsplit
 ORIGIN="https://channels.weixin.qq.com"
 PAGE=ORIGIN+"/platform/private_msg"
 PREFIX="/micro/interaction/cgi-bin/mmfinderassistant-bin/private-msg/"
-READS={"get-history-msg","get-session-info","get-finder-username"}
+READS={"get-history-msg","get-new-msg","get-session-info","get-finder-username"}
 MAX_BYTES=4*1024*1024
 MAX_PAGES=3
+MAX_NEW_PAGES=2
 MAX_ROWS=1000
 MAX_THREADS=30
 
@@ -143,6 +144,34 @@ async def read(page,name,payload):
         raise ReadError("invalid_response:视频号读取响应异常") from None
 
 
+async def read_pages(page,name,cursor,max_pages,max_rows):
+    rows=[]
+    seen={cursor}
+    for _ in range(max_pages):
+        data=await read(page,name,{"cookie":cursor})
+        batch=data.get("msg")
+        if not isinstance(batch,list):
+            raise ReadError("invalid_response:视频号消息字段未确认")
+        remaining=max_rows-len(rows)
+        rows.extend(batch[:remaining])
+        nxt=data.get("cookie")
+        continuing=data.get("isContinue",False)
+        if continuing not in (False,True,0,1):
+            raise ReadError("invalid_response:视频号分页状态未确认")
+        if len(batch)>remaining:
+            return rows,cursor,False
+        if not continuing:
+            # Terminal page may carry the cursor required for get-new-msg.
+            if isinstance(nxt,str) and 0<len(nxt)<=8192:
+                cursor=nxt
+            return rows,cursor,True
+        if not isinstance(nxt,str) or not nxt or len(nxt)>8192 or nxt in seen or len(rows)>=max_rows:
+            return rows,cursor,False
+        seen.add(nxt)
+        cursor=nxt
+    return rows,cursor,False
+
+
 async def collect(mgr,identity):
     page=None
     try:
@@ -154,18 +183,12 @@ async def collect(mgr,identity):
         self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
         if not self_uid:
             return [],"logged_out:无法确认视频号登录账号"
-        rows=[]
-        cursor=""
-        for _ in range(MAX_PAGES):
-            data=await read(page,"get-history-msg",{"cookie":cursor})
-            batch=data.get("msg")
-            if not isinstance(batch,list):
-                raise ReadError("invalid_response:视频号历史消息字段未确认")
-            rows.extend(batch[:MAX_ROWS-len(rows)])
-            nxt=data.get("cookie")
-            if not data.get("isContinue") or not isinstance(nxt,str) or nxt==cursor or len(nxt)>8192 or len(rows)>=MAX_ROWS:
-                break
-            cursor=nxt
+        rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
+        # Use the terminal history cursor for the new-message read. Never
+        # advance past a truncated history window or an ambiguous cursor.
+        if complete and cursor and len(rows)<MAX_ROWS:
+            fresh,_,_=await read_pages(page,"get-new-msg",cursor,MAX_NEW_PAGES,MAX_ROWS-len(rows))
+            rows.extend(fresh)
         # Bound session lookups to the most recent observed conversations.
         candidates=normalize(rows,{},self_uid)
         profiles={}
@@ -187,9 +210,12 @@ async def collect(mgr,identity):
     finally:
         if page is not None:
             try:
-                await page.close()
+                await mgr.finish_page(identity,page)
             except Exception:
-                pass
+                try:
+                    await page.close()
+                except Exception:
+                    pass
 
 
 def persist(account_id,threads):
