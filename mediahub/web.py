@@ -35,7 +35,7 @@ from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
 from .inbox_sync import InboxSync
-from .inbox_realtime import InboxRealtime
+from .inbox_realtime import InboxRealtime, xhs_realtime_status, configure_xhs_realtime
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
@@ -171,6 +171,7 @@ class Workbench:
 
     def notification_loop(self):
         # Slow webhook deliveries must not block account sync or health checks.
+        next_alert=0.0
         while not self.stop_event.is_set():
             if self.notify_lock.acquire(blocking=False):
                 try:
@@ -181,14 +182,15 @@ class Workbench:
                             self.logger.info("dm queued=%d sent=%d",added,sent)
                     except Exception as exc:
                         log_error(self.logger,exc,"私信通知","扫描或处理通知队列",stage="后台任务")
-                    if not self.stop_event.is_set():
+                    if not self.stop_event.is_set() and time.monotonic()>=next_alert:
+                        next_alert=time.monotonic()+30
                         try:
                             self.alerts.tick(self)
                         except Exception as exc:
                             log_error(self.logger,exc,"数据异常提醒","计划任务调度")
                 finally:
                     self.notify_lock.release()
-            self.stop_event.wait(30)
+            self.stop_event.wait(5)
 
     def report(self, query):
         def get(name, default=""):
@@ -436,6 +438,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         progress.pop("key",None)
                         progress["elapsed"]=max(0,int(time.monotonic()-progress.pop("started")))
                     self.response(progress or {"stage":"idle","characters":0})
+                elif parts.path == "/api/inbox-xhs-realtime":
+                    if access.lan:
+                        self.response({"error":"仅本机可管理实时私信"},403)
+                    else:
+                        account=parse_qs(parts.query).get("account",[""])[0]
+                        self.response(xhs_realtime_status(workbench,int(account) if account else None))
                 elif parts.path == "/api/inbox-realtime":
                     if access.lan:
                         self.response({"error":"仅本机可管理实时私信"},403)
@@ -602,6 +610,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path == "/api/inbox-xhs-realtime":
+                if access.lan:
+                    self.response({"error":"仅本机可管理实时私信"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(configure_xhs_realtime(workbench,data.get("enabled")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"CreatorHub","设置小红书实时接收")
+                    self.response({"error":error_text(detail)},502)
                 return
             if parts.path == "/api/inbox-realtime":
                 if access.lan:
