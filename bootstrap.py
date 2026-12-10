@@ -207,6 +207,49 @@ def repair_dm_channels(source: Path) -> str:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
+MAC_WINDOWING_SHA="603ce0b77144d17e09b6b3d21ae50d5681b48bd2"
+MAC_WINDOWING_SUFFIX=b"""
+# MediaHub: restore the prior application after background browser launch on macOS.
+if sys.platform == "darwin":
+    from mediahub.macos_windowing import foreground_pid, restore_previous_app
+
+    def capture_window_snapshot(class_names):
+        return WindowSnapshot(foreground_pid(), frozenset())
+
+    def send_window_to_back(snapshot, class_names, title_hint="", timeout=1.0):
+        return restore_previous_app(snapshot.foreground)
+"""
+
+def repair_mac_windowing(source: Path) -> str:
+    target=source/"app"/"windowing.py"
+    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve()/"app"/"windowing.py":
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    fixed=lf.endswith(MAC_WINDOWING_SUFFIX)
+    canonical=lf[:-len(MAC_WINDOWING_SUFFIX)] if fixed else lf
+    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
+    if sha!=MAC_WINDOWING_SHA:
+        return "skipped_unrecognized_source"
+    if fixed:
+        return "already_fixed"
+    ending=b"\r\n" if b"\r\n" in raw else b"\n"
+    updated=raw+MAC_WINDOWING_SUFFIX.replace(b"\n",ending)
+    compile(updated,str(target),"exec")
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-windowing-",delete=False) as output:
+            temporary=Path(output.name)
+            output.write(updated)
+        temporary.chmod(target.stat().st_mode & 0o777)
+        if target.read_bytes()!=raw:
+            return "skipped_changed_source"
+        os.replace(temporary,target)
+        return "applied"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -280,6 +323,9 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
                                 channels_result=repair_dm_channels(source)
                                 workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
+                                if sys.platform=="darwin":
+                                    windowing_result=repair_mac_windowing(source)
+                                    workbench.logger.info("CreatorHub macOS background window repair: %s",windowing_result)
                             except OSError as exc:
                                 from mediahub.diagnostics import record
                                 record(workbench.logger,exc,"CreatorHub","私信兼容修复")
