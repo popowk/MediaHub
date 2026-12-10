@@ -37,6 +37,23 @@ class ReportTest(unittest.TestCase):
             self.assertIn("'=unsafe", csv)
             self.assertIn("decreased", csv)
 
+    def test_single_snapshot_exposes_cumulative_without_inventing_growth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "m.db")
+            store.observe("douyin", "1", "first", day(2), {"plays": 120, "likes": 0}, "official")
+            store.observe("douyin", "1", "second", day(2), {"plays": 80}, "official")
+            store.observe("xhs", "2", "third", day(2), {"reads": 50}, "official")
+            r = build_report(store, day(1), day(3))
+            self.assertEqual(r["totals"]["plays"]["end"], 200)
+            self.assertEqual(r["totals"]["plays"]["end_covered"], 2)
+            self.assertEqual(r["totals"]["plays"]["covered"], 0)
+            self.assertIsNone(r["totals"]["plays"]["delta"])
+            self.assertEqual(r["totals"]["likes"]["end"], 0)
+            self.assertIsNone(r["totals"]["shares"]["end"])
+            self.assertEqual(r["totals"]["shares"]["end_covered"], 0)
+            self.assertEqual(r["accounts"][0]["metrics"]["plays"]["end"], 200)
+            self.assertEqual(r["platforms"][0]["metrics"]["plays"]["end"], 200)
+
     def test_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = build_report(Store(Path(tmp) / "m.db"), day(1), day(2))
