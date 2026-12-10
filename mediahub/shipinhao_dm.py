@@ -10,6 +10,7 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime
 import json
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -60,12 +61,14 @@ def unwrap(raw):
     for value in (raw.get("errCode",raw.get("errcode",0)),base.get("errcode",base.get("errCode",0))):
         if value not in (0,"0",None):
             # Do not return raw platform errors, which may include private data.
-            message=" ".join(str(x) for x in (raw.get("message",""),raw.get("errmsg",""),base.get("errmsg",""))).lower()
+            message=" ".join(str(x) for x in (raw.get("message",""),raw.get("errmsg",""),raw.get("errMsg",""),base.get("errmsg",""),base.get("errMsg",""))).lower()
+            code=str(value) if not isinstance(value,bool) and re.fullmatch(r"-?[0-9]{1,12}",str(value)) else ""
+            suffix="; business_code="+code if code else ""
             if any(x in message for x in ("登录","login","auth")):
-                raise ReadError("logged_out:视频号登录态失效")
+                raise ReadError("logged_out:视频号登录态失效"+suffix)
             if any(x in message for x in ("验证","权限","受限","verify","forbidden")):
-                raise ReadError("verification_required:视频号权限或验证限制")
-            raise ReadError("upstream_error:视频号读取接口返回错误")
+                raise ReadError("verification_required:视频号权限或验证限制"+suffix)
+            raise ReadError("upstream_error:视频号读取接口返回错误"+suffix)
     return data
 
 
@@ -120,7 +123,8 @@ def normalize(rows,profiles,self_uid):
 async def read(page,name,payload):
     if name not in READS or urlsplit(page.url).netloc!="channels.weixin.qq.com" or not page.url.startswith(ORIGIN+"/"):
         raise ReadError("unavailable:视频号页面或读取接口未确认")
-    result=await page.evaluate("""async ({url,payload,maxBytes}) => {
+    try:
+        result=await page.evaluate("""async ({url,payload,maxBytes}) => {
         const ctrl=new AbortController();
         const timeout=setTimeout(()=>ctrl.abort(),15000);
         try {
@@ -132,18 +136,24 @@ async def read(page,name,payload):
             return body.length<=maxBytes?{status:r.status,body}:{status:413};
         } finally {clearTimeout(timeout);}
     }""",{"url":ORIGIN+PREFIX+name,"payload":payload,"maxBytes":MAX_BYTES})
+    except Exception:
+        raise ReadError("not_captured:视频号浏览器请求失败; stage="+name) from None
     if not isinstance(result,dict):
-        raise ReadError("invalid_response:视频号读取响应异常")
-    if result.get("status") in (401,403):
-        raise ReadError("verification_required:视频号登录或权限检查")
-    if result.get("status")!=200 or not isinstance(result.get("body"),str):
-        raise ReadError("upstream_error:视频号读取请求未完成")
+        raise ReadError("invalid_response:视频号读取响应异常; stage="+name)
+    status=result.get("status")
+    suffix="; stage="+name+("; remote_http="+str(status) if type(status) is int and 100<=status<=599 else "")
+    if status in (401,403):
+        raise ReadError("verification_required:视频号登录或权限检查"+suffix)
+    if status==429:
+        raise ReadError("rate_limited:视频号请求频率受限"+suffix)
+    if status!=200 or not isinstance(result.get("body"),str):
+        raise ReadError("upstream_error:视频号读取请求未完成"+suffix)
     try:
         return unwrap(json.loads(result["body"]))
     except (ValueError,TypeError) as exc:
         if isinstance(exc,ReadError):
-            raise
-        raise ReadError("invalid_response:视频号读取响应异常") from None
+            raise ReadError(str(exc)+suffix) from None
+        raise ReadError("invalid_response:视频号读取响应异常"+suffix) from None
 
 
 async def read_pages(page,name,cursor,max_pages,max_rows):
@@ -153,13 +163,13 @@ async def read_pages(page,name,cursor,max_pages,max_rows):
         data=await read(page,name,{"cookie":cursor})
         batch=data.get("msg")
         if not isinstance(batch,list):
-            raise ReadError("invalid_response:视频号消息字段未确认")
+            raise ReadError("invalid_response:视频号消息字段未确认; stage="+name)
         remaining=max_rows-len(rows)
         rows.extend(batch[:remaining])
         nxt=data.get("cookie")
         continuing=data.get("isContinue",False)
         if continuing not in (False,True,0,1):
-            raise ReadError("invalid_response:视频号分页状态未确认")
+            raise ReadError("invalid_response:视频号分页状态未确认; stage="+name)
         if len(batch)>remaining:
             return rows,cursor,False
         if not continuing:
@@ -181,11 +191,11 @@ async def collect(mgr,identity):
             page=await mgr.new_page(identity,block_media=False)
             await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
             if not page.url.startswith(ORIGIN+"/platform/private_msg"):
-                return [],"logged_out:视频号私信页面未就绪"
+                return [],"logged_out:视频号私信页面未就绪; stage=navigate"
             own=await read(page,"get-finder-username",{})
             self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
             if not self_uid:
-                return [],"logged_out:无法确认视频号登录账号"
+                return [],"invalid_response:无法确认视频号登录账号字段; stage=get-finder-username"
             rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
             # Use the terminal history cursor for the new-message read. Never
             # advance past a truncated history window or an ambiguous cursor.
@@ -202,13 +212,13 @@ async def collect(mgr,identity):
             if candidates:
                 info=await read(page,"get-session-info",{"sessionId":[c["conv_id"] for c in candidates]})
                 if not isinstance(info.get("sessionInfo"),list):
-                    raise ReadError("invalid_response:视频号会话信息字段未确认")
+                    raise ReadError("invalid_response:视频号会话信息字段未确认; stage=get-session-info")
                 wanted={c["conv_id"] for c in candidates}
                 profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
                           if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
             result=normalize(rows,profiles,self_uid)
             if (rows or limited) and not result:
-                return [],"not_captured:视频号消息读取不完整，未确认空会话"
+                return [],"not_captured:视频号消息读取不完整，未确认空会话; stage=normalize"
             # Mark a bounded or partially normalized collection explicitly.
             accepted=sum(len(c["messages"]) for c in result)
             identities=set()
