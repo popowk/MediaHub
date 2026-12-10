@@ -344,6 +344,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             return False
 
         def allowed_origin(self, write=False):
+            if access.lan and getattr(self.server,"lan_retired",False):
+                return self.access_denied("LAN listener retired")
             actual_port = self.server.server_address[1]
             host = f"{access.host}:{actual_port}"
             if self.headers.get("Host") != host:
@@ -710,7 +712,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":"仅本机可管理网络设置"},403)
                     return
                 try:
-                    result=workbench.network.save(self.json_body(),self.server.server_address[1])
+                    result=workbench.network.save_and_apply(self.json_body(),self.server.server_address[1])
                     self.response(result)
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"网络访问","保存局域网设置")
