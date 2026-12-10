@@ -3,6 +3,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
+import json
+import re
 import tempfile
 import threading
 
@@ -102,6 +104,24 @@ def main():
                 page.locator("#tab-ai").click()
                 expect(page.locator("#ai-pane")).to_be_visible()
                 expect(page.locator("#overview-pane")).not_to_be_visible()
+                expect(page.locator("#ai-manual-copy")).to_be_enabled()
+                page.locator("#ai-manual-copy").click()
+                expect(page.locator("#ai-manual-prompt")).to_be_visible()
+                prompt=page.locator("#ai-manual-prompt").input_value()
+                ident=re.search(r'"request_id":\s*"([a-f0-9]{32})"',prompt).group(1)
+                assert "mediahub.report.v1" in prompt
+                assert "运营账号 A" not in prompt
+                page.locator("#ai-manual-response").fill("invalid")
+                page.locator("#ai-manual-import").click()
+                expect(page.locator("#ai-manual-status")).to_contain_text("回传格式无效")
+                raw=json.dumps({"schema":"mediahub.report.v1","request_id":ident,"markdown":"## 核心结论\n手动报告测试"},ensure_ascii=False)
+                page.locator("#ai-manual-response").fill(raw)
+                page.locator("#ai-manual-import").click()
+                expect(page.locator("#ai-output")).to_contain_text("手动报告测试")
+                expect(page.locator("#download-ai")).to_be_enabled()
+                expect(page.locator("#history")).to_contain_text("手动导入 AI")
+                page.locator("#ai-manual-close").click()
+                expect(page.locator("#ai-manual-panel")).not_to_be_visible()
                 expect(page.locator("#schedule-account option")).to_have_count(3)
                 page.locator("#schedule-platform").select_option("douyin")
                 expect(page.locator("#schedule-account option")).to_have_count(2)
