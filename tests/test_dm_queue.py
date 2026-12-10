@@ -24,6 +24,7 @@ class QueueTest(unittest.TestCase):
                 n.add("b","https://open.feishu.cn/open-apis/bot/v2/hook/ijklmnop",
                       dm_enabled=True)
             with closing(sqlite3.connect(source)) as db,db:
+                db.executescript("CREATE TABLE douyinaccount (id INTEGER PRIMARY KEY,platform TEXT,alias TEXT,nickname TEXT); INSERT INTO douyinaccount VALUES(1,'douyin','运营账号 A','原昵称');")
                 db.execute("CREATE TABLE dmmessage (id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
                 db.executemany("INSERT INTO dmmessage VALUES (?,?,?,?,?,?,?,?)",[
                     (1,"douyin",1,"conv","old",now-20,"in","old"),
@@ -35,9 +36,16 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(queue.scan(source,n),3)
             self.assertEqual(queue.scan(source,n),0)
             with patch("mediahub.dm_queue.deliver") as deliver:
-                self.assertEqual(queue.drain(n),3)
-                self.assertEqual(queue.drain(n),0)
-                self.assertNotIn("private body",str(deliver.call_args_list))
+                self.assertEqual(queue.drain(n,source=source),3)
+                self.assertEqual(queue.drain(n,source=source),0)
+                messages=[call.args[1] for call in deliver.call_args_list]
+                self.assertEqual(sum("private body" in m for m in messages),2)
+                self.assertEqual(sum("账号：运营账号 A" in m for m in messages),2)
+                self.assertTrue(all("时间（北京时间）" in m and "账号 ID：" not in m for m in messages))
+                self.assertFalse(any("duplicate" in m or "outbound" in m for m in messages))
+                self.assertNotIn("private body",str(queue.list()))
+                with closing(queue.connect()) as db:
+                    self.assertNotIn("private body",str([tuple(row) for row in db.execute("SELECT * FROM dm_delivery")]))
             self.assertEqual({r["status"] for r in queue.list()},{"sent"})
 
     def test_uncertain_send_not_retried(self):
