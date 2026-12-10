@@ -307,3 +307,33 @@ class InboxSyncTest(unittest.TestCase):
                     self.assertEqual(blocked["previous_state"],"rate_limited")
                     self.assertEqual(blocked["next_due"],13600)
                     connection.assert_not_called()
+
+    def test_legacy_video_channel_http_201_cooldown_migrates_for_manual_only(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":1,"platform":"shipinhao","status":"active"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            task.configure(True,15,True)
+            task.save(1,"shipinhao",{"state":"upstream_error","http_status":400,
+                       "remote_http":201,"stage":"get-finder-username","finished":10000},13600)
+            task=InboxSync(path)
+            self.assertEqual(task.public()["accounts"][0]["manual_next_due"],10600)
+            with patch("mediahub.inbox_sync.time.time",return_value=10599),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                self.assertEqual(task.sync_one(wb,account,experimental=True)["next_due"],10600)
+                connection.assert_not_called()
+            with patch("mediahub.inbox_sync.time.time",return_value=10600),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                self.assertEqual(task.sync_one(wb,account,automatic=True)["next_due"],13600)
+                connection.assert_not_called()
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":0}'
+                self.assertEqual(task.sync_one(wb,account,experimental=True)["state"],"empty")
+                connection.assert_called_once()
+        previous={"platform":"shipinhao","state":"upstream_error","http_status":400,
+                  "remote_http":201,"stage":"get-finder-username","finished":10000}
+        for override in ({"business_code":123},{"state":"verification_required"},
+                         {"state":"rate_limited"},{"stage":"unknown"},{"remote_http":403}):
+            self.assertEqual(InboxSync.manual_due("shipinhao",{**previous,**override},13600),13600)
