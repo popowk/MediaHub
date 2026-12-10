@@ -64,6 +64,8 @@ class Workbench:
         self.account_order = catalog.AccountOrder(self.store)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
+        self.ai_progress_lock = threading.Lock()
+        self.ai_progress = None
         self.maintenance_lock = threading.Lock()
         self.last_update = None
         self.update_preferences = UpdatePreferences(destination.parent)
@@ -424,6 +426,15 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     except Exception as exc:
                         detail=log_error(workbench.logger,exc,"CreatorHub","读取私信工作区")
                         self.response({"error":error_text(detail)},502)
+                elif parts.path == "/api/ai-progress":
+                    key=parse_qs(parts.query).get("key",[""])[0]
+                    with workbench.ai_progress_lock:
+                        current=workbench.ai_progress
+                        progress=dict(current) if current and current["key"]==key else None
+                    if progress:
+                        progress.pop("key",None)
+                        progress["elapsed"]=max(0,int(time.monotonic()-progress.pop("started")))
+                    self.response(progress or {"stage":"idle","characters":0})
                 elif parts.path == "/api/inbox-realtime":
                     if access.lan:
                         self.response({"error":"仅本机可管理实时私信"},403)
@@ -966,6 +977,15 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if not workbench.ai_lock.acquire(blocking=False):
                 self.response({"error": "已有报告正在生成"}, 409)
                 return
+            key=parse_qs(parts.query).get("progress_key",[""])[0]
+            key=key if re.fullmatch(r"[a-f0-9]{32}",key) else ""
+            started=time.monotonic()
+            def progress(stage,characters=0):
+                if not key:
+                    return
+                with workbench.ai_progress_lock:
+                    workbench.ai_progress={"key":key,"stage":stage,"characters":characters,"started":started}
+            progress("preparing")
             report_stage = "读取报告统计数据"
             try:
                 report = workbench.report(parse_qs(parts.query))
@@ -973,15 +993,20 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error": "暂无有效作品指标，请先同步作品数据"}, 400)
                     return
                 report_stage = "调用模型接口 /chat/completions"
-                markdown = generate(report, model)
+                markdown = generate(report, model, progress=progress) if key else generate(report, model)
+                progress("saving",len(markdown))
                 report_stage = "保存本地报告"
                 record = workbench.history.save(report, model.model, markdown)
+                progress("done",len(markdown))
                 self.response(record)
             except Exception as exc:
                 detail = log_error(workbench.logger, exc, "AI", "生成运营报告",
                                    stage=report_stage, host=service_host(model.base_url), model=model.model)
                 self.response({"error": error_text(detail), "detail": detail}, 502)
             finally:
+                with workbench.ai_progress_lock:
+                    if key and workbench.ai_progress and workbench.ai_progress["key"]==key and workbench.ai_progress["stage"]!="done":
+                        workbench.ai_progress["stage"]="failed"
                 workbench.ai_lock.release()
 
         def native_only(self):
