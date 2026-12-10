@@ -154,7 +154,15 @@ def main():
                 page.locator("#detail-close").click()
                 # Simulated inbox: never send to a real platform or customer.
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
-                    {"id":1,"platform":"douyin","name":"运营账号 A","status":"active"}]))
+                    {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True},
+                    {"id":3,"platform":"kuaishou","name":"快手账号","status":"active","supported":False},
+                    {"id":4,"platform":"shipinhao","name":"视频号账号","status":"active","supported":False}]))
+                poll_config={"enabled":True,"minutes":15,"accounts":[]}
+                page.route("**/api/inbox-sync",lambda route: route.fulfill(json=poll_config))
+                def configure_poll(route):
+                    poll_config.update(route.request.post_data_json)
+                    route.fulfill(json=poll_config)
+                page.route("**/api/inbox-sync/configure",configure_poll)
                 page.route("**/api/inbox/conversations?*",lambda route: route.fulfill(json=[
                     {"conv_id":"c:1","peer_nickname":"客户 A","last_text":"消息 35","last_time":1700000035,"unread_count":1}]))
                 page.route("**/api/inbox/sync",lambda route: route.fulfill(json={"state":"collected","fetched":1}))
@@ -171,6 +179,18 @@ def main():
                 page.route("**/api/inbox/reply",inbox_reply)
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
+                expect(page.locator("#inbox-account option[value='3']")).to_be_disabled()
+                expect(page.locator("#inbox-account option[value='4']")).to_be_disabled()
+                expect(page.locator("#inbox-auto")).to_be_checked()
+                expect(page.locator("#inbox-interval")).to_have_value("15")
+                page.locator("#inbox-interval").select_option("30")
+                expect(page.locator("#inbox-interval")).to_be_enabled()
+                assert poll_config["minutes"]==30
+                page.locator("#inbox-auto").uncheck()
+                expect(page.locator("#inbox-interval")).to_be_disabled()
+                expect(page.locator("#inbox-poll-status")).to_contain_text("已关闭")
+                page.locator("#inbox-auto").check()
+                expect(page.locator("#inbox-interval")).to_be_enabled()
                 page.locator("#inbox-conversations button").first.click()
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
                 expect(page.locator("#inbox-thread-status")).to_contain_text("最近 30 条")
