@@ -127,3 +127,45 @@ class QueueTest(unittest.TestCase):
                 self.assertFalse(any("summary" in body or "outbound" in body or "unknown" in body or "duplicate" in body for body in bodies))
                 self.assertEqual(sorted(row["target"] for row in queue.list()),["all","all","channels"])
                 self.assertEqual(queue.drain(n,source=source),0)
+
+    def test_webhook_customer_nickname_is_scoped_and_not_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.execute("CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,peer_nickname TEXT)")
+                db.executemany("INSERT INTO dmconversation VALUES(?,?,?,?,?)",[
+                    (1,"douyin",1,"shared","客户甲"),
+                    (2,"shipinhao",1,"shared","客户乙"),
+                    (3,"shipinhao",2,"shared","客户丙"),
+                    (4,"xhs",2,"blank","   "),
+                    (5,"douyin",9,"missing","不相关客户"),
+                ])
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"douyin",1,"shared","m1",now-20,"in","抖音正文"),
+                    (2,"shipinhao",1,"shared","m2",now-19,"in","视频号正文"),
+                    (3,"shipinhao",2,"shared","m3",now-18,"in",""),
+                    (4,"xhs",2,"blank","m4",now-17,"in","小红书正文"),
+                    (5,"douyin",1,"missing","m5",now-16,"in","缺失会话正文"),
+                    (6,"douyin",1,"shared","m6",now-15,"out","自己回复"),
+                ])
+            self.assertEqual(queue.scan(source,n),5)
+            self.assertEqual(queue.scan(source,n),0)
+            with patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n,source=source),5)
+                bodies=[call.args[1] for call in deliver.call_args_list]
+                for nickname,body in (("客户甲","抖音正文"),("客户乙","视频号正文"),
+                                      ("客户丙","非文本消息"),("未知客户","小红书正文"),
+                                      ("未知客户","缺失会话正文")):
+                    self.assertTrue(any("客户："+nickname+"\n" in m and body in m for m in bodies),bodies)
+                self.assertFalse(any("不相关客户" in m or "自己回复" in m for m in bodies))
+                self.assertEqual(queue.drain(n,source=source),0)
+            with closing(queue.connect()) as db:
+                records=str([tuple(row) for row in db.execute("SELECT * FROM dm_delivery")])
+                for value in ("客户甲","客户乙","客户丙","视频号正文"):
+                    self.assertNotIn(value,records)
