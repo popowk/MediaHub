@@ -1,7 +1,7 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime,timezone
+from datetime import datetime,timezone,timedelta
 from pathlib import Path
 
 from mediahub.ai import ModelConfig
@@ -27,7 +27,8 @@ class ManualAIReportTest(unittest.TestCase):
             self.assertIn("mediahub.report.v1",task["prompt"])
             self.assertIn("最多三条",task["prompt"])
             evidence=json.loads(task["prompt"].split("以下为本次冻结的匿名统计证据（JSON）：\n",1)[1])
-            store.observe("douyin","secret-account","secret-work",end,{"plays":999},"official")
+            store.observe("douyin","secret-account","secret-work",end+timedelta(seconds=60),{"plays":999},"official")
+            self.assertEqual(build_comparison(store,start,end+timedelta(seconds=60))["totals"]["plays"]["end"],999)
             # Simulate restart before importing the result.
             history=History(root/"reports.sqlite")
             payload={"schema":"mediahub.report.v1","request_id":task["request_id"],"markdown":"## 核心结论\n累计播放123。"}
