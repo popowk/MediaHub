@@ -28,14 +28,13 @@ def dm_message(source, queued):
         try:
             with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
                 db.row_factory=sqlite3.Row
-                # Legacy queue entries have no row pointer. Match by the
-                # original hashed message identity, never just by account/time.
-                if queued["source_id"] is not None:
-                    candidates=db.execute("SELECT platform,account_id,conv_id,msg_id,create_time,direction,text FROM dmmessage WHERE id=?",
-                                          (queued["source_id"],))
-                else:
-                    candidates=db.execute("SELECT platform,account_id,conv_id,msg_id,create_time,direction,text FROM dmmessage WHERE platform=? AND CAST(account_id AS TEXT)=? AND create_time=? LIMIT 200",
-                                          (platform,account,queued["event_time"]))
+                # CreatorHub rewrites some conversation histories, so an
+                # original row pointer may disappear or be reused. Match the
+                # stable platform message identity before displaying any text.
+                candidates=db.execute("""SELECT platform,account_id,conv_id,msg_id,create_time,direction,text
+                    FROM dmmessage WHERE platform=? AND CAST(account_id AS TEXT)=? AND create_time=?
+                    ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,id LIMIT 200""",
+                    (platform,account,queued["event_time"],queued["source_id"]))
                 for item in candidates:
                     if (item["direction"]=="in" and item["platform"]==platform
                             and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
@@ -104,17 +103,31 @@ class DMQueue:
                     # Start at zero to include messages synced after explicit activation,
                     # but only if their platform timestamp is newer than activation.
                     last_id = cursor["last_id"] if cursor else 0
-                    rows = src.execute(
-                        "SELECT id,platform,account_id,conv_id,msg_id,create_time,direction FROM dmmessage "
-                        "WHERE id>? ORDER BY id LIMIT 2000", (last_id,)).fetchall()
-                    for r in rows:
-                        last_id = r["id"]
+                    columns="id,platform,account_id,conv_id,msg_id,create_time,direction"
+                    rows=src.execute(f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
+                    if rows:
+                        last_id=rows[-1]["id"]
+                    # Reconcile recent rows as well as new row IDs. Upstream
+                    # snapshot replacement can reuse IDs or update existing rows.
+                    # Limit this repair window; the ordinary cursor still
+                    # processes older newly inserted records in batches.
+                    recent=src.execute(f"""SELECT {columns} FROM dmmessage
+                        WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
+                        (max(route["enabled_at"],int(time.time())-172800),)).fetchall()
+                    candidates={r["id"]:r for r in rows}
+                    candidates.update({r["id"]:r for r in recent})
+                    for r in sorted(candidates.values(),key=lambda r:r["id"]):
                         if (r["direction"] != "in" or r["platform"] not in PLATFORMS
                             or not r["msg_id"] or not r["conv_id"] or r["account_id"] is None
                             or not isinstance(r["create_time"], int)
                             or not route["enabled_at"] < r["create_time"] <= int(time.time())+300
                             or (route["platform"] and route["platform"] != r["platform"])
                             or (route["account"] and route["account"] != str(r["account_id"]))):
+                            continue
+                        # Douyin's last:<conversation> row is a mutable
+                        # summary, not a unique message. Wait for a real message
+                        # ID to avoid notifying twice or losing subsequent DMs.
+                        if r["platform"]=="douyin" and r["msg_id"].startswith("last:"):
                             continue
                         event_id = message_identity(r)
                         added += db.execute(
