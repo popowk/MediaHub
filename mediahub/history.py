@@ -3,11 +3,12 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import re
 from pathlib import Path
 import sqlite3
 import uuid
 
-from .ai import evidence
+from .ai import evidence, compact_evidence, manual_prompt, has_report_metrics
 from .report_format import markdown_sections
 
 
@@ -21,6 +22,11 @@ class History:
               id TEXT PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL,
               start TEXT NOT NULL, end TEXT NOT NULL, platform TEXT NOT NULL,
               markdown TEXT NOT NULL, evidence TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS manual_reports (
+              id TEXT PRIMARY KEY, created_at TEXT NOT NULL, start TEXT NOT NULL,
+              end TEXT NOT NULL, platform TEXT NOT NULL, evidence TEXT NOT NULL,
+              imported INTEGER NOT NULL DEFAULT 0
             )""")
 
     def connect(self):
@@ -37,6 +43,66 @@ class History:
                        (record_id, created, model, report["start"], report["end"],
                         report["platform"], markdown, data))
         return self.get(record_id)
+
+    def prepare_manual(self, report, config):
+        if not has_report_metrics(report):
+            raise ValueError("暂无有效作品指标，请先同步作品数据")
+        ident=uuid.uuid4().hex
+        data=json.loads(compact_evidence(report))
+        prompt=manual_prompt(ident,data,config)
+        created=datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self.connect()) as db,db:
+            db.execute("INSERT INTO manual_reports VALUES (?,?,?,?,?,?,0)",
+                       (ident,created,report["start"],report["end"],report["platform"],
+                        json.dumps(data,ensure_ascii=False)))
+            # Bound abandoned exports, not actual report history.
+            db.execute("""DELETE FROM manual_reports WHERE imported=0 AND id NOT IN
+                       (SELECT id FROM manual_reports WHERE imported=0
+                        ORDER BY created_at DESC,rowid DESC LIMIT 100)""")
+        return {"request_id":ident,"prompt":prompt,"start":report["start"],"end":report["end"]}
+
+    def import_manual(self, raw):
+        if not isinstance(raw,str) or not raw.strip() or len(raw)>200000:
+            raise ValueError("请粘贴完整 AI 回传 JSON（最多20万字符）")
+        raw=raw.strip()
+        fenced=re.fullmatch(r"```(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n```",raw,re.I)
+        if fenced:
+            raw=fenced.group(1)
+        try:
+            obj=json.loads(raw)
+        except (ValueError,RecursionError):
+            raise ValueError("回传格式无效，请让 AI 按指定 JSON 格式重新输出") from None
+        if not isinstance(obj,dict) or set(obj)!={"schema","request_id","markdown"} or obj.get("schema")!="mediahub.report.v1":
+            raise ValueError("回传格式无效：需要 schema、request_id 和 markdown")
+        ident=obj["request_id"]
+        markdown=obj["markdown"]
+        if not isinstance(ident,str) or not re.fullmatch(r"[a-f0-9]{32}",ident):
+            raise ValueError("回传任务编号无效")
+        if not isinstance(markdown,str) or not markdown.strip() or len(markdown)>100000 or markdown.strip()=="在此填写完整中文 Markdown 运营报告":
+            raise ValueError("报告正文为空、未填写或过长")
+        markdown=markdown.strip()
+        try:
+            markdown.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("报告正文含无效字符") from None
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshot=db.execute("SELECT * FROM manual_reports WHERE id=?",(ident,)).fetchone()
+            if snapshot is None:
+                raise ValueError("找不到原始分析任务，请重新复制分析参数")
+            existing=db.execute("SELECT markdown FROM reports WHERE id=?",(ident,)).fetchone()
+            if snapshot["imported"]:
+                if existing is None:
+                    raise ValueError("该报告已删除，请重新复制分析参数")
+                if existing["markdown"]!=markdown:
+                    raise ValueError("该任务已有报告，请重新复制参数生成新的报告")
+            else:
+                created=datetime.now(timezone.utc).isoformat(timespec="seconds")
+                db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?,?)",
+                           (ident,created,"手动导入 AI",snapshot["start"],snapshot["end"],
+                            snapshot["platform"],markdown,snapshot["evidence"]))
+                db.execute("UPDATE manual_reports SET imported=1,evidence='' WHERE id=?",(ident,))
+        return self.get(ident)
 
     def list(self, limit=100):
         limit = min(max(int(limit), 1), 200)
