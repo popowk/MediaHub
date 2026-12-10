@@ -15,6 +15,7 @@ from .diagnostics import record,display
 from .maintenance_handoff import atomic
 
 ITERATIONS=600_000
+RECHECK_SECONDS=30
 
 
 def username_value(value):
@@ -42,6 +43,15 @@ def detect_host():
         except ValueError:
             continue
     raise ValueError("no private LAN address")
+
+def verify_local_host(host):
+    host=private_ipv4(host)
+    try:
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+            probe.bind((host,0))
+    except OSError:
+        raise ValueError("无法绑定 "+host+"，请确认该 IP 属于本机网卡") from None
+
 
 def verifier(password,salt=None):
     if not isinstance(password,str) or not 1<=len(password)<=128 or any(ord(c)<32 or ord(c)==127 for c in password):
@@ -140,14 +150,22 @@ class NetworkSettings:
                 raise ValueError("invalid LAN password")
             # Verify the selected address belongs to this computer, without
             # competing with an already active listener on the real port.
-            try:
-                with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
-                    probe.bind((host,0))
-            except OSError:
-                raise ValueError("无法绑定 "+host+"，请确认该 IP 属于本机网卡") from None
+            verify_local_host(host)
             atomic(self.path,{"enabled":True,"mode":"http","host":requested,
                               "native":payload["native"],"verifier":stored})
             return self.public(port)
+
+    def reconcile(self):
+        """Recheck saved HTTP LAN configuration; never activate legacy env mode."""
+        with self.lock:
+            if self.apply_listener is None:
+                return
+            try:
+                cfg=self.read()
+            except (OSError,ValueError,TypeError):
+                cfg=None
+            if cfg is not None and cfg.get("mode")=="http":
+                self.apply_listener(check_address=True)
 
     def save_and_apply(self,payload,port):
         # Serialize saves, listener replacement and public state publication.
@@ -168,6 +186,8 @@ def network_servers(workbench,port):
         secondary=None
         worker=None
         current=None
+        failure_key=None
+        monitor_stop=threading.Event()
 
         def stop_secondary():
             nonlocal secondary,worker,current
@@ -179,15 +199,18 @@ def network_servers(workbench,port):
                     worker.join(timeout=5)
             secondary=worker=current=None
 
-        def apply():
-            nonlocal secondary,worker,current
+        def apply(check_address=False):
+            nonlocal secondary,worker,current,failure_key
             try:
                 lan=settings.access()
+                if check_address and lan.lan:
+                    verify_local_host(lan.host)
                 if secondary is not None and lan==current and worker.is_alive():
                     return
                 # Never leave an old password or a disabled LAN listener active.
                 stop_secondary()
                 if not lan.lan:
+                    failure_key=None
                     settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
                     return
                 secondary=create_server(workbench,actual,lan,configure_bridge=False)
@@ -199,6 +222,7 @@ def network_servers(workbench,port):
                     secondary=worker=None
                     raise
                 current=lan
+                failure_key=None
                 settings.active={"enabled":True,"url":lan.origin(actual),"native":lan.native_lan,
                                  "error":"","source":"saved" if settings.path.exists() else "environment",
                                  "host":lan.host}
@@ -206,15 +230,31 @@ def network_servers(workbench,port):
                 # Fail closed on a changed or invalid configuration; loopback
                 # stays available to correct the address or retry the bind.
                 stop_secondary()
-                detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="局域网地址与端口绑定")
-                settings.active={"enabled":False,"url":"","native":False,"error":display(detail),"source":"failed"}
+                key=(type(exc).__name__,getattr(exc,"errno",None),str(exc))
+                # A disconnected adapter may remain absent for hours. Keep its
+                # diagnosis visible without generating the same log every tick.
+                if key!=failure_key or not settings.active.get("error"):
+                    detail=record(workbench.logger,exc,"网络访问","启动局域网监听",stage="局域网地址与端口绑定")
+                    error=display(detail)
+                else:
+                    error=settings.active["error"]
+                failure_key=key
+                settings.active={"enabled":False,"url":"","native":False,"error":error,"source":"failed"}
+
+        def monitor():
+            while not monitor_stop.wait(RECHECK_SECONDS):
+                settings.reconcile()
 
         with settings.lock:
             settings.apply_listener=apply
             apply()
+        recovery=threading.Thread(target=monitor,name="mediahub-lan-recovery",daemon=True)
+        recovery.start()
         try:
             yield local
         finally:
+            monitor_stop.set()
+            recovery.join(timeout=5)
             with settings.lock:
                 settings.apply_listener=None
                 stop_secondary()
