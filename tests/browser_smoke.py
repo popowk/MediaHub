@@ -62,6 +62,9 @@ def main():
                 expect(page.locator("#accounts").locator("..").locator("[data-period-column]").first).not_to_be_visible()
                 expect(page.locator('#report-periods [data-period="total"]')).to_have_attribute("aria-pressed","true")
                 expect(page.locator("#report-start-field")).not_to_be_visible()
+                expect(page.locator("#weekly-panel")).to_be_visible()
+                expect(page.locator("#weekly-rows tr")).to_have_count(7)
+                expect(page.locator("#weekly-rows tr").first.locator("td").nth(1)).to_have_text("315")
                 expect(page.locator("#compare")).to_be_disabled()
                 # Calendar presets use Beijing time, independent of browser timezone.
                 fixed=page.evaluate("""()=>Object.fromEntries(["total","this-week","last-week","this-month","last-month"].map(p=>[p,periodWindow(p,Date.parse("2026-01-01T02:30:00Z"))]))""")
