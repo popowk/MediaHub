@@ -1,5 +1,9 @@
 """Read-only local inbox queries, independent of the upstream UI asset."""
+from urllib.parse import quote
 from . import catalog
+from .native_gateway import dm_sync_result
+import json
+import re
 
 SUPPORTED=("douyin","xhs")
 
@@ -55,3 +59,35 @@ def reply_payload(source,ident,conv_id,content):
     return {"account_id":ident,"action":"send_dm","target_uid":c["peer_uid"] or "",
             "target_sec_uid":c["peer_sec_uid"] or "","target_nick":c["peer_nickname"] or "",
             "conv_id":c["conv_id"],"content":content.strip(),"run_now":True}
+
+def sync(wb,ident):
+    a=account(wb.source,ident)
+    if a["status"]!="active":
+        raise ValueError("账号未登录")
+    wb.upstream_status.require()
+    result=catalog.call(wb.upstream_port,f"/api/accounts/{ident}/dm/sync",timeout=120)
+    return dm_sync_result(200,json.dumps(result).encode())
+
+def history(wb,ident,conv_id):
+    a,c=conversation(wb.source,ident,conv_id)
+    if a["status"]!="active":
+        raise ValueError("账号未登录")
+    wb.upstream_status.require()
+    result=catalog.call(wb.upstream_port,f"/api/accounts/{ident}/dm/conversations/{quote(conv_id,safe='')}/fetch-history",timeout=120)
+    if not isinstance(result,dict) or result.get("ok") is not True:
+        raise ValueError("历史消息同步未确认")
+    return {"skipped":result.get("skipped") is True,"fetched":result.get("fetched",0)}
+
+def reply(wb,ident,conv_id,text,key):
+    payload=reply_payload(wb.source,ident,conv_id,text)
+    if not (payload["target_uid"] or payload["target_sec_uid"]):
+        raise ValueError("会话缺少接收方信息，请重新同步")
+    if not isinstance(key,str) or not re.fullmatch(r"[a-f0-9]{32}",key):
+        raise ValueError("无效发送编号")
+    wb.upstream_status.require()
+    result=catalog.call(wb.upstream_port,"/api/account-actions",payload,timeout=120,idempotency_key=key)
+    if not isinstance(result,dict) or result.get("ok") is not True or type(result.get("id")) is not int:
+        raise ValueError("发送结果未确认")
+    state=result.get("status")
+    return {"id":result["id"],"status":state if state in ("pending","doing","done","failed","canceled","draft") else "unknown",
+            "sent":state=="done" and result.get("ran") is True}
