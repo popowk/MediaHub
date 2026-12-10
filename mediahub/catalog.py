@@ -32,6 +32,53 @@ def accounts(source, platform=""):
                            AND (?='' OR platform=?) ORDER BY group_name,id LIMIT 2000""",
                 (platform,platform))
 
+class AccountOrder:
+    """Persistent MediaHub-only display order, independent of upstream IDs."""
+    def __init__(self, store):
+        self.store=store
+        with closing(store.connect()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS account_display_order(
+                platform TEXT NOT NULL, account_id INTEGER NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY(platform,account_id))""")
+
+    @staticmethod
+    def ordered(db, current):
+        positions={(r[0],r[1]):r[2] for r in db.execute(
+            "SELECT platform,account_id,position FROM account_display_order")}
+        # Python's stable sort retains the existing group/id order for newly
+        # discovered accounts, appended after explicitly ordered accounts.
+        return sorted(current,key=lambda a:positions.get((a["platform"],a["id"]),float("inf")))
+
+    def list(self, source, platform=""):
+        filter_platform(platform)
+        current=accounts(source)
+        with closing(self.store.connect()) as db:
+            ordered=self.ordered(db,current)
+        return [a for a in ordered if not platform or a["platform"]==platform]
+
+    def move(self, source, account_id, target_id, direction):
+        if (type(account_id) is not int or type(target_id) is not int
+                or account_id<=0 or target_id<=0 or account_id==target_id
+                or direction not in ("up","down")):
+            raise ValueError("无效的账号排序参数")
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            ordered=self.ordered(db,accounts(source))
+            indices={a["id"]:i for i,a in enumerate(ordered)}
+            if account_id not in indices or target_id not in indices:
+                raise ValueError("账号已变化，请刷新后重试")
+            i,j=indices[account_id],indices[target_id]
+            # An old request must not accidentally reverse an already applied
+            # move. Swapping visible neighbors preserves other filtered rows.
+            if (direction=="up" and i<=j) or (direction=="down" and i>=j):
+                raise ValueError("账号顺序已变化，请刷新后重试")
+            ordered[i],ordered[j]=ordered[j],ordered[i]
+            db.execute("DELETE FROM account_display_order")
+            db.executemany("INSERT INTO account_display_order VALUES (?,?,?)",
+                [(a["platform"],a["id"],pos) for pos,a in enumerate(ordered)])
+        return ordered
+
+
 def works(source, platform="", account="", search="", offset=0):
     filter_platform(platform)
     offset=max(0,int(offset))
