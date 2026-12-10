@@ -95,3 +95,26 @@ class InboxTest(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE dmconversation SET unread_count=3 WHERE account_id=1")
         self.assertEqual(inbox.account_directory(self.source,accounts)[0]["unread"],3)
+
+    def test_aggregate_filters_preserve_account_identity(self):
+        rows=inbox.aggregate_conversations(self.source)
+        self.assertEqual([(r["account_id"],r["conv_id"]) for r in rows],[(2,"c:1"),(1,"c:1")])
+        self.assertEqual(rows[1]["account_name"],"shop")
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,search="latest")],[1])
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,ident=2)],[2])
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmconversation SET unread_count=0 WHERE account_id=1")
+            db.execute("INSERT INTO dmconversation VALUES(3,'xhs',1,'wrong-platform','hidden','','','hidden',99,9)")
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,unread=True)],[2])
+        self.assertNotIn("hidden",str(inbox.aggregate_conversations(self.source)))
+        with self.assertRaises(ValueError):
+            inbox.aggregate_conversations(self.source,ident=99)
+
+    def test_mark_read_is_explicit_and_local(self):
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call",return_value={"ok":True}) as call:
+            self.assertEqual(inbox.mark_read(wb,1,"c:1"),{"ok":True,"scope":"local"})
+            self.assertEqual(call.call_args.args[:2],(12345,"/api/accounts/1/dm/conversations/c%3A1/mark-read"))
+            with self.assertRaises(ValueError):
+                inbox.mark_read(wb,1,"unknown")
+            self.assertEqual(call.call_count,1)
