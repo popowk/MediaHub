@@ -152,6 +152,39 @@ def main():
                 expect(page.locator("#work-detail")).to_be_visible()
                 expect(page.locator("#snapshot-rows")).to_contain_text("播放")
                 page.locator("#detail-close").click()
+                # Simulated inbox: never send to a real platform or customer.
+                page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
+                    {"id":1,"platform":"douyin","name":"运营账号 A","status":"active"}]))
+                page.route("**/api/inbox/conversations?*",lambda route: route.fulfill(json=[
+                    {"conv_id":"c:1","peer_nickname":"客户 A","last_text":"消息 35","last_time":1700000035,"unread_count":1}]))
+                page.route("**/api/inbox/sync",lambda route: route.fulfill(json={"state":"collected","fetched":1}))
+                page.route("**/api/inbox/history",lambda route: route.fulfill(json={"skipped":False,"fetched":30}))
+                def inbox_messages(route):
+                    from urllib.parse import urlsplit,parse_qs
+                    limit=int(parse_qs(urlsplit(route.request.url).query)["limit"][0])
+                    route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit})
+                page.route("**/api/inbox/messages?*",inbox_messages)
+                replies=[]
+                def inbox_reply(route):
+                    replies.append(route.request.post_data_json)
+                    route.fulfill(json={"id":15,"status":"done","sent":True})
+                page.route("**/api/inbox/reply",inbox_reply)
+                page.locator('.nav-button[data-tab="inbox-view"]').click()
+                expect(page.locator("#inbox-sync-now")).to_be_enabled()
+                page.locator("#inbox-conversations button").first.click()
+                expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
+                expect(page.locator("#inbox-thread-status")).to_contain_text("最近 30 条")
+                page.locator("#inbox-limit").select_option("10")
+                expect(page.locator("#inbox-thread .inbox-message")).to_have_count(10)
+                expect(page.locator("#inbox-thread .inbox-message").first).to_contain_text("消息 26")
+                expect(page.locator("#inbox-thread .inbox-message").last).to_contain_text("消息 35")
+                page.locator("#inbox-text").fill("测试回复")
+                page.locator("#inbox-send").click()
+                expect(page.locator("#inbox-thread-status")).to_have_text("已发送")
+                expect(page.locator("#inbox-text")).to_have_value("")
+                assert len(replies)==1 and replies[0]["conv_id"]=="c:1" and replies[0]["account_id"]==1
+                assert len(replies[0]["key"])==32
+                page.screenshot(path=str(out/"inbox.png"),full_page=True)
                 for tab in ("account-list","work-list","notify-view","logs-view","settings-view","report"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator("#view-"+tab)).to_be_visible()
