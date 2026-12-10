@@ -156,7 +156,7 @@ def main():
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
                     {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True,"unread":3},
                     {"id":2,"platform":"xhs","name":"运营账号 B","status":"active","supported":True,"unread":0},
-                    {"id":3,"platform":"kuaishou","name":"快手账号","status":"active","supported":False},
+                    {"id":3,"platform":"kuaishou","name":"快手账号","status":"active","supported":False,"experimental":True},
                     {"id":4,"platform":"shipinhao","name":"视频号账号","status":"active","supported":False}]))
                 realtime={"enabled":False,"limit":4,"accounts":[]}
                 def realtime_route(route):
@@ -174,13 +174,14 @@ def main():
                 conversations=[
                     {"account_id":1,"platform":"douyin","account_name":"运营账号 A","conv_id":"c:1","peer_nickname":"客户 A","last_text":"消息 35","last_time":1700000035,"unread_count":1},
                     {"account_id":2,"platform":"xhs","account_name":"运营账号 B","conv_id":"c:1","peer_nickname":"客户 B","last_text":"其他消息","last_time":1700000034,"unread_count":0}]
+                conversations.append({"account_id":3,"platform":"kuaishou","account_name":"快手账号","conv_id":"ks:1","peer_nickname":"快手客户","last_text":"试验摘要","last_time":1700000036,"unread_count":0})
                 def aggregate(route):
                     from urllib.parse import urlsplit,parse_qs
                     q=parse_qs(urlsplit(route.request.url).query)
                     scope=q.get("account",["all"])[0]
                     unread=q.get("unread",["0"])[0]=="1"
                     search=q.get("search",[""])[0]
-                    route.fulfill(json=[c for c in conversations if (scope=="all" or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not search or search in c["peer_nickname"])])
+                    route.fulfill(json=[c for c in conversations if ((scope=="all" and c["platform"]!="kuaishou") or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not search or search in c["peer_nickname"])])
                 page.route("**/api/inbox/aggregate?*",aggregate)
                 reads=[]
                 def mark_read(route):
@@ -195,7 +196,11 @@ def main():
                 page.route("**/api/inbox/history",lambda route: route.fulfill(json={"skipped":False,"fetched":30}))
                 def inbox_messages(route):
                     from urllib.parse import urlsplit,parse_qs
-                    limit=int(parse_qs(urlsplit(route.request.url).query)["limit"][0])
+                    q=parse_qs(urlsplit(route.request.url).query)
+                    limit=int(q["limit"][0])
+                    if q.get("account")==["3"]:
+                        route.fulfill(json={"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":{"last_text":"试验摘要","last_time":1700000036}})
+                        return
                     route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit})
                 page.route("**/api/inbox/messages?*",inbox_messages)
                 replies=[]
@@ -208,7 +213,8 @@ def main():
                 page.route("**/api/inbox/reply",inbox_reply)
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
-                expect(page.locator("#inbox-account option[value='3']")).to_be_disabled()
+                expect(page.locator("#inbox-account option[value='3']")).to_be_enabled()
+                expect(page.locator("#inbox-account option[value='3']")).to_contain_text("试验性摘要")
                 expect(page.locator("#inbox-account option[value='4']")).to_be_disabled()
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
                 expect(page.locator("#inbox-nav-unread")).to_be_visible()
@@ -265,6 +271,13 @@ def main():
                 page.locator("#inbox-mark-read").click()
                 expect(page.locator("#inbox-thread-status")).to_have_text("已标记本地已读")
                 assert reads==[{"account_id":1,"conv_id":"c:1"}]
+                page.locator("#inbox-account").select_option("3")
+                page.locator("#inbox-conversations button").filter(has_text="快手客户").click()
+                expect(page.locator("#inbox-thread-status")).to_have_text("仅会话摘要，暂不支持历史和回复")
+                expect(page.locator("#inbox-thread")).to_contain_text("试验摘要")
+                expect(page.locator("#inbox-history")).to_be_disabled()
+                expect(page.locator("#inbox-send")).to_be_disabled()
+                expect(page.locator("#inbox-sync-now")).to_be_enabled()
                 page.screenshot(path=str(out/"inbox.png"),full_page=True)
                 page.locator('.nav-button[data-tab="report"]').click()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
