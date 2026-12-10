@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bootstrap import repair_dm_scope
+from bootstrap import repair_dm_scope, repair_dm_history, DM_HISTORY_OLD, DM_HISTORY_NEW
 
 # Synthetic minimal reproduction, not upstream source.
 FIXTURE = b'''async def sync_demo(mode):
@@ -70,3 +70,59 @@ class DmSyncDiagnosticTest(unittest.TestCase):
                          {"http_status":400,"state":"login_required"})
         self.assertEqual(dm_sync_result(503,b'{"detail":"secret"}')["state"],"unavailable")
         self.assertEqual(dm_sync_result(502,b'invalid')["state"],"invalid_response")
+
+class DmHistoryRepairTest(unittest.TestCase):
+    def test_preserve_history_patch_and_scope_migration(self):
+        # Synthetic function with the exact guarded deletion fragment.
+        fixture=FIXTURE+b"\ndef replace_history(msgs, platform, s, account_id, conv_id):\n    if True:\n"+DM_HISTORY_OLD+b"    return True\n"
+        sha=hashlib.sha1(b"blob "+str(len(fixture)).encode()+b"\0"+fixture).hexdigest()
+        for ending in (b"\n",b"\r\n"):
+            for old_install in (False,True):
+                with self.subTest(ending=ending,old_install=old_install), tempfile.TemporaryDirectory() as tmp:
+                    root=Path(tmp)
+                    target=root/"app"/"api"/"messages.py"
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(fixture.replace(b"\n",ending))
+                    with patch("bootstrap.DM_SCOPE_ORIGINAL_SHA",sha):
+                        if old_install:
+                            self.assertEqual(repair_dm_scope(root),"applied")
+                        self.assertEqual(repair_dm_history(root),"applied")
+                        self.assertEqual(repair_dm_history(root),"already_fixed")
+                        raw=target.read_bytes()
+                        self.assertIn(DM_HISTORY_NEW.replace(b"\n",ending),raw)
+                        if old_install:
+                            self.assertEqual(repair_dm_scope(root),"already_fixed")
+                        self.assertEqual(target.read_bytes(),raw)
+                        compile(raw,"fixture","exec")
+                        # No unrelated local edits may be overwritten.
+                        target.write_bytes(raw+b"# unrelated local change"+ending)
+                        self.assertEqual(repair_dm_history(root),"skipped_unrecognized_source")
+                        self.assertTrue(target.read_bytes().endswith(b"# unrelated local change"+ending))
+
+    def test_douyin_patch_only_deletes_placeholders(self):
+        import types
+        class Column:
+            def __init__(self,key): self.key=key
+            def __eq__(self,value):
+                return lambda row:getattr(row,self.key)==value
+            def like(self,value):
+                return lambda row:getattr(row,self.key).startswith(value.rstrip("%"))
+        model=types.SimpleNamespace(**{name:Column(name) for name in ("account_id","platform","conv_id","msg_id")})
+        class Query:
+            def where(self,*predicates):
+                self.predicates=predicates
+                return self
+        class Session:
+            def __init__(self):
+                self.rows=[types.SimpleNamespace(account_id=1,platform="douyin",conv_id="c",msg_id=m) for m in ("old","last:c","new")]
+                self.rows.append(types.SimpleNamespace(account_id=2,platform="douyin",conv_id="c",msg_id="last:c"))
+            def exec(self,q):
+                return types.SimpleNamespace(all=lambda:[r for r in self.rows if all(f(r) for f in q.predicates)])
+            def delete(self,r): self.rows.remove(r)
+        ns={"DmMessage":model,"select":lambda _:Query()}
+        exec(compile(b"def refresh(msgs, platform, s, account_id, conv_id):\n    if True:\n"+DM_HISTORY_NEW,"fixture","exec"),ns)
+        session=Session()
+        ns["refresh"]([1],"douyin",session,1,"c")
+        self.assertEqual([(r.account_id,r.msg_id) for r in session.rows],[(1,"old"),(1,"new"),(2,"last:c")])
+        ns["refresh"]([1],"douyin",session,1,"c")
+        self.assertEqual(len(session.rows),3)
