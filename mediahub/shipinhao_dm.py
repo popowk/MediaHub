@@ -211,7 +211,18 @@ async def collect(mgr,identity):
                 return [],"not_captured:视频号消息读取不完整，未确认空会话"
             # Mark a bounded or partially normalized collection explicitly.
             accepted=sum(len(c["messages"]) for c in result)
-            limited=limited or accepted<len(rows)
+            identities=set()
+            invalid=0
+            for row in rows:
+                conv=identifier(row.get("sessionId")) if isinstance(row,dict) else ""
+                mid=identifier(row.get("svrMsgId") or row.get("msgId") or row.get("seq")) if isinstance(row,dict) else ""
+                if conv and mid and timestamp(row.get("ts")):
+                    identities.add((conv,mid))
+                else:
+                    invalid+=1
+            # Repeated copies of the same message are ordinary deduplication,
+            # not evidence that the collected message window was truncated.
+            limited=limited or invalid>0 or accepted<len(identities)
             for thread in result:
                 thread["collection_limited"]=limited
             return result,""
