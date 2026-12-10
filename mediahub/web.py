@@ -431,7 +431,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if parts.path == "/api/catalog/accounts":
                         self.response(catalog.accounts(workbench.source, platform))
                     elif parts.path == "/api/catalog/works":
-                        found = workbench.work_labels.list_works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")),param("tag"),param("group"))
+                        found = workbench.work_labels.list_works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")),param("tag"),param("group"),param("sort","latest"))
                         self.response({"rows": found[:100], "has_more": len(found)>100})
                     elif parts.path == "/api/catalog/work-labels":
                         self.response(workbench.work_labels.get(platform,param("account"),param("item")))
