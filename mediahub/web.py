@@ -167,7 +167,7 @@ class Workbench:
                 try:
                     try:
                         added=self.dm_queue.scan(self.source,self.notifications)
-                        sent=self.dm_queue.drain(self.notifications)
+                        sent=self.dm_queue.drain(self.notifications,source=self.source)
                         if added or sent:
                             self.logger.info("dm queued=%d sent=%d",added,sent)
                     except Exception as exc:
@@ -813,7 +813,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         raise ValueError("invalid payload")
                     if parts.path == "/api/notifications/add":
                         self.response(workbench.notifications.add(payload.get("name"), payload.get("url"), payload.get("secret", ""),
-                            payload.get("dm_enabled", False), payload.get("platform", ""), payload.get("account", "")))
+                            payload.get("dm_enabled", False), payload.get("platform", ""), payload.get("account", ""),payload.get("provider","feishu")))
                     elif parts.path == "/api/notifications/delete":
                         self.response(workbench.notifications.delete(payload.get("name")))
                     elif parts.path in ("/api/notifications/test", "/api/notifications/report"):
@@ -821,7 +821,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             self.response({"error": "已有推送正在执行"}, 409)
                             return
                         try:
-                            message = "MediaHub 飞书通知测试"
+                            message = "MediaHub Webhook 通知测试"
                             if parts.path.endswith("/report"):
                                 record = workbench.history.get(payload.get("report_id"))
                                 if record is None:
@@ -841,10 +841,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     else:
                         self.response({"error": "not found"}, 404)
                 except (ValueError, TypeError, UnicodeError) as exc:
-                    detail = log_error(workbench.logger, exc, "飞书", "通知配置", stage="参数校验")
+                    detail = log_error(workbench.logger, exc, "Webhook", "通知配置", stage="参数校验")
                     self.response({"error": error_text(detail), "detail": detail}, 400)
                 except Exception as exc:
-                    detail = log_error(workbench.logger, exc, "飞书", "通知操作")
+                    detail = log_error(workbench.logger, exc, "Webhook", "通知操作")
                     self.response({"error": error_text(detail), "detail": detail}, 502)
                 return
             if parts.path == "/api/model":
