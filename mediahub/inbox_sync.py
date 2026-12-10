@@ -191,7 +191,7 @@ class InboxSync:
         finally:
             self.gate.release()
 
-    def sync_one(self,wb,account,automatic=False,*,experimental=False):
+    def sync_one(self,wb,account,automatic=False,*,experimental=False,history_only=False):
         ident,platform=account["id"],account["platform"]
         with self.lock:
             channels_auto=platform=="shipinhao" and automatic and self.channels_enabled
@@ -212,6 +212,15 @@ class InboxSync:
                 delay=self.minutes*60
             if not wb.upstream_status.status(max_age=2)["ready"]:
                 return {"state":"unavailable"}
+            if history_only and platform in SUPPORTED and automatic:
+                # Run a deferred history pass on its own scheduler turn,
+                # rather than consuming the summary read allowance first.
+                self.save(ident,platform,{"state":"syncing","started":now,"phase":"history"},now+max(900,delay))
+                result={"state":"history_only",**self.fill_history(wb,account,True)}
+                finished=time.time()
+                self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+                wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
+                return result
             # Persist before dispatch so an interrupted request is not replayed.
             self.save(ident,platform,{"state":"syncing","started":now},now+max(3600 if preview else 900,delay))
             result={"state":"uncertain"}
@@ -238,7 +247,7 @@ class InboxSync:
             finished=time.time()
             with self.lock:
                 delay=self.minutes*60
-            if preview or result["state"] in ("login_required","verification_required","unsupported","upstream_error","uncertain"):
+            if preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
                 delay=max(delay,3600)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
@@ -273,7 +282,13 @@ class InboxSync:
                         break
                     if a["platform"]=="shipinhao" and not self.channels_enabled:
                         continue
-                self.sync_one(wb,a,automatic=automatic)
+                with self.lock:
+                    last=self.results.get(a["id"],{})
+                    history_only=(automatic and a["platform"] in SUPPORTED and last.get("platform")==a["platform"] and last.get("state")=="collected" and bool(last.get("history_deferred")))
+                if history_only:
+                    self.sync_one(wb,a,automatic=True,history_only=True)
+                else:
+                    self.sync_one(wb,a,automatic=automatic)
         except Exception as exc:
             state="error"
             record(wb.logger,exc,"CreatorHub","定时私信检查")
