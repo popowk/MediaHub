@@ -140,3 +140,19 @@ class InboxSyncTest(unittest.TestCase):
             self.assertTrue(task.manual_history(wb,1,"1")["busy"])
         finally:
             task.gate.release()
+
+    def test_xhs_uses_its_existing_history_api(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        a={"id":2,"platform":"xhs","status":"active"}
+        self.candidates.return_value=[{"conv_id":"xhs:1","known":2,"newest":99,"last_time":100}]
+        task=InboxSync()
+        with patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection, patch("mediahub.inbox_sync.catalog.call",return_value={"ok":True,"fetched":10}) as history:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"fetched":1}'
+            result=task.sync_one(wb,a)
+            self.assertEqual(result["history_fetched"],10)
+            self.candidates.assert_called_once_with(wb,a)
+            self.assertEqual(history.call_args.args[1],"/api/accounts/2/dm/conversations/xhs%3A1/fetch-history")
