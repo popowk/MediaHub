@@ -83,7 +83,6 @@ def verify(path):
     with zipfile.ZipFile(path) as z:
         marker = json.loads(z.read("release-info.json"))
     tag = marker["tag"]
-    import re
     if not isinstance(tag,str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?",tag):
         raise ValueError("invalid release tag")
     if not re.fullmatch(r"[0-9a-f]{40}",marker["sha"]):
@@ -232,7 +231,6 @@ def main():
         if args.command=="install":
             print("Installed; rollback ID:",install(ROOT,args.archive.resolve()))
             return
-        import re
         if not re.fullmatch(r"[0-9a-f]{32}",args.id):
             raise ValueError("invalid rollback ID")
         folder=ROOT/"data"/"rollbacks"/args.id

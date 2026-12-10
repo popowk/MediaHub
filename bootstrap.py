@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import tempfile
 import json
 import os
 import socket
@@ -15,6 +13,7 @@ import threading
 import webbrowser
 from pathlib import Path
 from mediahub.instance import instance_lock
+from mediahub.source_patch import blob_sha, source_file, replace_source
 
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
@@ -60,10 +59,6 @@ DM_CHANNELS_NEW = (b'    if platform == "shipinhao":\n'
     + DM_CHANNELS_OLD)
 
 
-def without_channels_patch(data):
-    return data.replace(DM_CHANNELS_NEW,DM_CHANNELS_OLD,1) if data.count(DM_CHANNELS_NEW)==1 else data
-
-
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
     result = subprocess.run(
         ["git", *args], cwd=cwd, check=True, text=True,
@@ -94,118 +89,42 @@ def prepare() -> Path:
     return UPSTREAM
 
 
-def repair_dm_scope(source: Path) -> str:
-    """Correct a verified local upstream Python scoping defect only.
-
-    Do not distribute upstream source, modify its repository, or overwrite
-    unrelated local edits. Accept LF and Windows CRLF checkouts.
-    """
-    target = source / "app" / "api" / "messages.py"
-    original_sha = DM_SCOPE_ORIGINAL_SHA
-    if target.is_symlink() or not target.is_file() or target.resolve() != source.resolve() / "app" / "api" / "messages.py":
+def repair_dm_messages(source: Path, old: bytes, new: bytes) -> str:
+    """Verify the original blob even when other known DM repairs are installed."""
+    target=source_file(source,"app/api/messages.py")
+    if target is None:
         return "skipped_missing_or_unsafe"
-    raw = target.read_bytes()
-    lf = raw.replace(b"\r\n", b"\n")
-    old, new = DM_SCOPE_OLD, DM_SCOPE_NEW
-
-    def blob_sha(data):
-        return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
-
-    canonical=without_channels_patch(lf)
-    canonical=canonical.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1) if canonical.count(DM_HISTORY_NEW)==1 else canonical
-    if canonical.count(new) == 1 and blob_sha(canonical.replace(new,old,1)) == original_sha:
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    canonical=lf
+    for before,after in ((DM_CHANNELS_OLD,DM_CHANNELS_NEW),
+                         (DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
+        if canonical.count(after)==1:
+            canonical=canonical.replace(after,before,1)
+    if blob_sha(canonical)!=DM_SCOPE_ORIGINAL_SHA or canonical.count(old)!=1:
+        return "skipped_unrecognized_source"
+    if lf.count(new)==1:
         return "already_fixed"
-    if blob_sha(canonical) != original_sha or lf.count(old) != 1:
+    if lf.count(old)!=1:
         return "skipped_unrecognized_source"
-    line_end = b"\r\n" if b"\r\n" in raw else b"\n"
-    updated = raw.replace(old.replace(b"\n",line_end),new.replace(b"\n",line_end),1)
-    if updated == raw:
+    ending=b"\r\n" if b"\r\n" in raw else b"\n"
+    updated=raw.replace(old.replace(b"\n",ending),new.replace(b"\n",ending),1)
+    if updated==raw:
         return "skipped_unrecognized_source"
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-dm-",delete=False) as output:
-            temporary=Path(output.name)
-            output.write(updated)
-        temporary.chmod(target.stat().st_mode & 0o777)
-        if target.read_bytes() != raw:
-            return "skipped_changed_source"
-        os.replace(temporary,target)
-        return "applied"
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return replace_source(target,raw,updated)
+
+
+def repair_dm_scope(source: Path) -> str:
+    return repair_dm_messages(source,DM_SCOPE_OLD,DM_SCOPE_NEW)
+
 
 def repair_dm_history(source: Path) -> str:
-    """Preserve real Douyin message IDs on history refresh; leave other platforms unchanged."""
-    target=source / "app" / "api" / "messages.py"
-    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve() / "app" / "api" / "messages.py":
-        return "skipped_missing_or_unsafe"
-    raw=target.read_bytes()
-    lf=raw.replace(b"\r\n",b"\n")
-    canonical=without_channels_patch(lf)
-    canonical=canonical.replace(DM_SCOPE_NEW,DM_SCOPE_OLD,1) if canonical.count(DM_SCOPE_NEW)==1 else canonical
-    fixed=canonical.count(DM_HISTORY_NEW)==1
-    if fixed:
-        canonical=canonical.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1)
-    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
-    if sha!=DM_SCOPE_ORIGINAL_SHA or canonical.count(DM_HISTORY_OLD)!=1:
-        return "skipped_unrecognized_source"
-    if fixed:
-        return "already_fixed"
-    ending=b"\r\n" if b"\r\n" in raw else b"\n"
-    updated=raw.replace(DM_HISTORY_OLD.replace(b"\n",ending),DM_HISTORY_NEW.replace(b"\n",ending),1)
-    if updated==raw:
-        return "skipped_unrecognized_source"
-    compile(updated,str(target),"exec")
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-history-",delete=False) as output:
-            temporary=Path(output.name)
-            output.write(updated)
-        temporary.chmod(target.stat().st_mode & 0o777)
-        if target.read_bytes()!=raw:
-            return "skipped_changed_source"
-        os.replace(temporary,target)
-        return "applied"
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return repair_dm_messages(source,DM_HISTORY_OLD,DM_HISTORY_NEW)
+
 
 def repair_dm_channels(source: Path) -> str:
-    """Enable only the verified local read-only video-channel adapter."""
-    target=source / "app" / "api" / "messages.py"
-    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve() / "app" / "api" / "messages.py":
-        return "skipped_missing_or_unsafe"
-    raw=target.read_bytes()
-    lf=raw.replace(b"\r\n",b"\n")
-    fixed=lf.count(DM_CHANNELS_NEW)==1
-    canonical=without_channels_patch(lf)
-    for old,new in ((DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
-        if canonical.count(new)==1:
-            canonical=canonical.replace(new,old,1)
-    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
-    if sha!=DM_SCOPE_ORIGINAL_SHA or canonical.count(DM_CHANNELS_OLD)!=1:
-        return "skipped_unrecognized_source"
-    if fixed:
-        return "already_fixed"
-    ending=b"\r\n" if b"\r\n" in raw else b"\n"
-    updated=raw.replace(DM_CHANNELS_OLD.replace(b"\n",ending),DM_CHANNELS_NEW.replace(b"\n",ending),1)
-    if updated==raw:
-        return "skipped_unrecognized_source"
-    compile(updated,str(target),"exec")
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-channels-",delete=False) as output:
-            temporary=Path(output.name)
-            output.write(updated)
-        temporary.chmod(target.stat().st_mode & 0o777)
-        if target.read_bytes()!=raw:
-            return "skipped_changed_source"
-        os.replace(temporary,target)
-        return "applied"
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return repair_dm_messages(source,DM_CHANNELS_OLD,DM_CHANNELS_NEW)
+
 
 MAC_WINDOWING_SHA="603ce0b77144d17e09b6b3d21ae50d5681b48bd2"
 MAC_WINDOWING_SUFFIX=b"""
@@ -223,57 +142,32 @@ if sys.platform == "darwin":
 
 def repair_dm_channels_reply(source: Path) -> str:
     from mediahub.xhs_realtime_patch import transform
-    target=source.resolve() / "app" / "engine" / "action_jobs.py"
-    if target.is_symlink() or not target.is_file() or target.resolve()!=target:
+    target=source_file(source,"app/engine/action_jobs.py")
+    if target is None:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
     changed,status=transform(raw,"94c9573402116af603aa71b33078b005a84eefb2",[["                elif platform == \"xhs\":\n                    ok, err = await send_dm(","                elif platform == \"shipinhao\":\n                    from mediahub.shipinhao_reply import send_existing\n                    ok, err = await send_existing(self.browser, identity, account_id,\n                        dm_conv_id, target_uid, content,\n                        on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id))\n                elif platform == \"xhs\":\n                    ok, err = await send_dm("]])
     if changed is None:
         return status
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-channels-reply-",delete=False) as out:
-            temporary=Path(out.name)
-            out.write(changed)
-        temporary.chmod(target.stat().st_mode & 0o777)
-        if target.read_bytes()!=raw:
-            return "skipped_changed_source"
-        os.replace(temporary,target)
-        return "applied"
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return replace_source(target,raw,changed)
 
 
 def repair_mac_windowing(source: Path) -> str:
-    target=source/"app"/"windowing.py"
-    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve()/"app"/"windowing.py":
+    target=source_file(source,"app/windowing.py")
+    if target is None:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
     lf=raw.replace(b"\r\n",b"\n")
     fixed=lf.endswith(MAC_WINDOWING_SUFFIX)
     canonical=lf[:-len(MAC_WINDOWING_SUFFIX)] if fixed else lf
-    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
+    sha=blob_sha(canonical)
     if sha!=MAC_WINDOWING_SHA:
         return "skipped_unrecognized_source"
     if fixed:
         return "already_fixed"
     ending=b"\r\n" if b"\r\n" in raw else b"\n"
     updated=raw+MAC_WINDOWING_SUFFIX.replace(b"\n",ending)
-    compile(updated,str(target),"exec")
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-windowing-",delete=False) as output:
-            temporary=Path(output.name)
-            output.write(updated)
-        temporary.chmod(target.stat().st_mode & 0o777)
-        if target.read_bytes()!=raw:
-            return "skipped_changed_source"
-        os.replace(temporary,target)
-        return "applied"
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return replace_source(target,raw,updated)
 
 
 def main() -> int:

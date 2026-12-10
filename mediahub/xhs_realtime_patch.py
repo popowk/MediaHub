@@ -3,10 +3,8 @@
 Only observes first-party responses on the existing logged-in page. Does not
 generate platform requests, alter rate limits, or change auto-reply settings.
 """
-import hashlib
-import os
 from pathlib import Path
-import tempfile
+from .source_patch import blob_sha, source_file, replace_source
 
 PATCHES = [
   [
@@ -88,14 +86,10 @@ PATCHES = [
 ]
 
 
-def _sha(data):
-    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
-
-
 def transform(raw, original_sha, edits):
     lf = raw.replace(b"\r\n", b"\n")
     pairs = [(old.encode(), new.encode()) for old, new in edits]
-    if _sha(lf) == original_sha:
+    if blob_sha(lf) == original_sha:
         changed = lf
         for old, new in pairs:
             if changed.count(old) != 1:
@@ -110,7 +104,7 @@ def transform(raw, original_sha, edits):
         if canonical.count(new) != 1:
             return None, "skipped_unrecognized_source"
         canonical = canonical.replace(new, old, 1)
-    return None, "already_fixed" if _sha(canonical) == original_sha else "skipped_unrecognized_source"
+    return None, "already_fixed" if blob_sha(canonical) == original_sha else "skipped_unrecognized_source"
 
 
 
@@ -144,8 +138,8 @@ def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
     for relative, original_sha, edits in PATCHES:
-        target = source / relative
-        if target.is_symlink() or not target.is_file() or target.resolve() != target:
+        target = source_file(source,relative)
+        if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
         changed, status = transform_native(raw, original_sha, edits, relative)
@@ -156,16 +150,7 @@ def repair_xhs_realtime(source):
     if not prepared:
         return "already_fixed"
     for target, raw, changed in prepared:
-        if target.read_bytes() != raw:
-            return "skipped_changed_source"
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".mediahub-xhs-", delete=False) as out:
-                temporary = Path(out.name)
-                out.write(changed)
-            temporary.chmod(target.stat().st_mode & 0o777)
-            os.replace(temporary, target)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        status=replace_source(target,raw,changed)
+        if status!="applied":
+            return status
     return "applied"
