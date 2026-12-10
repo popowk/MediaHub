@@ -148,3 +148,31 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(result["real_count"],0)
         self.assertEqual(result["summary_count"],1)
         self.assertEqual(result["messages"][0]["summary_only"],1)
+
+    def test_disappeared_conversation_remains_readable_without_reply_target(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmconversation WHERE account_id=1")
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source)],[2])
+        rows=inbox.aggregate_conversations(self.source,archived=True)
+        self.assertEqual([(r["account_id"],r["conv_id"],r["archived"]) for r in rows],[(1,"c:1",1)])
+        self.assertEqual(rows[0]["last_text"],"35")
+        self.assertEqual(len(inbox.aggregate_conversations(self.source,search="shop",archived=True)),1)
+        self.assertEqual(inbox.aggregate_conversations(self.source,ident=2,archived=True),[])
+        self.assertEqual(inbox.aggregate_conversations(self.source,unread=True,archived=True),[])
+        window=inbox.messages(self.source,1,"c:1",10)
+        self.assertTrue(window["archived"])
+        self.assertEqual(window["real_count"],10)
+        self.assertEqual([r["text"] for r in window["messages"]],[str(i) for i in range(26,36)])
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call") as call:
+            for action in (inbox.history,inbox.mark_read):
+                with self.assertRaises(ValueError):
+                    action(wb,1,"c:1")
+            with self.assertRaises(ValueError):
+                inbox.reply(wb,1,"c:1","hello","a"*32)
+            call.assert_not_called()
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmmessage WHERE account_id=1 AND msg_id NOT LIKE 'last:%'")
+        self.assertEqual(inbox.aggregate_conversations(self.source,archived=True),[])
+        with self.assertRaises(ValueError):
+            inbox.messages(self.source,1,"c:1")
