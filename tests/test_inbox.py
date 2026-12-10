@@ -1,0 +1,63 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import Mock,patch
+
+from mediahub import inbox
+
+
+class InboxTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source=Path(tmp.name)/"source.db"
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,nickname TEXT,alias TEXT,group_name TEXT,status TEXT,account_role TEXT,follower_count INTEGER,aweme_count INTEGER,cookie TEXT);
+                INSERT INTO douyinaccount VALUES(1,'douyin','shop','','','active','hybrid',0,0,'secret');
+                INSERT INTO douyinaccount VALUES(2,'xhs','other','','','invalid','hybrid',0,0,'secret');
+                CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,peer_nickname TEXT,peer_uid TEXT,peer_sec_uid TEXT,last_text TEXT,last_time INTEGER,unread_count INTEGER);
+                INSERT INTO dmconversation VALUES(1,'douyin',1,'c:1','customer','uid','sec','latest',35,1);
+                INSERT INTO dmconversation VALUES(2,'xhs',2,'c:1','other','uid2','','private other',36,1);
+                CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,direction TEXT,text TEXT,msg_type TEXT,create_time INTEGER);
+            """)
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",[(i,"douyin",1,"c:1",str(i),"in" if i%2 else "out",str(i),"text",i) for i in range(1,36)])
+            db.execute("INSERT INTO dmmessage VALUES(36,'douyin',1,'c:1','last:c:1','in','35','text',35)")
+            db.execute("INSERT INTO dmmessage VALUES(37,'xhs',2,'c:1','other','in','private other','text',36)")
+
+    def test_latest_window_and_account_isolation(self):
+        result=inbox.messages(self.source,1,"c:1",10)
+        self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(26,36)])
+        self.assertTrue(result["has_more"])
+        self.assertEqual(len(inbox.messages(self.source,1,"c:1")["messages"]),30)
+        self.assertEqual(len(inbox.messages(self.source,1,"c:1",100)["messages"]),35)
+        self.assertNotIn("private other",str(result))
+        self.assertNotIn("secret",str(inbox.conversations(self.source,1)))
+        with self.assertRaises(ValueError):
+            inbox.messages(self.source,1,"unknown")
+        with self.assertRaises(ValueError):
+            inbox.messages(self.source,1,"c:1",1)
+
+    def test_reply_uses_selected_recipient_and_original_submission_key(self):
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"id":15,"status":"pending","ran":False,"execution_error":"private"}) as call:
+            result=inbox.reply(wb,1,"c:1","hello","a"*32)
+            self.assertFalse(result["sent"])
+            self.assertEqual(result["status"],"pending")
+            self.assertNotIn("private",str(result))
+            args=call.call_args
+            self.assertEqual(args.args[:2],(12345,"/api/account-actions"))
+            self.assertEqual(args.args[2]["target_uid"],"uid")
+            self.assertEqual(args.args[2]["conv_id"],"c:1")
+            self.assertEqual(args.kwargs["idempotency_key"],"a"*32)
+            with self.assertRaises(ValueError):
+                inbox.reply(wb,2,"c:1","hello","b"*32)
+            self.assertEqual(call.call_count,1)
+            call.return_value={"ok":True,"id":15,"status":"done","ran":True}
+            self.assertTrue(inbox.reply(wb,1,"c:1","hello","a"*32)["sent"])
+        with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"fetched":10}) as call:
+            self.assertEqual(inbox.history(wb,1,"c:1")["fetched"],10)
+            self.assertEqual(call.call_args.args[1],"/api/accounts/1/dm/conversations/c%3A1/fetch-history")
