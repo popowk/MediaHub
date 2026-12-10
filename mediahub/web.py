@@ -967,7 +967,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 record_id = parts.path.split("/")[3]
                 self.response({"deleted": workbench.history.delete(record_id)})
                 return
-            if parts.path in ("/api/ai-manual/prepare","/api/ai-manual/import"):
+            if parts.path in ("/api/ai-manual/prepare","/api/ai-manual/preview","/api/ai-manual/import"):
                 try:
                     if parts.path.endswith("/prepare"):
                         report=workbench.report(parse_qs(parts.query))
@@ -976,7 +976,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         data=self.json_body(max_length=1200000)
                         if not isinstance(data,dict) or set(data)!={"response"}:
                             raise ValueError("请粘贴完整 AI 回传 JSON")
-                        result=workbench.history.import_manual(data["response"])
+                        result=(workbench.history.preview_manual(data["response"]) if parts.path.endswith("/preview")
+                                else workbench.history.import_manual(data["response"]))
                     self.response(result)
                 except (ValueError,TypeError,UnicodeError,RecursionError) as exc:
                     # Parser errors may contain fragments of the submitted report.
