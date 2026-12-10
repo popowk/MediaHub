@@ -1,12 +1,10 @@
-"""Local, view-triggered Douyin inbox synchronization.
-
-Only existing active own accounts and the upstream read/sync API are used.
-No sending, automatic replies, login changes, or risk-control overrides.
-"""
+"""Persistent, bounded private inbox polling through CreatorHub's existing read guard."""
 from __future__ import annotations
 
+from contextlib import closing
 import http.client
 import json
+import sqlite3
 import threading
 import time
 
@@ -14,85 +12,160 @@ from . import catalog
 from .native_gateway import dm_sync_result
 from .diagnostics import record
 
+SUPPORTED=("douyin","xhs")
+INTERVALS=(15,30,60)
+
 
 class InboxSync:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.running = False
-        self.results = {}
-        self.next_due = {}
-        self.state = "idle"
+    def __init__(self,path=None):
+        self.lock=threading.Lock()
+        self.gate=threading.Lock()
+        self.running=False
+        self.results={}
+        self.next_due={}
+        self.state="idle"
+        self.path=path
+        self.enabled=True
+        self.minutes=15
+        self.next_tick=0.0
+        if path is not None:
+            with closing(self.connect()) as db,db:
+                db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,minutes INTEGER NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_account(account_id INTEGER PRIMARY KEY,platform TEXT NOT NULL,due REAL NOT NULL,result TEXT NOT NULL)")
+                db.execute("INSERT OR IGNORE INTO inbox_poll_config VALUES(1,1,15)")
+                self.enabled,self.minutes=db.execute("SELECT enabled,minutes FROM inbox_poll_config WHERE id=1").fetchone()
+                for ident,platform,due,raw in db.execute("SELECT account_id,platform,due,result FROM inbox_poll_account"):
+                    result=json.loads(raw)
+                    if result.get("state")=="syncing":
+                        result["state"]="uncertain"
+                    self.results[ident]=result
+                    self.next_due[ident]=due
+
+    def connect(self):
+        return sqlite3.connect(self.path,timeout=15)
 
     def public(self):
         with self.lock:
-            return {"state": self.state, "running": self.running,
-                    "accounts": list(self.results.values())}
+            return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
+                    "minutes":self.minutes,"accounts":list(self.results.values()),
+                    "supported":list(SUPPORTED)}
 
-    def start(self, wb):
+    def configure(self,enabled,minutes):
+        if type(enabled) is not bool or type(minutes) is not int or minutes not in INTERVALS:
+            raise ValueError("私信同步周期必须为15、30或60分钟")
         with self.lock:
-            if self.running:
+            if self.path is not None:
+                with closing(self.connect()) as db,db:
+                    db.execute("UPDATE inbox_poll_config SET enabled=?,minutes=? WHERE id=1",(int(enabled),minutes))
+            self.enabled,self.minutes=enabled,minutes
+            self.next_tick=0.0
+        return self.public()
+
+    def save(self,ident,platform,result,due):
+        with self.lock:
+            entry={"account_id":ident,"platform":platform,**result}
+            if self.path is not None:
+                with closing(self.connect()) as db,db:
+                    db.execute("INSERT OR REPLACE INTO inbox_poll_account VALUES(?,?,?,?)",
+                               (ident,platform,due,json.dumps(entry,ensure_ascii=False)))
+            self.results[ident]=entry
+            self.next_due[ident]=due
+
+    def tick(self,wb):
+        # One scheduler worker, independent of page visibility.
+        with self.lock:
+            if not self.enabled or self.running or time.monotonic()<self.next_tick:
+                return
+            self.next_tick=time.monotonic()+30
+        self.start(wb,automatic=True)
+
+    def start(self,wb,automatic=False):
+        with self.lock:
+            if self.running or wb.stop_event.is_set() or (automatic and not self.enabled):
                 return False
-            if wb.stop_event.is_set():
-                return False
-            self.running = True
-            self.state = "checking"
+            self.running=True
+            self.state="checking"
         try:
-            threading.Thread(target=self.run, args=(wb,), daemon=True).start()
-        except (OSError, RuntimeError):
+            threading.Thread(target=self.run,args=(wb,),kwargs={"automatic":automatic},daemon=True).start()
+        except (OSError,RuntimeError):
             with self.lock:
-                self.running = False
-                self.state = "worker_error"
+                self.running=False
+                self.state="worker_error"
             raise
         return True
 
-    def run(self, wb):
-        state = "finished"
+    def sync_one(self,wb,account,automatic=False):
+        ident,platform=account["id"],account["platform"]
+        if platform not in SUPPORTED or account["status"]!="active":
+            raise ValueError("账号未登录或平台暂不支持私信")
+        # Manual, aggregate and scheduled reads share the same admission gate.
+        if not self.gate.acquire(blocking=False):
+            return {"state":"busy"}
+        try:
+            now=time.time()
+            with self.lock:
+                previous=self.results.get(ident,{})
+                if automatic and not self.enabled:
+                    return {"state":"disabled"}
+                if previous.get("platform")==platform and self.next_due.get(ident,0)>now:
+                    return {"state":"deferred","next_due":self.next_due[ident]}
+                delay=self.minutes*60
+            if not wb.upstream_status.status(max_age=2)["ready"]:
+                return {"state":"unavailable"}
+            # Persist before dispatch so an interrupted request is not replayed.
+            self.save(ident,platform,{"state":"syncing","started":now},now+max(900,delay))
+            result={"state":"uncertain"}
+            conn=None
+            try:
+                conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=120)
+                conn.request("POST",f"/api/accounts/{ident}/dm/sync",
+                             headers={"Accept":"application/json","Connection":"close",
+                                      "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
+                response=conn.getresponse()
+                raw=response.read(16385)
+                result=dm_sync_result(response.status,raw) if len(raw)<=16384 else {"state":"invalid_response","http_status":response.status}
+            except (OSError,http.client.HTTPException,ValueError) as exc:
+                result={"state":"uncertain","error":type(exc).__name__}
+                record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
+            finally:
+                if conn is not None:
+                    conn.close()
+            # Honor upstream deferral and avoid tight loops on login or verification failures.
+            finished=time.time()
+            with self.lock:
+                delay=self.minutes*60
+            if result["state"] in ("login_required","verification_required","unsupported","upstream_error","uncertain"):
+                delay=max(delay,3600)
+            self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+            wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
+            return result
+        finally:
+            self.gate.release()
+
+    def run(self,wb,automatic=False):
+        state="finished"
         try:
             if not wb.upstream_status.status(max_age=2)["ready"]:
-                state = "unavailable"
+                state="unavailable"
                 return
-            accounts = [a for a in catalog.accounts(wb.source, "douyin")
-                        if a["status"] == "active" and type(a["id"]) is int and a["id"] > 0]
+            accounts=[a for a in catalog.accounts(wb.source) if a["platform"] in SUPPORTED
+                      and a["status"]=="active" and type(a["id"]) is int and a["id"]>0]
             if not accounts:
-                state = "no_active_accounts"
+                state="no_active_accounts"
                 return
             with self.lock:
-                ids = {a["id"] for a in accounts}
-                self.results = {k:v for k,v in self.results.items() if k in ids}
-                self.next_due = {k:v for k,v in self.next_due.items() if k in ids}
-                due = [a for a in accounts if self.next_due.get(a["id"], 0) <= time.monotonic()][:15]
-            for a in due:
+                due=[a for a in accounts if self.results.get(a["id"],{}).get("platform")!=a["platform"]
+                     or self.next_due.get(a["id"],0)<=time.time()]
+                due.sort(key=lambda a:self.next_due.get(a["id"],0))
+            for a in due[:15]:
                 if wb.stop_event.is_set():
-                    state = "stopped"
+                    state="stopped"
                     break
-                ident = a["id"]
-                with self.lock:
-                    # Never immediately retry ambiguous or risk-deferred requests.
-                    self.next_due[ident] = time.monotonic() + 900
-                    self.results[ident] = {"account_id": ident, "state": "syncing"}
-                    self.state = "syncing"
-                conn = http.client.HTTPConnection("127.0.0.1", wb.upstream_port, timeout=120)
-                try:
-                    conn.request("POST", f"/api/accounts/{ident}/dm/sync",
-                                 headers={"Accept":"application/json", "Connection":"close",
-                                          "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
-                    response = conn.getresponse()
-                    raw = response.read(16385)
-                    result = (dm_sync_result(response.status,raw) if len(raw)<=16384
-                              else {"state":"invalid_response","http_status":response.status})
-                except (OSError, http.client.HTTPException, ValueError) as exc:
-                    result = {"state":"uncertain","error":type(exc).__name__}
-                    record(wb.logger,exc,"CreatorHub","聚合私信同步",platform="douyin",account=str(ident))
-                finally:
-                    conn.close()
-                with self.lock:
-                    self.results[ident] = {"account_id":ident, **result}
-                    self.next_due[ident] = time.monotonic() + 900
-                wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,**result},ensure_ascii=False))
+                self.sync_one(wb,a,automatic=automatic)
         except Exception as exc:
-            state = "error"
-            record(wb.logger,exc,"CreatorHub","聚合私信检查")
+            state="error"
+            record(wb.logger,exc,"CreatorHub","定时私信检查")
         finally:
             with self.lock:
-                self.state = state
-                self.running = False
+                self.state=state
+                self.running=False
