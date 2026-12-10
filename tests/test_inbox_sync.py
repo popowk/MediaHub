@@ -413,3 +413,29 @@ class InboxSyncTest(unittest.TestCase):
             for ident in range(3,7):
                 self.assertEqual(task.next_due[ident],13600)
             self.assertEqual(task.results[1]["next_due"],10300)
+
+    def test_five_minute_general_polling_respects_upstream_deferral(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":1,"platform":"xhs","status":"active"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            task.configure(True,5)
+            task=InboxSync(path)
+            self.assertEqual(task.public()["minutes"],5)
+            with patch("mediahub.inbox_sync.time.time",return_value=10000),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":0}'
+                result=task.sync_one(wb,account,automatic=True)
+                self.assertEqual(result["state"],"empty")
+                self.assertEqual(result["next_due"],10300)
+            with patch("mediahub.inbox_sync.time.time",return_value=10300),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"skipped":true,"fetched":0}'
+                result=task.sync_one(wb,account,automatic=True)
+                self.assertEqual(result["state"],"deferred")
+                self.assertEqual(result["next_due"],11200)
