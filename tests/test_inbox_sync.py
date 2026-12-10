@@ -202,7 +202,7 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertTrue(result["experimental"])
                 self.assertTrue(result["partial"])
                 self.assertEqual(result["under_ten"],1)
-                self.assertGreaterEqual(result["next_due"]-result["finished"],3600)
+                self.assertEqual(result["next_due"]-result["finished"],600)
                 self.candidates.assert_not_called()
                 task.run(wb,automatic=True)
                 self.assertEqual(connection.call_count,1)
@@ -265,7 +265,7 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertEqual(result["state"],"collected")
                 self.assertEqual(result["next_due"],11200)
                 connection.assert_called_once()
-                self.assertEqual(task.next_due[1],14200)
+                self.assertEqual(task.next_due[1],11200)
                 self.assertEqual(task.public()["accounts"][0]["manual_next_due"],11200)
                 self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
 
@@ -399,3 +399,17 @@ class InboxSyncTest(unittest.TestCase):
             self.assertEqual(task.sync_one(wb,account,force_retry_at=10000)["state"],"deferred")
             self.assertNotIn("force_retry_at",task.sync_one(wb,account))
             connection.assert_called_once()
+
+    def test_video_channel_success_cooldown_migration_keeps_failures_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            for ident,state in enumerate(("collected","empty","rate_limited","deferred","uncertain","upstream_error"),1):
+                task.save(ident,"shipinhao",{"state":state,"finished":10000,"next_due":13600},13600)
+            task=InboxSync(path)
+            self.assertEqual(task.public()["channels_minimum_minutes"],10)
+            self.assertEqual(task.next_due[1],10600)
+            self.assertEqual(task.next_due[2],10600)
+            for ident in range(3,7):
+                self.assertEqual(task.next_due[ident],13600)
+            self.assertEqual(task.results[1]["next_due"],10600)
