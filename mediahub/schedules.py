@@ -141,7 +141,8 @@ class Schedules:
                         previous=build_report(workbench.store,previous_start,start,plan["platform"],plan["account"])
                         report["comparison"]=compare_reports(report,previous,"previous")
                     else:
-                        report=build_comparison(workbench.store,start,end,plan["platform"],plan["account"],plan["compare"])
+                        report=build_comparison(workbench.store,start,end,plan["platform"],plan["account"],plan["compare"],
+                                                weekly_now=now if plan["frequency"]=="weekly" else None)
                     markdown=generate(report,model)
                     saved=workbench.history.save(report,model.model,markdown)
                     report_id=saved["id"]
