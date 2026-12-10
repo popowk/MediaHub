@@ -1,0 +1,48 @@
+"""Handle native Xiaohongshu unread response without inventing messages."""
+def unread_counts(payload):
+    if not isinstance(payload,dict) or payload.get("success") is False or str(payload.get("code","0")) not in ("0",""):
+        return {}
+    data=payload.get("data",payload)
+    if not isinstance(data,dict):
+        return {}
+    for key in ("unread","unread_map","result"):
+        if isinstance(data.get(key),dict):
+            data=data[key]
+            break
+    result={}
+    for key,value in data.items():
+        if isinstance(value,dict):
+            value=value.get("count",value.get("unread_count"))
+        if isinstance(key,str) and 0<len(key)<=512 and type(value) is int and 0<=value<=100000:
+            result[key]=value
+    return result
+
+
+def apply_native_unread(account_id, counts, previous):
+    """Update known scoped conversation badges from explicit platform counts.
+    A new positive count wakes guarded history collection; no synthetic messages.
+    """
+    from app.db import get_session
+    from app.models import DmConversation
+    from app import runtime
+    from sqlmodel import select
+    changes=[]
+    with get_session() as db:
+        rows=db.exec(select(DmConversation).where(
+            DmConversation.account_id==account_id,DmConversation.platform=="xhs")).all()
+        for row in rows:
+            key=next((k for k in (row.conv_id,row.peer_uid) if k and k in counts),None)
+            if key is None or previous.get(key)==counts[key]:
+                continue
+            count=counts[key]
+            if row.unread_count!=count:
+                row.unread_count=count
+                db.add(row)
+                changes.append((row.conv_id,count))
+        if changes:
+            db.commit()
+    if runtime.im_receiver is not None:
+        for conv_id,count in changes:
+            runtime.im_receiver.publish(account_id,{"type":"unread","account_id":account_id,
+                "conv_id":conv_id,"unread_count":count})
+    return any(value>previous.get(key,0) for key,value in counts.items())
