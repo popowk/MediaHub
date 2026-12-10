@@ -211,6 +211,9 @@ def main():
                 expect(page.locator("#inbox-account option[value='3']")).to_be_disabled()
                 expect(page.locator("#inbox-account option[value='4']")).to_be_disabled()
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
+                expect(page.locator("#inbox-nav-unread")).to_be_visible()
+                expect(page.locator("#inbox-nav-unread")).to_have_text("3")
+                expect(page.locator("#location-title")).to_have_text("私信管理")
                 expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
@@ -263,6 +266,8 @@ def main():
                 expect(page.locator("#inbox-thread-status")).to_have_text("已标记本地已读")
                 assert reads==[{"account_id":1,"conv_id":"c:1"}]
                 page.screenshot(path=str(out/"inbox.png"),full_page=True)
+                page.locator('.nav-button[data-tab="report"]').click()
+                expect(page.locator("#inbox-nav-unread")).to_have_text("3")
                 for tab in ("account-list","work-list","notify-view","logs-view","settings-view","report"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator("#view-"+tab)).to_be_visible()
