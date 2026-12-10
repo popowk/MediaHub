@@ -127,11 +127,6 @@ class DMQueue:
                         # Douyin's last:<conversation> row is a mutable
                         # summary, not a unique message. Wait for a real message
                         # ID to avoid notifying twice or losing subsequent DMs.
-                        # Video-channel is still experimental: only an explicitly
-                        # configured video-channel route may receive confirmed inbound
-                        # real messages. Do not expand existing all-platform routes.
-                        if r["platform"]=="shipinhao" and route["platform"]!="shipinhao":
-                            continue
                         if r["platform"] in ("douyin","kuaishou","shipinhao") and r["msg_id"].startswith("last:"):
                             continue
                         event_id = message_identity(r)
