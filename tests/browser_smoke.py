@@ -257,7 +257,7 @@ def main():
                         route.fulfill(json={"messages":[{"id":99,"text":"历史内容","direction":"in","create_time":1700000001,"msg_type":"text"}],"has_more":False,"limit":limit,"archived":True,"real_count":1,"summary_count":0})
                         return
                     if q.get("account")==["4"]:
-                        route.fulfill(json={"messages":[{"id":i,"text":f"视频号消息 {i}","direction":"unknown" if i==1 else "in","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,13-limit),13)],"has_more":limit<12,"limit":limit,"read_only":True,"real_count":min(12,limit),"summary_count":0})
+                        route.fulfill(json={"messages":[{"id":i,"text":f"视频号消息 {i}","direction":"unknown" if i==1 else "in","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,13-limit),13)],"has_more":limit<12,"limit":limit,"read_only":False,"can_reply":True,"real_count":min(12,limit),"summary_count":0})
                         return
                     if q.get("account")==["3"]:
                         route.fulfill(json={"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":{"last_text":"试验摘要","last_time":1700000036}})
@@ -277,7 +277,7 @@ def main():
                 expect(page.locator("#inbox-account option[value='3']")).to_be_enabled()
                 expect(page.locator("#inbox-account option[value='3']")).to_contain_text("试验性摘要")
                 expect(page.locator("#inbox-account option[value='4']")).to_be_enabled()
-                expect(page.locator("#inbox-account option[value='4']")).to_contain_text("试验性只读")
+                expect(page.locator("#inbox-account option[value='4']")).to_contain_text("试验性收发")
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
                 expect(page.locator("#inbox-nav-unread")).to_be_visible()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
@@ -366,6 +366,12 @@ def main():
                 expect(page.locator("#inbox-thread-status")).to_contain_text("12 条真实消息")
                 expect(page.locator("#inbox-thread")).to_contain_text("方向未确认")
                 expect(page.locator("#inbox-send")).to_be_disabled()
+                expect(page.locator("#inbox-text")).to_be_enabled()
+                page.locator("#inbox-text").fill("视频号测试回复")
+                expect(page.locator("#inbox-send")).to_be_enabled()
+                page.locator("#inbox-send").click()
+                expect(page.locator("#inbox-thread-status")).to_contain_text("已提交发送任务")
+                assert len(replies)==2 and replies[-1]["account_id"]==4 and replies[-1]["conv_id"]=="wx:1",replies
                 expect(page.locator("#inbox-history")).to_be_disabled()
                 expect(page.locator("#inbox-limit")).to_be_enabled()
                 # Exercise the actual failure-confirmation UI without platform traffic.
