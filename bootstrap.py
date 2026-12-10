@@ -41,6 +41,28 @@ DM_HISTORY_NEW = (b'        if msgs and platform not in ("xhs", "douyin"):\n'
                   b'                    DmMessage.msg_id.like("last:%"))).all():\n'
                   b"                s.delete(old)\n")
 
+DM_CHANNELS_OLD = b'    if platform == "xhs":\n        result = await app_runtime.engine.poll_xhs_dm_now(account_id)\n'
+DM_CHANNELS_NEW = (b'    if platform == "shipinhao":\n'
+    b'        from mediahub.shipinhao_dm import collect, persist, ReadError\n'
+    b'        async def _read_channels():\n'
+    b'            return await collect(app_runtime.browser, identity)\n'
+    b'        threads, err = await app_runtime.engine.guarded_read_pair(\n'
+    b'            account_id, OperationKind.READ_HEAVY, f"dm:{account_id}",\n'
+    b'            _read_channels, empty_result=[])\n'
+    b'        if err.startswith("risk_deferred:"):\n'
+    b'            return {"ok": True, "fetched": 0, "skipped": True}\n'
+    b'        if err:\n'
+    b'            raise HTTPException(400, err)\n'
+    b'        try:\n'
+    b'            return persist(account_id, threads)\n'
+    b'        except ReadError as exc:\n'
+    b'            raise HTTPException(400, str(exc)) from None\n'
+    + DM_CHANNELS_OLD)
+
+
+def without_channels_patch(data):
+    return data.replace(DM_CHANNELS_NEW,DM_CHANNELS_OLD,1) if data.count(DM_CHANNELS_NEW)==1 else data
+
 
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
     result = subprocess.run(
@@ -89,7 +111,8 @@ def repair_dm_scope(source: Path) -> str:
     def blob_sha(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
 
-    canonical=lf.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1) if lf.count(DM_HISTORY_NEW)==1 else lf
+    canonical=without_channels_patch(lf)
+    canonical=canonical.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1) if canonical.count(DM_HISTORY_NEW)==1 else canonical
     if canonical.count(new) == 1 and blob_sha(canonical.replace(new,old,1)) == original_sha:
         return "already_fixed"
     if blob_sha(canonical) != original_sha or lf.count(old) != 1:
@@ -119,7 +142,8 @@ def repair_dm_history(source: Path) -> str:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
     lf=raw.replace(b"\r\n",b"\n")
-    canonical=lf.replace(DM_SCOPE_NEW,DM_SCOPE_OLD,1) if lf.count(DM_SCOPE_NEW)==1 else lf
+    canonical=without_channels_patch(lf)
+    canonical=canonical.replace(DM_SCOPE_NEW,DM_SCOPE_OLD,1) if canonical.count(DM_SCOPE_NEW)==1 else canonical
     fixed=canonical.count(DM_HISTORY_NEW)==1
     if fixed:
         canonical=canonical.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1)
@@ -136,6 +160,42 @@ def repair_dm_history(source: Path) -> str:
     temporary=None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-history-",delete=False) as output:
+            temporary=Path(output.name)
+            output.write(updated)
+        temporary.chmod(target.stat().st_mode & 0o777)
+        if target.read_bytes()!=raw:
+            return "skipped_changed_source"
+        os.replace(temporary,target)
+        return "applied"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+def repair_dm_channels(source: Path) -> str:
+    """Enable only the verified local read-only video-channel adapter."""
+    target=source / "app" / "api" / "messages.py"
+    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve() / "app" / "api" / "messages.py":
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    fixed=lf.count(DM_CHANNELS_NEW)==1
+    canonical=without_channels_patch(lf)
+    for old,new in ((DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
+        if canonical.count(new)==1:
+            canonical=canonical.replace(new,old,1)
+    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
+    if sha!=DM_SCOPE_ORIGINAL_SHA or canonical.count(DM_CHANNELS_OLD)!=1:
+        return "skipped_unrecognized_source"
+    if fixed:
+        return "already_fixed"
+    ending=b"\r\n" if b"\r\n" in raw else b"\n"
+    updated=raw.replace(DM_CHANNELS_OLD.replace(b"\n",ending),DM_CHANNELS_NEW.replace(b"\n",ending),1)
+    if updated==raw:
+        return "skipped_unrecognized_source"
+    compile(updated,str(target),"exec")
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-channels-",delete=False) as output:
             temporary=Path(output.name)
             output.write(updated)
         temporary.chmod(target.stat().st_mode & 0o777)
@@ -177,6 +237,8 @@ def main() -> int:
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         env.pop("MEDIAHUB_SUPERVISOR_TOKEN", None)
         env.pop("DY_CONFIG_PATH", None)
+        # The pinned local patch imports our adapter from the MediaHub package.
+        env["PYTHONPATH"]=str(ROOT)
         with instance_lock(DEFAULT_STORE.parent):
             # Dynamic internal loopback listener; only the workbench port is fixed.
             with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as reserved:
@@ -216,6 +278,8 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM scope repair: %s",result)
                                 history_result=repair_dm_history(source)
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
+                                channels_result=repair_dm_channels(source)
+                                workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
                             except OSError as exc:
                                 from mediahub.diagnostics import record
                                 record(workbench.logger,exc,"CreatorHub","私信兼容修复")
