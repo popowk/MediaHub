@@ -636,11 +636,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         raise ValueError("无效请求")
                     account=data.get("account_id")
                     if parts.path.endswith("/sync"):
+                        retry_at=data.get("force_retry_at")
                         if account=="all":
+                            if retry_at is not None:
+                                raise ValueError("强制重试仅支持单个账号")
                             accepted=workbench.inbox_sync.start(workbench,automatic=False)
                             result={"state":"queued" if accepted else "busy"}
                         else:
-                            result=workbench.inbox_sync.sync_one(workbench,inbox.account(workbench.source,account,experimental=True),experimental=data.get("experimental") is True)
+                            result=workbench.inbox_sync.sync_one(workbench,inbox.account(workbench.source,account,experimental=True),experimental=data.get("experimental") is True,force_retry_at=retry_at)
                     elif parts.path.endswith("/history"):
                         result=workbench.inbox_sync.manual_history(workbench,account,data.get("conv_id"))
                     elif parts.path.endswith("/mark-read"):
