@@ -45,7 +45,7 @@ KNOWN = {
     "invalid message": "推送消息为空或超过长度限制",
     "unknown destination": "推送目标不存在或已删除",
     "oversized webhook response": "Webhook 响应超过 64 KiB 限制",
-    "webhook rejected message": "飞书拒绝消息",
+    "webhook rejected message": "Webhook 拒绝消息",
     "shared model name too long": "CreatorHub 共享模型 ID 最多160字符",
     "shared AI upstream settings unavailable": "CreatorHub 未返回默认文案模型设置",
     "invalid LAN settings": "局域网配置无效",
