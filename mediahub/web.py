@@ -614,7 +614,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":"仅本机可管理私信同步"},403)
                     return
                 try:
-                    workbench.inbox_sync.start(workbench)
+                    workbench.inbox_sync.start(workbench,automatic=True)
                     self.response(workbench.inbox_sync.public(),202)
                 except (RuntimeError,OSError) as exc:
                     detail=log_error(workbench.logger,exc,"CreatorHub","启动聚合私信同步")
