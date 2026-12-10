@@ -317,6 +317,8 @@ class InboxSync:
                 delay=CHANNELS_AUTO_INTERVAL
             elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
                 delay=max(delay,3600)
+            elif result["state"]=="deferred":
+                delay=max(delay,900)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
             return {**result,"next_due":self.manual_due(platform,{**result,"platform":platform,"finished":finished},finished+delay) if not automatic else finished+delay}
