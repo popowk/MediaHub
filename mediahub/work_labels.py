@@ -20,6 +20,14 @@ CREATE INDEX IF NOT EXISTS work_tag_lookup ON work_tag(tag);
 COLUMNS="""w.platform,w.account_id,w.item_id,w.desc,w.media_type,w.create_time,
  w.fetched_at,w.status,w.play_count,w.like_count,w.comment_count,w.share_count,w.collect_count"""
 PLATFORM_SQL="w.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')"
+# SQL fragments are exclusively selected from this fixed allowlist.
+WORK_ORDERS={
+    "latest":"w.create_time DESC,w.id DESC",
+    "oldest":"w.create_time ASC,w.id ASC",
+    **{key:f"CASE WHEN w.{column}>0 THEN 0 ELSE 1 END, w.{column} DESC,w.create_time DESC,w.id DESC"
+       for key,column in (("plays","play_count"),("likes","like_count"),("comments","comment_count"),
+                          ("shares","share_count"),("favorites","collect_count"))},
+}
 
 def identity(platform,account,item):
     if (platform not in PLATFORMS or type(account) not in (int,str)
@@ -68,8 +76,10 @@ class WorkLabels:
                 db.execute("DELETE FROM work_meta WHERE platform=? AND account_id=? AND item_id=?",key)
         return self.get(*key)
 
-    def list_works(self,source,platform="",account="",search="",offset=0,tag="",group=""):
+    def list_works(self,source,platform="",account="",search="",offset=0,tag="",group="",sort="latest"):
         catalog.filter_platform(platform)
+        if sort not in WORK_ORDERS:
+            raise ValueError("invalid work sort")
         tag,group=label(tag,40),label(group)
         source=Path(source).resolve()
         if not source.is_file():
@@ -88,7 +98,7 @@ class WorkLabels:
                   AND (?='' OR m.content_group=?)
                   AND (?='' OR EXISTS(SELECT 1 FROM mh.work_tag t WHERE t.platform=w.platform
                     AND t.account_id=CAST(w.account_id AS TEXT) AND t.item_id=w.item_id AND t.tag=?))
-                ORDER BY w.create_time DESC,w.id DESC LIMIT 101 OFFSET ?""",
+                ORDER BY {WORK_ORDERS[sort]} LIMIT 101 OFFSET ?""",
                 (platform,platform,account,account,search,search,search,group,group,tag,tag,max(0,int(offset)))).fetchall()
             import json
             return [{**dict(r),"tags":sorted(json.loads(r["tags"] or "[]"))} for r in found]
