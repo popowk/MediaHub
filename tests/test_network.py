@@ -131,3 +131,26 @@ class NetworkTest(unittest.TestCase):
                 for h in list(service.logger.handlers):
                     service.logger.removeHandler(h)
                     h.close()
+
+    def test_explicit_interface_overrides_auto_and_is_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings=NetworkSettings(Path(tmp))
+            with patch("mediahub.network.detect_host",return_value="192.168.2.99") as detect,patch("mediahub.network.socket.socket") as sock:
+                payload={"enabled":True,"native":False,"host":"172.16.37.253","password":"1"}
+                result=settings.save(payload,8001)
+                self.assertEqual(result["host"],"172.16.37.253")
+                sock.return_value.__enter__.return_value.bind.assert_called_once_with(("172.16.37.253",0))
+                self.assertEqual(NetworkSettings(Path(tmp)).access().host,"172.16.37.253")
+                detect.assert_not_called()
+                previous=settings.path.read_bytes()
+                sock.return_value.__enter__.return_value.bind.side_effect=OSError("not local")
+                with self.assertRaisesRegex(ValueError,"无法绑定"):
+                    settings.save({**payload,"host":"172.16.37.254"},8001)
+                self.assertEqual(settings.path.read_bytes(),previous)
+                sock.return_value.__enter__.return_value.bind.side_effect=None
+                for host in ("0.0.0.0","127.0.0.1","8.8.8.8","invalid"):
+                    with self.assertRaises(ValueError):
+                        settings.save({**payload,"host":host},8001)
+                settings.save({**payload,"host":"","password":""},8001)
+                self.assertEqual(settings.access().host,"192.168.2.99")
+                self.assertEqual(settings.public(8001)["host"],"")
