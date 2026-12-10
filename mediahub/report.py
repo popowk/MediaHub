@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import closing
 import csv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import calendar
 import io
 import heapq
@@ -238,7 +238,26 @@ def compare_reports(current,previous,mode):
                          for p,keys in sorted(platform_scopes.items())]}
 
 
-def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None):
+def weekly_windows(now):
+    local=now.astimezone(timezone(timedelta(hours=8)))
+    monday=local.replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=local.weekday())
+    return monday-timedelta(days=7),monday,local
+
+def weekly_summary(store,now,platform,account,account_keys,directory,db):
+    previous_start,monday,local=weekly_windows(now)
+    previous=build_report(store,previous_start,monday,platform,account,account_keys,directory,_db=db,_rank=False)
+    # At the exact boundary there is not yet a current-week interval.
+    current=build_report(store,monday,local,platform,account,account_keys,directory,_db=db,_rank=False) if local>monday else None
+    def summary(report,start,end):
+        return {"start":instant(start),"end":instant(end),
+                "work_count":report["work_count"] if report else 0,
+                "totals":report["totals"] if report else {m:{"end":None,"delta":None,"end_covered":0,"covered":0,"total":0,"status_counts":{}} for m in METRICS},
+                "platforms":report["platforms"] if report else []}
+    return {"timezone":"Asia/Shanghai","previous":summary(previous,previous_start,monday),
+            "current":summary(current,monday,local),"current_partial":True,
+            "method":"北京时间自然周；上周完整、本周截至统计时刻。期末累计不是周新增；无可比较快照时增量未知，不计算整周与未结束周的增长率。"}
+
+def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None,*,weekly_now=None):
     # Pin current and prior periods to the same read transaction under WAL.
     with closing(store.connect()) as db:
         db.execute("BEGIN")
@@ -247,6 +266,8 @@ def build_comparison(store,start,end,platform="",account="",mode="",account_keys
             a,b=comparison_window(start,end,mode)
             previous=build_report(store,a,b,platform,account,account_keys,directory,_db=db,_rank=False)
             report["comparison"]=compare_reports(report,previous,mode)
+        if weekly_now is not None:
+            report["weekly"]=weekly_summary(store,weekly_now,platform,account,account_keys,directory,db)
         return report
 
 def interaction_rate(row):
