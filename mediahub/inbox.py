@@ -1,0 +1,57 @@
+"""Read-only local inbox queries, independent of the upstream UI asset."""
+from . import catalog
+
+SUPPORTED=("douyin","xhs")
+
+def inbox_accounts(source):
+    return [a for a in catalog.accounts(source) if a["platform"] in SUPPORTED]
+
+def account(source, ident):
+    if type(ident) is not int or ident<=0:
+        raise ValueError("无效账号")
+    found=next((a for a in inbox_accounts(source) if a["id"]==ident),None)
+    if not found:
+        raise ValueError("账号不存在或平台暂不支持")
+    return found
+
+def conversations(source, ident):
+    a=account(source,ident)
+    return catalog.rows(source, """SELECT conv_id,peer_nickname,last_text,last_time,unread_count
+        FROM dmconversation WHERE account_id=? AND platform=?
+        ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"]))
+
+def conversation(source,ident,conv_id):
+    a=account(source,ident)
+    if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
+        raise ValueError("无效会话")
+    rows=catalog.rows(source,"""SELECT conv_id,peer_nickname,peer_uid,peer_sec_uid
+        FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1""",
+        (ident,a["platform"],conv_id))
+    if not rows:
+        raise ValueError("会话不存在，请先同步")
+    return a,rows[0]
+
+def messages(source,ident,conv_id,limit=30):
+    a,c=conversation(source,ident,conv_id)
+    if type(limit) is not int or not 10<=limit<=100:
+        raise ValueError("消息数量必须为10至100")
+    # Real message IDs supersede exact matching last-message placeholders.
+    rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time
+        FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
+        AND (msg_id NOT LIKE 'last:%' OR NOT EXISTS (
+            SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
+            AND real.platform=m.platform AND real.conv_id=m.conv_id
+            AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
+            AND real.direction=m.direction AND real.text=m.text))
+        ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],limit+1))
+    return {"messages":list(reversed(rows[:limit])),"has_more":len(rows)>limit,"limit":limit}
+
+def reply_payload(source,ident,conv_id,content):
+    a,c=conversation(source,ident,conv_id)
+    if a["status"]!="active":
+        raise ValueError("账号未登录")
+    if not isinstance(content,str) or not 1<=len(content.strip())<=500:
+        raise ValueError("回复内容必须为1至500字")
+    return {"account_id":ident,"action":"send_dm","target_uid":c["peer_uid"] or "",
+            "target_sec_uid":c["peer_sec_uid"] or "","target_nick":c["peer_nickname"] or "",
+            "conv_id":c["conv_id"],"content":content.strip(),"run_now":True}
