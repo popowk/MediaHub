@@ -1,8 +1,7 @@
-"""Opt-in, metadata-only DM notices from the local upstream database."""
+"""Opt-in DM notices; only source references, never message text, persist in the queue."""
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -11,8 +10,47 @@ import time
 from urllib.error import HTTPError
 
 from .metrics import PLATFORMS
-from .notifications import deliver
+from .notifications import deliver, beijing_time, account_display, PLATFORM_NAMES, provider_name
 from .diagnostics import describe, display, service_host
+
+
+def message_identity(row):
+    return hashlib.sha256(json.dumps(
+        [row["platform"],row["account_id"],row["conv_id"],row["msg_id"]],
+        ensure_ascii=False).encode()).hexdigest()
+
+
+def dm_message(source, queued):
+    platform,account=queued["platform"],queued["account"]
+    name=account_display(source,platform,account) if source else "未知账号"
+    body="正文暂不可用，请前往账号后台查看"
+    if source:
+        try:
+            with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+                db.row_factory=sqlite3.Row
+                # Legacy queue entries have no row pointer. Match by the
+                # original hashed message identity, never just by account/time.
+                if queued["source_id"] is not None:
+                    candidates=db.execute("SELECT platform,account_id,conv_id,msg_id,create_time,direction,text FROM dmmessage WHERE id=?",
+                                          (queued["source_id"],))
+                else:
+                    candidates=db.execute("SELECT platform,account_id,conv_id,msg_id,create_time,direction,text FROM dmmessage WHERE platform=? AND CAST(account_id AS TEXT)=? AND create_time=? LIMIT 200",
+                                          (platform,account,queued["event_time"]))
+                for item in candidates:
+                    if (item["direction"]=="in" and item["platform"]==platform
+                            and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
+                            and message_identity(item)==queued["event_id"]):
+                        text=item["text"]
+                        if isinstance(text,str) and text.strip():
+                            body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
+                        else:
+                            body="非文本消息或平台未返回正文，请前往账号后台查看"
+                        break
+        except (OSError,sqlite3.Error,ValueError,TypeError):
+            pass
+    return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
+            +"\n账号："+name+"\n时间（北京时间）："+beijing_time(queued["event_time"])
+            +"\n私信内容：\n"+body)
 
 
 class DMQueue:
@@ -34,7 +72,9 @@ class DMQueue:
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
             """)
-            # An interrupted send might have reached Feishu: do not repeat blindly.
+            if "source_id" not in {r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}:
+                db.execute("ALTER TABLE dm_delivery ADD COLUMN source_id INTEGER")
+            # An interrupted send might have reached the robot: do not repeat blindly.
             db.execute("UPDATE dm_delivery SET status='uncertain', reason='InterruptedSend' WHERE status='sending'")
 
     def connect(self):
@@ -76,19 +116,17 @@ class DMQueue:
                             or (route["platform"] and route["platform"] != r["platform"])
                             or (route["account"] and route["account"] != str(r["account_id"]))):
                             continue
-                        event_id = hashlib.sha256(json.dumps(
-                            [r["platform"],r["account_id"],r["conv_id"],r["msg_id"]],
-                            ensure_ascii=False).encode()).hexdigest()
+                        event_id = message_identity(r)
                         added += db.execute(
                             "INSERT OR IGNORE INTO dm_delivery "
-                            "(route_id,event_id,target,platform,account,event_time) VALUES (?,?,?,?,?,?)",
-                            (route_id,event_id,name,r["platform"],str(r["account_id"]),r["create_time"])
+                            "(route_id,event_id,target,platform,account,event_time,source_id) VALUES (?,?,?,?,?,?,?)",
+                            (route_id,event_id,name,r["platform"],str(r["account_id"]),r["create_time"],r["id"])
                         ).rowcount
                     db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
                                "DO UPDATE SET last_id=excluded.last_id", (route_id,last_id))
         return added
 
-    def drain(self, notifications, limit=10):
+    def drain(self, notifications, limit=10, source=None):
         now = int(time.time())
         routes = notifications.routes()
         ids = [r["route_id"] for r in routes.values()]
@@ -123,22 +161,20 @@ class DMQueue:
                                      "WHERE route_id=? AND event_id=? AND status='pending'",key).rowcount
             if not claimed:
                 continue
-            stamp = datetime.fromtimestamp(r["event_time"],timezone.utc).isoformat(timespec="seconds")
-            message = ("MediaHub 新私信提醒\n平台："+r["platform"]+"\n账号 ID："+r["account"]
-                       +"\n时间（UTC）："+stamp+"\n请前往账号后台查看。")
+            message = dm_message(source,r)
             attempts = r["attempts"]+1
             status, reason, due = "sent","",0
             try:
                 deliver(target,message)
                 count += 1
             except HTTPError as exc:
-                reason = display(describe(exc, "飞书", "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
+                reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
                 if exc.code == 429 and attempts < 4:
                     status,due = "pending",int(time.time())+min(3600,60*2**(attempts-1))
                 else:
                     status = "uncertain" if exc.code>=500 else "failed"
             except Exception as exc:
-                status,reason = "uncertain",display(describe(exc, "飞书", "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
+                status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE route_id=? AND event_id=?",
                            (status,reason,due,*key))
