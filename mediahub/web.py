@@ -60,6 +60,7 @@ class Workbench:
         self.interval = interval
         self.store = Store(destination)
         self.work_labels = WorkLabels(self.store)
+        self.account_order = catalog.AccountOrder(self.store)
         self.lock = threading.Lock()
         self.ai_lock = threading.Lock()
         self.maintenance_lock = threading.Lock()
@@ -429,7 +430,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         return q.get(key, [default])[0]
                     platform = param("platform")
                     if parts.path == "/api/catalog/accounts":
-                        self.response(catalog.accounts(workbench.source, platform))
+                        self.response(workbench.account_order.list(workbench.source, platform))
                     elif parts.path == "/api/catalog/works":
                         found = workbench.work_labels.list_works(workbench.source, platform, param("account"), param("q"), int(param("offset","0")),param("tag"),param("group"),param("sort","latest"))
                         self.response({"rows": found[:100], "has_more": len(found)>100})
@@ -536,6 +537,19 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if not self.allowed(write=True):
                 return
             parts = urlsplit(self.path)
+            if parts.path == "/api/account-order":
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict):
+                        raise ValueError("无效的账号排序参数")
+                    result=workbench.account_order.move(workbench.source,payload.get("account_id"),payload.get("target_id"),payload.get("direction"))
+                    self.response(result)
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
+                    self.response({"error":error_text(detail),"detail":detail},500)
+                return
             if parts.path == "/api/inbox-sync":
                 if access.lan:
                     self.response({"error":"仅本机可管理私信同步"},403)
