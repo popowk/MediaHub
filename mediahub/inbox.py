@@ -50,6 +50,17 @@ def messages(source,ident,conv_id,limit=30):
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],limit+1))
     return {"messages":list(reversed(rows[:limit])),"has_more":len(rows)>limit,"limit":limit}
 
+REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
+
+def reply_status(source,ident,conv_id):
+    a,c=conversation(source,ident,conv_id)
+    rows=catalog.rows(source,"""SELECT id,status,created_at,done_at,next_allowed_at
+        FROM accountactiontask WHERE account_id=? AND platform=? AND conv_id=?
+        AND action='send_dm' AND source_rule_id IS NULL
+        ORDER BY id DESC LIMIT 10""",(ident,a["platform"],c["conv_id"]))
+    return [{**r,"status":r["status"] if r["status"] in REPLY_STATES else "unknown"}
+            for r in rows]
+
 def reply_payload(source,ident,conv_id,content):
     a,c=conversation(source,ident,conv_id)
     if a["status"]!="active":
@@ -89,5 +100,5 @@ def reply(wb,ident,conv_id,text,key):
     if not isinstance(result,dict) or result.get("ok") is not True or type(result.get("id")) is not int:
         raise ValueError("发送结果未确认")
     state=result.get("status")
-    return {"id":result["id"],"status":state if state in ("pending","doing","done","failed","canceled","draft") else "unknown",
+    return {"id":result["id"],"status":state if state in REPLY_STATES else "unknown",
             "sent":state=="done" and result.get("ran") is True}
