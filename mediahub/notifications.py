@@ -1,4 +1,4 @@
-"""Multiple Feishu custom bot destinations, configured by the local operator."""
+"""Feishu and DingTalk custom bot destinations configured by the local operator."""
 from __future__ import annotations
 
 import base64
@@ -6,10 +6,11 @@ import hashlib
 import hmac
 import json
 import re
+import sqlite3
 import threading
 import time
 import uuid
-from urllib.parse import urlsplit, parse_qs, urlencode
+from urllib.parse import urlsplit, urlencode
 from datetime import datetime, timezone, timedelta
 from urllib.request import Request, build_opener
 
@@ -37,9 +38,7 @@ def account_display(source,platform,account):
                    (platform,str(account)))
         if found:
             return str(found[0]["alias"] or found[0]["nickname"] or "未命名账号")[:100]
-    except (OSError,ValueError,TypeError):
-        pass
-    except Exception:
+    except (OSError,sqlite3.Error,ValueError,TypeError):
         # Older/upstream databases may lack the table during initialization.
         pass
     return "未知账号"
