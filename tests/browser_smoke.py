@@ -193,9 +193,18 @@ def main():
                 expect(page.locator("#account-sync-runs")).to_be_visible()
                 page.locator('.nav-button[data-tab="work-list"]').click()
                 expect(page.locator("#catalog-works tr")).to_have_count(2)
+                expect(page.locator("#catalog-works tr").first.locator("td")).to_have_count(10)
+                expect(page.locator("#catalog-works tr").first.locator("button")).to_have_count(1)
+                # A sort change should reuse fresh account/label filter options.
+                filter_reads=sum("/api/catalog/work-label-options" in u for u in initial_requests)
                 page.locator("#works-sort").select_option("plays")
                 expect(page.locator("#catalog-works tr").first.locator("td").nth(4)).to_have_text("175")
                 expect(page.locator("#catalog-works tr").first).to_contain_text("运营账号 A")
+                expect(page.locator("#catalog-works")).not_to_have_attribute("aria-busy","true")
+                assert sum("/api/catalog/work-label-options" in u for u in initial_requests)==filter_reads
+                page.locator("#works-query").click()
+                expect(page.locator("#catalog-works")).not_to_have_attribute("aria-busy","true")
+                assert sum("/api/catalog/work-label-options" in u for u in initial_requests)==filter_reads+1
                 page.locator("#works-advanced-summary").click()
                 expect(page.locator("#works-tag")).to_be_visible()
                 page.keyboard.press("Escape")
