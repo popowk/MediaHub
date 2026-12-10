@@ -82,3 +82,21 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertNotIn("private",str(status))
             with self.assertRaises(ValueError):
                 configure_xhs_realtime(self.wb,"true")
+
+    def test_xhs_realtime_timestamps_are_utc_and_do_not_expose_raw_data(self):
+        from mediahub.inbox_realtime import xhs_realtime_status
+        values={"xhs_dm_monitor_enabled":True,"xhs_dm_realtime_enabled":True}
+        data={"realtime":{"connected":True,"state":"connected",
+                          "last_push_at":"2026-01-01T00:00:00",
+                          "url":"private-url"},
+              "last_push_at":"2026-01-01T08:00:02+08:00",
+              "last_poll_at":"2026-01-01T00:00:03Z",
+              "last_error":"private-error"}
+        with patch("mediahub.inbox_realtime.catalog.call",side_effect=[{"values":values},data]),patch(
+                "mediahub.inbox_realtime.catalog.accounts",return_value=[{"id":1,"platform":"xhs"}]),patch(
+                "mediahub.inbox_realtime.time.time",return_value=1767225700):
+            status=xhs_realtime_status(self.wb,1)
+            self.assertEqual(status["account"]["last_event"],1767225600)
+            self.assertEqual(status["account"]["last_push_read"],1767225602)
+            self.assertEqual(status["account"]["last_poll"],1767225603)
+            self.assertNotIn("private",str(status))
