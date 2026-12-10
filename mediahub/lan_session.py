@@ -1,7 +1,6 @@
 """Bounded cookie sessions for trusted HTTP LANs. Never a replacement for TLS."""
 from __future__ import annotations
 import hashlib
-import hmac
 from http.cookies import SimpleCookie,CookieError
 import secrets
 import threading
@@ -40,7 +39,7 @@ class Sessions:
                 self.tokens.pop(key,None)
                 return False
             return True
-    def login(self,ip,username,password):
+    def login(self,ip,password):
         with self.lock:
             now=time.monotonic()
             self.attempts={k:v for k,v in self.attempts.items() if now-v[0]<60}
@@ -49,10 +48,10 @@ class Sessions:
             if count>=5 or sum(v[1] for v in self.attempts.values())>=30:
                 return None,429
             self.attempts[key]=(now,count+1)
-            if not isinstance(username,str) or not isinstance(password,str) or len(password)>128 or len(username)>64:
+            if not isinstance(password,str) or len(password)>128:
                 return None,401
             ok=check_password(password,self.access.password_verifier)
-            if not ok or not hmac.compare_digest(username.encode("utf-8"),self.access.username.encode("utf-8")):
+            if not ok:
                 return None,401
             self.tokens={k:v for k,v in self.tokens.items() if v>now}
             if len(self.tokens)>=64:
