@@ -259,6 +259,10 @@ class InboxSync:
                 response=conn.getresponse()
                 raw=response.read(16385)
                 result=dm_sync_result(response.status,raw) if len(raw)<=16384 else {"state":"invalid_response","http_status":response.status}
+                # HTTP rate limits are authoritative even for non-JSON or oversized bodies.
+                # Video-channel adapters may expose the original status in remote_http.
+                if response.status==429 or result.get("remote_http")==429:
+                    result["state"]="rate_limited"
             except (OSError,http.client.HTTPException,ValueError) as exc:
                 result={"state":"uncertain","error":type(exc).__name__}
                 record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
