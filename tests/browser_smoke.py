@@ -300,6 +300,8 @@ def main():
                 expect(page.locator("#inbox-channels-auto")).to_be_enabled()
                 assert poll_config["channels_enabled"] is False
                 expect(page.locator("#inbox-interval")).to_have_value("15")
+                page.locator("#inbox-interval").select_option("5")
+                expect(page.locator("#inbox-interval")).to_have_value("5")
                 page.locator("#inbox-interval").select_option("30")
                 expect(page.locator("#inbox-interval")).to_be_enabled()
                 assert poll_config["minutes"]==30
@@ -428,10 +430,10 @@ def main():
                 expect(page.locator("#settings-network")).to_be_visible()
                 expect(page.locator("#network-enabled")).to_be_enabled()
                 expect(page.locator("#network-enabled")).not_to_be_checked()
-                expect(page.locator("#network-username")).to_be_disabled()
+                expect(page.locator("#network-password")).to_be_disabled()
                 expect(page.locator("#network-port")).to_have_value(str(server.server_address[1]))
                 page.locator("#network-enabled").check()
-                expect(page.locator("#network-username")).to_be_enabled()
+                expect(page.locator("#network-password")).to_be_enabled()
                 page.locator("#network-enabled").uncheck()
                 page.locator("#network-save").click()
                 expect(page.locator("#network-message")).to_contain_text("配置已保存")
