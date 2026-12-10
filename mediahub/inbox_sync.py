@@ -16,6 +16,7 @@ from .diagnostics import record
 
 SUPPORTED=("douyin","xhs")
 INTERVALS=(15,30,60)
+CHANNELS_MANUAL_INTERVAL=600
 
 
 class InboxSync:
@@ -54,10 +55,29 @@ class InboxSync:
     def connect(self):
         return sqlite3.connect(self.path,timeout=15)
 
+    @staticmethod
+    def manual_due(platform,previous,due):
+        # The hourly experimental background interval is not the manual
+        # refresh interval. Keep the full cooldown for explicit platform
+        # deferrals, auth/verification, rate limits and uncertain outcomes.
+        if platform!="shipinhao" or previous.get("platform")!=platform:
+            return due
+        state=previous.get("state")
+        retryable=(state in ("collected","empty") or
+                   (state=="upstream_error" and previous.get("http_status")==400
+                    and previous.get("remote_http") in (None,400)
+                    and previous.get("business_code") is None))
+        finished=previous.get("finished")
+        if retryable and type(finished) in (int,float) and finished>0:
+            return min(due,finished+CHANNELS_MANUAL_INTERVAL)
+        return due
+
     def public(self):
         with self.lock:
             return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
-                    "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":60,"accounts":list(self.results.values()),
+                    "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":60,
+                    "channels_manual_minimum_minutes":CHANNELS_MANUAL_INTERVAL//60,
+                    "accounts":[{**r,"manual_next_due":self.manual_due(r["platform"],r,self.next_due.get(ident,0))} for ident,r in self.results.items()],
                     "supported":list(SUPPORTED)}
 
     def configure(self,enabled,minutes,channels_enabled=None):
@@ -207,8 +227,14 @@ class InboxSync:
                 previous=self.results.get(ident,{})
                 if automatic and (not self.enabled or (platform=="shipinhao" and not self.channels_enabled)):
                     return {"state":"disabled"}
-                if previous.get("platform")==platform and self.next_due.get(ident,0)>now:
-                    return {"state":"deferred","next_due":self.next_due[ident]}
+                if previous.get("platform")==platform:
+                    due=self.next_due.get(ident,0)
+                    if not automatic:
+                        due=self.manual_due(platform,previous,due)
+                    if due>now:
+                        return {"state":"deferred","cooldown_scope":"local","next_due":due,
+                                "previous_state":previous.get("state","unknown"),
+                                **{k:previous[k] for k in ("stage","remote_http","business_code") if k in previous}}
                 delay=self.minutes*60
             if not wb.upstream_status.status(max_age=2)["ready"]:
                 return {"state":"unavailable"}
@@ -251,7 +277,7 @@ class InboxSync:
                 delay=max(delay,3600)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
-            return result
+            return {**result,"next_due":self.manual_due(platform,{**result,"platform":platform,"finished":finished},finished+delay) if not automatic else finished+delay}
         finally:
             self.gate.release()
 
