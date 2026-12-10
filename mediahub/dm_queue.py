@@ -23,6 +23,7 @@ def message_identity(row):
 def dm_message(source, queued):
     platform,account=queued["platform"],queued["account"]
     name=account_display(source,platform,account) if source else "未知账号"
+    customer="未知客户"
     body="正文暂不可用，请前往账号后台查看"
     if source:
         try:
@@ -44,11 +45,25 @@ def dm_message(source, queued):
                             body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
                         else:
                             body="非文本消息或平台未返回正文，请前往账号后台查看"
+                        # Resolve the nickname only after verifying the message
+                        # identity, and scope the conversation to the same
+                        # platform and account. Never guess from other accounts.
+                        try:
+                            peer=db.execute("""SELECT peer_nickname FROM dmconversation
+                                WHERE platform=? AND account_id=? AND conv_id=?
+                                ORDER BY id DESC LIMIT 1""",
+                                (item["platform"],item["account_id"],item["conv_id"])).fetchone()
+                            if peer and isinstance(peer["peer_nickname"],str):
+                                customer=" ".join(peer["peer_nickname"].split())[:256] or customer
+                        except sqlite3.Error:
+                            # Older or incomplete source databases can still
+                            # deliver the verified message without a nickname.
+                            pass
                         break
         except (OSError,sqlite3.Error,ValueError,TypeError):
             pass
     return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
-            +"\n账号："+name+"\n时间（北京时间）："+beijing_time(queued["event_time"])
+            +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(queued["event_time"])
             +"\n私信内容：\n"+body)
 
 
