@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from .ai import generate
-from . import catalog
+from . import catalog, inbox
 from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
 from .backup import backup, list_backups, BackupSchedule, cleanup_backups
@@ -388,6 +388,26 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
+                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages"):
+                    if access.lan:
+                        self.response({"error":"私信工作区仅限本机访问"},403)
+                        return
+                    try:
+                        q=parse_qs(parts.query)
+                        param=lambda key,default="":q.get(key,[default])[0]
+                        if parts.path.endswith("/accounts"):
+                            result=[{"id":a["id"],"platform":a["platform"],"name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"]}
+                                    for a in workbench.account_order.list(workbench.source) if a["platform"] in inbox.SUPPORTED]
+                        elif parts.path.endswith("/conversations"):
+                            result=inbox.conversations(workbench.source,int(param("account")))
+                        else:
+                            result=inbox.messages(workbench.source,int(param("account")),param("conv"),int(param("limit","30")))
+                        self.response(result)
+                    except ValueError as exc:
+                        self.response({"error":str(exc)},400)
+                    except Exception as exc:
+                        detail=log_error(workbench.logger,exc,"CreatorHub","读取私信工作区")
+                        self.response({"error":error_text(detail)},502)
                 elif parts.path == "/api/inbox-sync":
                     if access.lan:
                         self.response({"error":"仅本机可管理私信同步"},403)
@@ -549,6 +569,28 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply"):
+                if access.lan:
+                    self.response({"error":"私信工作区仅限本机访问"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    account=data.get("account_id")
+                    if parts.path.endswith("/sync"):
+                        result=inbox.sync(workbench,account)
+                    elif parts.path.endswith("/history"):
+                        result=inbox.history(workbench,account,data.get("conv_id"))
+                    else:
+                        result=inbox.reply(workbench,account,data.get("conv_id"),data.get("text"),data.get("key"))
+                    self.response(result)
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"CreatorHub","私信操作")
+                    self.response({"error":error_text(detail),"uncertain":parts.path.endswith("/reply")},502)
                 return
             if parts.path == "/api/inbox-sync":
                 if access.lan:
