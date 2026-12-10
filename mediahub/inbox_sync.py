@@ -29,6 +29,7 @@ class InboxSync:
         self.state="idle"
         self.path=path
         self.enabled=True
+        self.channels_enabled=False
         self.minutes=15
         self.next_tick=0.0
         if path is not None:
@@ -38,6 +39,9 @@ class InboxSync:
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_history_due(key TEXT PRIMARY KEY,due REAL NOT NULL)")
                 db.execute("DELETE FROM inbox_history_due WHERE due<?",(time.time()-86400,))
                 self.history_due=dict(db.execute("SELECT key,due FROM inbox_history_due"))
+                db.execute("CREATE TABLE IF NOT EXISTS inbox_channels_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
+                db.execute("INSERT OR IGNORE INTO inbox_channels_config VALUES(1,0)")
+                self.channels_enabled=bool(db.execute("SELECT enabled FROM inbox_channels_config WHERE id=1").fetchone()[0])
                 db.execute("INSERT OR IGNORE INTO inbox_poll_config VALUES(1,1,15)")
                 self.enabled,self.minutes=db.execute("SELECT enabled,minutes FROM inbox_poll_config WHERE id=1").fetchone()
                 for ident,platform,due,raw in db.execute("SELECT account_id,platform,due,result FROM inbox_poll_account"):
@@ -53,16 +57,22 @@ class InboxSync:
     def public(self):
         with self.lock:
             return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
-                    "minutes":self.minutes,"accounts":list(self.results.values()),
+                    "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":60,"accounts":list(self.results.values()),
                     "supported":list(SUPPORTED)}
 
-    def configure(self,enabled,minutes):
+    def configure(self,enabled,minutes,channels_enabled=None):
         if type(enabled) is not bool or type(minutes) is not int or minutes not in INTERVALS:
             raise ValueError("私信同步周期必须为15、30或60分钟")
+        if channels_enabled is not None and type(channels_enabled) is not bool:
+            raise ValueError("无效视频号自动收取设置")
         with self.lock:
             if self.path is not None:
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE inbox_poll_config SET enabled=?,minutes=? WHERE id=1",(int(enabled),minutes))
+                    if channels_enabled is not None:
+                        db.execute("UPDATE inbox_channels_config SET enabled=? WHERE id=1",(int(channels_enabled),))
+            if channels_enabled is not None:
+                self.channels_enabled=channels_enabled
             self.enabled,self.minutes=enabled,minutes
             self.next_tick=0.0
         return self.public()
@@ -183,7 +193,9 @@ class InboxSync:
 
     def sync_one(self,wb,account,automatic=False,*,experimental=False):
         ident,platform=account["id"],account["platform"]
-        preview=platform in ("kuaishou","shipinhao") and experimental and not automatic
+        with self.lock:
+            channels_auto=platform=="shipinhao" and automatic and self.channels_enabled
+        preview=(platform in ("kuaishou","shipinhao") and experimental and not automatic) or channels_auto
         if (platform not in SUPPORTED and not preview) or account["status"]!="active":
             raise ValueError("账号未登录或平台暂不支持私信")
         # Manual, aggregate and scheduled reads share the same admission gate.
@@ -193,7 +205,7 @@ class InboxSync:
             now=time.time()
             with self.lock:
                 previous=self.results.get(ident,{})
-                if automatic and not self.enabled:
+                if automatic and (not self.enabled or (platform=="shipinhao" and not self.channels_enabled)):
                     return {"state":"disabled"}
                 if previous.get("platform")==platform and self.next_due.get(ident,0)>now:
                     return {"state":"deferred","next_due":self.next_due[ident]}
@@ -201,7 +213,7 @@ class InboxSync:
             if not wb.upstream_status.status(max_age=2)["ready"]:
                 return {"state":"unavailable"}
             # Persist before dispatch so an interrupted request is not replayed.
-            self.save(ident,platform,{"state":"syncing","started":now},now+max(900,delay))
+            self.save(ident,platform,{"state":"syncing","started":now},now+max(3600 if preview else 900,delay))
             result={"state":"uncertain"}
             conn=None
             try:
@@ -240,7 +252,9 @@ class InboxSync:
             if not wb.upstream_status.status(max_age=2)["ready"]:
                 state="unavailable"
                 return
-            accounts=[a for a in catalog.accounts(wb.source) if a["platform"] in SUPPORTED
+            with self.lock:
+                platforms=SUPPORTED+("shipinhao",) if automatic and self.channels_enabled else SUPPORTED
+            accounts=[a for a in catalog.accounts(wb.source) if a["platform"] in platforms
                       and a["status"]=="active" and type(a["id"]) is int and a["id"]>0]
             if not accounts:
                 state="no_active_accounts"
@@ -253,6 +267,12 @@ class InboxSync:
                 if wb.stop_event.is_set():
                     state="stopped"
                     break
+                with self.lock:
+                    if automatic and not self.enabled:
+                        state="stopped"
+                        break
+                    if a["platform"]=="shipinhao" and not self.channels_enabled:
+                        continue
                 self.sync_one(wb,a,automatic=automatic)
         except Exception as exc:
             state="error"
