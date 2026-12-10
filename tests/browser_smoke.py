@@ -175,13 +175,15 @@ def main():
                     {"account_id":1,"platform":"douyin","account_name":"运营账号 A","conv_id":"c:1","peer_nickname":"客户 A","last_text":"消息 35","last_time":1700000035,"unread_count":1},
                     {"account_id":2,"platform":"xhs","account_name":"运营账号 B","conv_id":"c:1","peer_nickname":"客户 B","last_text":"其他消息","last_time":1700000034,"unread_count":0}]
                 conversations.append({"account_id":3,"platform":"kuaishou","account_name":"快手账号","conv_id":"ks:1","peer_nickname":"快手客户","last_text":"试验摘要","last_time":1700000036,"unread_count":0})
+                conversations.append({"account_id":1,"platform":"douyin","account_name":"运营账号 A","conv_id":"archive:1","peer_nickname":"历史会话（联系人未知）","last_text":"历史内容","last_time":1700000001,"unread_count":0,"archived":1})
                 def aggregate(route):
                     from urllib.parse import urlsplit,parse_qs
                     q=parse_qs(urlsplit(route.request.url).query)
                     scope=q.get("account",["all"])[0]
                     unread=q.get("unread",["0"])[0]=="1"
                     search=q.get("search",[""])[0]
-                    route.fulfill(json=[c for c in conversations if ((scope=="all" and c["platform"]!="kuaishou") or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not search or search in c["peer_nickname"])])
+                    archived=q.get("archived",["0"])[0]=="1"
+                    route.fulfill(json=[c for c in conversations if bool(c.get("archived"))==archived and ((scope=="all" and c["platform"]!="kuaishou") or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not search or search in c["peer_nickname"])])
                 page.route("**/api/inbox/aggregate?*",aggregate)
                 reads=[]
                 def mark_read(route):
@@ -198,6 +200,9 @@ def main():
                     from urllib.parse import urlsplit,parse_qs
                     q=parse_qs(urlsplit(route.request.url).query)
                     limit=int(q["limit"][0])
+                    if q.get("conv")==["archive:1"]:
+                        route.fulfill(json={"messages":[{"id":99,"text":"历史内容","direction":"in","create_time":1700000001,"msg_type":"text"}],"has_more":False,"limit":limit,"archived":True,"real_count":1,"summary_count":0})
+                        return
                     if q.get("account")==["3"]:
                         route.fulfill(json={"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":{"last_text":"试验摘要","last_time":1700000036}})
                         return
@@ -271,6 +276,14 @@ def main():
                 page.locator("#inbox-mark-read").click()
                 expect(page.locator("#inbox-thread-status")).to_have_text("已标记本地已读")
                 assert reads==[{"account_id":1,"conv_id":"c:1"}]
+                page.locator("#inbox-archive-only").check()
+                page.locator("#inbox-conversations button").filter(has_text="历史会话").click()
+                expect(page.locator("#inbox-thread")).to_contain_text("历史内容")
+                expect(page.locator("#inbox-thread-status")).to_contain_text("仅供查看")
+                expect(page.locator("#inbox-send")).to_be_disabled()
+                expect(page.locator("#inbox-history")).to_be_disabled()
+                expect(page.locator("#inbox-mark-read")).to_be_disabled()
+                page.locator("#inbox-archive-only").uncheck()
                 page.locator("#inbox-account").select_option("3")
                 page.locator("#inbox-conversations button").filter(has_text="快手客户").click()
                 expect(page.locator("#inbox-thread-status")).to_have_text("仅会话摘要，暂不支持历史和回复")
