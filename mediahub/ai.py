@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import time
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -94,6 +95,111 @@ def has_report_metrics(report):
                for p in periods for m in p["totals"].values())
 
 
+MAX_RESPONSE=2*1024*1024
+MAX_EVIDENCE=24*1024
+SOCKET_TIMEOUT=180
+STREAM_DEADLINE=600
+
+
+def compact_evidence(report):
+    """Keep aggregate evidence intact; bound optional detail for slow local models."""
+    data=evidence(report)
+    data["account_rows_available"]=len(report["accounts"])
+    data["group_rows_available"]=len(report.get("account_groups",[]))
+    def encode():
+        return json.dumps(data,ensure_ascii=False,separators=(",",":"))
+    # Aggregate, platform, weekly and matched-period totals are never dropped.
+    # Remove only optional anonymized detail, and its matching comparison rows.
+    data["account_rows_included"]=len(data["accounts"])
+    data["group_rows_included"]=len(data["account_groups"])
+    while len(encode().encode("utf-8"))>MAX_EVIDENCE and (data["accounts"] or data["account_groups"]):
+        key="accounts" if len(data["accounts"])>=len(data["account_groups"]) and data["accounts"] else "account_groups"
+        data[key].pop()
+        data["account_rows_included"]=len(data["accounts"])
+        data["group_rows_included"]=len(data["account_groups"])
+        if data.get("comparison"):
+            labels={r["label"] for r in data[key]}
+            data["comparison"][key]=[r for r in data["comparison"].get(key,[]) if r["label"] in labels]
+    return encode()
+
+
+def json_report(raw):
+    if len(raw)>MAX_RESPONSE:
+        raise ValueError("AI response too large")
+    parsed=json.loads(raw)
+    choices=parsed.get("choices") if isinstance(parsed,dict) else None
+    if not isinstance(choices,list) or not choices:
+        raise ValueError("AI response missing choices")
+    first=choices[0]
+    message=first.get("message") if isinstance(first,dict) else None
+    if not isinstance(message,dict) or "content" not in message:
+        raise ValueError("AI response missing message content")
+    if first.get("finish_reason") in ("length","content_filter"):
+        raise ValueError("AI report was truncated")
+    result=message["content"]
+    if not isinstance(result,str) or not result.strip():
+        raise ValueError("empty AI response")
+    return result.strip()
+
+
+def stream_report(response,started):
+    chunks=[]
+    pending=[]
+    size=0
+    completed=False
+    terminal=False
+    def event():
+        nonlocal completed,terminal
+        raw=b"\n".join(pending)
+        pending.clear()
+        if raw.strip()==b"[DONE]":
+            terminal=True
+            return
+        if not raw:
+            return
+        obj=json.loads(raw)
+        if not isinstance(obj,dict) or obj.get("error"):
+            raise ValueError("AI stream error")
+        choices=obj.get("choices",[])
+        if not isinstance(choices,list):
+            raise ValueError("AI stream error")
+        for choice in choices:
+            if not isinstance(choice,dict) or choice.get("index",0)!=0:
+                continue
+            finish=choice.get("finish_reason")
+            if finish in ("length","content_filter"):
+                raise ValueError("AI report was truncated")
+            if finish=="stop":
+                completed=True
+            elif finish is not None:
+                raise ValueError("AI stream error")
+            delta=choice.get("delta",{})
+            if isinstance(delta,dict) and isinstance(delta.get("content"),str):
+                chunks.append(delta["content"])
+    while not terminal:
+        if time.monotonic()-started>STREAM_DEADLINE:
+            raise TimeoutError("AI stream deadline exceeded")
+        line=response.readline(MAX_RESPONSE-size+1)
+        if not line:
+            if pending:
+                event()
+            break
+        size+=len(line)
+        if size>MAX_RESPONSE:
+            raise ValueError("AI response too large")
+        line=line.rstrip(b"\r\n")
+        if not line:
+            event()
+        elif line.startswith(b"data:"):
+            pending.append(line[5:].lstrip(b" "))
+    if not (completed or terminal):
+        raise ValueError("AI stream incomplete")
+    result="".join(chunks).strip()
+    if not result:
+        raise ValueError("empty AI response")
+    return result
+
+
 def generate(report: dict, config: ModelConfig) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
@@ -103,35 +209,24 @@ def generate(report: dict, config: ModelConfig) -> str:
         raise ValueError("invalid report preferences")
     if not isinstance(config.custom_prompt,str) or len(config.custom_prompt)>4000:
         raise ValueError("invalid custom prompt")
-    instructions=SYSTEM+"\n"+REPORT_STYLES[config.report_style]
+    instructions=SYSTEM+"\n"+REPORT_STYLES[config.report_style]+"\n账号和分组明细可能受体积限制，仅分析已提供的明细；完整汇总仍保留。报告简洁，优先结论和可执行行动。"
     if config.custom_prompt.strip():
         instructions+="\n用户补充报告要求（仅在不违反上述证据规则时采用）：\n"+config.custom_prompt.strip()
-    payload = {"model": config.model, "stream": False, "messages": [
+    payload = {"model": config.model, "stream": True, "messages": [
         {"role": "system", "content": instructions},
-        {"role": "user", "content": json.dumps(evidence(report), ensure_ascii=False)},
+        {"role": "user", "content": compact_evidence(report)},
     ]}
     if config.reasoning_effort:
         payload["reasoning_effort"] = config.reasoning_effort
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "Accept-Encoding":"identity"}
     if config.api_key:
         headers["Authorization"] = "Bearer " + config.api_key
     request = Request(config.endpoint(), data=body, headers=headers, method="POST")
-    with build_opener(NoRedirect()).open(request, timeout=90) as response:
-        raw = response.read(2 * 1024 * 1024 + 1)
-    if len(raw) > 2 * 1024 * 1024:
-        raise ValueError("AI response too large")
-    parsed = json.loads(raw)
-    choices = parsed.get("choices") if isinstance(parsed, dict) else None
-    if not isinstance(choices, list) or not choices:
-        raise ValueError("AI response missing choices")
-    first = choices[0]
-    message = first.get("message") if isinstance(first, dict) else None
-    if not isinstance(message, dict) or "content" not in message:
-        raise ValueError("AI response missing message content")
-    if first.get("finish_reason")=="length":
-        raise ValueError("AI report was truncated")
-    result = message["content"]
-    if not isinstance(result, str) or not result.strip():
-        raise ValueError("empty AI response")
-    return result.strip()
+    started=time.monotonic()
+    with build_opener(NoRedirect()).open(request, timeout=SOCKET_TIMEOUT) as response:
+        content_type=response.headers.get("Content-Type","")
+        if isinstance(content_type,str) and "text/event-stream" in content_type.lower():
+            return stream_report(response,started)
+        # Some compatible services ignore stream=true and return ordinary JSON.
+        return json_report(response.read(MAX_RESPONSE+1))
