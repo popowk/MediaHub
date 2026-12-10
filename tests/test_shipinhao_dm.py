@@ -133,3 +133,20 @@ class VideoChannelAdapterTest(unittest.TestCase):
         self.assertEqual(len(threads[0]["messages"]),1)
         self.assertTrue(threads[0]["collection_limited"])
         self.assertFalse(any(c.args[1]["url"].endswith("get-new-msg") for c in page.evaluate.call_args_list))
+
+    def test_http_and_business_diagnostics_are_safe_and_scoped(self):
+        from mediahub.native_gateway import dm_sync_result
+        page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock(return_value={"status":400}))
+        with self.assertRaises(dm.ReadError) as ctx:
+            asyncio.run(dm.read(page,"get-history-msg",{}))
+        result=dm_sync_result(400,json.dumps({"detail":str(ctx.exception)}).encode())
+        self.assertEqual(result,{"http_status":400,"state":"upstream_error","stage":"get-history-msg","remote_http":400})
+        page.evaluate.return_value={"status":200,"body":json.dumps({"data":{"baseResp":{"errCode":-123,"errMsg":"private detail"}}})}
+        with self.assertRaises(dm.ReadError) as ctx:
+            asyncio.run(dm.read(page,"get-session-info",{}))
+        result=dm_sync_result(400,json.dumps({"detail":str(ctx.exception)}).encode())
+        self.assertEqual(result["business_code"],-123)
+        self.assertEqual(result["stage"],"get-session-info")
+        self.assertEqual(result["remote_http"],200)
+        self.assertNotIn("private",str(result))
+        self.assertNotIn("private",str(ctx.exception))
