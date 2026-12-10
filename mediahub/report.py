@@ -85,7 +85,12 @@ def build_report(store: Store, start: datetime, end: datetime,
         for metric in METRICS:
             entries = [row["metrics"][metric] for row in rows]
             values = [x["delta"] for x in entries if x["delta"] is not None]
+            # Cumulative endpoint observations are not period growth. Keep
+            # separate coverage and never convert an unknown metric to zero.
+            endpoints = [x["end"] for x in entries if x["end"] is not None]
             result[metric] = {
+                "end": sum(endpoints) if endpoints else None,
+                "end_covered": len(endpoints),
                 "delta": sum(values) if values else None,
                 "covered": len(values), "total": len(entries),
                 "status_counts": dict(Counter(x["status"] for x in entries)),
