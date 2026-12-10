@@ -21,7 +21,7 @@ HTTP_REASONS = {
     422: "请求参数无法被服务处理", 429: "请求频率或额度超限",
     500: "服务端内部错误", 502: "上游网关响应异常",
     503: "服务暂不可用", 504: "上游网关超时",
-    522: "代理连接源站超时", 524: "代理等待源站响应超时",
+    522: "代理连接源站超时", 524: "代理等待源站响应超时；若模型已启用流式请求，请检查源站首包延迟及代理是否实时转发",
 }
 # Only explicitly recognized application errors may be displayed verbatim.
 KNOWN = {
@@ -32,6 +32,9 @@ KNOWN = {
     "no comparable observations available": "缺少可比较的历史快照",
     "no valid observations available": "暂无有效作品指标，请先同步作品数据",
     "AI response too large": "模型响应超过 2 MiB 限制",
+    "AI stream incomplete": "模型流式响应中断，报告未完整生成，未保存残缺报告",
+    "AI stream error": "模型流式响应异常，请检查接口兼容性",
+    "AI report was truncated": "模型输出被截断，未保存残缺报告",
     "empty AI response": "模型返回的文本为空",
     "AI response missing choices": "模型响应缺少 choices 数组",
     "AI response missing message content": "模型响应缺少 message.content",
