@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from .ai import evidence, compact_evidence, manual_prompt, has_report_metrics
+from .ai import compact_evidence, manual_prompt, has_report_metrics
 from .report_format import markdown_sections
 
 
@@ -37,7 +37,7 @@ class History:
     def save(self, report, model, markdown):
         record_id = uuid.uuid4().hex
         created = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        data = json.dumps(evidence(report), ensure_ascii=False)
+        data = compact_evidence(report)
         with closing(self.connect()) as db, db:
             db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?,?)",
                        (record_id, created, model, report["start"], report["end"],
