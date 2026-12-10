@@ -217,7 +217,7 @@ class InboxSync:
             finally:
                 if conn is not None:
                     conn.close()
-            if result["state"]=="collected" and platform=="douyin":
+            if result["state"]=="collected" and platform in SUPPORTED:
                 result.update(self.fill_history(wb,account,automatic))
             # Honor upstream deferral and avoid tight loops on login or verification failures.
             finished=time.time()
