@@ -146,7 +146,9 @@ async def read(page,name,payload):
         raise ReadError("verification_required:视频号登录或权限检查"+suffix)
     if status==429:
         raise ReadError("rate_limited:视频号请求频率受限"+suffix)
-    if status!=200 or not isinstance(result.get("body"),str):
+    # The POST read endpoints may return HTTP 201 as well as 200.
+    # A successful transport still requires valid JSON and business/schema checks.
+    if status not in (200,201) or not isinstance(result.get("body"),str):
         raise ReadError("upstream_error:视频号读取请求未完成"+suffix)
     try:
         return unwrap(json.loads(result["body"]))
