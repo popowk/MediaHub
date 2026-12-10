@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import closing
 import http.client
+import hashlib
+from urllib.parse import quote
 import json
 import sqlite3
 import threading
@@ -23,6 +25,7 @@ class InboxSync:
         self.running=False
         self.results={}
         self.next_due={}
+        self.history_due={}
         self.state="idle"
         self.path=path
         self.enabled=True
@@ -32,6 +35,9 @@ class InboxSync:
             with closing(self.connect()) as db,db:
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,minutes INTEGER NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_account(account_id INTEGER PRIMARY KEY,platform TEXT NOT NULL,due REAL NOT NULL,result TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS inbox_history_due(key TEXT PRIMARY KEY,due REAL NOT NULL)")
+                db.execute("DELETE FROM inbox_history_due WHERE due<?",(time.time()-86400,))
+                self.history_due=dict(db.execute("SELECT key,due FROM inbox_history_due"))
                 db.execute("INSERT OR IGNORE INTO inbox_poll_config VALUES(1,1,15)")
                 self.enabled,self.minutes=db.execute("SELECT enabled,minutes FROM inbox_poll_config WHERE id=1").fetchone()
                 for ident,platform,due,raw in db.execute("SELECT account_id,platform,due,result FROM inbox_poll_account"):
@@ -94,6 +100,86 @@ class InboxSync:
             raise
         return True
 
+    def history_key(self,account,conv):
+        return hashlib.sha256(json.dumps([account["platform"],account["id"],conv],ensure_ascii=False).encode()).hexdigest()
+
+    def reserve_history(self,account,conv,now,interval=900):
+        key=self.history_key(account,conv)
+        with self.lock:
+            if self.history_due.get(key,0)>now:
+                return False
+            self.history_due={k:v for k,v in self.history_due.items() if v>now}
+            due=now+interval
+            if self.path is not None:
+                with closing(self.connect()) as db,db:
+                    db.execute("DELETE FROM inbox_history_due WHERE due<=?",(now,))
+                    db.execute("INSERT OR REPLACE INTO inbox_history_due VALUES(?,?)",(key,due))
+            self.history_due[key]=due
+            return True
+
+    def history_candidates(self,wb,account):
+        # Compare the latest known real message with the conversation summary.
+        # A placeholder is not a history record. Prefer changed conversations,
+        # then recent threads whose history has never been filled.
+        return catalog.rows(wb.source,"""SELECT c.conv_id,c.last_time,
+            (SELECT COUNT(*) FROM dmmessage m WHERE m.account_id=c.account_id
+             AND m.platform=c.platform AND m.conv_id=c.conv_id AND m.msg_id NOT LIKE 'last:%') AS known,
+            (SELECT MAX(m.create_time) FROM dmmessage m WHERE m.account_id=c.account_id
+             AND m.platform=c.platform AND m.conv_id=c.conv_id AND m.msg_id NOT LIKE 'last:%') AS newest
+            FROM dmconversation c WHERE c.account_id=? AND c.platform=?
+            AND c.last_time>=? AND c.conv_id!=''
+            ORDER BY c.last_time DESC,c.id DESC LIMIT 100""",
+            (account["id"],account["platform"],int(time.time())-7*86400))
+
+    def fill_history(self,wb,account,automatic):
+        result={"history_checked":0,"history_fetched":0,"history_deferred":0,"history_failed":0}
+        try:
+            rows=self.history_candidates(wb,account)
+        except (sqlite3.Error,OSError,ValueError) as exc:
+            record(wb.logger,exc,"CreatorHub","检查待补拉私信",platform=account["platform"])
+            result["history_failed"]=1
+            return result
+        candidates=[r for r in rows if r["known"]<10 or (r["newest"] or 0)<r["last_time"]]
+        candidates.sort(key=lambda r:((r["newest"] or 0)>=r["last_time"],self.history_due.get(self.history_key(account,r["conv_id"]),0),-r["last_time"]))
+        for row in candidates:
+            if result["history_checked"]>=3 or wb.stop_event.is_set():
+                break
+            with self.lock:
+                if automatic and not self.enabled:
+                    break
+            conv=row["conv_id"]
+            if not isinstance(conv,str) or not conv or len(conv)>1024 or any(ord(c)<32 for c in conv):
+                continue
+            if not self.reserve_history(account,conv,time.time(),interval=3600):
+                continue
+            result["history_checked"]+=1
+            try:
+                response=catalog.call(wb.upstream_port,
+                    f"/api/accounts/{account['id']}/dm/conversations/{quote(conv,safe='')}/fetch-history",timeout=120)
+                if not isinstance(response,dict) or response.get("ok") is not True:
+                    result["history_failed"]+=1
+                    break
+                if response.get("skipped") is True:
+                    result["history_deferred"]+=1
+                    break
+                fetched=response.get("fetched",0)
+                if type(fetched) is int and 0<=fetched<=10000:
+                    result["history_fetched"]+=fetched
+            except Exception as exc:
+                result["history_failed"]+=1
+                record(wb.logger,exc,"CreatorHub","补拉私信历史",platform=account["platform"])
+                break
+        return result
+
+    def manual_history(self,wb,ident,conv):
+        from . import inbox
+        if not self.gate.acquire(blocking=False):
+            return {"skipped":True,"fetched":0,"busy":True}
+        try:
+            return inbox.history(wb,ident,conv)
+        finally:
+            self.gate.release()
+
     def sync_one(self,wb,account,automatic=False):
         ident,platform=account["id"],account["platform"]
         if platform not in SUPPORTED or account["status"]!="active":
@@ -130,6 +216,8 @@ class InboxSync:
             finally:
                 if conn is not None:
                     conn.close()
+            if result["state"]=="collected" and platform=="douyin":
+                result.update(self.fill_history(wb,account,automatic))
             # Honor upstream deferral and avoid tight loops on login or verification failures.
             finished=time.time()
             with self.lock:
