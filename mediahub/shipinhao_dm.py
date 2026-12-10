@@ -6,6 +6,7 @@ or external service. Endpoint/field evidence: social-harvest's public
 weixin-channels documentation and shared.js (Apache-2.0); this is an
 independent bounded Python implementation, not copied adapter source.
 """
+import asyncio
 from collections import defaultdict
 from datetime import datetime
 import json
@@ -21,6 +22,7 @@ MAX_PAGES=3
 MAX_NEW_PAGES=2
 MAX_ROWS=1000
 MAX_THREADS=30
+COLLECTION_TIMEOUT=100
 
 
 class ReadError(ValueError):
@@ -175,45 +177,57 @@ async def read_pages(page,name,cursor,max_pages,max_rows):
 async def collect(mgr,identity):
     page=None
     try:
-        page=await mgr.new_page(identity,block_media=False)
-        await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
-        if not page.url.startswith(ORIGIN+"/platform/private_msg"):
-            return [],"logged_out:视频号私信页面未就绪"
-        own=await read(page,"get-finder-username",{})
-        self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
-        if not self_uid:
-            return [],"logged_out:无法确认视频号登录账号"
-        rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
-        # Use the terminal history cursor for the new-message read. Never
-        # advance past a truncated history window or an ambiguous cursor.
-        if complete and cursor and len(rows)<MAX_ROWS:
-            fresh,_,_=await read_pages(page,"get-new-msg",cursor,MAX_NEW_PAGES,MAX_ROWS-len(rows))
-            rows.extend(fresh)
-        # Bound session lookups to the most recent observed conversations.
-        candidates=normalize(rows,{},self_uid)
-        profiles={}
-        if candidates:
-            info=await read(page,"get-session-info",{"sessionId":[c["conv_id"] for c in candidates]})
-            if not isinstance(info.get("sessionInfo"),list):
-                raise ReadError("invalid_response:视频号会话信息字段未确认")
-            wanted={c["conv_id"] for c in candidates}
-            profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
-                      if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
-        result=normalize(rows,profiles,self_uid)
-        if rows and not result:
-            return [],"not_captured:视频号返回消息但无法验证消息身份"
-        return result,""
+        async with asyncio.timeout(COLLECTION_TIMEOUT):
+            page=await mgr.new_page(identity,block_media=False)
+            await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
+            if not page.url.startswith(ORIGIN+"/platform/private_msg"):
+                return [],"logged_out:视频号私信页面未就绪"
+            own=await read(page,"get-finder-username",{})
+            self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
+            if not self_uid:
+                return [],"logged_out:无法确认视频号登录账号"
+            rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
+            # Use the terminal history cursor for the new-message read. Never
+            # advance past a truncated history window or an ambiguous cursor.
+            limited=not complete
+            if complete and cursor and len(rows)<MAX_ROWS:
+                fresh,_,fresh_complete=await read_pages(page,"get-new-msg",cursor,MAX_NEW_PAGES,MAX_ROWS-len(rows))
+                rows.extend(fresh)
+                limited=not fresh_complete
+            elif complete and len(rows)>=MAX_ROWS:
+                limited=True
+            # Bound session lookups to the most recent observed conversations.
+            candidates=normalize(rows,{},self_uid)
+            profiles={}
+            if candidates:
+                info=await read(page,"get-session-info",{"sessionId":[c["conv_id"] for c in candidates]})
+                if not isinstance(info.get("sessionInfo"),list):
+                    raise ReadError("invalid_response:视频号会话信息字段未确认")
+                wanted={c["conv_id"] for c in candidates}
+                profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
+                          if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
+            result=normalize(rows,profiles,self_uid)
+            if (rows or limited) and not result:
+                return [],"not_captured:视频号消息读取不完整，未确认空会话"
+            # Mark a bounded or partially normalized collection explicitly.
+            accepted=sum(len(c["messages"]) for c in result)
+            limited=limited or accepted<len(rows)
+            for thread in result:
+                thread["collection_limited"]=limited
+            return result,""
     except ReadError as exc:
         return [],str(exc)
+    except TimeoutError:
+        return [],"not_captured:视频号采集超出本轮时限"
     except Exception:
         return [],"not_captured:视频号私信页面读取失败"
     finally:
         if page is not None:
             try:
-                await mgr.finish_page(identity,page)
+                await asyncio.wait_for(mgr.finish_page(identity,page),timeout=8)
             except Exception:
                 try:
-                    await page.close()
+                    await asyncio.wait_for(page.close(),timeout=3)
                 except Exception:
                     pass
 
@@ -256,4 +270,6 @@ def persist(account_id,threads):
                 s.add(msg)
                 count+=1
         s.commit()
-    return {"ok":True,"fetched":len(threads),"added":added,"messages":count,"source":"browser"}
+    return {"ok":True,"fetched":len(threads),"added":added,"messages":count,"source":"browser",
+            "partial":any(t.get("collection_limited",False) for t in threads),
+            "under_ten":sum(len(t["messages"])<10 for t in threads)}
