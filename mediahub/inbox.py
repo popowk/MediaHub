@@ -52,13 +52,19 @@ def conversations(source, ident):
         FROM dmconversation WHERE account_id=? AND platform=?
         ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"]))
 
-def aggregate_conversations(source,ident=None,unread=False,search=""):
+def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False):
     """Experimental summaries only appear in an explicitly selected account."""
     selected=account(source,ident,experimental=True) if ident is not None else None
     experiment=bool(selected and selected["platform"] in EXPERIMENTAL)
     if type(unread) is not bool or not isinstance(search,str) or len(search)>100:
         raise ValueError("无效会话筛选")
     search=search.strip()
+    if type(archived) is not bool:
+        raise ValueError("无效历史会话筛选")
+    if archived:
+        if unread or experiment:
+            return []
+        return archived_conversations(source,ident,search)
     return catalog.rows(source,"""SELECT c.account_id,c.platform,c.conv_id,c.peer_nickname,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
@@ -73,6 +79,29 @@ def aggregate_conversations(source,ident=None,unread=False,search=""):
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
         (int(experiment),ident,ident,int(unread),search,search,search,search,search))
 
+def archived_conversations(source,ident,search):
+    # Only real messages for existing supported accounts, never orphan summaries.
+    # Query this larger history set only when the operator explicitly opens it.
+    return catalog.rows(source,"""WITH latest AS (
+        SELECT m.account_id,m.platform,m.conv_id,m.text,m.create_time,m.id,
+        ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
+                           ORDER BY m.create_time DESC,m.id DESC) AS rn
+        FROM dmmessage m JOIN douyinaccount a ON a.id=m.account_id AND a.platform=m.platform
+        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND m.msg_id!=''
+        AND m.msg_id NOT LIKE 'last:%' AND (? IS NULL OR m.account_id=?)
+        AND NOT EXISTS (SELECT 1 FROM dmconversation c
+            WHERE c.account_id=m.account_id AND c.platform=m.platform AND c.conv_id=m.conv_id)
+        )
+        SELECT l.account_id,l.platform,l.conv_id,'历史会话（联系人未知）' AS peer_nickname,
+        l.text AS last_text,l.create_time AS last_time,0 AS unread_count,1 AS archived,
+        COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
+        FROM latest l JOIN douyinaccount a ON a.id=l.account_id AND a.platform=l.platform
+        WHERE l.rn=1 AND (?='' OR instr(lower(COALESCE(l.text,'')),lower(?))>0
+            OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
+            OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
+        ORDER BY l.create_time DESC,l.id DESC LIMIT 200""",(ident,ident,search,search,search,search))
+
+
 def mark_read(wb,ident,conv_id):
     a,c=conversation(wb.source,ident,conv_id)
     wb.upstream_status.require()
@@ -82,7 +111,7 @@ def mark_read(wb,ident,conv_id):
         raise ValueError("本地已读状态未确认")
     return {"ok":True,"scope":"local"}
 
-def conversation(source,ident,conv_id,*,experimental=False):
+def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):
     a=account(source,ident,experimental=experimental)
     if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
         raise ValueError("无效会话")
@@ -90,11 +119,15 @@ def conversation(source,ident,conv_id,*,experimental=False):
         FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1""",
         (ident,a["platform"],conv_id))
     if not rows:
+        if allow_archive and a["platform"] in SUPPORTED and catalog.rows(source,
+                """SELECT 1 FROM dmmessage WHERE account_id=? AND platform=? AND conv_id=?
+                   AND msg_id!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
+            return a,{"conv_id":conv_id,"archived":True}
         raise ValueError("会话不存在，请先同步")
     return a,rows[0]
 
 def messages(source,ident,conv_id,limit=30):
-    a,c=conversation(source,ident,conv_id,experimental=True)
+    a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
     if type(limit) is not int or not 10<=limit<=100:
         raise ValueError("消息数量必须为10至100")
     if a["platform"] in EXPERIMENTAL:
@@ -106,16 +139,18 @@ def messages(source,ident,conv_id,limit=30):
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
         CASE WHEN msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
+        AND (?=0 OR (msg_id!='' AND msg_id NOT LIKE 'last:%'))
         AND (msg_id NOT LIKE 'last:%' OR NOT EXISTS (
             SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
             AND real.platform=m.platform AND real.conv_id=m.conv_id
             AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
             AND real.direction=m.direction AND real.text=m.text))
-        ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],limit+1))
+        ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],int(bool(c.get("archived"))),limit+1))
     window=list(reversed(rows[:limit]))
     return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
-            "summary_count":sum(bool(r["summary_only"]) for r in window)}
+            "summary_count":sum(bool(r["summary_only"]) for r in window),
+            "archived":bool(c.get("archived"))}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
