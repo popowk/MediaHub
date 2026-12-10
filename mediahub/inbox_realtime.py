@@ -130,3 +130,38 @@ class InboxRealtime:
             self.set_state(ident,"fallback")
             with self.lock:
                 self.next_due[ident]=time.monotonic()+delay
+
+def xhs_realtime_status(wb, account_id=None):
+    """Expose only safe state from CreatorHub's native XHS observer."""
+    wb.upstream_status.require()
+    settings=catalog.call(wb.upstream_port,"/api/settings/engine",method="GET")
+    values=settings.get("values",{})
+    monitor=values.get("xhs_dm_monitor_enabled")
+    realtime=values.get("xhs_dm_realtime_enabled")
+    if type(monitor) is not bool or type(realtime) is not bool:
+        raise ValueError("原版小红书实时监控配置不可用")
+    result={"enabled":monitor and realtime,"monitor_enabled":monitor,
+            "realtime_enabled":realtime,"auto_reply_enabled":values.get("xhs_dm_auto_reply_enabled") is True}
+    if account_id is not None:
+        if type(account_id) is not int or account_id<=0 or not any(
+                a["id"]==account_id and a["platform"]=="xhs" for a in catalog.accounts(wb.source,"xhs")):
+            raise ValueError("无效小红书账号")
+        data=catalog.call(wb.upstream_port,f"/api/accounts/{account_id}/dm/automation/status",method="GET")
+        state=data.get("realtime") or {}
+        label=state.get("state")
+        result["account"]={"account_id":account_id,"connected":state.get("connected") is True,
+            "state":label if label in ("waiting","connecting","connected","reconnecting","logged_out","polling","fallback") else "waiting"}
+    return result
+
+
+def configure_xhs_realtime(wb, enabled):
+    if type(enabled) is not bool:
+        raise ValueError("无效小红书实时接收设置")
+    wb.upstream_status.require()
+    # Update only native read-monitor fields, never auto-reply or risk settings.
+    result=catalog.call(wb.upstream_port,"/api/settings/engine",
+        {"xhs_dm_monitor_enabled":enabled,"xhs_dm_realtime_enabled":enabled},method="PUT")
+    values=result.get("values",{})
+    if values.get("xhs_dm_monitor_enabled") is not enabled or values.get("xhs_dm_realtime_enabled") is not enabled:
+        raise ValueError("小红书实时配置尚未确认")
+    return {"enabled":enabled}
