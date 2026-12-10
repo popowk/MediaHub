@@ -39,3 +39,26 @@ class WorkLabelsTest(unittest.TestCase):
             self.assertEqual(len(labels.group(dbpath,"产品演示")["rows"]),1)
             with closing(sqlite3.connect(dbpath)) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM accountwork").fetchone()[0],3)
+
+    def test_metric_sort_applies_before_pagination_and_unknowns_last(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"upstream.db"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,media_type TEXT,create_time INTEGER,fetched_at TEXT,status TEXT,play_count INTEGER,like_count INTEGER,comment_count INTEGER,share_count INTEGER,collect_count INTEGER)")
+                db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",[
+                    (n,"douyin",1,str(n),"test","video",n,"2026-12-09","",
+                     9999 if n==1 else None if n==2 else 0 if n==3 else n,
+                     n,0,0,0) for n in range(1,106)])
+            labels=WorkLabels(Store(root/"metrics.sqlite"))
+            first=labels.list_works(source,sort="plays")
+            self.assertEqual(first[0]["item_id"],"1")
+            self.assertEqual(first[1]["item_id"],"105")
+            self.assertEqual(len(first),101)
+            second=labels.list_works(source,sort="plays",offset=100)
+            self.assertEqual(len(second),5)
+            self.assertEqual({r["item_id"] for r in second[-2:]},{"2","3"})
+            self.assertEqual(labels.list_works(source,sort="likes")[0]["item_id"],"105")
+            self.assertEqual(labels.list_works(source,sort="oldest")[0]["item_id"],"1")
+            with self.assertRaises(ValueError):
+                labels.list_works(source,sort="w.id; DROP TABLE accountwork")
