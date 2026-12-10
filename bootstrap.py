@@ -92,7 +92,7 @@ def repair_dm_scope(source: Path) -> str:
     canonical=lf.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1) if lf.count(DM_HISTORY_NEW)==1 else lf
     if canonical.count(new) == 1 and blob_sha(canonical.replace(new,old,1)) == original_sha:
         return "already_fixed"
-    if blob_sha(lf) != original_sha or lf.count(old) != 1:
+    if blob_sha(canonical) != original_sha or lf.count(old) != 1:
         return "skipped_unrecognized_source"
     line_end = b"\r\n" if b"\r\n" in raw else b"\n"
     updated = raw.replace(old.replace(b"\n",line_end),new.replace(b"\n",line_end),1)
