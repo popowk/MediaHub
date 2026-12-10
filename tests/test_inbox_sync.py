@@ -337,3 +337,65 @@ class InboxSyncTest(unittest.TestCase):
         for override in ({"business_code":123},{"state":"verification_required"},
                          {"state":"rate_limited"},{"stage":"unknown"},{"remote_http":403}):
             self.assertEqual(InboxSync.manual_due("shipinhao",{**previous,**override},13600),13600)
+
+    def test_confirmed_manual_retry_of_failed_collection(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":1,"platform":"shipinhao","status":"active"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            task.configure(True,15,True)
+            task.save(1,"shipinhao",{"state":"upstream_error","http_status":400,
+                       "remote_http":201,"stage":"get-finder-username","finished":10000},13600)
+            task=InboxSync(path)
+            with patch("mediahub.inbox_sync.time.time",return_value=10001),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                blocked=task.sync_one(wb,account,experimental=True)
+                self.assertEqual(blocked["force_retry_at"],10000)
+                self.assertNotIn("force_retry_at",task.sync_one(wb,account,automatic=True))
+                with self.assertRaises(ValueError):
+                    task.sync_one(wb,account,experimental=True,force_retry_at=9999)
+                with self.assertRaises(ValueError):
+                    task.sync_one(wb,account,automatic=True,force_retry_at=10000)
+                connection.assert_not_called()
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":1}'
+                result=task.sync_one(wb,account,experimental=True,force_retry_at=10000)
+                self.assertEqual(result["state"],"collected")
+                connection.assert_called_once()
+                with self.assertRaises(ValueError):
+                    task.sync_one(wb,account,experimental=True,force_retry_at=10000)
+                connection.assert_called_once()
+
+    def test_confirmed_retry_never_overrides_platform_risk_or_uncertainty(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":1,"platform":"douyin","status":"active"}
+        task=InboxSync()
+        cases=[{"state":state} for state in ("deferred","uncertain","syncing","rate_limited",
+                    "login_required","verification_required","unsupported","collected","empty")]
+        cases.extend({"state":"upstream_error",**fields} for fields in (
+            {"remote_http":429},{"http_status":403},{"business_code":123},{"remote_http":401}))
+        with patch("mediahub.inbox_sync.time.time",return_value=10001),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            for previous in cases:
+                with self.subTest(previous=previous):
+                    task.save(1,"douyin",{"finished":10000,**previous},13600)
+                    self.assertNotIn("force_retry_at",task.sync_one(wb,account))
+                    with self.assertRaises(ValueError):
+                        task.sync_one(wb,account,force_retry_at=10000)
+            connection.assert_not_called()
+            task.save(1,"douyin",{"state":"upstream_error","finished":10000},13600)
+            task.gate.acquire()
+            try:
+                self.assertEqual(task.sync_one(wb,account,force_retry_at=10000)["state"],"busy")
+            finally:
+                task.gate.release()
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"fetched":0,"skipped":true}'
+            self.assertEqual(task.sync_one(wb,account,force_retry_at=10000)["state"],"deferred")
+            self.assertNotIn("force_retry_at",task.sync_one(wb,account))
+            connection.assert_called_once()
