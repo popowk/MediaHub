@@ -6,7 +6,7 @@ import json
 import re
 
 SUPPORTED=("douyin","xhs")
-EXPERIMENTAL=("kuaishou",)
+EXPERIMENTAL=("kuaishou","shipinhao")
 READABLE=SUPPORTED+EXPERIMENTAL
 
 def account_directory(source,accounts):
@@ -69,7 +69,7 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
-        WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform='kuaishou'))
+        WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform IN ('kuaishou','shipinhao')))
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
         AND (?='' OR instr(lower(COALESCE(c.peer_nickname,'')),lower(?))>0
@@ -130,7 +130,7 @@ def messages(source,ident,conv_id,limit=30):
     a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
     if type(limit) is not int or not 10<=limit<=100:
         raise ValueError("消息数量必须为10至100")
-    if a["platform"] in EXPERIMENTAL:
+    if a["platform"]=="kuaishou":
         # Generic upstream parsing does not establish direction or message ID.
         # Expose only the conversation preview, never pretend it is history.
         rows=catalog.rows(source,"SELECT last_text,last_time FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1",(ident,a["platform"],c["conv_id"]))
@@ -150,7 +150,7 @@ def messages(source,ident,conv_id,limit=30):
     return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
-            "archived":bool(c.get("archived"))}
+            "archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao"}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
