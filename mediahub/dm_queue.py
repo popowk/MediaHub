@@ -9,6 +9,7 @@ import sqlite3
 import time
 from urllib.error import HTTPError
 
+from .message_display import display_message
 from .metrics import PLATFORMS
 from .notifications import deliver, beijing_time, account_display, PLATFORM_NAMES, provider_name
 from .diagnostics import describe, display, service_host
@@ -40,7 +41,7 @@ def dm_message(source, queued):
                     if (item["direction"]=="in" and item["platform"]==platform
                             and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
                             and message_identity(item)==queued["event_id"]):
-                        text=item["text"]
+                        text=display_message(platform,item["text"])
                         if isinstance(text,str) and text.strip():
                             body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
                         else:
