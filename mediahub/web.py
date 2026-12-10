@@ -410,9 +410,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         elif parts.path.endswith("/aggregate"):
                             scope=param("account","all")
                             unread=param("unread","0")
-                            if unread not in ("0","1"):
-                                raise ValueError("无效未读筛选")
-                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"))
+                            archived=param("archived","0")
+                            if unread not in ("0","1") or archived not in ("0","1"):
+                                raise ValueError("无效会话筛选")
+                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1")
                         elif parts.path.endswith("/reply-status"):
                             result=inbox.reply_status(workbench.source,int(param("account")),param("conv"))
                         else:
