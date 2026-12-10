@@ -9,6 +9,12 @@ from mediahub.inbox_sync import InboxSync
 
 
 class InboxSyncTest(unittest.TestCase):
+    def setUp(self):
+        # Tests for the account scheduler use mock workbenches, not databases.
+        candidates=patch.object(InboxSync,"history_candidates",return_value=[])
+        self.candidates=candidates.start()
+        self.addCleanup(candidates.stop)
+
     def test_active_supported_accounts_only_and_cooldown(self):
         wb=Mock(upstream_port=53271)
         wb.stop_event=threading.Event()
@@ -93,3 +99,44 @@ class InboxSyncTest(unittest.TestCase):
             start.assert_called_once_with(wb,automatic=True)
             task.tick(wb)
             start.assert_called_once()
+
+    def test_changed_threads_are_filled_with_bounded_requests(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":1,"platform":"douyin","status":"active"}
+        self.candidates.return_value=[
+            {"conv_id":f"thread:{i}","known":15 if i==0 else 1,
+             "newest":100 if i==0 else 0,"last_time":100} for i in range(6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            with patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection, patch("mediahub.inbox_sync.catalog.call",return_value={"ok":True,"fetched":30}) as history:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":6}'
+                result=task.sync_one(wb,account)
+                self.assertEqual(result["history_checked"],3)
+                self.assertEqual(result["history_fetched"],90)
+                self.assertEqual(history.call_count,3)
+                self.assertTrue(all("/fetch-history" in c.args[1] for c in history.call_args_list))
+                self.assertFalse(any("thread%3A0" in c.args[1] for c in history.call_args_list))
+                restored=InboxSync(path)
+                self.assertEqual(restored.sync_one(wb,account)["state"],"deferred")
+                self.assertFalse(restored.reserve_history(account,"thread:1",__import__("time").time()))
+
+    def test_history_stops_on_upstream_deferral(self):
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        account={"id":1,"platform":"douyin","status":"active"}
+        self.candidates.return_value=[{"conv_id":str(i),"known":0,"newest":0,"last_time":100} for i in range(5)]
+        task=InboxSync()
+        with patch("mediahub.inbox_sync.catalog.call",return_value={"ok":True,"skipped":True}) as history:
+            result=task.fill_history(wb,account,False)
+            self.assertEqual(result["history_deferred"],1)
+            self.assertEqual(history.call_count,1)
+        task.gate.acquire()
+        try:
+            self.assertTrue(task.manual_history(wb,1,"1")["busy"])
+        finally:
+            task.gate.release()
