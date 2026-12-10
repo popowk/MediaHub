@@ -24,3 +24,47 @@ class NotificationTest(unittest.TestCase):
                     "https://open.feishu.cn@evil.example/open-apis/bot/v2/hook/abcdefgh"]:
             with self.assertRaises(ValueError):
                 validate_url(url)
+
+
+    def test_dingtalk_signed_text_and_legacy_feishu_compatibility(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from urllib.parse import urlsplit, parse_qs
+        from mediahub.notifications import deliver, beijing_time
+        n=Notifications()
+        old="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+        ding="https://oapi.dingtalk.com/robot/send?access_token=abcdefgh"
+        n.add("old",old,dm_enabled=True)
+        route=n.routes()["old"]["route_id"]
+        n.add("old",old,dm_enabled=True)
+        self.assertEqual(n.routes()["old"]["route_id"],route)
+        n.add("ding",ding,"SEC-test",provider="dingtalk")
+        self.assertEqual(n.public()[1]["provider"],"dingtalk")
+        self.assertNotIn("SEC-test",str(n.public()))
+        self.assertNotIn("abcdefgh",str(n.public()))
+        with patch("mediahub.notifications.build_opener") as opener, patch("mediahub.notifications.time.time",return_value=1700000000):
+            response=opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value=b'{"errcode":0,"errmsg":"ok"}'
+            deliver(n.targets["ding"],"MediaHub 私信")
+            request=opener.return_value.open.call_args.args[0]
+            params=parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(params["timestamp"],["1700000000000"])
+            expected=base64.b64encode(hmac.new(b"SEC-test",b"1700000000000\nSEC-test",hashlib.sha256).digest()).decode()
+            self.assertEqual(params["sign"],[expected])
+            self.assertEqual(json.loads(request.data),{"msgtype":"text","text":{"content":"MediaHub 私信"}})
+            response.read.return_value=b'{"errcode":310000,"errmsg":"private token"}'
+            from mediahub.diagnostics import ProviderError
+            with self.assertRaises(ProviderError):
+                deliver(n.targets["ding"],"test")
+            response.read.return_value=b'{"code":0}'
+            deliver(n.targets["old"],"legacy")
+            request=opener.return_value.open.call_args.args[0]
+            self.assertEqual(json.loads(request.data),{"msg_type":"text","content":{"text":"legacy"}})
+        self.assertEqual(beijing_time("2026-12-10T02:11:00+00:00"),"2026-12-10 10:11:00")
+        for bad in ("http://oapi.dingtalk.com/robot/send?access_token=abcdefgh",
+                    "https://oapi.dingtalk.com.evil.org/robot/send?access_token=abcdefgh",
+                    ding+"&sign=untrusted",ding+"#frag"):
+            with self.assertRaises(ValueError):
+                validate_url(bad,"dingtalk")
