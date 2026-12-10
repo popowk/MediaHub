@@ -205,6 +205,10 @@ def main():
                 expect(page.locator("#snapshot-rows")).to_contain_text("播放")
                 page.locator("#detail-close").click()
                 # Simulated inbox: never send to a real platform or customer.
+                # Capture subscriptions without relying on a live account or a
+                # reconnecting HTTP mock. Feed a native event via onmessage.
+                page.evaluate("""()=>{for(const stream of inboxNativeStreams.values())stream.close();inboxNativeStreams.clear();
+                  window.EventSource=class {constructor(url){this.url=url;} addEventListener(){} close(){} };}""")
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
                     {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True,"unread":3},
                     {"id":2,"platform":"xhs","name":"运营账号 B","status":"active","supported":True,"unread":0},
@@ -283,6 +287,14 @@ def main():
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
                 expect(page.locator("#location-title")).to_have_text("私信管理")
                 expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
+                expect(page.locator(".inbox-conversation").filter(has_text="客户 A").locator(".inbox-conversation-badge")).to_have_text("1")
+                assert page.evaluate("""()=>inboxNativeStreams.get(2)?.url.endsWith("account_id=2")""")
+                conversations[1]["unread_count"]=2
+                page.evaluate("""()=>inboxNativeStreams.get(2).onmessage({data:JSON.stringify({type:"unread",account_id:2,conv_id:"c:1",unread_count:2})})""")
+                expect(page.locator(".inbox-conversation").filter(has_text="客户 B").locator(".inbox-conversation-badge")).to_have_text("2",timeout=2500)
+                conversations[1]["unread_count"]=0
+                page.evaluate("""()=>inboxNativeStreams.get(2).onmessage({data:JSON.stringify({type:"unread",account_id:2,conv_id:"c:1",unread_count:0})})""")
+                expect(page.locator(".inbox-conversation").filter(has_text="客户 B").locator(".inbox-conversation-badge")).to_have_count(0,timeout=2500)
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
