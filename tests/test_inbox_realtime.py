@@ -61,3 +61,24 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertNotIn(99,task.workers)
             self.assertEqual(len(task.workers),MAX_STREAMS)
             directory.assert_called_once_with(self.wb.source,"douyin")
+
+    def test_xhs_native_realtime_configuration_preserves_auto_reply_and_risk(self):
+        from mediahub.inbox_realtime import configure_xhs_realtime, xhs_realtime_status
+        values={"xhs_dm_monitor_enabled":True,"xhs_dm_realtime_enabled":True,
+                "xhs_dm_auto_reply_enabled":False}
+        with patch("mediahub.inbox_realtime.catalog.call") as call,patch(
+                "mediahub.inbox_realtime.catalog.accounts",return_value=[{"id":1,"platform":"xhs"}]):
+            call.return_value={"values":values}
+            self.assertEqual(configure_xhs_realtime(self.wb,True),{"enabled":True})
+            call.assert_called_once_with(self.wb.upstream_port,"/api/settings/engine",
+                {"xhs_dm_monitor_enabled":True,"xhs_dm_realtime_enabled":True},method="PUT")
+            call.reset_mock()
+            call.side_effect=[{"values":values},{"realtime":{"state":"connected","connected":True,
+                              "url":"private-socket-url","last_push_at":"private"}}]
+            status=xhs_realtime_status(self.wb,1)
+            self.assertTrue(status["enabled"])
+            self.assertTrue(status["account"]["connected"])
+            self.assertFalse(status["auto_reply_enabled"])
+            self.assertNotIn("private",str(status))
+            with self.assertRaises(ValueError):
+                configure_xhs_realtime(self.wb,"true")
