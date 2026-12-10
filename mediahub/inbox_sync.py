@@ -183,7 +183,7 @@ class InboxSync:
 
     def sync_one(self,wb,account,automatic=False,*,experimental=False):
         ident,platform=account["id"],account["platform"]
-        preview=platform=="kuaishou" and experimental and not automatic
+        preview=platform in ("kuaishou","shipinhao") and experimental and not automatic
         if (platform not in SUPPORTED and not preview) or account["status"]!="active":
             raise ValueError("账号未登录或平台暂不支持私信")
         # Manual, aggregate and scheduled reads share the same admission gate.
