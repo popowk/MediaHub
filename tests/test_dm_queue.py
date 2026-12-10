@@ -96,7 +96,7 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(sum("new message" in m for m in messages),1)
                 self.assertFalse(any("do not expose" in m or "sent reply" in m for m in messages))
 
-    def test_video_channel_notifications_require_explicit_route_and_real_incoming_id(self):
+    def test_video_channel_notifications_include_all_platform_routes_and_real_incoming_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.db"
             queue=DMQueue(Path(tmp)/"queue.db")
@@ -117,9 +117,13 @@ class QueueTest(unittest.TestCase):
                     (6,"shipinhao",2,"c","m4",now-20,"in","other account"),
                     (7,"shipinhao",1,"c","m5",now-120,"in","old"),
                 ])
-            self.assertEqual(queue.scan(source,n),1)
+            self.assertEqual(queue.scan(source,n),3)
             self.assertEqual(queue.scan(source,n),0)
             with patch("mediahub.dm_queue.deliver") as deliver:
-                self.assertEqual(queue.drain(n,source=source),1)
-                self.assertIn("你好",deliver.call_args.args[1])
-                self.assertEqual(queue.list()[0]["target"],"channels")
+                self.assertEqual(queue.drain(n,source=source),3)
+                bodies=[call.args[1] for call in deliver.call_args_list]
+                self.assertEqual(sum("你好" in body for body in bodies),2)
+                self.assertEqual(sum("other account" in body for body in bodies),1)
+                self.assertFalse(any("summary" in body or "outbound" in body or "unknown" in body or "duplicate" in body for body in bodies))
+                self.assertEqual(sorted(row["target"] for row in queue.list()),["all","all","channels"])
+                self.assertEqual(queue.drain(n,source=source),0)
