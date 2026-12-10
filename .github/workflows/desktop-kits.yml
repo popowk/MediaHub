@@ -75,11 +75,20 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: bash packaging/build_macos.sh "$PWD/payload" "$PWD/out/MediaHub-macOS.dmg" "$PWD/mediahub-source.zip"
+      - name: Fetch shared build tool from this workflow revision
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .build-tools
+          sparse-checkout: packaging/build_windows.ps1
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Build Windows EXE
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & ./packaging/build_windows.ps1 -Tag "$env:RELEASE_TAG" -Payload "$pwd/payload" -Output "$pwd/out"
+          & ./.build-tools/packaging/build_windows.ps1 -Tag "$env:RELEASE_TAG" -Payload "$pwd/payload" -Output "$pwd/out" -InstallerScript "$pwd/packaging/windows.iss"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
