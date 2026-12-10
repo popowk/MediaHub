@@ -1,0 +1,74 @@
+import asyncio
+import json
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from mediahub import shipinhao_dm as dm
+
+
+class VideoChannelAdapterTest(unittest.TestCase):
+    def test_identity_and_direction_are_not_invented(self):
+        now=int(time.time())-5
+        rows=[
+            {"sessionId":"thread","svrMsgId":9007199254740993,"ts":now,"fromUsername":"peer","toUsername":"self","textMsg":{"content":"incoming"}},
+            {"sessionId":"thread","svrMsgId":"out","ts":now,"fromUsername":"self","toUsername":"peer","textMsg":{"content":"outgoing"}},
+            {"sessionId":"thread","svrMsgId":"unknown","ts":now,"textMsg":{"content":"unknown"}},
+            {"sessionId":"thread","ts":now,"textMsg":{"content":"no id"}},
+            {"sessionId":"thread","svrMsgId":"bad","ts":0,"textMsg":{"content":"bad timestamp"}},
+        ]
+        out=dm.normalize(rows+rows[:1],{"thread":{"username":"peer","nickname":"Customer"}},"self")
+        self.assertEqual(len(out),1)
+        self.assertEqual(out[0]["peer_nickname"],"Customer")
+        self.assertEqual(len(out[0]["messages"]),3)
+        by_id={m["msg_id"]:m for m in out[0]["messages"]}
+        self.assertEqual(by_id["9007199254740993"]["direction"],"in")
+        self.assertEqual(by_id["out"]["direction"],"out")
+        self.assertEqual(by_id["unknown"]["direction"],"unknown")
+
+    def test_bounded_read_collection_uses_existing_page_and_preserves_ids(self):
+        now=int(time.time())-5
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock())
+        result=[
+            {"data":{"finderUsername":"self"}},
+            {"data":{"msg":[{"sessionId":"t","svrMsgId":9007199254740993+i,"ts":now+i,"fromUsername":"peer","toUsername":"self","textMsg":{"content":str(i)}} for i in range(12)],"isContinue":False}},
+            {"data":{"sessionInfo":[{"sessionId":"t","username":"peer","nickname":"Customer"}]}},
+        ]
+        page.evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps(r)} for r in result])
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page))
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(err,"")
+        self.assertEqual(len(threads[0]["messages"]),12)
+        self.assertEqual(threads[0]["messages"][0]["msg_id"],"9007199254740993")
+        urls=[c.args[1]["url"] for c in page.evaluate.call_args_list]
+        self.assertEqual(urls,[dm.ORIGIN+dm.PREFIX+n for n in ("get-finder-username","get-history-msg","get-session-info")])
+        page.close.assert_awaited_once()
+
+    def test_permission_failure_stops_without_retry(self):
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+                             evaluate=AsyncMock(return_value={"status":403}))
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page))
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(threads,[])
+        self.assertTrue(err.startswith("verification_required:"))
+        page.evaluate.assert_awaited_once()
+        page.close.assert_awaited_once()
+
+    def test_unverified_endpoint_and_wrong_origin_are_blocked(self):
+        page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock())
+        with self.assertRaises(dm.ReadError):
+            asyncio.run(dm.read(page,"send-msg",{}))
+        page.url="https://example.org/platform/private_msg"
+        with self.assertRaises(dm.ReadError):
+            asyncio.run(dm.read(page,"get-history-msg",{}))
+        page.evaluate.assert_not_awaited()
+
+    def test_unknown_schema_is_not_empty_success(self):
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+            evaluate=AsyncMock(side_effect=[{"status":200,"body":'{"data":{"finderUsername":"self"}}'},
+                                            {"status":200,"body":'{"data":{}}'}]))
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page))
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(threads,[])
+        self.assertTrue(err.startswith("invalid_response:"))
