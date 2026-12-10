@@ -215,7 +215,8 @@ class Workbench:
         return build_comparison(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
                             datetime.fromisoformat(get("end").replace("Z", "+00:00")),
                             get("platform"), get("account"), get("compare"),keys,directory,
-                            weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" else None)
+                            weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" or get("calendar")=="1" else None,
+                            include_calendar=get("calendar")=="1")
 
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None, *, configure_bridge=True):
