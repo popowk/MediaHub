@@ -150,3 +150,38 @@ class VideoChannelAdapterTest(unittest.TestCase):
         self.assertEqual(result["remote_http"],200)
         self.assertNotIn("private",str(result))
         self.assertNotIn("private",str(ctx.exception))
+
+    def test_http_201_identity_continues_to_history_and_profiles(self):
+        now=int(time.time())-5
+        payloads=[
+            {"data":{"finderUsername":"self"}},
+            {"data":{"msg":[{"sessionId":"thread","svrMsgId":"m1","ts":now,
+                              "fromUsername":"peer","toUsername":"self",
+                              "textMsg":{"content":"hello"}}],"isContinue":False}},
+            {"data":{"sessionInfo":[{"sessionId":"thread","username":"peer"}]}}
+        ]
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+            evaluate=AsyncMock(side_effect=[{"status":status,"body":json.dumps(body)}
+                                            for status,body in zip((201,200,201),payloads)]))
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(err,"")
+        self.assertEqual(threads[0]["messages"][0]["direction"],"in")
+        self.assertEqual(page.evaluate.await_count,3)
+        manager.finish_page.assert_awaited_once()
+
+    def test_http_201_does_not_bypass_business_or_schema_errors(self):
+        for body,expected in (
+            ('{"errCode":123,"errMsg":"forbidden"}',"verification_required:"),
+            ('{"data":{}}',"invalid_response:"),
+            ('not json',"invalid_response:"),
+        ):
+            with self.subTest(body=body):
+                page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+                    evaluate=AsyncMock(return_value={"status":201,"body":body}))
+                manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+                threads,err=asyncio.run(dm.collect(manager,object()))
+                self.assertEqual(threads,[])
+                self.assertTrue(err.startswith(expected),err)
+                page.evaluate.assert_awaited_once()
+                manager.finish_page.assert_awaited_once()
