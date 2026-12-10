@@ -21,6 +21,25 @@ UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
 REVISION = "91e08f32c4b4d5d728e00ef0984d5fac58003f30"
 DM_SCOPE_ORIGINAL_SHA = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
+DM_SCOPE_OLD = b"    async def _fetch_conversations():\n        nonlocal source\n"
+DM_SCOPE_NEW = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
+DM_HISTORY_OLD = (b'        if msgs and platform != "xhs":\n'
+                  b"            for old in s.exec(select(DmMessage).where(\n"
+                  b"                    DmMessage.account_id == account_id,\n"
+                  b"                    DmMessage.conv_id == conv_id)).all():\n"
+                  b"                s.delete(old)\n")
+DM_HISTORY_NEW = (b'        if msgs and platform not in ("xhs", "douyin"):\n'
+                  b"            for old in s.exec(select(DmMessage).where(\n"
+                  b"                    DmMessage.account_id == account_id,\n"
+                  b"                    DmMessage.conv_id == conv_id)).all():\n"
+                  b"                s.delete(old)\n"
+                  b'        elif msgs and platform == "douyin":\n'
+                  b"            for old in s.exec(select(DmMessage).where(\n"
+                  b"                    DmMessage.account_id == account_id,\n"
+                  b'                    DmMessage.platform == platform,\n'
+                  b"                    DmMessage.conv_id == conv_id,\n"
+                  b'                    DmMessage.msg_id.like("last:%"))).all():\n'
+                  b"                s.delete(old)\n")
 
 
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
@@ -65,13 +84,13 @@ def repair_dm_scope(source: Path) -> str:
         return "skipped_missing_or_unsafe"
     raw = target.read_bytes()
     lf = raw.replace(b"\r\n", b"\n")
-    old = b"    async def _fetch_conversations():\n        nonlocal source\n"
-    new = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
+    old, new = DM_SCOPE_OLD, DM_SCOPE_NEW
 
     def blob_sha(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
 
-    if lf.count(new) == 1 and blob_sha(lf.replace(new,old,1)) == original_sha:
+    canonical=lf.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1) if lf.count(DM_HISTORY_NEW)==1 else lf
+    if canonical.count(new) == 1 and blob_sha(canonical.replace(new,old,1)) == original_sha:
         return "already_fixed"
     if blob_sha(lf) != original_sha or lf.count(old) != 1:
         return "skipped_unrecognized_source"
@@ -86,6 +105,41 @@ def repair_dm_scope(source: Path) -> str:
             output.write(updated)
         temporary.chmod(target.stat().st_mode & 0o777)
         if target.read_bytes() != raw:
+            return "skipped_changed_source"
+        os.replace(temporary,target)
+        return "applied"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+def repair_dm_history(source: Path) -> str:
+    """Preserve real Douyin message IDs on history refresh; leave other platforms unchanged."""
+    target=source / "app" / "api" / "messages.py"
+    if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve() / "app" / "api" / "messages.py":
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    canonical=lf.replace(DM_SCOPE_NEW,DM_SCOPE_OLD,1) if lf.count(DM_SCOPE_NEW)==1 else lf
+    fixed=canonical.count(DM_HISTORY_NEW)==1
+    if fixed:
+        canonical=canonical.replace(DM_HISTORY_NEW,DM_HISTORY_OLD,1)
+    sha=hashlib.sha1(b"blob "+str(len(canonical)).encode("ascii")+b"\0"+canonical).hexdigest()
+    if sha!=DM_SCOPE_ORIGINAL_SHA or canonical.count(DM_HISTORY_OLD)!=1:
+        return "skipped_unrecognized_source"
+    if fixed:
+        return "already_fixed"
+    ending=b"\r\n" if b"\r\n" in raw else b"\n"
+    updated=raw.replace(DM_HISTORY_OLD.replace(b"\n",ending),DM_HISTORY_NEW.replace(b"\n",ending),1)
+    if updated==raw:
+        return "skipped_unrecognized_source"
+    compile(updated,str(target),"exec")
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-history-",delete=False) as output:
+            temporary=Path(output.name)
+            output.write(updated)
+        temporary.chmod(target.stat().st_mode & 0o777)
+        if target.read_bytes()!=raw:
             return "skipped_changed_source"
         os.replace(temporary,target)
         return "applied"
@@ -160,6 +214,8 @@ def main() -> int:
                             try:
                                 result = repair_dm_scope(source)
                                 workbench.logger.info("CreatorHub DM scope repair: %s",result)
+                                history_result=repair_dm_history(source)
+                                workbench.logger.info("CreatorHub DM history repair: %s",history_result)
                             except OSError as exc:
                                 from mediahub.diagnostics import record
                                 record(workbench.logger,exc,"CreatorHub","私信兼容修复")
