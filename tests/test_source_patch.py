@@ -1,7 +1,6 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from mediahub.source_patch import source_file, replace_source, blob_sha
 
@@ -9,7 +8,7 @@ from mediahub.source_patch import source_file, replace_source, blob_sha
 class SourcePatchTest(unittest.TestCase):
     def test_compile_and_atomic_replace(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
+            root=Path(tmp).resolve()
             target=root/"app.py"
             raw=b"x=1\n"
             target.write_bytes(raw)
