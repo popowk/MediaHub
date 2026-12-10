@@ -622,7 +622,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
-                    self.response(workbench.inbox_sync.configure(data.get("enabled"),data.get("minutes")))
+                    self.response(workbench.inbox_sync.configure(data.get("enabled"),data.get("minutes"),data.get("channels_enabled")))
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 return
