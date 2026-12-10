@@ -127,7 +127,7 @@ class DMQueue:
                         # Douyin's last:<conversation> row is a mutable
                         # summary, not a unique message. Wait for a real message
                         # ID to avoid notifying twice or losing subsequent DMs.
-                        if r["platform"]=="douyin" and r["msg_id"].startswith("last:"):
+                        if r["platform"] in ("douyin","kuaishou") and r["msg_id"].startswith("last:"):
                             continue
                         event_id = message_identity(r)
                         added += db.execute(
