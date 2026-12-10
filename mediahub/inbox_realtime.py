@@ -4,6 +4,7 @@ No platform protocol reimplementation, credentials, or message bodies are
 handled here. CreatorHub owns the connection, risk controls and database writes.
 """
 from contextlib import closing
+from datetime import datetime, timezone
 import http.client
 import sqlite3
 import threading
@@ -131,6 +132,21 @@ class InboxRealtime:
             with self.lock:
                 self.next_due[ident]=time.monotonic()+delay
 
+def _utc_stamp(value):
+    # Upstream stores naive UTC timestamps. Return only a bounded numeric
+    # value; do not expose raw upstream errors or socket addresses.
+    if not isinstance(value,str) or len(value)>64:
+        return None
+    try:
+        dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if dt.tzinfo is None:
+            dt=dt.replace(tzinfo=timezone.utc)
+        stamp=int(dt.timestamp())
+        return stamp if 0<stamp<=time.time()+300 else None
+    except (ValueError,OverflowError,OSError):
+        return None
+
+
 def xhs_realtime_status(wb, account_id=None):
     """Expose only safe state from CreatorHub's native XHS observer."""
     wb.upstream_status.require()
@@ -150,7 +166,10 @@ def xhs_realtime_status(wb, account_id=None):
         state=data.get("realtime") or {}
         label=state.get("state")
         result["account"]={"account_id":account_id,"connected":state.get("connected") is True,
-            "state":label if label in ("waiting","connecting","connected","reconnecting","logged_out","polling","fallback") else "waiting"}
+            "state":label if label in ("waiting","connecting","connected","reconnecting","logged_out","polling","fallback") else "waiting",
+            "last_event":_utc_stamp(state.get("last_push_at")),
+            "last_push_read":_utc_stamp(data.get("last_push_at")),
+            "last_poll":_utc_stamp(data.get("last_poll_at"))}
     return result
 
 
