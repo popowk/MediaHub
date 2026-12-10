@@ -61,9 +61,18 @@ class MaintenanceTest(unittest.TestCase):
                 result=stage(Path(tmp))
             self.assertTrue(result["staged"])
             self.assertEqual((Path(tmp)/"updates"/result["filename"]).read_bytes(),data)
+            with patch("mediahub.updates.urlopen") as download:
+                cached=stage(Path(tmp))
+                self.assertTrue(cached["reused"])
+                self.assertEqual(cached["filename"],result["filename"])
+                download.assert_not_called()
+            (Path(tmp)/"updates"/result["filename"]).write_bytes(b"x"*len(data))
             with patch("mediahub.updates.urlopen",return_value=Response(b"x"*len(data))):
                 with self.assertRaises(ValueError):
                     stage(Path(tmp))
+            with patch("mediahub.updates.urlopen",return_value=Response(data)):
+                self.assertTrue(stage(Path(tmp))["staged"])
+            self.assertEqual((Path(tmp)/"updates"/result["filename"]).read_bytes(),data)
             self.assertEqual(len(list((Path(tmp)/"updates").glob("*.partial"))),0)
 
     def test_unsafe_archives_and_proxy(self):

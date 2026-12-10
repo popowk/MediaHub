@@ -98,3 +98,28 @@ class InstallTest(unittest.TestCase):
             self.assertEqual((root/"start.sh").read_bytes(),old["start.sh"])
             if os.name!="nt":
                 self.assertEqual((root/"start.sh").stat().st_mode & 0o777,0o755)
+
+    def test_invalid_destination_preflight_does_not_create_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"bootstrap.py").mkdir()
+            archive=root/"download.zip"
+            marker=make_archive(archive)
+            with patch("mediahub.install_update.verify",return_value=marker), patch("mediahub.install_update.backup") as save:
+                with self.assertRaisesRegex(ValueError,"not a regular file"):
+                    install(root,archive)
+                save.assert_not_called()
+            self.assertEqual(list((root/"data"/"rollbacks").iterdir()),[])
+            self.assertTrue((root/"bootstrap.py").is_dir())
+
+    def test_invalid_manifest_preflight_does_not_create_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            archive=root/"download.zip"
+            marker=make_archive(archive)
+            marker["managed_files"]={"bootstrap.py":"a"*64}
+            with patch("mediahub.install_update.verify",return_value=marker), patch("mediahub.install_update.backup") as save:
+                with self.assertRaisesRegex(ValueError,"manifest mismatch"):
+                    install(root,archive)
+                save.assert_not_called()
+            self.assertEqual(list((root/"data"/"rollbacks").iterdir()),[])

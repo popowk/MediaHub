@@ -159,6 +159,14 @@ def inspect_archive(path):
         if z.testzip() is not None:
             raise ValueError("update archive CRC mismatch")
 
+def file_sha256(path):
+    digest=hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def stage(directory: Path, channel="stable", proxy=""):
     info=release(channel)
     if not info.get("available"):
@@ -166,12 +174,23 @@ def stage(directory: Path, channel="stable", proxy=""):
     root=Path(directory)/"updates"
     root.mkdir(parents=True,exist_ok=True)
     target=root/(info["tag"]+"-"+info["digest"][7:19]+".zip")
+    url=transfer_url(info["url"],proxy)
+    # Only reuse an exact, verified asset from fresh official metadata.
+    # A corrupt or incomplete local file is never treated as staged.
+    try:
+        if (not target.is_symlink() and target.is_file()
+                and target.stat().st_size==info["size"]
+                and "sha256:"+file_sha256(target)==info["digest"]):
+            inspect_archive(target)
+            return {**info,"staged":True,"filename":target.name,"reused":True}
+    except (OSError,ValueError,zipfile.BadZipFile):
+        pass
     digest=hashlib.sha256()
     size=0
     with tempfile.NamedTemporaryFile(dir=root,suffix=".partial",delete=False) as f:
         temp=Path(f.name)
     try:
-        request=Request(transfer_url(info["url"],proxy),headers={"User-Agent":"MediaHub-Updater"})
+        request=Request(url,headers={"User-Agent":"MediaHub-Updater"})
         with urlopen(request,timeout=30) as response, temp.open("wb") as f:
             if urlsplit(response.geturl()).scheme!="https":
                 raise ValueError("update transport must remain HTTPS")

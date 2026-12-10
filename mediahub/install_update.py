@@ -6,7 +6,6 @@ virtual environments and unknown local files are not replaced.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -22,7 +21,7 @@ import zipfile
 
 from .backup import backup
 from .instance import instance_lock
-from .updates import inspect_archive, get_json, API, ASSET, DOWNLOAD, MAX_SIZE
+from .updates import inspect_archive, get_json, API, ASSET, DOWNLOAD, MAX_SIZE, file_sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP_FILES = {"bootstrap.py", "README.md", "requirements-optional.txt", "release-info.json",
@@ -68,13 +67,7 @@ def allowed_file(name):
             (name in TOP_FILES or (len(p.parts)>1 and p.parts[0] in PACKAGE_DIRS)))
 
 
-def sha256(path):
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024*1024),b""):
-            h.update(chunk)
-    return h.hexdigest()
-
+sha256 = file_sha256
 
 def verify(path):
     if not path.is_file() or path.stat().st_size > MAX_SIZE:
@@ -165,10 +158,6 @@ def install(root, archive):
     for f in parent.glob("*/journal.json"):
         if json.loads(f.read_text(encoding="utf-8")).get("status") in {"installing","rolling_back"}:
             raise ValueError("incomplete update: roll back before installing again")
-    backup(data)
-    folder=parent/uuid.uuid4().hex
-    folder.mkdir()
-    journal={"tag":marker["tag"],"status":"preparing","files":[],"created_ns":__import__("time").time_ns()}
     with zipfile.ZipFile(archive) as z:
         names=[i.filename for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)]
         manifest=managed_manifest(marker)
@@ -178,6 +167,16 @@ def install(root, archive):
             if any(hashlib.sha256(z.read(name)).hexdigest()!=digest for name,digest in manifest.items()):
                 raise ValueError("update file manifest mismatch")
         removed=obsolete_files(root,set(names)) if "managed_files" in marker else []
+        # Validate all destinations before creating a backup or rollback
+        # directory. Never partially install a package with a bad path.
+        for name in names+removed:
+            path=checked(root,name)
+            if path.exists() and not path.is_file():
+                raise ValueError("application path is not a regular file")
+        backup(data)
+        folder=parent/uuid.uuid4().hex
+        folder.mkdir()
+        journal={"tag":marker["tag"],"status":"preparing","files":[],"created_ns":__import__("time").time_ns()}
         for name in names+removed:
             path=checked(root,name)
             entry={"name":name,"existed":path.is_file()}
