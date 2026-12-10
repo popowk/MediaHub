@@ -150,7 +150,8 @@ class InboxSync:
             conv=row["conv_id"]
             if not isinstance(conv,str) or not conv or len(conv)>1024 or any(ord(c)<32 for c in conv):
                 continue
-            if not self.reserve_history(account,conv,time.time(),interval=3600):
+            changed=(row["newest"] or 0)<row["last_time"]
+            if not self.reserve_history(account,conv,time.time(),interval=900 if changed else 3600):
                 continue
             result["history_checked"]+=1
             try:
