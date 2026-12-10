@@ -294,7 +294,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         def dispatch_native(self):
             if not self.path.startswith("/creatorhub/"):
                 return False
-            if not self.server.native_slots.acquire(blocking=False):
+            # Briefly queue safe reads during a burst of local UI requests.
+            # Writes still fail fast and are never replayed.
+            admitted=(self.server.native_slots.acquire(timeout=0.75)
+                      if self.command in ("GET","HEAD")
+                      else self.server.native_slots.acquire(blocking=False))
+            if not admitted:
                 self.server.note("native_busy")
                 self.response({"error":"CreatorHub 请求繁忙，请稍后刷新"},503)
                 return True

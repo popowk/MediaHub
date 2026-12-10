@@ -284,6 +284,27 @@ class UnifiedGatewayTest(unittest.TestCase):
                 with OPENER.open(base+"/creatorhub/api/matrix/accounts",timeout=5) as response:
                     self.assertEqual(response.status,200)
 
+    def test_native_read_waits_briefly_for_capacity_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream=self.fixture()
+            with running(upstream):
+                wb=self.make_workbench(Path(tmp),upstream.server_address[1])
+                server=create_server(wb,0)
+                with running(server) as base:
+                    for _ in range(server.max_native):
+                        self.assertTrue(server.native_slots.acquire(blocking=False))
+                    # The read may wait briefly for a free slot; unrelated
+                    # loopback health remains available.
+                    timer=threading.Timer(0.15,server.native_slots.release)
+                    timer.start()
+                    try:
+                        with OPENER.open(base+"/creatorhub/api/matrix/accounts",timeout=5) as response:
+                            self.assertEqual(response.status,200)
+                    finally:
+                        timer.join()
+                        for _ in range(server.max_native-1):
+                            server.native_slots.release()
+
     def test_worker_exhaustion_returns_http_and_recovers(self):
         temporary=tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
