@@ -78,7 +78,7 @@ class Workbench:
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
-        self.inbox_sync = InboxSync()
+        self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
@@ -131,6 +131,10 @@ class Workbench:
         next_prune = 0.0
         next_backup_check = 0.0
         while not self.stop_event.is_set():
+            try:
+                self.inbox_sync.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","定时私信同步")
             try:
                 self.shared_ai.tick()
             except Exception as exc:
@@ -397,8 +401,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         q=parse_qs(parts.query)
                         param=lambda key,default="":q.get(key,[default])[0]
                         if parts.path.endswith("/accounts"):
-                            result=[{"id":a["id"],"platform":a["platform"],"name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"]}
-                                    for a in workbench.account_order.list(workbench.source) if a["platform"] in inbox.SUPPORTED]
+                            result=[{"id":a["id"],"platform":a["platform"],"name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"],"supported":a["platform"] in inbox.SUPPORTED}
+                                    for a in workbench.account_order.list(workbench.source)]
                         elif parts.path.endswith("/conversations"):
                             result=inbox.conversations(workbench.source,int(param("account")))
                         else:
@@ -571,6 +575,18 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
+            if parts.path == "/api/inbox-sync/configure":
+                if access.lan:
+                    self.response({"error":"仅本机可管理私信同步"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.inbox_sync.configure(data.get("enabled"),data.get("minutes")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                return
             if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply"):
                 if access.lan:
                     self.response({"error":"私信工作区仅限本机访问"},403)
@@ -581,7 +597,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         raise ValueError("无效请求")
                     account=data.get("account_id")
                     if parts.path.endswith("/sync"):
-                        result=inbox.sync(workbench,account)
+                        result=workbench.inbox_sync.sync_one(workbench,inbox.account(workbench.source,account))
                     elif parts.path.endswith("/history"):
                         result=inbox.history(workbench,account,data.get("conv_id"))
                     else:
