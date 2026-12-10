@@ -177,7 +177,7 @@ class InboxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             inbox.messages(self.source,1,"c:1")
 
-    def test_video_channel_history_is_real_but_read_only(self):
+    def test_video_channel_history_and_scoped_reply(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("INSERT INTO douyinaccount VALUES(4,'shipinhao','wx','','','active','hybrid',0,0,'secret')")
             db.execute("INSERT INTO dmconversation VALUES(4,'shipinhao',4,'wx:1','customer','uid','','recent',50,4)")
@@ -186,7 +186,8 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(len(inbox.aggregate_conversations(self.source)),2)
         self.assertEqual(len(inbox.aggregate_conversations(self.source,ident=4)),1)
         result=inbox.messages(self.source,4,"wx:1",10)
-        self.assertTrue(result["read_only"])
+        self.assertFalse(result["read_only"])
+        self.assertTrue(result["can_reply"])
         self.assertEqual(result["real_count"],10)
         self.assertEqual(result["messages"][0]["direction"],"unknown")
         self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(3,13)])
@@ -195,6 +196,15 @@ class InboxTest(unittest.TestCase):
             for action in (inbox.history,inbox.mark_read):
                 with self.assertRaises(ValueError):
                     action(wb,4,"wx:1")
-            with self.assertRaises(ValueError):
-                inbox.reply(wb,4,"wx:1","hello","a"*32)
             call.assert_not_called()
+            call.return_value={"ok":True,"id":42,"status":"done","ran":True}
+            self.assertTrue(inbox.reply(wb,4,"wx:1","hello","a"*32)["sent"])
+            self.assertEqual(call.call_args.args[2]["target_uid"],"uid")
+            self.assertEqual(call.call_args.args[2]["conv_id"],"wx:1")
+            self.assertEqual(call.call_args.kwargs["idempotency_key"],"a"*32)
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("UPDATE dmconversation SET peer_uid='' WHERE account_id=4")
+            self.assertFalse(inbox.messages(self.source,4,"wx:1",10)["can_reply"])
+            with self.assertRaises(ValueError):
+                inbox.reply(wb,4,"wx:1","hello","b"*32)
+            self.assertEqual(call.call_count,1)
