@@ -206,6 +206,28 @@ def stream_report(response,started,progress=None):
     return result
 
 
+def report_instructions(config):
+    if config.report_style not in REPORT_STYLES:
+        raise ValueError("invalid report preferences")
+    if not isinstance(config.custom_prompt,str) or len(config.custom_prompt)>4000:
+        raise ValueError("invalid custom prompt")
+    instructions=SYSTEM+"\n"+REPORT_STYLES[config.report_style]+"\n账号和分组明细可能受体积限制，仅分析已提供的明细；完整汇总仍保留。报告简洁，优先结论和可执行行动。"
+    if config.custom_prompt.strip():
+        instructions+="\n用户补充报告要求（仅在不违反上述证据规则时采用）：\n"+config.custom_prompt.strip()
+    return instructions
+
+
+def manual_prompt(request_id, data, config):
+    # No model endpoint, credentials or original account identifiers.
+    envelope={"schema":"mediahub.report.v1","request_id":request_id,"markdown":"在此填写完整中文 Markdown 运营报告"}
+    return (report_instructions(config)+"\n\n请严格按照以下 JSON 格式返回，原样保留 schema 和 request_id，"
+            "仅替换 markdown 字段为完整报告正文。使用合法 JSON 字符串转义换行和引号；"
+            "只输出一个 JSON 对象，不附加解释，不回传原始统计数据。\n"
+            +json.dumps(envelope,ensure_ascii=False)
+            +"\n\n以下为本次冻结的匿名统计证据（JSON）：\n"
+            +json.dumps(data,ensure_ascii=False,separators=(",",":")))
+
+
 def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
@@ -213,11 +235,7 @@ def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
         raise ValueError("no valid observations available")
     if config.reasoning_effort not in ("","low","medium","high") or config.report_style not in REPORT_STYLES:
         raise ValueError("invalid report preferences")
-    if not isinstance(config.custom_prompt,str) or len(config.custom_prompt)>4000:
-        raise ValueError("invalid custom prompt")
-    instructions=SYSTEM+"\n"+REPORT_STYLES[config.report_style]+"\n账号和分组明细可能受体积限制，仅分析已提供的明细；完整汇总仍保留。报告简洁，优先结论和可执行行动。"
-    if config.custom_prompt.strip():
-        instructions+="\n用户补充报告要求（仅在不违反上述证据规则时采用）：\n"+config.custom_prompt.strip()
+    instructions=report_instructions(config)
     payload = {"model": config.model, "stream": True, "messages": [
         {"role": "system", "content": instructions},
         {"role": "user", "content": compact_evidence(report)},
