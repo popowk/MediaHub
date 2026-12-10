@@ -181,9 +181,10 @@ class InboxSync:
         finally:
             self.gate.release()
 
-    def sync_one(self,wb,account,automatic=False):
+    def sync_one(self,wb,account,automatic=False,*,experimental=False):
         ident,platform=account["id"],account["platform"]
-        if platform not in SUPPORTED or account["status"]!="active":
+        preview=platform=="kuaishou" and experimental and not automatic
+        if (platform not in SUPPORTED and not preview) or account["status"]!="active":
             raise ValueError("账号未登录或平台暂不支持私信")
         # Manual, aggregate and scheduled reads share the same admission gate.
         if not self.gate.acquire(blocking=False):
@@ -217,13 +218,15 @@ class InboxSync:
             finally:
                 if conn is not None:
                     conn.close()
+            if preview:
+                result["experimental"]=True
             if result["state"]=="collected" and platform in SUPPORTED:
                 result.update(self.fill_history(wb,account,automatic))
             # Honor upstream deferral and avoid tight loops on login or verification failures.
             finished=time.time()
             with self.lock:
                 delay=self.minutes*60
-            if result["state"] in ("login_required","verification_required","unsupported","upstream_error","uncertain"):
+            if preview or result["state"] in ("login_required","verification_required","unsupported","upstream_error","uncertain"):
                 delay=max(delay,3600)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
