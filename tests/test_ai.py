@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import io
+import time
+from urllib.error import HTTPError
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
@@ -73,3 +76,63 @@ class AIReportTest(unittest.TestCase):
             ModelConfig("http://example.com/v1", "model").endpoint()
         self.assertEqual(ModelConfig("https://example.com/v1", "model").endpoint(),
                          "https://example.com/v1/chat/completions")
+
+    def test_streaming_report_and_incomplete_stream(self):
+        from mediahub.ai import stream_report
+        def stream(*events):
+            return io.BytesIO(b"".join(b"data: "+json.dumps(e,ensure_ascii=False).encode()+b"\n\n" for e in events))
+        def delta(**d):
+            return {"choices":[{"index":0,"delta":d,"finish_reason":None}]}
+        complete=stream(delta(reasoning_content="private reasoning"),delta(content="运营"),delta(content="报告"),
+                        {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+        self.assertEqual(stream_report(complete,time.monotonic()),"运营报告")
+        with self.assertRaisesRegex(ValueError,"AI stream incomplete"):
+            stream_report(stream(delta(content="partial")),time.monotonic())
+        with self.assertRaisesRegex(ValueError,"AI report was truncated"):
+            stream_report(stream(delta(content="partial"),{"choices":[{"finish_reason":"length","delta":{}}]}),time.monotonic())
+
+    def test_stream_request_and_no_automatic_retry_on_524(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            a=datetime(2026,12,1,tzinfo=timezone.utc)
+            b=datetime(2026,12,2,tzinfo=timezone.utc)
+            store.observe("douyin","a","w",b,{"plays":20},"official")
+            report=build_report(store,a,b)
+            model=ModelConfig("https://example.com/v1","local")
+            response=MagicMock()
+            body=response.__enter__.return_value
+            body.headers={"Content-Type":"text/event-stream; charset=utf-8"}
+            body.readline.side_effect=[
+                b'data: {"choices":[{"delta":{"content":"OK"}}]}\n',b'\n',
+                b'data: [DONE]\n',b'\n',
+            ]
+            with patch("mediahub.ai.build_opener") as opener:
+                call=opener.return_value.open
+                call.return_value=response
+                self.assertEqual(generate(report,model),"OK")
+                self.assertTrue(json.loads(call.call_args.args[0].data)["stream"])
+                self.assertEqual(call.call_args.kwargs["timeout"],180)
+                call.reset_mock()
+                call.side_effect=HTTPError(model.endpoint(),524,"timeout",{},None)
+                with self.assertRaises(HTTPError):
+                    generate(report,model)
+                call.assert_called_once()
+
+    def test_large_evidence_keeps_complete_aggregate_and_weekly_totals(self):
+        from mediahub.ai import compact_evidence,MAX_EVIDENCE
+        from mediahub.report import build_comparison
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            a=datetime(2026,12,7,tzinfo=timezone.utc)
+            b=datetime(2026,12,10,tzinfo=timezone.utc)
+            for i in range(60):
+                store.observe("douyin",str(i),"w",a,{"plays":i+10},"official")
+                store.observe("douyin",str(i),"w",b,{"plays":i+20},"official")
+            report=build_comparison(store,a,b,weekly_now=b)
+            encoded=compact_evidence(report)
+            payload=json.loads(encoded)
+            self.assertLessEqual(len(encoded.encode()),MAX_EVIDENCE)
+            self.assertEqual(payload["totals"],report["totals"])
+            self.assertEqual(payload["weekly"],report["weekly"])
+            self.assertEqual(payload["account_rows_available"],60)
+            self.assertLess(payload["account_rows_included"],60)
