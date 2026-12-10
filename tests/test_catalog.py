@@ -37,6 +37,31 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.accounts(self.source,"youtube")
 
+    def test_account_display_order_persists_and_does_not_modify_upstream(self):
+        from mediahub.metrics import Store
+        store=Store(Path(self.tmp.name)/"metrics.sqlite")
+        order=catalog.AccountOrder(store)
+        ids=lambda rows:[r["id"] for r in rows]
+        self.assertEqual(ids(order.list(self.source)),[2,1])
+        self.assertEqual(ids(order.move(self.source,1,2,"up")),[1,2])
+        self.assertEqual(ids(catalog.AccountOrder(store).list(self.source)),[1,2])
+        self.assertEqual(ids(order.list(self.source,"douyin")),[1,2])
+        with self.assertRaises(ValueError):
+            order.move(self.source,1,2,"up")
+        with self.assertRaises(ValueError):
+            order.move(self.source,3,2,"down")
+        self.assertEqual(ids(catalog.accounts(self.source)),[2,1])
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO douyinaccount VALUES(4,'xhs','new','','','active','hybrid',0,0,'secret-cookie')")
+            db.execute("INSERT INTO douyinaccount VALUES(5,'douyin','newer','','','active','hybrid',0,0,'secret-cookie')")
+        self.assertEqual(ids(order.list(self.source)),[1,2,4,5])
+        self.assertEqual(ids(order.move(self.source,5,2,"up")),[1,5,4,2])
+        self.assertEqual(ids(order.list(self.source,"douyin")),[1,5,2])
+        self.assertNotIn("secret",str(order.list(self.source)))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM douyinaccount WHERE id=5")
+        self.assertEqual(ids(order.list(self.source)),[1,4,2])
+
     def test_sync_active_own_account_only(self):
         with patch("mediahub.catalog.call",return_value={"ok":True,"queued":True,"task_key":"works_sync:1"}) as call:
             self.assertTrue(catalog.sync_account(self.source,8000,1)["accepted"])
