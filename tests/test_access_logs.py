@@ -40,6 +40,19 @@ class AccessLogsTest(unittest.TestCase):
             self.assertTrue(active.exists())
             self.assertTrue((root/"secret.txt").exists())
 
+    def test_log_read_stops_at_limit_and_ignores_partial_tail_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            active=root/"workbench.log"
+            active.write_bytes(b"x"*1048576+b" ERROR truncated\n2026 INFO first\n2026 ERROR last\n")
+            old=root/"workbench.log.1"
+            old.write_text("2026 ERROR old\n",encoding="utf-8")
+            os.utime(old,(1,1))
+            logs=Logs(root)
+            self.assertEqual(logs.read(limit=1),["2026 ERROR last"])
+            self.assertEqual(logs.read(level="ERROR"),["2026 ERROR last","2026 ERROR old"])
+            self.assertEqual(logs.read("truncated"),[])
+
     def test_login_plist(self):
         root=Path("/test/mediahub")
         p=launch_plist(root,"python3")

@@ -83,6 +83,7 @@ class DMQueue:
                     PRIMARY KEY(route_id,event_id)
                 );
                 CREATE INDEX IF NOT EXISTS dm_due ON dm_delivery(status,due_at);
+                CREATE INDEX IF NOT EXISTS dm_event_time ON dm_delivery(event_time DESC);
                 CREATE TABLE IF NOT EXISTS dm_cursor (
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
@@ -108,10 +109,21 @@ class DMQueue:
         if not routes or not source.is_file():
             return 0
         added = 0
+        now=int(time.time())
         with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro",uri=True,timeout=15)) as src:
             src.row_factory = sqlite3.Row
             if not src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dmmessage'").fetchone():
                 return 0
+            # The newest 2000 rows for the earliest active cutoff contain
+            # every later cutoff's newest 2000 rows as a prefix/subset.
+            # Share that read, and ordinary cursor reads for equal cursors,
+            # without sharing per-route activation or delivery identities.
+            columns="id,platform,account_id,conv_id,msg_id,create_time,direction"
+            cutoff=max(min(r["enabled_at"] for r in routes.values()),now-172800)
+            recent=src.execute(f"""SELECT {columns} FROM dmmessage
+                WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
+                (cutoff,)).fetchall()
+            cursor_rows={}
             with closing(self.connect()) as db, db:
                 for name, route in routes.items():
                     route_id = route["route_id"]
@@ -119,24 +131,21 @@ class DMQueue:
                     # Start at zero to include messages synced after explicit activation,
                     # but only if their platform timestamp is newer than activation.
                     last_id = cursor["last_id"] if cursor else 0
-                    columns="id,platform,account_id,conv_id,msg_id,create_time,direction"
-                    rows=src.execute(f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
+                    if last_id not in cursor_rows:
+                        cursor_rows[last_id]=src.execute(
+                            f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
+                    rows=cursor_rows[last_id]
                     if rows:
                         last_id=rows[-1]["id"]
-                    # Reconcile recent rows as well as new row IDs. Upstream
-                    # snapshot replacement can reuse IDs or update existing rows.
-                    # Limit this repair window; the ordinary cursor still
-                    # processes older newly inserted records in batches.
-                    recent=src.execute(f"""SELECT {columns} FROM dmmessage
-                        WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
-                        (max(route["enabled_at"],int(time.time())-172800),)).fetchall()
                     candidates={r["id"]:r for r in rows}
-                    candidates.update({r["id"]:r for r in recent})
+                    route_cutoff=max(route["enabled_at"],now-172800)
+                    candidates.update({r["id"]:r for r in recent
+                                       if isinstance(r["create_time"],int) and r["create_time"]>route_cutoff})
                     for r in sorted(candidates.values(),key=lambda r:r["id"]):
                         if (r["direction"] != "in" or r["platform"] not in PLATFORMS
                             or not r["msg_id"] or not r["conv_id"] or r["account_id"] is None
                             or not isinstance(r["create_time"], int)
-                            or not route["enabled_at"] < r["create_time"] <= int(time.time())+300
+                            or not route["enabled_at"] < r["create_time"] <= now+300
                             or (route["platform"] and route["platform"] != r["platform"])
                             or (route["account"] and route["account"] != str(r["account_id"]))):
                             continue

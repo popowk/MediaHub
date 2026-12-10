@@ -137,9 +137,12 @@ class Workbench:
         while not self.stop_event.is_set():
             try:
                 self.inbox_sync.tick(self)
-                self.inbox_realtime.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时私信同步")
+            try:
+                self.inbox_realtime.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","私信实时监听")
             try:
                 self.shared_ai.tick()
             except Exception as exc:
@@ -149,7 +152,10 @@ class Workbench:
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时作品同步")
             if time.monotonic() >= next_prune:
-                self.logs.prune()
+                try:
+                    self.logs.prune()
+                except Exception as exc:
+                    log_error(self.logger,exc,"系统维护","清理过期日志")
                 next_prune = time.monotonic() + 86400
             if time.monotonic() >= next_backup_check and self.maintenance_lock.acquire(blocking=False):
                 try:
@@ -177,11 +183,16 @@ class Workbench:
                 try:
                     try:
                         added=self.dm_queue.scan(self.source,self.notifications)
-                        sent=self.dm_queue.drain(self.notifications,source=self.source)
-                        if added or sent:
-                            self.logger.info("dm queued=%d sent=%d",added,sent)
+                        if added:
+                            self.logger.info("dm queued=%d",added)
                     except Exception as exc:
-                        log_error(self.logger,exc,"私信通知","扫描或处理通知队列",stage="后台任务")
+                        log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
+                    try:
+                        sent=self.dm_queue.drain(self.notifications,source=self.source)
+                        if sent:
+                            self.logger.info("dm sent=%d",sent)
+                    except Exception as exc:
+                        log_error(self.logger,exc,"私信通知","处理通知队列",stage="后台任务")
                     if not self.stop_event.is_set() and time.monotonic()>=next_alert:
                         next_alert=time.monotonic()+30
                         try:

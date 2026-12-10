@@ -169,3 +169,32 @@ class QueueTest(unittest.TestCase):
                 records=str([tuple(row) for row in db.execute("SELECT * FROM dm_delivery")])
                 for value in ("客户甲","客户乙","客户丙","视频号正文"):
                     self.assertNotIn(value,records)
+
+    def test_shared_scan_preserves_each_route_activation_and_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            for name,enabled_at in (("old",now-60),("new",now-20)):
+                with patch("mediahub.notifications.time.time",return_value=enabled_at):
+                    n.add(name,"https://open.feishu.cn/open-apis/bot/v2/hook/"+name+"abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"xhs",1,"c","a",now-40,"in","older"),
+                    (2,"xhs",1,"c","b",now-10,"in","newer"),
+                ])
+            original=sqlite3.connect
+            queries=[]
+            def traced(path,*args,**kwargs):
+                db=original(path,*args,**kwargs)
+                if "source.db" in str(path):
+                    db.set_trace_callback(queries.append)
+                return db
+            with patch("mediahub.dm_queue.sqlite3.connect",side_effect=traced):
+                self.assertEqual(queue.scan(source,n),3)
+            self.assertEqual(sum("FROM dmmessage WHERE id>" in q for q in queries),1)
+            self.assertEqual(sum("FROM dmmessage" in q and "WHERE create_time>" in q for q in queries),1)
+            self.assertEqual(sorted(r["target"] for r in queue.list()),["new","old","old"])
+            self.assertEqual(queue.scan(source,n),0)
