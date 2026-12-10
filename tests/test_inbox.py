@@ -32,6 +32,8 @@ class InboxTest(unittest.TestCase):
         result=inbox.messages(self.source,1,"c:1",10)
         self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(26,36)])
         self.assertTrue(result["has_more"])
+        self.assertEqual(result["real_count"],10)
+        self.assertEqual(result["summary_count"],0)
         self.assertEqual(len(inbox.messages(self.source,1,"c:1")["messages"]),30)
         self.assertEqual(len(inbox.messages(self.source,1,"c:1",100)["messages"]),35)
         self.assertNotIn("private other",str(result))
@@ -137,3 +139,12 @@ class InboxTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     action(wb,3,"c:1")
             call.assert_not_called()
+
+    def test_summary_does_not_count_as_real_history(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmmessage WHERE account_id=1")
+            db.execute("INSERT INTO dmmessage VALUES(1,'douyin',1,'c:1','last:c:1','in','preview','text',35)")
+        result=inbox.messages(self.source,1,"c:1",10)
+        self.assertEqual(result["real_count"],0)
+        self.assertEqual(result["summary_count"],1)
+        self.assertEqual(result["messages"][0]["summary_only"],1)
