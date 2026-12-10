@@ -75,6 +75,22 @@ class InboxSync:
             return min(due,finished+CHANNELS_MANUAL_INTERVAL)
         return due
 
+    @staticmethod
+    def failure_retry_at(previous):
+        # Only ordinary completed read failures are eligible. Never override
+        # upstream deferrals, authentication, verification, rate limits or
+        # ambiguous/interrupted operations.
+        if previous.get("state") not in ("upstream_error","invalid_response","not_captured","error"):
+            return None
+        if previous.get("business_code") is not None:
+            return None
+        for key in ("http_status","remote_http"):
+            status=previous.get(key)
+            if status is not None and status not in (200,201,400,500,502,504):
+                return None
+        finished=previous.get("finished")
+        return finished if type(finished) in (int,float) and finished>0 else None
+
     def public(self):
         with self.lock:
             return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
@@ -214,7 +230,9 @@ class InboxSync:
         finally:
             self.gate.release()
 
-    def sync_one(self,wb,account,automatic=False,*,experimental=False,history_only=False):
+    def sync_one(self,wb,account,automatic=False,*,experimental=False,history_only=False,force_retry_at=None):
+        if force_retry_at is not None and (automatic or type(force_retry_at) not in (int,float)):
+            raise ValueError("无效手动重试确认")
         ident,platform=account["id"],account["platform"]
         with self.lock:
             channels_auto=platform=="shipinhao" and automatic and self.channels_enabled
@@ -234,10 +252,17 @@ class InboxSync:
                     due=self.next_due.get(ident,0)
                     if not automatic:
                         due=self.manual_due(platform,previous,due)
-                    if due>now:
+                    retry_at=None if automatic else self.failure_retry_at(previous)
+                    confirmed=retry_at is not None and force_retry_at==retry_at
+                    if force_retry_at is not None and not confirmed:
+                        raise ValueError("上次采集状态已变化，请重新同步")
+                    if due>now and not confirmed:
                         return {"state":"deferred","cooldown_scope":"local","next_due":due,
                                 "previous_state":previous.get("state","unknown"),
+                                **({"force_retry_at":retry_at} if retry_at is not None else {}),
                                 **{k:previous[k] for k in ("stage","remote_http","business_code") if k in previous}}
+                elif force_retry_at is not None:
+                    raise ValueError("上次采集状态已变化，请重新同步")
                 delay=self.minutes*60
             if not wb.upstream_status.status(max_age=2)["ready"]:
                 return {"state":"unavailable"}
