@@ -20,7 +20,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
-from .ai import generate
+from .ai import generate, has_report_metrics
 from . import catalog, inbox
 from .upstream_status import UpstreamStatus, UpstreamUnavailable
 from .instance import instance_lock
@@ -205,7 +205,8 @@ class Workbench:
             keys=selected_keys if keys is None else keys&selected_keys
         return build_comparison(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
                             datetime.fromisoformat(get("end").replace("Z", "+00:00")),
-                            get("platform"), get("account"), get("compare"),keys,directory)
+                            get("platform"), get("account"), get("compare"),keys,directory,
+                            weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" else None)
 
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None, *, configure_bridge=True):
@@ -918,8 +919,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             report_stage = "读取报告统计数据"
             try:
                 report = workbench.report(parse_qs(parts.query))
-                if not any(m["covered"] for m in report["totals"].values()):
-                    self.response({"error": "缺少可比较的历史快照"}, 400)
+                if not has_report_metrics(report):
+                    self.response({"error": "暂无有效作品指标，请先同步作品数据"}, 400)
                     return
                 report_stage = "调用模型接口 /chat/completions"
                 markdown = generate(report, model)
