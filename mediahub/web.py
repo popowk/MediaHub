@@ -393,7 +393,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
-                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages"):
+                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status"):
                     if access.lan:
                         self.response({"error":"私信工作区仅限本机访问"},403)
                         return
@@ -405,6 +405,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                                     for a in workbench.account_order.list(workbench.source)]
                         elif parts.path.endswith("/conversations"):
                             result=inbox.conversations(workbench.source,int(param("account")))
+                        elif parts.path.endswith("/reply-status"):
+                            result=inbox.reply_status(workbench.source,int(param("account")),param("conv"))
                         else:
                             result=inbox.messages(workbench.source,int(param("account")),param("conv"),int(param("limit","30")))
                         self.response(result)
