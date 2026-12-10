@@ -154,9 +154,16 @@ def main():
                 page.locator("#detail-close").click()
                 # Simulated inbox: never send to a real platform or customer.
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
-                    {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True},
+                    {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True,"unread":3},
                     {"id":3,"platform":"kuaishou","name":"快手账号","status":"active","supported":False},
                     {"id":4,"platform":"shipinhao","name":"视频号账号","status":"active","supported":False}]))
+                realtime={"enabled":False,"limit":4,"accounts":[]}
+                def realtime_route(route):
+                    if route.request.method=="POST":
+                        realtime["enabled"]=route.request.post_data_json["enabled"]
+                        realtime["accounts"]=[{"account_id":1,"state":"subscribed"}] if realtime["enabled"] else []
+                    route.fulfill(json=realtime)
+                page.route("**/api/inbox-realtime",realtime_route)
                 poll_config={"enabled":True,"minutes":15,"accounts":[]}
                 page.route("**/api/inbox-sync",lambda route: route.fulfill(json=poll_config))
                 def configure_poll(route):
@@ -184,6 +191,14 @@ def main():
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
                 expect(page.locator("#inbox-account option[value='3']")).to_be_disabled()
                 expect(page.locator("#inbox-account option[value='4']")).to_be_disabled()
+                expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
+                expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
+                expect(page.locator("#inbox-realtime")).not_to_be_checked()
+                expect(page.locator("#inbox-realtime")).to_be_enabled()
+                page.locator("#inbox-realtime").check()
+                expect(page.locator("#inbox-realtime-status")).to_contain_text("已订阅，等待平台消息")
+                page.locator("#inbox-realtime").uncheck()
+                expect(page.locator("#inbox-realtime-status")).to_have_text("实时接收已关闭")
                 expect(page.locator("#inbox-auto")).to_be_checked()
                 expect(page.locator("#inbox-interval")).to_have_value("15")
                 page.locator("#inbox-interval").select_option("30")
