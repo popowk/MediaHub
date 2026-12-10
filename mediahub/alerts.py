@@ -9,6 +9,7 @@ import uuid
 
 from . import catalog
 from .metrics import METRICS,PLATFORMS,instant
+from .notifications import beijing_time, account_display, PLATFORM_NAMES
 from .report import build_report
 from .diagnostics import record,display
 
@@ -168,11 +169,11 @@ class Alerts:
                         self.finish(p["id"],key,"cancelled",evidence,"规则已停用或服务停止，取消推送")
                         return
                     self.finish(p["id"],key,"sending",evidence,"开始推送")
-                    msg=(f"MediaHub 数据变化提醒\n平台：{p['platform']} / 账号ID：{p['account_id']}\n"
+                    msg=(f"MediaHub 数据变化提醒\n平台：{PLATFORM_NAMES.get(p['platform'],p['platform'])} / 账号：{account_display(wb.source,p['platform'],p['account_id'])}\n"
                          f"指标：{LABELS[p['metric']]}增量\n本期：{evidence['current']} / 基期：{evidence['previous']}\n"
                          f"变化：{evidence['percent']:+.2f}%（阈值 {p['threshold']}%）\n"
                          f"匹配作品：{evidence['matched']}/{evidence['total']}\n"
-                         f"本期结束UTC：{key}\n仅比较同一作品的可比较快照；边界允许6小时偏差，不代表全账号完整流量。")
+                         f"本期结束（北京时间）：{beijing_time(key)}\n仅比较同一作品的可比较快照；边界允许6小时偏差，不代表全账号完整流量。")
                     results=wb.notifications.send_bound(p["targets"],msg)
                     state="sent" if results and all(r["status"]=="sent" for r in results) else "partial"
                     detail=json.dumps(results,ensure_ascii=False)
