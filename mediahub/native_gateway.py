@@ -57,10 +57,12 @@ def dm_sync_result(status, raw):
                          else "not_captured" if "未拦截到会话" in detail or "not_captured:" in detail else "unavailable" if status in (409,503)
                          else "upstream_error")
         return result
-    for key in ("fetched","added","messages"):
+    for key in ("fetched","added","messages","under_ten"):
         value=data.get(key)
         if type(value) is int and 0<=value<=10000000:
             result[key]=value
+    if type(data.get("partial")) is bool:
+        result["partial"]=data["partial"]
     for key in ("source","configured_mode"):
         value=data.get(key)
         if isinstance(value,str) and value in ("api","browser","browser_fallback","hybrid"):
