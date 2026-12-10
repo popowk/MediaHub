@@ -2,6 +2,7 @@
 from urllib.parse import quote
 from . import catalog
 from .native_gateway import dm_sync_result
+from .message_display import display_rows
 import json
 import re
 
@@ -48,9 +49,9 @@ def account(source, ident, *, experimental=False):
 
 def conversations(source, ident):
     a=account(source,ident)
-    return catalog.rows(source, """SELECT conv_id,peer_nickname,last_text,last_time,unread_count
+    return display_rows(catalog.rows(source, """SELECT conv_id,peer_nickname,last_text,last_time,unread_count
         FROM dmconversation WHERE account_id=? AND platform=?
-        ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"]))
+        ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
 
 def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False):
     """Experimental summaries only appear in an explicitly selected account."""
@@ -65,7 +66,7 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         if unread or experiment:
             return []
         return archived_conversations(source,ident,search)
-    return catalog.rows(source,"""SELECT c.account_id,c.platform,c.conv_id,c.peer_nickname,
+    return display_rows(catalog.rows(source,"""SELECT c.account_id,c.platform,c.conv_id,c.peer_nickname,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
@@ -77,12 +78,12 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
-        (int(experiment),ident,ident,int(unread),search,search,search,search,search))
+        (int(experiment),ident,ident,int(unread),search,search,search,search,search)),"last_text")
 
 def archived_conversations(source,ident,search):
     # Only real messages for existing supported accounts, never orphan summaries.
     # Query this larger history set only when the operator explicitly opens it.
-    return catalog.rows(source,"""WITH latest AS (
+    return display_rows(catalog.rows(source,"""WITH latest AS (
         SELECT m.account_id,m.platform,m.conv_id,m.text,m.create_time,m.id,
         ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
                            ORDER BY m.create_time DESC,m.id DESC) AS rn
@@ -99,7 +100,7 @@ def archived_conversations(source,ident,search):
         WHERE l.rn=1 AND (?='' OR instr(lower(COALESCE(l.text,'')),lower(?))>0
             OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
             OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
-        ORDER BY l.create_time DESC,l.id DESC LIMIT 200""",(ident,ident,search,search,search,search))
+        ORDER BY l.create_time DESC,l.id DESC LIMIT 200""",(ident,ident,search,search,search,search)),"last_text")
 
 
 def mark_read(wb,ident,conv_id):
@@ -146,7 +147,7 @@ def messages(source,ident,conv_id,limit=30):
             AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
             AND real.direction=m.direction AND real.text=m.text))
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],int(bool(c.get("archived"))),limit+1))
-    window=list(reversed(rows[:limit]))
+    window=display_rows(list(reversed(rows[:limit])),"text",a["platform"])
     return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
