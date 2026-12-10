@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -79,15 +79,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) {
-            choco install innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $version = ($env:RELEASE_TAG.TrimStart("v") -split "-")[0]
-          & $iscc "/DAppVersion=$version" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path "$pwd\out\MediaHub-Windows-Setup.exe")) { throw "Installer not created" }
+          & ./packaging/build_windows.ps1 -Tag "$env:RELEASE_TAG" -Payload "$pwd/payload" -Output "$pwd/out"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
@@ -118,7 +110,22 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          ls -l out
-          gh release upload "$RELEASE_TAG" out/MediaHub-macOS.dmg out/MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern mediahub-source.zip --dir out
+          cd out
+          expected=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.assets[] | select(.name=="mediahub-source.zip") | .digest')
+          [[ "$expected" == "sha256:$(sha256sum mediahub-source.zip | cut -d' ' -f1)" ]]
+          for asset in MediaHub-macOS.dmg MediaHub-Windows-Setup.exe; do test -s "$asset"; done
+          sha256sum mediahub-source.zip MediaHub-macOS.dmg MediaHub-Windows-Setup.exe > SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" MediaHub-macOS.dmg MediaHub-Windows-Setup.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > repaired.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          assets={a["name"]:a for a in json.loads(pathlib.Path("repaired.json").read_text())["assets"]}
+          for name in ("mediahub-source.zip","SHA256SUMS.txt","MediaHub-macOS.dmg","MediaHub-Windows-Setup.exe"):
+              p=pathlib.Path(name)
+              assert assets[name]["state"]=="uploaded"
+              assert assets[name]["size"]==p.stat().st_size
+              assert assets[name]["digest"]=="sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()
+          PY
       - name: Retain latest complete release per channel
         run: python packaging/prune_releases.py

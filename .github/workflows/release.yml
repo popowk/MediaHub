@@ -138,15 +138,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) {
-            choco install innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $version = ("${{ needs.resolve.outputs.tag }}".TrimStart("v") -split "-")[0]
-          & $iscc "/DAppVersion=$version" "/DPayload=$pwd\payload" "/O$pwd\out" "$pwd\packaging\windows.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path "$pwd\out\MediaHub-Windows-Setup.exe")) { throw "Installer not created" }
+          & ./packaging/build_windows.ps1 -Tag "${{ needs.resolve.outputs.tag }}" -Payload "$pwd/payload" -Output "$pwd/out"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
@@ -185,13 +177,32 @@ jobs:
           sha256sum -c source.sha256
           for asset in mediahub-source.zip MediaHub-macOS.dmg MediaHub-Windows-Setup.exe; do test -s "$asset"; done
           sha256sum mediahub-source.zip MediaHub-macOS.dmg MediaHub-Windows-Setup.exe > SHA256SUMS.txt
-          args=()
-          if [[ "$RELEASE_MODE" == dev ]]; then args+=(--prerelease); fi
-          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --draft --title "MediaHub $RELEASE_TAG" --notes "CI-tested source and desktop starter installers. CreatorHub is downloaded locally. Installers require Python and Git." "${args[@]}"
+          prerelease=false
+          if [[ "$RELEASE_MODE" == dev ]]; then prerelease=true; fi
+          release_path="repos/$GITHUB_REPOSITORY/releases"
+          # Use the numeric ID from the create response, not an eventually
+          # consistent list lookup immediately after creating a draft.
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_id=""
+            for attempt in 1 2 3 4 5; do
+              release_id=$(gh api "$release_path?per_page=100" --paginate --slurp | jq -r --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name==$tag)] | if length==1 then .[0].id else empty end')
+              [[ "$release_id" =~ ^[0-9]+$ ]] && break
+              sleep 2
+            done
+          else
+            release_id=$(gh api "$release_path" -X POST -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_SHA" -f name="MediaHub $RELEASE_TAG" -f body="CI-tested source and desktop starter installers. CreatorHub is downloaded locally. Installers require Python and Git." -F draft=true -F prerelease="$prerelease" --jq .id)
           fi
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          gh api "$release_path/$release_id" > draft.json
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_SHA" '.tag_name==$tag and .target_commitish==$sha and .draft==true' draft.json
           gh release upload "$RELEASE_TAG" mediahub-source.zip SHA256SUMS.txt MediaHub-macOS.dmg MediaHub-Windows-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp | jq -e --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name==$tag)] | if length==1 then .[0] else error("release not unique") end' > uploaded.json
+          for attempt in 1 2 3 4 5; do
+            gh api "$release_path/$release_id" > uploaded.json
+            if jq -e '[.assets[] | select(.state=="uploaded" and .digest!=null) | .name] | contains(["mediahub-source.zip","SHA256SUMS.txt","MediaHub-macOS.dmg","MediaHub-Windows-Setup.exe"])' uploaded.json >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
           python3 - <<'PY'
           import hashlib,json,pathlib
           import os
@@ -206,6 +217,7 @@ jobs:
               assert a["digest"]=="sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()
           PY
           if [[ "$RELEASE_MODE" == stable ]]; then latest=true; else latest=false; fi
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest" "${args[@]}"
+          gh api "$release_path/$release_id" -X PATCH -F draft=false -F prerelease="$prerelease" -f make_latest="$latest" > published.json
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_SHA" '.tag_name==$tag and .target_commitish==$sha and .draft==false' published.json
       - name: Clean older complete-channel releases
         run: python packaging/prune_releases.py
