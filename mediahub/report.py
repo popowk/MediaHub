@@ -257,7 +257,28 @@ def weekly_summary(store,now,platform,account,account_keys,directory,db):
             "current":summary(current,monday,local),"current_partial":True,
             "method":"北京时间自然周；上周完整、本周截至统计时刻。期末累计不是周新增；无可比较快照时增量未知，不计算整周与未结束周的增长率。"}
 
-def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None,*,weekly_now=None):
+def calendar_summary(store,now,platform,account,account_keys,directory,db,weekly):
+    """Natural Beijing weeks/months and cumulative endpoints in one read snapshot."""
+    local=now.astimezone(timezone(timedelta(hours=8)))
+    month=local.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    previous_month=(month-timedelta(days=1)).replace(day=1)
+    def summary(start,end):
+        if start==end:
+            return {"start":instant(start),"end":instant(end),"totals":{
+                m:{"delta":None,"covered":0,"total":0} for m in METRICS}}
+        r=build_report(store,start,end,platform,account,account_keys,directory,_db=db,_rank=False)
+        return {"start":r["start"],"end":r["end"],"totals":r["totals"]}
+    current_week=weekly["current"]
+    previous_week=weekly["previous"]
+    latest=previous_week if current_week["start"]==current_week["end"] else current_week
+    return {"timezone":"Asia/Shanghai",
+            "total":{"end":latest["end"],"totals":latest["totals"]},
+            "this-week":current_week,"last-week":previous_week,
+            "this-month":summary(month,local),
+            "last-month":summary(previous_month,month)}
+
+
+def build_comparison(store,start,end,platform="",account="",mode="",account_keys=None,directory=None,*,weekly_now=None,include_calendar=False):
     # Pin current and prior periods to the same read transaction under WAL.
     with closing(store.connect()) as db:
         db.execute("BEGIN")
@@ -268,6 +289,8 @@ def build_comparison(store,start,end,platform="",account="",mode="",account_keys
             report["comparison"]=compare_reports(report,previous,mode)
         if weekly_now is not None:
             report["weekly"]=weekly_summary(store,weekly_now,platform,account,account_keys,directory,db)
+            if include_calendar:
+                report["calendar"]=calendar_summary(store,weekly_now,platform,account,account_keys,directory,db,report["weekly"])
         return report
 
 def interaction_rate(row):
