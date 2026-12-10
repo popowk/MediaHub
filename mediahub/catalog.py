@@ -144,16 +144,20 @@ def upstream_error_reason(exc):
         pass
     return ""
 
-def call(port, path, payload=None, method="POST"):
+def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key=None):
     # No arbitrary URLs, external requests, redirects, or inherited proxy settings.
     headers={"Accept":"application/json"}
+    if idempotency_key is not None:
+        if not re.fullmatch(r"[a-f0-9]{32}",idempotency_key):
+            raise ValueError("invalid submission key")
+        headers["Idempotency-Key"]=idempotency_key
     if payload is not None:
         headers["Content-Type"]="application/json"
     req=Request(f"http://127.0.0.1:{int(port)}"+path,
                 data=json.dumps(payload,ensure_ascii=False).encode("utf-8") if payload is not None else None,
                 headers=headers,method=method)
     try:
-        with build_opener(ProxyHandler({}),NoRedirect()).open(req,timeout=25) as response:
+        with build_opener(ProxyHandler({}),NoRedirect()).open(req,timeout=timeout) as response:
             raw=response.read(1024*1024+1)
     except HTTPError as exc:
         # The caller only supplies internal allowlisted routes. Exclude query
