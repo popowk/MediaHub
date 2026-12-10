@@ -339,6 +339,15 @@ def main():
                 page.locator("#inbox-conversations button").first.click()
                 expect(page.locator("#inbox-peer")).to_contain_text("运营账号 A")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
+                # Identical local snapshots should not rebuild the conversation
+                # list or chat bubble DOM (and should retain scroll position).
+                page.evaluate("""async()=>{await inboxCachedRefresh();
+                  const list=document.querySelector("#inbox-conversations button");
+                  const message=document.querySelector("#inbox-thread .inbox-message");
+                  await inboxCachedRefresh();
+                  if(list!==document.querySelector("#inbox-conversations button") ||
+                     message!==document.querySelector("#inbox-thread .inbox-message"))
+                     throw Error("unchanged inbox snapshot re-rendered");}""")
                 expect(page.locator("#inbox-thread-status")).to_contain_text("最近 30 条")
                 page.locator("#inbox-limit").select_option("10")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(10)
