@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bootstrap import repair_dm_scope, repair_dm_history, DM_HISTORY_OLD, DM_HISTORY_NEW
+from bootstrap import repair_dm_scope, repair_dm_history, DM_HISTORY_OLD, DM_HISTORY_NEW, repair_dm_channels, DM_CHANNELS_OLD, DM_CHANNELS_NEW
 
 # Synthetic minimal reproduction, not upstream source.
 FIXTURE = b'''async def sync_demo(mode):
@@ -126,3 +126,26 @@ class DmHistoryRepairTest(unittest.TestCase):
         self.assertEqual([(r.account_id,r.msg_id) for r in session.rows],[(1,"old"),(1,"new"),(2,"last:c")])
         ns["refresh"]([1],"douyin",session,1,"c")
         self.assertEqual(len(session.rows),3)
+
+class VideoChannelPatchTest(unittest.TestCase):
+    def test_all_three_verified_patches_coexist_and_are_idempotent(self):
+        fixture=(FIXTURE+b"\nasync def sync_video(platform, account_id):\n"+DM_CHANNELS_OLD+
+                 b"    return None\n"+
+                 b"\ndef replace_history(msgs, platform, s, account_id, conv_id):\n    if True:\n"+
+                 DM_HISTORY_OLD+b"    return True\n")
+        sha=hashlib.sha1(b"blob "+str(len(fixture)).encode()+b"\0"+fixture).hexdigest()
+        for ending in (b"\n",b"\r\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                target=root/"app"/"api"/"messages.py"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(fixture.replace(b"\n",ending))
+                with patch("bootstrap.DM_SCOPE_ORIGINAL_SHA",sha):
+                    for repair in (repair_dm_scope,repair_dm_history,repair_dm_channels):
+                        self.assertEqual(repair(root),"applied")
+                    for repair in (repair_dm_scope,repair_dm_history,repair_dm_channels):
+                        self.assertEqual(repair(root),"already_fixed")
+                    self.assertIn(DM_CHANNELS_NEW.replace(b"\n",ending),target.read_bytes())
+                    compile(target.read_bytes(),"fixture","exec")
+                    target.write_bytes(target.read_bytes()+b"# local edit"+ending)
+                    self.assertEqual(repair_dm_channels(root),"skipped_unrecognized_source")
