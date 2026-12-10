@@ -81,3 +81,17 @@ class InboxTest(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountactiontask SET status='done' WHERE id=2")
         self.assertEqual(inbox.reply_status(self.source,1,"c:1")[0]["status"],"done")
+
+    def test_unread_counts_are_scoped_to_platform_and_account(self):
+        accounts=inbox.inbox_accounts(self.source)+[
+            {"id":3,"platform":"kuaishou","nickname":"unsupported","alias":"","status":"active"}]
+        rows=inbox.account_directory(self.source,accounts)
+        by_id={r["id"]:r for r in rows}
+        self.assertEqual(by_id[1]["unread"],1)
+        self.assertEqual(by_id[2]["unread"],1)
+        self.assertEqual(by_id[1]["unread_conversations"],1)
+        self.assertIsNone(by_id[3]["unread"])
+        self.assertNotIn("secret",str(rows))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmconversation SET unread_count=3 WHERE account_id=1")
+        self.assertEqual(inbox.account_directory(self.source,accounts)[0]["unread"],3)
