@@ -156,3 +156,23 @@ class InboxSyncTest(unittest.TestCase):
             self.assertEqual(result["history_fetched"],10)
             self.candidates.assert_called_once_with(wb,a)
             self.assertEqual(history.call_args.args[1],"/api/accounts/2/dm/conversations/xhs%3A1/fetch-history")
+
+    def test_experimental_kuaishou_manual_preview_only(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        a={"id":3,"platform":"kuaishou","status":"active"}
+        task=InboxSync()
+        with patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"fetched":2}'
+            with self.assertRaises(ValueError):
+                task.sync_one(wb,a,automatic=True,experimental=True)
+            connection.assert_not_called()
+            result=task.sync_one(wb,a,experimental=True)
+            self.assertTrue(result["experimental"])
+            self.assertEqual(result["fetched"],2)
+            self.candidates.assert_not_called()
+            self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
+            self.assertEqual(connection.call_count,1)
