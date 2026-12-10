@@ -173,9 +173,12 @@ def main():
                     route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit})
                 page.route("**/api/inbox/messages?*",inbox_messages)
                 replies=[]
+                receipts=[]
+                page.route("**/api/inbox/reply-status?*",lambda route: route.fulfill(json=receipts))
                 def inbox_reply(route):
                     replies.append(route.request.post_data_json)
-                    route.fulfill(json={"id":15,"status":"done","sent":True})
+                    receipts.append({"id":15,"status":"pending"})
+                    route.fulfill(json={"id":15,"status":"pending","sent":False})
                 page.route("**/api/inbox/reply",inbox_reply)
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
@@ -200,7 +203,10 @@ def main():
                 expect(page.locator("#inbox-thread .inbox-message").last).to_contain_text("消息 35")
                 page.locator("#inbox-text").fill("测试回复")
                 page.locator("#inbox-send").click()
-                expect(page.locator("#inbox-thread-status")).to_have_text("已发送")
+                expect(page.locator("#inbox-thread-status")).to_contain_text("已提交发送任务")
+                expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：等待发送")
+                receipts[0]["status"]="done"
+                expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：平台任务已完成",timeout=22000)
                 expect(page.locator("#inbox-text")).to_have_value("")
                 assert len(replies)==1 and replies[0]["conv_id"]=="c:1" and replies[0]["account_id"]==1
                 assert len(replies[0]["key"])==32
