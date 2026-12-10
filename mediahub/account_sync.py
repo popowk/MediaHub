@@ -1,4 +1,4 @@
-"""Opt-in account-work synchronization using CreatorHub's existing task API."""
+"""Default-on guarded account-work synchronization via CreatorHub task API."""
 from __future__ import annotations
 from contextlib import closing
 import sqlite3
@@ -9,6 +9,8 @@ from . import catalog
 from .diagnostics import record, display
 
 HOURS=(1,3,6,12,24)
+DEFAULT_HOURS=1
+AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
 
@@ -59,6 +61,16 @@ class AccountSync:
                        hours=excluded.hours,enabled=excluded.enabled,due=excluded.due""",
                        (account_id,account["platform"],hours,int(enabled),now+hours*3600))
         return self.public()
+
+    def ensure_defaults(self,accounts,now):
+        # A missing plan means automatic by default. An explicit disabled
+        # plan or a longer operator-selected interval is never overwritten.
+        with self.lock,closing(self.connect()) as db,db:
+            for a in accounts:
+                if (a.get("platform") in AUTO_PLATFORMS and a.get("status")=="active"
+                        and type(a.get("id")) is int and a["id"]>0):
+                    db.execute("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",
+                               (a["id"],a["platform"],DEFAULT_HOURS,1,now))
 
     def finish(self,ident,status,detail,now):
         with closing(self.connect()) as db,db:
@@ -128,22 +140,26 @@ class AccountSync:
         if wb.stop_event.is_set():
             return
         with self.lock:
+            if not wb.upstream_status.status()["ready"]:
+                return
+            accounts=catalog.accounts(wb.source)
+            self.ensure_defaults(accounts,now)
             with closing(self.connect()) as db:
                 pending=db.execute("SELECT 1 FROM account_sync_run WHERE status IN ('submitting','running') LIMIT 1").fetchone()
                 due=db.execute("SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id LIMIT 1",(now,)).fetchone()
             if not pending and not due:
                 return
-            if not wb.upstream_status.status()["ready"]:
-                return
             progress=tasks(wb.upstream_port)
             if self.reconcile(progress,now):
                 wb.refresh()
             if due:
-                account=next((a for a in catalog.accounts(wb.source) if a["id"]==due["account_id"]),None)
+                account=next((a for a in accounts if a["id"]==due["account_id"]),None)
                 if not account or account["platform"]!=due["platform"] or account["status"]!="active":
                     with closing(self.connect()) as db,db:
-                        db.execute("UPDATE account_sync_plan SET enabled=0 WHERE account_id=?",(due["account_id"],))
+                        # Keep the operator's preference; retry only after a
+                        # cooldown and a fresh active login status.
+                        db.execute("UPDATE account_sync_plan SET due=? WHERE account_id=?",(now+3600,due["account_id"]))
                         db.execute("INSERT INTO account_sync_run(account_id,platform,trigger,started,status,detail,finished) VALUES (?,?,?,?,?,?,?)",
-                            (due["account_id"],due["platform"],"auto",now,"skipped","账号不存在或登录失效，已暂停计划",now))
+                            (due["account_id"],due["platform"],"auto",now,"skipped","账号不存在、身份变化或登录失效，暂缓同步",now))
                     return
                 self.submit(wb,due["account_id"],"auto",now,progress)
