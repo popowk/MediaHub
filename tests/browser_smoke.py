@@ -191,14 +191,19 @@ def main():
                 # No external sends: only mock the safe local target listing.
                 page.route("**/api/notifications",lambda route: route.fulfill(json=[
                     {"name":"测试 A","signed":False,"dm_enabled":True,"platform":"douyin","account":"1"},
-                    {"name":"测试 B","signed":False,"dm_enabled":False,"platform":"","account":""}]))
+                    {"name":"测试 B","provider":"dingtalk","signed":False,"dm_enabled":False,"platform":"","account":""}]))
                 page.locator('.nav-button[data-tab="notify-view"]').click()
                 expect(page.locator("#notify-feishu")).to_be_visible()
                 expect(page.locator("#targets input")).to_have_count(2)
                 expect(page.locator("#notify-test")).to_be_disabled()
                 expect(page.locator("#targets")).to_contain_text("运营账号 A")
+                expect(page.locator("#targets")).to_contain_text("测试 B · 钉钉")
                 expect(page.locator("#dm-account option")).to_have_count(3)
                 page.locator("#notify-config summary").click()
+                expect(page.locator("#notify-provider option")).to_have_count(2)
+                page.locator("#notify-provider").select_option("dingtalk")
+                expect(page.locator("#notify-url")).to_have_attribute("placeholder","https://oapi.dingtalk.com/robot/send?access_token=…")
+                page.locator("#notify-provider").select_option("feishu")
                 page.locator("#dm-platform").select_option("douyin")
                 expect(page.locator("#dm-account option")).to_have_count(2)
                 page.locator("#notify-select-all").click()
