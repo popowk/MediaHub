@@ -205,7 +205,7 @@ def main():
                         route.fulfill(json={"messages":[{"id":99,"text":"历史内容","direction":"in","create_time":1700000001,"msg_type":"text"}],"has_more":False,"limit":limit,"archived":True,"real_count":1,"summary_count":0})
                         return
                     if q.get("account")==["4"]:
-                        route.fulfill(json={"messages":[{"id":i,"text":f"视频号消息 {i}","direction":"unknown" if i==1 else "in","create_time":1700000000+i,"msg_type":"text"} for i in range(1,13)],"has_more":False,"limit":limit,"read_only":True,"real_count":12,"summary_count":0})
+                        route.fulfill(json={"messages":[{"id":i,"text":f"视频号消息 {i}","direction":"unknown" if i==1 else "in","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,13-limit),13)],"has_more":limit<12,"limit":limit,"read_only":True,"real_count":min(12,limit),"summary_count":0})
                         return
                     if q.get("account")==["3"]:
                         route.fulfill(json={"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":{"last_text":"试验摘要","last_time":1700000036}})
@@ -297,6 +297,7 @@ def main():
                 expect(page.locator("#inbox-send")).to_be_disabled()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
                 page.locator("#inbox-account").select_option("4")
+                page.locator("#inbox-limit").select_option("30")
                 page.locator("#inbox-conversations button").filter(has_text="视频号客户").click()
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(12)
                 expect(page.locator("#inbox-thread-status")).to_contain_text("12 条真实消息")
