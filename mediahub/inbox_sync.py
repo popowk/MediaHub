@@ -17,6 +17,7 @@ from .diagnostics import record
 SUPPORTED=("douyin","xhs")
 INTERVALS=(15,30,60)
 CHANNELS_MANUAL_INTERVAL=600
+CHANNELS_AUTO_INTERVAL=600
 
 
 class InboxSync:
@@ -49,6 +50,13 @@ class InboxSync:
                     result=json.loads(raw)
                     if result.get("state")=="syncing":
                         result["state"]="uncertain"
+                    # Migrate only completed successful reads from the old hourly policy.
+                    # Never shorten explicit risk deferrals or failed/interrupted reads.
+                    if platform=="shipinhao" and result.get("platform")==platform and result.get("state") in ("collected","empty"):
+                        finished=result.get("finished")
+                        if type(finished) in (int,float) and finished>0:
+                            due=min(due,finished+CHANNELS_AUTO_INTERVAL)
+                            result["next_due"]=due
                     self.results[ident]=result
                     self.next_due[ident]=due
 
@@ -57,8 +65,8 @@ class InboxSync:
 
     @staticmethod
     def manual_due(platform,previous,due):
-        # The hourly experimental background interval is not the manual
-        # refresh interval. Keep the full cooldown for explicit platform
+        # Manual retry policy is independent of the background failure cooldown.
+        # Keep the full cooldown for explicit platform
         # deferrals, auth/verification, rate limits and uncertain outcomes.
         if platform!="shipinhao" or previous.get("platform")!=platform:
             return due
@@ -94,7 +102,7 @@ class InboxSync:
     def public(self):
         with self.lock:
             return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
-                    "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":60,
+                    "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":CHANNELS_AUTO_INTERVAL//60,
                     "channels_manual_minimum_minutes":CHANNELS_MANUAL_INTERVAL//60,
                     "accounts":[{**r,"manual_next_due":self.manual_due(r["platform"],r,self.next_due.get(ident,0))} for ident,r in self.results.items()],
                     "supported":list(SUPPORTED)}
@@ -305,7 +313,9 @@ class InboxSync:
             finished=time.time()
             with self.lock:
                 delay=self.minutes*60
-            if preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
+            if platform=="shipinhao" and result["state"] in ("collected","empty"):
+                delay=CHANNELS_AUTO_INTERVAL
+            elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
                 delay=max(delay,3600)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
