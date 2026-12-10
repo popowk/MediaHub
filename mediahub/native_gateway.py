@@ -53,7 +53,7 @@ def dm_sync_result(status, raw):
         result["state"]=("login_required" if any(x in detail for x in ("登录态已失效","logged_out","missing_cookie"))
                          else "verification_required" if any(x in detail for x in ("verification_required","安全验证"))
                          else "unsupported" if any(x in detail for x in ("不支持","unsupported"))
-                         else "unavailable" if status in (409,503)
+                         else "not_captured" if "未拦截到会话" in detail else "unavailable" if status in (409,503)
                          else "upstream_error")
         return result
     for key in ("fetched","added","messages"):
