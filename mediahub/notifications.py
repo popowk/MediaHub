@@ -9,19 +9,57 @@ import re
 import threading
 import time
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs, urlencode
+from datetime import datetime, timezone, timedelta
 from urllib.request import Request, build_opener
 
 from .ai import NoRedirect
 from .diagnostics import ProviderError, describe, display, service_host
 
 
-def validate_url(url):
-    p = urlsplit(url)
-    if (p.scheme != "https" or p.netloc not in {"open.feishu.cn", "open.larksuite.com"}
-            or p.query or p.fragment
-            or not re.fullmatch(r"/open-apis/bot/v2/hook/[A-Za-z0-9_-]{8,128}", p.path)):
-        raise ValueError("invalid Feishu webhook URL")
+BEIJING=timezone(timedelta(hours=8))
+PLATFORM_NAMES={"douyin":"抖音","shipinhao":"视频号","xhs":"小红书","kuaishou":"快手","tiktok":"TikTok"}
+
+def beijing_time(value):
+    if isinstance(value,(int,float)):
+        dt=datetime.fromtimestamp(value,timezone.utc)
+    else:
+        dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if dt.tzinfo is None:
+            dt=dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+
+def account_display(source,platform,account):
+    # Local lookup only. Never return credentials or a raw internal ID.
+    from .catalog import rows
+    try:
+        found=rows(source,"SELECT alias,nickname FROM douyinaccount WHERE platform=? AND CAST(id AS TEXT)=? LIMIT 1",
+                   (platform,str(account)))
+        if found:
+            return str(found[0]["alias"] or found[0]["nickname"] or "未命名账号")[:100]
+    except (OSError,ValueError,TypeError):
+        pass
+    except Exception:
+        # Older/upstream databases may lack the table during initialization.
+        pass
+    return "未知账号"
+
+def provider_name(target):
+    return "钉钉" if target.get("provider")=="dingtalk" else "飞书"
+
+def validate_url(url,provider="feishu"):
+    p=urlsplit(url)
+    if provider=="dingtalk":
+        if (p.scheme!="https" or p.netloc!="oapi.dingtalk.com" or p.path!="/robot/send"
+                or p.fragment or not re.fullmatch(r"access_token=[A-Za-z0-9_-]{8,256}",p.query)):
+            raise ValueError("invalid DingTalk webhook URL")
+    elif provider=="feishu":
+        if (p.scheme!="https" or p.netloc not in {"open.feishu.cn","open.larksuite.com"}
+                or p.query or p.fragment
+                or not re.fullmatch(r"/open-apis/bot/v2/hook/[A-Za-z0-9_-]{8,128}",p.path)):
+            raise ValueError("invalid Feishu webhook URL")
+    else:
+        raise ValueError("invalid webhook provider")
     return url
 
 
@@ -54,12 +92,12 @@ class Notifications:
 
     def public(self):
         with self.lock:
-            return [{"name": name, "signed": bool(item["secret"]),
+            return [{"name": name, "provider":item.get("provider","feishu"), "signed": bool(item["secret"]),
                      "dm_enabled": bool(item.get("dm_enabled")), "platform": item.get("platform", ""),
                      "account": item.get("account", ""), "secure_storage": self.secure_storage}
                     for name, item in self.targets.items()]
 
-    def add(self, name, url, secret="", dm_enabled=False, platform="", account=""):
+    def add(self, name, url, secret="", dm_enabled=False, platform="", account="", provider="feishu"):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
             raise ValueError("invalid destination name")
         if not isinstance(url, str) or not isinstance(secret, str) or len(secret) > 512:
@@ -67,7 +105,7 @@ class Notifications:
         name = name.strip()
         if type(dm_enabled) is not bool or platform not in ("", "douyin", "shipinhao", "xhs", "kuaishou", "tiktok") or not isinstance(account, str) or len(account) > 100:
             raise ValueError("invalid DM filter")
-        validate_url(url)
+        validate_url(url,provider)
         with self.lock:
             if name not in self.targets and len(self.targets) >= 20:
                 raise ValueError("too many destinations")
@@ -75,7 +113,9 @@ class Notifications:
             previous = targets.get(name, {})
             route = {"url": url, "secret": secret, "dm_enabled": dm_enabled,
                      "platform": platform, "account": account.strip()}
-            same = all(previous.get(k) == route[k] for k in route)
+            if provider=="dingtalk":
+                route["provider"]=provider
+            same = previous.get("provider","feishu")==provider and all(previous.get(k) == route[k] for k in route)
             route["route_id"] = previous.get("route_id") if same else uuid.uuid4().hex
             route["enabled_at"] = previous.get("enabled_at") if same else int(time.time())
             targets[name] = route
@@ -113,7 +153,7 @@ class Notifications:
                     deliver(target,message)
                     results.append({"name":name,"status":"sent"})
                 except Exception as exc:
-                    detail=describe(exc,"飞书","定时报告推送",host=service_host(target["url"]))
+                    detail=describe(exc,provider_name(target),"定时报告推送",host=service_host(target["url"]))
                     results.append({"name":name,"status":"failed","reason":display(detail)})
         return results
 
@@ -134,32 +174,42 @@ class Notifications:
                 results.append({"name": name, "status": "sent"})
             except Exception as exc:
                 # Never return/log exception strings: they may contain webhook tokens.
-                detail = describe(exc, "飞书", "发送通知", host=service_host(target["url"]))
+                detail = describe(exc, provider_name(target), "发送通知", host=service_host(target["url"]))
                 results.append({"name": name, "status": "failed", "reason": display(detail), "detail": detail})
         return results
 
 
 def deliver(target, message):
-    payload = {"msg_type": "text", "content": {"text": message}}
-    if target["secret"]:
-        timestamp = str(int(time.time()))
-        key = (timestamp + "\n" + target["secret"]).encode("utf-8")
-        payload.update(timestamp=timestamp,
-                       sign=base64.b64encode(hmac.new(key, b"", hashlib.sha256).digest()).decode())
-    req = Request(validate_url(target["url"]), data=json.dumps(payload, ensure_ascii=False).encode(),
-                  headers={"Content-Type":"application/json"}, method="POST")
-    with build_opener(NoRedirect()).open(req, timeout=10) as response:
-        raw = response.read(65537)
-    if len(raw) > 65536:
+    provider=target.get("provider","feishu")
+    url=validate_url(target["url"],provider)
+    if provider=="dingtalk":
+        payload={"msgtype":"text","text":{"content":message}}
+        if target["secret"]:
+            stamp=str(int(time.time()*1000))
+            secret=target["secret"].encode("utf-8")
+            sign=base64.b64encode(hmac.new(secret,(stamp+"\n"+target["secret"]).encode("utf-8"),hashlib.sha256).digest()).decode()
+            url+="&"+urlencode({"timestamp":stamp,"sign":sign})
+    else:
+        payload={"msg_type":"text","content":{"text":message}}
+        if target["secret"]:
+            timestamp=str(int(time.time()))
+            key=(timestamp+"\n"+target["secret"]).encode("utf-8")
+            payload.update(timestamp=timestamp,sign=base64.b64encode(hmac.new(key,b"",hashlib.sha256).digest()).decode())
+    req=Request(url,data=json.dumps(payload,ensure_ascii=False).encode(),
+                headers={"Content-Type":"application/json"},method="POST")
+    with build_opener(NoRedirect()).open(req,timeout=10) as response:
+        raw=response.read(65537)
+    if len(raw)>65536:
         raise ValueError("oversized webhook response")
-    data = json.loads(raw)
-    if data.get("code", data.get("StatusCode")) != 0:
-        raise ProviderError(data.get("code", data.get("StatusCode")))
+    data=json.loads(raw)
+    code=data.get("errcode") if provider=="dingtalk" else data.get("code",data.get("StatusCode"))
+    if code!=0:
+        raise ProviderError(code)
 
 
 def report_summary(record):
     e = record["evidence"]
-    lines = ["MediaHub 运营报告", "区间（UTC）："+record["start"]+" — "+record["end"],
+    lines = ["MediaHub 运营报告", "区间（北京时间）："+beijing_time(record["start"])+" — "+beijing_time(record["end"]),
              "账号数："+str(e["account_count"]), "作品数："+str(e["work_count"])]
     names = {"plays":"播放","reads":"阅读","impressions":"曝光","likes":"点赞",
              "comments":"评论","shares":"分享","favorites":"收藏"}
