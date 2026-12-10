@@ -113,6 +113,33 @@ def transform(raw, original_sha, edits):
     return None, "already_fixed" if _sha(canonical) == original_sha else "skipped_unrecognized_source"
 
 
+
+# Incremental repair on top of the previous released patch, preserving upgrades.
+UNREAD_EDITS = [["                    if path == _UNREAD_PATH:\n                        cache[\"unread\"] = body\n                        return\n","                    if path == _UNREAD_PATH:\n                        from mediahub.xhs_unread import unread_counts, apply_native_unread\n                        cache[\"unread\"] = body\n                        counts = unread_counts(body)\n                        previous = cache.get(\"native_unread_counts\", {})\n                        if counts and counts != previous:\n                            try:\n                                increased = apply_native_unread(account_id, counts, previous)\n                            except Exception:\n                                increased = any(v > previous.get(k, 0) for k, v in counts.items())\n                            else:\n                                cache[\"native_unread_counts\"] = {**previous, **counts}\n                            if increased:\n                                self._schedule_wake(account_id, \"push\", delay=0.3)\n                        return\n"]]
+
+
+def transform_native(raw, original_sha, edits, relative):
+    if relative != "app/engine/dm_automation.py":
+        return transform(raw, original_sha, edits)
+    lf=raw.replace(b"\r\n",b"\n")
+    old,new=(v.encode() for v in UNREAD_EDITS[0])
+    if lf.count(new)==1:
+        previous=lf.replace(new,old,1)
+        if transform(previous,original_sha,edits)==(None,"already_fixed"):
+            return None,"already_fixed"
+        return None,"skipped_unrecognized_source"
+    changed,status=transform(raw,original_sha,edits)
+    if status not in ("applied","already_fixed"):
+        return changed,status
+    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
+    if candidate.count(old)!=1:
+        return None,"skipped_unrecognized_source"
+    candidate=candidate.replace(old,new,1)
+    if b"\r\n" in raw:
+        candidate=candidate.replace(b"\n",b"\r\n")
+    compile(candidate,"<xhs-native-unread>","exec")
+    return candidate,"applied"
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -121,7 +148,7 @@ def repair_xhs_realtime(source):
         if target.is_symlink() or not target.is_file() or target.resolve() != target:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform(raw, original_sha, edits)
+        changed, status = transform_native(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:
