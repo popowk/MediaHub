@@ -339,6 +339,37 @@ def main():
                 expect(page.locator("#inbox-send")).to_be_disabled()
                 expect(page.locator("#inbox-history")).to_be_disabled()
                 expect(page.locator("#inbox-limit")).to_be_enabled()
+                # Exercise the actual failure-confirmation UI without platform traffic.
+                sync_calls=[]
+                dialogs=[]
+                def retry_sync(route):
+                    data=route.request.post_data_json
+                    sync_calls.append(data)
+                    if data.get("force_retry_at")==1700000000:
+                        route.fulfill(json={"state":"collected","fetched":1,"messages":12})
+                    else:
+                        route.fulfill(json={"state":"deferred","cooldown_scope":"local",
+                            "previous_state":"upstream_error","stage":"get-finder-username",
+                            "remote_http":201,"next_due":1700003600,"force_retry_at":1700000000})
+                page.unroute("**/api/inbox/sync")
+                page.route("**/api/inbox/sync",retry_sync)
+                accept_retry=False
+                def retry_dialog(dialog):
+                    dialogs.append(dialog.message)
+                    if "立即重试" in dialog.message and not accept_retry:
+                        dialog.dismiss()
+                    else:
+                        dialog.accept()
+                page.on("dialog",retry_dialog)
+                page.locator("#inbox-sync-now").click()
+                expect(page.locator("#inbox-status")).to_contain_text("本地采集间隔")
+                assert len(sync_calls)==1 and "force_retry_at" not in sync_calls[0],sync_calls
+                accept_retry=True
+                page.locator("#inbox-sync-now").click()
+                expect(page.locator("#inbox-status")).to_contain_text("12 条消息")
+                assert len(sync_calls)==3 and sync_calls[-1]["force_retry_at"]==1700000000,sync_calls
+                assert sum("立即重试" in message for message in dialogs)==2,dialogs
+                page.remove_listener("dialog",retry_dialog)
                 page.screenshot(path=str(out/"inbox.png"),full_page=True)
                 page.locator('.nav-button[data-tab="report"]').click()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
