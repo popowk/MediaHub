@@ -154,3 +154,66 @@ class NetworkTest(unittest.TestCase):
                 settings.save({**payload,"host":"","password":""},8001)
                 self.assertEqual(settings.access().host,"192.168.2.99")
                 self.assertEqual(settings.public(8001)["host"],"")
+
+    def test_live_apply_replaces_only_lan_listener_and_fails_closed(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            service=Workbench(root/"source.db",root/"data"/"metrics.sqlite",65534)
+            created=[]
+            reject=[False]
+            def current_access():
+                cfg=service.network.read() or {}
+                if not cfg.get("enabled"):
+                    return Access()
+                return Access(host="192.168.2.99",password_verifier=cfg["verifier"],
+                              native_lan=cfg["native"],session_login=True)
+            def create(wb,port,access=None,**kwargs):
+                if not access.lan:
+                    return create_server(wb,port,access,**kwargs)
+                self.assertFalse(kwargs["configure_bridge"])
+                if reject[0]:
+                    raise OSError("port unavailable")
+                stopped=threading.Event()
+                listener=Mock()
+                listener.serve_forever.side_effect=stopped.wait
+                listener.shutdown.side_effect=stopped.set
+                created.append((listener,port,access))
+                return listener
+            try:
+                with patch.object(service.network,"access",side_effect=current_access),patch("mediahub.network.detect_host",return_value="127.0.0.1"),patch("mediahub.web.create_server",side_effect=create):
+                    with network_servers(service,0) as server, running(server) as base:
+                        def save(enabled,password="",native=False):
+                            payload=json.dumps({"enabled":enabled,"native":native,"password":password}).encode()
+                            with OPENER.open(Request(base+"/api/network",method="POST",data=payload,headers={"Origin":base,"Content-Type":"application/json"}),timeout=10) as response:
+                                return json.load(response)
+                        self.assertTrue(service.network.public(server.server_address[1])["live_apply"])
+                        enabled=save(True,"1")
+                        self.assertTrue(enabled["active"]["enabled"])
+                        first,port,access=created[0]
+                        self.assertEqual(port,server.server_address[1])
+                        self.assertTrue(check_password("1",access.password_verifier))
+                        self.assertTrue(save(True)["active"]["enabled"])
+                        self.assertEqual(len(created),1)
+                        changed=save(True,"2")
+                        self.assertTrue(changed["active"]["enabled"])
+                        self.assertEqual(len(created),2)
+                        first.shutdown.assert_called_once()
+                        first.server_close.assert_called_once()
+                        self.assertTrue(first.lan_retired)
+                        self.assertTrue(check_password("2",created[1][2].password_verifier))
+                        reject[0]=True
+                        failed=save(True,native=True)
+                        self.assertFalse(failed["active"]["enabled"])
+                        self.assertTrue(failed["active"]["error"])
+                        created[1][0].shutdown.assert_called_once()
+                        reject[0]=False
+                        self.assertTrue(save(True,native=True)["active"]["enabled"])
+                        self.assertFalse(save(False)["active"]["enabled"])
+                        created[2][0].shutdown.assert_called_once()
+                        with OPENER.open(base+"/health",timeout=5) as response:
+                            self.assertEqual(json.load(response)["service"],"MediaHub")
+            finally:
+                for h in list(service.logger.handlers):
+                    service.logger.removeHandler(h)
+                    h.close()
