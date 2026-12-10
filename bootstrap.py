@@ -220,6 +220,31 @@ if sys.platform == "darwin":
         return restore_previous_app(snapshot.foreground)
 """
 
+
+def repair_dm_channels_reply(source: Path) -> str:
+    from mediahub.xhs_realtime_patch import transform
+    target=source.resolve() / "app" / "engine" / "action_jobs.py"
+    if target.is_symlink() or not target.is_file() or target.resolve()!=target:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    changed,status=transform(raw,"94c9573402116af603aa71b33078b005a84eefb2",[["                elif platform == \"xhs\":\n                    ok, err = await send_dm(","                elif platform == \"shipinhao\":\n                    from mediahub.shipinhao_reply import send_existing\n                    ok, err = await send_existing(self.browser, identity, account_id,\n                        dm_conv_id, target_uid, content,\n                        on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id))\n                elif platform == \"xhs\":\n                    ok, err = await send_dm("]])
+    if changed is None:
+        return status
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".mediahub-channels-reply-",delete=False) as out:
+            temporary=Path(out.name)
+            out.write(changed)
+        temporary.chmod(target.stat().st_mode & 0o777)
+        if target.read_bytes()!=raw:
+            return "skipped_changed_source"
+        os.replace(temporary,target)
+        return "applied"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def repair_mac_windowing(source: Path) -> str:
     target=source/"app"/"windowing.py"
     if target.is_symlink() or not target.is_file() or target.resolve()!=source.resolve()/"app"/"windowing.py":
@@ -326,6 +351,8 @@ def main() -> int:
                                 from mediahub.xhs_realtime_patch import repair_xhs_realtime
                                 xhs_result=repair_xhs_realtime(source)
                                 workbench.logger.info("CreatorHub XHS native push repair: %s",xhs_result)
+                                reply_result=repair_dm_channels_reply(source)
+                                workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
                                 if sys.platform=="darwin":
                                     windowing_result=repair_mac_windowing(source)
                                     workbench.logger.info("CreatorHub macOS background window repair: %s",windowing_result)
