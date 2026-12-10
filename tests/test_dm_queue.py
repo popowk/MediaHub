@@ -62,3 +62,36 @@ class QueueTest(unittest.TestCase):
                 queue.drain(n)
                 self.assertEqual(d.call_count,1)
             self.assertEqual(queue.list()[0]["status"],"uncertain")
+
+    def test_recent_rewritten_rows_are_reconciled_and_real_ids_deduped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (20,"douyin",1,"c","last:c",now-20,"in","summary"),
+                    (30,"douyin",1,"c","real-1",now-20,"in","original"),
+                ])
+            self.assertEqual(queue.scan(source,n),1)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("DELETE FROM dmmessage")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"douyin",1,"c","real-1",now-20,"in","original"),
+                    (2,"douyin",1,"c","real-2",now-10,"in","new message"),
+                    (3,"douyin",1,"c","last:c",now-10,"in","new message"),
+                    (4,"douyin",1,"c","real-3",now-10,"out","sent reply"),
+                    (5,"douyin",1,"other","other-msg",now-20,"out","do not expose"),
+                ])
+            self.assertEqual(queue.scan(source,n),1)
+            self.assertEqual(queue.scan(source,n),0)
+            with patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n,source=source),2)
+                messages=[c.args[1] for c in deliver.call_args_list]
+                self.assertEqual(sum("original" in m for m in messages),1)
+                self.assertEqual(sum("new message" in m for m in messages),1)
+                self.assertFalse(any("do not expose" in m or "sent reply" in m for m in messages))
