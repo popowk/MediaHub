@@ -1,0 +1,55 @@
+"""Check the native push patch against the exact pinned checkout in CI."""
+import ast
+import asyncio
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from mediahub.xhs_realtime_patch import PATCHES, transform
+
+
+async def test_coalescing(changed):
+    tree=ast.parse(changed)
+    cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="XhsDmAutomation")
+    method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="_schedule_wake")
+    namespace={"asyncio":asyncio}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),"<wake>","exec"),namespace)
+    calls=[]
+    entered=asyncio.Event()
+    release=asyncio.Event()
+
+    async def callback(account,reason):
+        calls.append((account,reason))
+        if len(calls)==1:
+            entered.set()
+            await release.wait()
+
+    obj=SimpleNamespace(_wake_callback=callback,_pending_wakes={},_wake_tasks={},
+        _realtime_status={},cfg=SimpleNamespace(engine=SimpleNamespace(xhs_dm_realtime_enabled=True)))
+    wake=namespace["_schedule_wake"]
+    wake(obj,1,"push",delay=0.1)
+    await asyncio.wait_for(entered.wait(),2)
+    task=obj._wake_tasks[1]
+    wake(obj,1,"push",delay=0.1)
+    wake(obj,1,"push",delay=0.1)
+    assert obj._wake_tasks[1] is task and not task.cancelled()
+    release.set()
+    await asyncio.wait_for(task,2)
+    assert calls==[(1,"push"),(1,"push")],calls
+    assert not obj._wake_tasks and not obj._pending_wakes
+
+
+def main(root):
+    for relative,sha,edits in PATCHES:
+        raw=(root/relative).read_bytes()
+        changed,status=transform(raw,sha,edits)
+        assert status=="applied",(relative,status)
+        assert transform(changed,sha,edits)==(None,"already_fixed")
+        assert transform(raw+b"\n# modified\n",sha,edits)==(None,"skipped_unrecognized_source")
+        if relative.endswith("dm_automation.py"):
+            asyncio.run(test_coalescing(changed))
+    print("Native XHS push patch and coalescing verified")
+
+
+if __name__=="__main__":
+    main(Path(sys.argv[1]))
