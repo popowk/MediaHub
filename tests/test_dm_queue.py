@@ -95,3 +95,31 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(sum("original" in m for m in messages),1)
                 self.assertEqual(sum("new message" in m for m in messages),1)
                 self.assertFalse(any("do not expose" in m or "sent reply" in m for m in messages))
+
+    def test_video_channel_notifications_require_explicit_route_and_real_incoming_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+                n.add("channels","https://open.feishu.cn/open-apis/bot/v2/hook/ijklmnop",
+                      dm_enabled=True,platform="shipinhao",account="1")
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"shipinhao",1,"c","m1",now-20,"in","你好"),
+                    (2,"shipinhao",1,"c","m1",now-20,"in","duplicate"),
+                    (3,"shipinhao",1,"c","last:c",now-20,"in","summary"),
+                    (4,"shipinhao",1,"c","m2",now-20,"out","outbound"),
+                    (5,"shipinhao",1,"c","m3",now-20,"unknown","unknown"),
+                    (6,"shipinhao",2,"c","m4",now-20,"in","other account"),
+                    (7,"shipinhao",1,"c","m5",now-120,"in","old"),
+                ])
+            self.assertEqual(queue.scan(source,n),1)
+            self.assertEqual(queue.scan(source,n),0)
+            with patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n,source=source),1)
+                self.assertIn("你好",deliver.call_args.args[1])
+                self.assertEqual(queue.list()[0]["target"],"channels")
