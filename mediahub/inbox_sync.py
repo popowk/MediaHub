@@ -15,9 +15,9 @@ from .native_gateway import dm_sync_result
 from .diagnostics import record
 
 SUPPORTED=("douyin","xhs")
-INTERVALS=(15,30,60)
-CHANNELS_MANUAL_INTERVAL=600
-CHANNELS_AUTO_INTERVAL=600
+INTERVALS=(5,10,15,30,60)
+CHANNELS_MANUAL_INTERVAL=300
+CHANNELS_AUTO_INTERVAL=300
 
 
 class InboxSync:
@@ -109,7 +109,7 @@ class InboxSync:
 
     def configure(self,enabled,minutes,channels_enabled=None):
         if type(enabled) is not bool or type(minutes) is not int or minutes not in INTERVALS:
-            raise ValueError("私信同步周期必须为15、30或60分钟")
+            raise ValueError("私信同步周期必须为5、10、15、30或60分钟")
         if channels_enabled is not None and type(channels_enabled) is not bool:
             raise ValueError("无效视频号自动收取设置")
         with self.lock:
@@ -280,7 +280,9 @@ class InboxSync:
                 self.save(ident,platform,{"state":"syncing","started":now,"phase":"history"},now+max(900,delay))
                 result={"state":"history_only",**self.fill_history(wb,account,True)}
                 finished=time.time()
-                self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+                elif result["state"]=="deferred":
+                delay=max(delay,900)
+            self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
                 wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
                 return result
             # Persist before dispatch so an interrupted request is not replayed.
