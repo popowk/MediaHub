@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from mediahub.xhs_realtime_patch import PATCHES, transform
+from mediahub.xhs_realtime_patch import PATCHES, transform, transform_native
 
 
 async def test_coalescing(changed):
@@ -47,7 +47,13 @@ def main(root):
         assert transform(changed,sha,edits)==(None,"already_fixed")
         assert transform(raw+b"\n# modified\n",sha,edits)==(None,"skipped_unrecognized_source")
         if relative.endswith("dm_automation.py"):
-            asyncio.run(test_coalescing(changed))
+            upgraded,status=transform_native(changed,sha,edits,relative)
+            assert status=="applied"
+            assert transform_native(raw,sha,edits,relative)==(upgraded,"applied")
+            assert transform_native(upgraded,sha,edits,relative)==(None,"already_fixed")
+            assert transform_native(upgraded+b"\n# local edit\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+            assert b"apply_native_unread(account_id, counts, previous)" in upgraded
+            asyncio.run(test_coalescing(upgraded))
     import tempfile
     from bootstrap import repair_dm_channels_reply
     target=root/"app/engine/action_jobs.py"
