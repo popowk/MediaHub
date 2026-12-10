@@ -278,3 +278,32 @@ class InboxSyncTest(unittest.TestCase):
                 previous={"platform":"shipinhao","state":state,"finished":10000,**fields}
                 self.assertEqual(InboxSync.manual_due("shipinhao",previous,13600),13600)
         self.assertEqual(InboxSync.manual_due("kuaishou",{"platform":"kuaishou","state":"collected","finished":10000},13600),13600)
+
+    def test_http_rate_limit_preserved_for_non_json_and_oversized_bodies(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        cases=((429,b"Too Many Requests","douyin"),
+               (429,b"x"*16385,"xhs"),
+               (400,b'{"detail":"stage=get-history-msg; remote_http=429"}',"shipinhao"))
+        for status,body,platform in cases:
+            with self.subTest(status=status,platform=platform),tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"notifications.sqlite"
+                task=InboxSync(path)
+                account={"id":1,"platform":platform,"status":"active"}
+                experimental=platform=="shipinhao"
+                with patch("mediahub.inbox_sync.time.time",return_value=10000),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                    response=connection.return_value.getresponse.return_value
+                    response.status=status
+                    response.read.return_value=body
+                    result=task.sync_one(wb,account,experimental=experimental)
+                    self.assertEqual(result["state"],"rate_limited")
+                    self.assertEqual(result["next_due"],13600)
+                    self.candidates.assert_not_called()
+                task=InboxSync(path)
+                with patch("mediahub.inbox_sync.time.time",return_value=13599),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                    blocked=task.sync_one(wb,account,experimental=experimental)
+                    self.assertEqual(blocked["state"],"deferred")
+                    self.assertEqual(blocked["previous_state"],"rate_limited")
+                    self.assertEqual(blocked["next_due"],13600)
+                    connection.assert_not_called()
