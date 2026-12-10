@@ -323,6 +323,9 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
                                 channels_result=repair_dm_channels(source)
                                 workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
+                                from mediahub.xhs_realtime_patch import repair_xhs_realtime
+                                xhs_result=repair_xhs_realtime(source)
+                                workbench.logger.info("CreatorHub XHS native push repair: %s",xhs_result)
                                 if sys.platform=="darwin":
                                     windowing_result=repair_mac_windowing(source)
                                     workbench.logger.info("CreatorHub macOS background window repair: %s",windowing_result)
