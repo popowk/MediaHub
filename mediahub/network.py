@@ -84,7 +84,7 @@ class NetworkSettings:
                 return Access.from_env()
             if not cfg["enabled"]:
                 return Access()
-            host=detect_host() if cfg.get("mode")=="http" else private_ipv4(cfg.get("host",""))
+            host=(private_ipv4(cfg["host"]) if cfg.get("host") else detect_host()) if cfg.get("mode")=="http" else private_ipv4(cfg.get("host",""))
             if type(cfg.get("native")) is not bool:
                 raise ValueError("invalid LAN settings")
             saved=cfg.get("verifier","")
@@ -106,11 +106,12 @@ class NetworkSettings:
                 else:
                     has_password=bool(cfg.get("verifier"))
                 public={"enabled":cfg["enabled"],"native":cfg.get("native",False),"mode":cfg.get("mode","https" if cfg["enabled"] else "http")}
+                public["host"]=cfg.get("host","") if cfg.get("mode")=="http" else ""
                 public["has_password"]=has_password
                 public["config_error"]=""
             except (OSError,ValueError,TypeError):
                 public={"enabled":False,"mode":"http","native":False,
-                        "has_password":False,"config_error":"网络配置无效，请重新保存"}
+                        "host":"","has_password":False,"config_error":"网络配置无效，请重新保存"}
             return {**public,"port":port,"active":dict(self.active)}
 
     def save(self,payload,port):
@@ -126,7 +127,11 @@ class NetworkSettings:
                 # on the next start. This explicit file overrides legacy env.
                 atomic(self.path,{**previous,"enabled":False,"native":False})
                 return self.public(port)
-            host=detect_host()
+            requested=payload.get("host",previous.get("host","") if previous.get("mode")=="http" else "")
+            if not isinstance(requested,str):
+                raise ValueError("无效局域网 IP")
+            requested=requested.strip()
+            host=private_ipv4(requested) if requested else detect_host()
             password=payload.get("password","")
             if not isinstance(password,str):
                 raise ValueError("invalid LAN password")
@@ -136,9 +141,12 @@ class NetworkSettings:
                 raise ValueError("invalid LAN password")
             # Verify the selected address belongs to this computer, without
             # competing with an already active listener on the real port.
-            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
-                probe.bind((host,0))
-            atomic(self.path,{"enabled":True,"mode":"http",
+            try:
+                with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+                    probe.bind((host,0))
+            except OSError:
+                raise ValueError("无法绑定 "+host+"，请确认该 IP 属于本机网卡") from None
+            atomic(self.path,{"enabled":True,"mode":"http","host":requested,
                               "native":payload["native"],"verifier":stored})
             return self.public(port)
 
@@ -159,7 +167,7 @@ def network_servers(workbench,port):
                     worker=threading.Thread(target=secondary.serve_forever,daemon=True)
                     worker.start()
                     settings.active={"enabled":True,"url":lan.origin(actual),"native":lan.native_lan,"error":"",
-                                     "source":"saved" if settings.path.exists() else "environment"}
+                                     "source":"saved" if settings.path.exists() else "environment","host":lan.host}
                 else:
                     settings.active={"enabled":False,"url":"","native":False,"error":"","source":"disabled"}
             except Exception as exc:
