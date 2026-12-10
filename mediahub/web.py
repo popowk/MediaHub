@@ -599,7 +599,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if parts.path.endswith("/sync"):
                         result=workbench.inbox_sync.sync_one(workbench,inbox.account(workbench.source,account))
                     elif parts.path.endswith("/history"):
-                        result=inbox.history(workbench,account,data.get("conv_id"))
+                        result=workbench.inbox_sync.manual_history(workbench,account,data.get("conv_id"))
                     else:
                         result=inbox.reply(workbench,account,data.get("conv_id"),data.get("text"),data.get("key"))
                     self.response(result)
