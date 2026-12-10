@@ -173,3 +173,32 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(top["eligible"],40)
             self.assertEqual([x["item_id"] for x in top["rows"]],[f"work-{n:03d}" for n in range(20)])
             self.assertEqual(build_report(store,day(1),day(2),account_keys=set())["work_count"],0)
+
+    def test_five_period_calendar_totals_use_scoped_snapshots_and_beijing_boundaries(self):
+        now=datetime(2026,12,10,2,tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            for stamp,value in [
+                (datetime(2026,10,31,16,tzinfo=timezone.utc),10),
+                (datetime(2026,11,29,16,tzinfo=timezone.utc),30),
+                (datetime(2026,11,30,16,tzinfo=timezone.utc),40),
+                (datetime(2026,12,6,16,tzinfo=timezone.utc),70),
+                (now,90),
+            ]:
+                store.observe("douyin","1","existing",stamp,{"plays":value},"official")
+            store.observe("douyin","1","new",now,{"plays":100},"official")
+            store.observe("xhs","2","other",now,{"plays":999},"official")
+            r=build_comparison(store,day(1),now,"douyin","1",weekly_now=now,include_calendar=True)
+            c=r["calendar"]
+            self.assertEqual(c["total"]["totals"]["plays"]["end"],190)
+            self.assertEqual([c[p]["totals"]["plays"]["delta"] for p in
+                              ("this-week","last-week","this-month","last-month")],[20,40,50,30])
+            self.assertEqual(c["this-month"]["start"],"2026-11-30T16:00:00.000000+00:00")
+            self.assertEqual(c["last-month"]["start"],"2026-10-31T16:00:00.000000+00:00")
+            self.assertIsNone(c["this-week"]["totals"]["likes"]["delta"])
+            self.assertEqual(c["this-week"]["totals"]["plays"]["covered"],1)
+            boundary=datetime(2026,12,6,16,tzinfo=timezone.utc)
+            c=build_comparison(store,day(1),boundary,"douyin","1",
+                weekly_now=boundary,include_calendar=True)["calendar"]
+            self.assertEqual(c["total"]["totals"]["plays"]["end"],70)
+            self.assertIsNone(c["this-week"]["totals"]["plays"]["delta"])
