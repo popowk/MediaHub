@@ -54,6 +54,35 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(r["accounts"][0]["metrics"]["plays"]["end"], 200)
             self.assertEqual(r["platforms"][0]["metrics"]["plays"]["end"], 200)
 
+    def test_beijing_weekly_totals_and_missing_baseline(self):
+        from mediahub.report import weekly_windows
+        now=datetime(2026,12,10,2,tzinfo=timezone.utc)
+        previous,monday,local=weekly_windows(now)
+        self.assertEqual(previous.astimezone(timezone.utc),datetime(2026,11,29,16,tzinfo=timezone.utc))
+        self.assertEqual(monday.astimezone(timezone.utc),datetime(2026,12,6,16,tzinfo=timezone.utc))
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            store.observe("douyin","1","existing",previous,{"plays":50},"official")
+            store.observe("douyin","1","existing",monday,{"plays":100},"official")
+            store.observe("douyin","1","existing",now,{"plays":150},"official")
+            store.observe("douyin","1","new",now,{"plays":200},"official")
+            store.observe("xhs","2","other",now,{"plays":900},"official")
+            report=build_comparison(store,monday,now,"douyin","1",weekly_now=now)
+            weekly=report["weekly"]
+            self.assertEqual(weekly["timezone"],"Asia/Shanghai")
+            self.assertTrue(weekly["current_partial"])
+            prev=weekly["previous"]["totals"]["plays"]
+            cur=weekly["current"]["totals"]["plays"]
+            self.assertEqual((prev["end"],prev["delta"],prev["covered"]),(100,50,1))
+            self.assertEqual((cur["end"],cur["delta"],cur["covered"],cur["end_covered"]),(350,50,1,2))
+            # A first-ever snapshot this week must not invent last-week data.
+            single=build_comparison(store,monday,now,"xhs","2",weekly_now=now)["weekly"]
+            self.assertIsNone(single["previous"]["totals"]["plays"]["end"])
+            self.assertEqual(single["current"]["totals"]["plays"]["end"],900)
+            self.assertIsNone(single["current"]["totals"]["plays"]["delta"])
+            self.assertNotIn("percent",cur)
+            self.assertEqual(weekly["current"]["end"],now.isoformat(timespec="microseconds"))
+
     def test_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = build_report(Store(Path(tmp) / "m.db"), day(1), day(2))
