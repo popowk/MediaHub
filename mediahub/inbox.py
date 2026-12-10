@@ -6,6 +6,8 @@ import json
 import re
 
 SUPPORTED=("douyin","xhs")
+EXPERIMENTAL=("kuaishou",)
+READABLE=SUPPORTED+EXPERIMENTAL
 
 def account_directory(source,accounts):
     import sqlite3
@@ -28,7 +30,7 @@ def account_directory(source,accounts):
         count=lookup.get((a["platform"],a["id"]),{})
         result.append({"id":a["id"],"platform":a["platform"],
             "name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"],
-            "supported":supported,"unread":int(count.get("unread",0) or 0) if supported and known else None,
+            "supported":supported,"experimental":a["platform"] in EXPERIMENTAL,"unread":int(count.get("unread",0) or 0) if supported and known else None,
             "unread_conversations":int(count.get("unread_conversations",0) or 0) if supported and known else None})
     return result
 
@@ -36,10 +38,10 @@ def account_directory(source,accounts):
 def inbox_accounts(source):
     return [a for a in catalog.accounts(source) if a["platform"] in SUPPORTED]
 
-def account(source, ident):
+def account(source, ident, *, experimental=False):
     if type(ident) is not int or ident<=0:
         raise ValueError("无效账号")
-    found=next((a for a in inbox_accounts(source) if a["id"]==ident),None)
+    found=next((a for a in catalog.accounts(source) if a["id"]==ident and a["platform"] in (READABLE if experimental else SUPPORTED)),None)
     if not found:
         raise ValueError("账号不存在或平台暂不支持")
     return found
@@ -51,9 +53,9 @@ def conversations(source, ident):
         ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"]))
 
 def aggregate_conversations(source,ident=None,unread=False,search=""):
-    """Filter before limiting; join on both platform and account identity."""
-    if ident is not None:
-        account(source,ident)
+    """Experimental summaries only appear in an explicitly selected account."""
+    selected=account(source,ident,experimental=True) if ident is not None else None
+    experiment=bool(selected and selected["platform"] in EXPERIMENTAL)
     if type(unread) is not bool or not isinstance(search,str) or len(search)>100:
         raise ValueError("无效会话筛选")
     search=search.strip()
@@ -61,7 +63,7 @@ def aggregate_conversations(source,ident=None,unread=False,search=""):
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
-        WHERE c.platform IN ('douyin','xhs')
+        WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform='kuaishou'))
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
         AND (?='' OR instr(lower(COALESCE(c.peer_nickname,'')),lower(?))>0
@@ -69,7 +71,7 @@ def aggregate_conversations(source,ident=None,unread=False,search=""):
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
-        (ident,ident,int(unread),search,search,search,search,search))
+        (int(experiment),ident,ident,int(unread),search,search,search,search,search))
 
 def mark_read(wb,ident,conv_id):
     a,c=conversation(wb.source,ident,conv_id)
@@ -80,8 +82,8 @@ def mark_read(wb,ident,conv_id):
         raise ValueError("本地已读状态未确认")
     return {"ok":True,"scope":"local"}
 
-def conversation(source,ident,conv_id):
-    a=account(source,ident)
+def conversation(source,ident,conv_id,*,experimental=False):
+    a=account(source,ident,experimental=experimental)
     if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
         raise ValueError("无效会话")
     rows=catalog.rows(source,"""SELECT conv_id,peer_nickname,peer_uid,peer_sec_uid
@@ -92,9 +94,14 @@ def conversation(source,ident,conv_id):
     return a,rows[0]
 
 def messages(source,ident,conv_id,limit=30):
-    a,c=conversation(source,ident,conv_id)
+    a,c=conversation(source,ident,conv_id,experimental=True)
     if type(limit) is not int or not 10<=limit<=100:
         raise ValueError("消息数量必须为10至100")
+    if a["platform"] in EXPERIMENTAL:
+        # Generic upstream parsing does not establish direction or message ID.
+        # Expose only the conversation preview, never pretend it is history.
+        rows=catalog.rows(source,"SELECT last_text,last_time FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1",(ident,a["platform"],c["conv_id"]))
+        return {"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":rows[0] if rows else None}
     # Real message IDs supersede exact matching last-message placeholders.
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
