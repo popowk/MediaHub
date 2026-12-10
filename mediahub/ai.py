@@ -63,6 +63,7 @@ def evidence(report):
         "account_rows_included": min(len(report["accounts"]), 100),
         "platforms": report.get("platforms", []),
         **({"comparison":comparison} if comparison else {}),
+        **({"weekly":report["weekly"]} if report.get("weekly") else {}),
         "account_groups":[{"label":group_labels[r["group"]],"account_count":r["account_count"],"work_count":r["work_count"],"metrics":r["metrics"]} for r in groups],
         "accounts": [
             {"label": f"账号{i}", "platform": row["platform"],
@@ -77,7 +78,7 @@ SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测�
 包括总体表现、平台及匿名账号和分组表现、数据覆盖与限制、下一阶段可执行建议。分组按当前配置归类历史观测，不代表历史分组归属。
 所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
 曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。仅在 comparison 存在时分析周期对比，明确同作品匹配范围，不把匹配范围当成全平台增长。
-覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。
+覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。期末累计指标可独立用于现状分析，不等于区间新增。weekly 中上周为完整北京时间自然周，本周仅截至当前统计时刻；分别说明两周累计、可计算增量和覆盖范围，不对未结束周与完整周计算环比。缺少历史快照时直接分析已知累计指标并说明不能判断增长，禁止编造历史。
 无证据的建议只能写成待验证假设。区分事实与假设，不编造目标值、受众画像或作品主题。使用 Markdown 二级标题和短段落，不输出 HTML，不重复完整数据表。"""
 
 
@@ -87,13 +88,17 @@ REPORT_STYLES = {
     "action": "重点列出可执行的运营行动、优先级及验证指标；不编造原因和目标值。",
 }
 
+def has_report_metrics(report):
+    periods=[report]+[report["weekly"][key] for key in ("previous","current") if report.get("weekly")]
+    return any(m.get("end") is not None or m.get("delta") is not None
+               for p in periods for m in p["totals"].values())
+
+
 def generate(report: dict, config: ModelConfig) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
-    if report["work_count"] == 0:
-        raise ValueError("no work observations available")
-    if not any(m["covered"] for m in report["totals"].values()):
-        raise ValueError("no comparable observations available")
+    if not has_report_metrics(report):
+        raise ValueError("no valid observations available")
     if config.reasoning_effort not in ("","low","medium","high") or config.report_style not in REPORT_STYLES:
         raise ValueError("invalid report preferences")
     if not isinstance(config.custom_prompt,str) or len(config.custom_prompt)>4000:
