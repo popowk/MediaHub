@@ -46,7 +46,7 @@ def detect_host():
     raise ValueError("no private LAN address")
 
 def verifier(password,salt=None):
-    if not isinstance(password,str) or not 16<=len(password)<=128 or any(ord(c)<32 or ord(c)==127 for c in password):
+    if not isinstance(password,str) or not 1<=len(password)<=128 or any(ord(c)<32 or ord(c)==127 for c in password):
         raise ValueError("invalid LAN password")
     salt=secrets.token_bytes(16) if salt is None else salt
     digest=hashlib.pbkdf2_hmac("sha256",password.encode("utf-8"),salt,ITERATIONS)
@@ -92,7 +92,7 @@ class NetworkSettings:
                 raise ValueError("invalid LAN password")
             http=cfg.get("mode")=="http"
             return Access(host=host,cert="" if http else cfg.get("cert",""),key="" if http else cfg.get("key",""),
-                          native_lan=cfg["native"],password_verifier=saved,username=username_value(cfg.get("username","admin")),session_login=http)
+                          native_lan=cfg["native"],password_verifier=saved,username="admin" if http else username_value(cfg.get("username","admin")),session_login=http)
 
     def public(self,port):
         with self.lock:
@@ -105,11 +105,11 @@ class NetworkSettings:
                     has_password=bool(legacy.password)
                 else:
                     has_password=bool(cfg.get("verifier"))
-                public={"enabled":cfg["enabled"],"native":cfg.get("native",False),"username":cfg.get("username","admin"),"mode":cfg.get("mode","https" if cfg["enabled"] else "http")}
+                public={"enabled":cfg["enabled"],"native":cfg.get("native",False),"mode":cfg.get("mode","https" if cfg["enabled"] else "http")}
                 public["has_password"]=has_password
                 public["config_error"]=""
             except (OSError,ValueError,TypeError):
-                public={"enabled":False,"username":"admin","mode":"http","native":False,
+                public={"enabled":False,"mode":"http","native":False,
                         "has_password":False,"config_error":"网络配置无效，请重新保存"}
             return {**public,"port":port,"active":dict(self.active)}
 
@@ -126,7 +126,6 @@ class NetworkSettings:
                 # on the next start. This explicit file overrides legacy env.
                 atomic(self.path,{**previous,"enabled":False,"native":False})
                 return self.public(port)
-            username=username_value(payload.get("username","admin"))
             host=detect_host()
             password=payload.get("password","")
             if not isinstance(password,str):
@@ -139,7 +138,7 @@ class NetworkSettings:
             # competing with an already active listener on the real port.
             with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
                 probe.bind((host,0))
-            atomic(self.path,{"enabled":True,"mode":"http","username":username,
+            atomic(self.path,{"enabled":True,"mode":"http",
                               "native":payload["native"],"verifier":stored})
             return self.public(port)
 
