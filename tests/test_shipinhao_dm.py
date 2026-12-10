@@ -72,3 +72,46 @@ class VideoChannelAdapterTest(unittest.TestCase):
         threads,err=asyncio.run(dm.collect(manager,object()))
         self.assertEqual(threads,[])
         self.assertTrue(err.startswith("invalid_response:"))
+
+    def test_terminal_history_cursor_is_used_for_latest_messages(self):
+        now=int(time.time())-100
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock())
+        history=[{"sessionId":"thread","svrMsgId":str(i),"ts":now+i,"textMsg":{"content":str(i)}} for i in range(1,11)]
+        fresh=[{"sessionId":"thread","svrMsgId":"11","ts":now+11,"textMsg":{"content":"new"}}]
+        page.evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":d})} for d in [
+            {"finderUsername":"self"},
+            {"msg":history,"cookie":"terminal","isContinue":False},
+            {"msg":fresh+history[-1:],"cookie":"new-cursor","isContinue":False},
+            {"sessionInfo":[{"sessionId":"thread","username":"peer","nickname":"Customer"}]},
+        ]])
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+        identity=object()
+        threads,err=asyncio.run(dm.collect(manager,identity))
+        self.assertEqual(err,"")
+        self.assertEqual(len(threads[0]["messages"]),11)
+        self.assertEqual(threads[0]["last_text"],"new")
+        call=page.evaluate.call_args_list[2].args[1]
+        self.assertEqual(call["url"],dm.ORIGIN+dm.PREFIX+"get-new-msg")
+        self.assertEqual(call["payload"],{"cookie":"terminal"})
+        manager.finish_page.assert_awaited_once_with(identity,page)
+        page.close.assert_not_awaited()
+
+    def test_repeated_cursor_never_advances_to_new_messages(self):
+        page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock(side_effect=[
+            {"status":200,"body":json.dumps({"data":{"msg":[],"cookie":"A","isContinue":True}})},
+            {"status":200,"body":json.dumps({"data":{"msg":[],"cookie":"B","isContinue":True}})},
+            {"status":200,"body":json.dumps({"data":{"msg":[],"cookie":"A","isContinue":True}})},
+        ]))
+        rows,cursor,complete=asyncio.run(dm.read_pages(page,"get-history-msg","",3,1000))
+        self.assertEqual(rows,[])
+        self.assertFalse(complete)
+        self.assertEqual(cursor,"B")
+        self.assertEqual(page.evaluate.await_count,3)
+
+    def test_truncated_window_does_not_report_complete(self):
+        page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock(return_value={
+            "status":200,"body":json.dumps({"data":{"msg":[{},{}],"cookie":"end","isContinue":False}})
+        }))
+        rows,_,complete=asyncio.run(dm.read_pages(page,"get-history-msg","",3,1))
+        self.assertEqual(len(rows),1)
+        self.assertFalse(complete)
