@@ -236,3 +236,45 @@ class InboxSyncTest(unittest.TestCase):
             task.run(wb,automatic=True)
             self.assertEqual(connection.call_count,2)
             self.assertEqual(task.results[2]["state"],"collected")
+
+    def test_video_channel_manual_refresh_uses_shorter_local_interval(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        a={"id":1,"platform":"shipinhao","status":"active"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            task.configure(True,15,True)
+            # Migrate an older persisted generic 400 without clearing state.
+            task.save(1,"shipinhao",{"state":"upstream_error","http_status":400,"finished":10000},13600)
+            task=InboxSync(path)
+            with patch("mediahub.inbox_sync.time.time",return_value=10599),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                blocked=task.sync_one(wb,a,experimental=True)
+                self.assertEqual(blocked["cooldown_scope"],"local")
+                self.assertEqual(blocked["next_due"],10600)
+                self.assertEqual(blocked["previous_state"],"upstream_error")
+                connection.assert_not_called()
+            with patch("mediahub.inbox_sync.time.time",return_value=10600),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":1,"messages":10}'
+                self.assertEqual(task.sync_one(wb,a,automatic=True)["next_due"],13600)
+                connection.assert_not_called()
+                result=task.sync_one(wb,a,experimental=True)
+                self.assertEqual(result["state"],"collected")
+                self.assertEqual(result["next_due"],11200)
+                connection.assert_called_once()
+                self.assertEqual(task.next_due[1],14200)
+                self.assertEqual(task.public()["accounts"][0]["manual_next_due"],11200)
+                self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
+
+    def test_video_channel_manual_refresh_respects_full_risk_cooldowns(self):
+        for state,fields in (("deferred",{}),("uncertain",{}),("login_required",{}),
+                             ("verification_required",{}),("rate_limited",{}),
+                             ("upstream_error",{"http_status":400,"business_code":-1}),
+                             ("upstream_error",{"http_status":400,"remote_http":403})):
+            with self.subTest(state=state,fields=fields):
+                previous={"platform":"shipinhao","state":state,"finished":10000,**fields}
+                self.assertEqual(InboxSync.manual_due("shipinhao",previous,13600),13600)
+        self.assertEqual(InboxSync.manual_due("kuaishou",{"platform":"kuaishou","state":"collected","finished":10000},13600),13600)
