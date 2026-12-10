@@ -210,3 +210,29 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertFalse(InboxSync(path).public()["channels_enabled"])
                 with self.assertRaises(ValueError):
                     task.configure(True,15,"yes")
+
+    def test_deferred_history_gets_separate_scheduler_turn(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        a={"id":2,"platform":"douyin","status":"active"}
+        task=InboxSync()
+        self.candidates.return_value=[{"conv_id":"thread","known":2,"newest":99,"last_time":100}]
+        with patch("mediahub.inbox_sync.catalog.accounts",return_value=[a]),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection,patch("mediahub.inbox_sync.catalog.call",side_effect=[{"ok":True,"skipped":True},{"ok":True,"fetched":10},{"ok":True,"fetched":10}]) as history:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"fetched":1}'
+            task.run(wb,automatic=True)
+            self.assertEqual(task.results[2]["history_deferred"],1)
+            task.next_due[2]=0
+            task.history_due.clear()
+            task.run(wb,automatic=True)
+            self.assertEqual(connection.call_count,1)
+            self.assertEqual(history.call_count,2)
+            self.assertEqual(task.results[2]["state"],"history_only")
+            self.assertEqual(task.results[2]["history_fetched"],10)
+            task.next_due[2]=0
+            task.history_due.clear()
+            task.run(wb,automatic=True)
+            self.assertEqual(connection.call_count,2)
+            self.assertEqual(task.results[2]["state"],"collected")
