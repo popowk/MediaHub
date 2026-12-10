@@ -35,6 +35,8 @@ KNOWN = {
     "AI response missing choices": "模型响应缺少 choices 数组",
     "AI response missing message content": "模型响应缺少 message.content",
     "invalid Feishu webhook URL": "飞书 Webhook 地址不符合官方格式",
+    "invalid DingTalk webhook URL": "钉钉 Webhook 地址不符合官方格式",
+    "invalid webhook provider": "不支持的机器人类型",
     "invalid destination name": "推送目标名称无效",
     "invalid destination": "Webhook 或签名配置无效",
     "invalid DM filter": "私信平台或账号筛选条件无效",
@@ -42,7 +44,7 @@ KNOWN = {
     "select destinations": "未选择推送目标",
     "invalid message": "推送消息为空或超过长度限制",
     "unknown destination": "推送目标不存在或已删除",
-    "oversized webhook response": "飞书响应超过 64 KiB 限制",
+    "oversized webhook response": "Webhook 响应超过 64 KiB 限制",
     "webhook rejected message": "飞书拒绝消息",
     "shared model name too long": "CreatorHub 共享模型 ID 最多160字符",
     "shared AI upstream settings unavailable": "CreatorHub 未返回默认文案模型设置",
@@ -191,7 +193,7 @@ def describe(exc, component, operation, **context):
             except Exception:
                 pass
     elif isinstance(exc, ProviderError):
-        message = "飞书接口拒绝消息"
+        message = "Webhook 接口拒绝消息"
         if exc.code is not None:
             detail["provider_code"] = exc.code
             message += f"（业务错误码 {exc.code}）"
