@@ -118,3 +118,22 @@ class InboxTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inbox.mark_read(wb,1,"unknown")
             self.assertEqual(call.call_count,1)
+
+    def test_experimental_kuaishou_preview_is_isolated_and_read_only(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO douyinaccount VALUES(3,'kuaishou','ks','','','active','hybrid',0,0,'secret')")
+            db.execute("INSERT INTO dmconversation VALUES(3,'kuaishou',3,'c:1','ks customer','uid','','preview',40,5)")
+        self.assertEqual(len(inbox.aggregate_conversations(self.source)),2)
+        self.assertEqual(inbox.aggregate_conversations(self.source,ident=3)[0]["last_text"],"preview")
+        result=inbox.messages(self.source,3,"c:1",10)
+        self.assertTrue(result["experimental"])
+        self.assertEqual(result["messages"],[])
+        self.assertEqual(result["preview"]["last_text"],"preview")
+        with self.assertRaises(ValueError):
+            inbox.reply_payload(self.source,3,"c:1","hello")
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call") as call:
+            for action in (inbox.history,inbox.mark_read):
+                with self.assertRaises(ValueError):
+                    action(wb,3,"c:1")
+            call.assert_not_called()
