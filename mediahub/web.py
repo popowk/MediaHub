@@ -396,7 +396,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
-                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status"):
+                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status","/api/inbox/aggregate"):
                     if access.lan:
                         self.response({"error":"私信工作区仅限本机访问"},403)
                         return
@@ -407,6 +407,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             result=inbox.account_directory(workbench.source,workbench.account_order.list(workbench.source))
                         elif parts.path.endswith("/conversations"):
                             result=inbox.conversations(workbench.source,int(param("account")))
+                        elif parts.path.endswith("/aggregate"):
+                            scope=param("account","all")
+                            unread=param("unread","0")
+                            if unread not in ("0","1"):
+                                raise ValueError("无效未读筛选")
+                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"))
                         elif parts.path.endswith("/reply-status"):
                             result=inbox.reply_status(workbench.source,int(param("account")),param("conv"))
                         else:
@@ -608,7 +614,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 return
-            if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply"):
+            if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply","/api/inbox/mark-read"):
                 if access.lan:
                     self.response({"error":"私信工作区仅限本机访问"},403)
                     return
@@ -621,6 +627,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         result=workbench.inbox_sync.sync_one(workbench,inbox.account(workbench.source,account))
                     elif parts.path.endswith("/history"):
                         result=workbench.inbox_sync.manual_history(workbench,account,data.get("conv_id"))
+                    elif parts.path.endswith("/mark-read"):
+                        result=inbox.mark_read(workbench,account,data.get("conv_id"))
                     else:
                         result=inbox.reply(workbench,account,data.get("conv_id"),data.get("text"),data.get("key"))
                     self.response(result)
