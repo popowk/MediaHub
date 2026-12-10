@@ -136,3 +136,16 @@ class AIReportTest(unittest.TestCase):
             self.assertEqual(payload["weekly"],report["weekly"])
             self.assertEqual(payload["account_rows_available"],60)
             self.assertLess(payload["account_rows_included"],60)
+
+    def test_progress_only_reports_stages_and_character_count(self):
+        from mediahub.ai import stream_report
+        payload=(
+            b'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"abc"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"def"},"finish_reason":"stop"}]}\n\n'
+            b'data: [DONE]\n\n')
+        progress=[]
+        result=stream_report(io.BytesIO(payload),time.monotonic(),lambda stage,count:progress.append((stage,count)))
+        self.assertEqual(result,"abcdef")
+        self.assertEqual(progress,[("reasoning",0),("writing",3),("writing",6)])
+        self.assertNotIn("private",str(progress))
