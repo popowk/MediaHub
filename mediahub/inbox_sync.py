@@ -280,9 +280,7 @@ class InboxSync:
                 self.save(ident,platform,{"state":"syncing","started":now,"phase":"history"},now+max(900,delay))
                 result={"state":"history_only",**self.fill_history(wb,account,True)}
                 finished=time.time()
-                elif result["state"]=="deferred":
-                delay=max(delay,900)
-            self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+                self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
                 wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
                 return result
             # Persist before dispatch so an interrupted request is not replayed.
