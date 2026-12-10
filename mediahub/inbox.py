@@ -150,12 +150,15 @@ def messages(source,ident,conv_id,limit=30):
     return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
-            "archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao"}
+            "archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
+            "can_reply":a["status"]=="active" and not c.get("archived") and (a["platform"] in SUPPORTED or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
 def reply_status(source,ident,conv_id):
-    a,c=conversation(source,ident,conv_id)
+    a,c=conversation(source,ident,conv_id,experimental=True)
+    if a["platform"]=="kuaishou":
+        raise ValueError("平台暂不支持回复")
     rows=catalog.rows(source,"""SELECT id,status,created_at,done_at,next_allowed_at
         FROM accountactiontask WHERE account_id=? AND platform=? AND conv_id=?
         AND action='send_dm' AND source_rule_id IS NULL
@@ -164,7 +167,11 @@ def reply_status(source,ident,conv_id):
             for r in rows]
 
 def reply_payload(source,ident,conv_id,content):
-    a,c=conversation(source,ident,conv_id)
+    a,c=conversation(source,ident,conv_id,experimental=True)
+    if a["platform"]=="kuaishou":
+        raise ValueError("平台暂不支持回复")
+    if a["platform"]=="shipinhao" and not c["peer_uid"]:
+        raise ValueError("视频号会话接收方未确认，请重新同步")
     if a["status"]!="active":
         raise ValueError("账号未登录")
     if not isinstance(content,str) or not 1<=len(content.strip())<=500:
