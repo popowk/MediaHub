@@ -68,7 +68,14 @@ jobs:
           ref: ${{ steps.native_revision.outputs.sha }}
           path: .native-compat
           persist-credentials: false
-          sparse-checkout: app/web
+          sparse-checkout: |
+            app/web
+            app/engine
+            app/browser
+      - name: Validate native XHS push compatibility patch
+        run: python tests/check_xhs_realtime_patch.py .native-compat
+        env:
+          PYTHONPATH: .
       - name: Validate adapted original assets
         run: python tests/check_native_assets.py .native-compat/app/web
         env:
