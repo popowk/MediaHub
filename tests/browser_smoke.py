@@ -165,7 +165,7 @@ def main():
                         realtime["accounts"]=[{"account_id":1,"state":"subscribed"}] if realtime["enabled"] else []
                     route.fulfill(json=realtime)
                 page.route("**/api/inbox-realtime",realtime_route)
-                poll_config={"enabled":True,"minutes":15,"accounts":[]}
+                poll_config={"enabled":True,"minutes":15,"channels_enabled":False,"accounts":[]}
                 page.route("**/api/inbox-sync",lambda route: route.fulfill(json=poll_config))
                 def configure_poll(route):
                     poll_config.update(route.request.post_data_json)
@@ -239,12 +239,21 @@ def main():
                 page.locator("#inbox-realtime").uncheck()
                 expect(page.locator("#inbox-realtime-status")).to_have_text("实时接收已关闭")
                 expect(page.locator("#inbox-auto")).to_be_checked()
+                expect(page.locator("#inbox-channels-auto")).not_to_be_checked()
+                page.once("dialog",lambda dialog:dialog.accept())
+                page.locator("#inbox-channels-auto").check()
+                expect(page.locator("#inbox-channels-auto")).to_be_enabled()
+                assert poll_config["channels_enabled"] is True
+                page.locator("#inbox-channels-auto").uncheck()
+                expect(page.locator("#inbox-channels-auto")).to_be_enabled()
+                assert poll_config["channels_enabled"] is False
                 expect(page.locator("#inbox-interval")).to_have_value("15")
                 page.locator("#inbox-interval").select_option("30")
                 expect(page.locator("#inbox-interval")).to_be_enabled()
                 assert poll_config["minutes"]==30
                 page.locator("#inbox-auto").uncheck()
                 expect(page.locator("#inbox-interval")).to_be_disabled()
+                expect(page.locator("#inbox-channels-auto")).to_be_disabled()
                 expect(page.locator("#inbox-poll-status")).to_contain_text("已关闭")
                 page.locator("#inbox-auto").check()
                 expect(page.locator("#inbox-interval")).to_be_enabled()
