@@ -65,7 +65,10 @@ class InboxSync:
         state=previous.get("state")
         retryable=(state in ("collected","empty") or
                    (state=="upstream_error" and previous.get("http_status")==400
-                    and previous.get("remote_http") in (None,400)
+                    and (previous.get("remote_http") in (None,400)
+                         # Legacy adapters rejected successful HTTP 201 before parsing.
+                         or (previous.get("remote_http")==201 and previous.get("stage") in
+                             ("get-finder-username","get-history-msg","get-new-msg","get-session-info")))
                     and previous.get("business_code") is None))
         finished=previous.get("finished")
         if retryable and type(finished) in (int,float) and finished>0:
