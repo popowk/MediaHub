@@ -35,6 +35,7 @@ from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
 from .inbox_sync import InboxSync
+from .inbox_realtime import InboxRealtime
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
@@ -79,6 +80,7 @@ class Workbench:
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
+        self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite")
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
@@ -133,6 +135,7 @@ class Workbench:
         while not self.stop_event.is_set():
             try:
                 self.inbox_sync.tick(self)
+                self.inbox_realtime.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时私信同步")
             try:
@@ -401,8 +404,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         q=parse_qs(parts.query)
                         param=lambda key,default="":q.get(key,[default])[0]
                         if parts.path.endswith("/accounts"):
-                            result=[{"id":a["id"],"platform":a["platform"],"name":a["alias"] or a["nickname"] or "未命名账号","status":a["status"],"supported":a["platform"] in inbox.SUPPORTED}
-                                    for a in workbench.account_order.list(workbench.source)]
+                            result=inbox.account_directory(workbench.source,workbench.account_order.list(workbench.source))
                         elif parts.path.endswith("/conversations"):
                             result=inbox.conversations(workbench.source,int(param("account")))
                         elif parts.path.endswith("/reply-status"):
@@ -415,6 +417,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     except Exception as exc:
                         detail=log_error(workbench.logger,exc,"CreatorHub","读取私信工作区")
                         self.response({"error":error_text(detail)},502)
+                elif parts.path == "/api/inbox-realtime":
+                    if access.lan:
+                        self.response({"error":"仅本机可管理实时私信"},403)
+                    else:
+                        self.response(workbench.inbox_realtime.public())
                 elif parts.path == "/api/inbox-sync":
                     if access.lan:
                         self.response({"error":"仅本机可管理私信同步"},403)
@@ -576,6 +583,18 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path == "/api/inbox-realtime":
+                if access.lan:
+                    self.response({"error":"仅本机可管理实时私信"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.inbox_realtime.configure(data.get("enabled")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
                 return
             if parts.path == "/api/inbox-sync/configure":
                 if access.lan:
