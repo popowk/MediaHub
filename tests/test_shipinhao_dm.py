@@ -89,6 +89,7 @@ class VideoChannelAdapterTest(unittest.TestCase):
         threads,err=asyncio.run(dm.collect(manager,identity))
         self.assertEqual(err,"")
         self.assertEqual(len(threads[0]["messages"]),11)
+        self.assertFalse(threads[0]["collection_limited"])
         self.assertEqual(threads[0]["last_text"],"new")
         call=page.evaluate.call_args_list[2].args[1]
         self.assertEqual(call["url"],dm.ORIGIN+dm.PREFIX+"get-new-msg")
@@ -115,3 +116,20 @@ class VideoChannelAdapterTest(unittest.TestCase):
         rows,_,complete=asyncio.run(dm.read_pages(page,"get-history-msg","",3,1))
         self.assertEqual(len(rows),1)
         self.assertFalse(complete)
+
+    def test_partial_history_retains_messages_without_claiming_full_coverage(self):
+        now=int(time.time())-10
+        msg={"sessionId":"t","svrMsgId":"one","ts":now,"textMsg":{"content":"recent"}}
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+            evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":d})} for d in [
+                {"finderUsername":"self"},
+                {"msg":[msg],"cookie":"A","isContinue":True},
+                {"msg":[msg],"cookie":"A","isContinue":True},
+                {"sessionInfo":[{"sessionId":"t","username":"peer"}]},
+            ]]))
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(err,"")
+        self.assertEqual(len(threads[0]["messages"]),1)
+        self.assertTrue(threads[0]["collection_limited"])
+        self.assertFalse(any(c.args[1]["url"].endswith("get-new-msg") for c in page.evaluate.call_args_list))
