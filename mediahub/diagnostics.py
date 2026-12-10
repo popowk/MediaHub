@@ -30,6 +30,7 @@ KNOWN = {
     "AI model is not configured": "尚未配置 AI 模型",
     "no work observations available": "没有作品观测数据",
     "no comparable observations available": "缺少可比较的历史快照",
+    "no valid observations available": "暂无有效作品指标，请先同步作品数据",
     "AI response too large": "模型响应超过 2 MiB 限制",
     "empty AI response": "模型返回的文本为空",
     "AI response missing choices": "模型响应缺少 choices 数组",
