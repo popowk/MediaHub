@@ -582,12 +582,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("invalid payload")
-                    token,status=sessions.login(self.client_address[0],data.get("username"),data.get("password"))
+                    token,status=sessions.login(self.client_address[0],data.get("password"))
                     if token:
                         sessions.logout(self.headers.get("Cookie"))
                         self.response({"ok":True},cookie=sessions.header(token))
                     else:
-                        self.response({"error":"尝试次数过多，请稍后重试" if status==429 else "用户名或密码错误"},status)
+                        self.response({"error":"尝试次数过多，请稍后重试" if status==429 else "密码错误"},status)
                 except (ValueError,TypeError):
                     self.response({"error":"登录请求格式无效"},400)
                 return
