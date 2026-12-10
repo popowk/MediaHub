@@ -103,7 +103,8 @@ def messages(source,ident,conv_id,limit=30):
         rows=catalog.rows(source,"SELECT last_text,last_time FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1",(ident,a["platform"],c["conv_id"]))
         return {"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":rows[0] if rows else None}
     # Real message IDs supersede exact matching last-message placeholders.
-    rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time
+    rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
+        CASE WHEN msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
         AND (msg_id NOT LIKE 'last:%' OR NOT EXISTS (
             SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
@@ -111,7 +112,10 @@ def messages(source,ident,conv_id,limit=30):
             AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
             AND real.direction=m.direction AND real.text=m.text))
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],limit+1))
-    return {"messages":list(reversed(rows[:limit])),"has_more":len(rows)>limit,"limit":limit}
+    window=list(reversed(rows[:limit]))
+    return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
+            "real_count":sum(not r["summary_only"] for r in window),
+            "summary_count":sum(bool(r["summary_only"]) for r in window)}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
