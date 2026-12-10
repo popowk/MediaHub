@@ -61,3 +61,23 @@ class InboxTest(unittest.TestCase):
         with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"fetched":10}) as call:
             self.assertEqual(inbox.history(wb,1,"c:1")["fetched"],10)
             self.assertEqual(call.call_args.args[1],"/api/accounts/1/dm/conversations/c%3A1/fetch-history")
+
+    def test_reply_status_is_scoped_and_never_contains_message_content(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("""CREATE TABLE accountactiontask(id INTEGER PRIMARY KEY,platform TEXT,
+                account_id INTEGER,conv_id TEXT,action TEXT,source_rule_id INTEGER,status TEXT,
+                created_at TEXT,done_at TEXT,next_allowed_at TEXT,content TEXT,error TEXT)""")
+            db.executemany("INSERT INTO accountactiontask VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",[
+                (1,"douyin",1,"c:1","send_dm",None,"pending","2026-12-10",None,None,"private text","private error"),
+                (2,"douyin",1,"c:1","send_dm",None,"uncertain","2026-12-10",None,None,"private text","private error"),
+                (3,"xhs",2,"c:1","send_dm",None,"done","2026-12-10",None,None,"other",""),
+                (4,"douyin",1,"c:1","send_dm",9,"done","2026-12-10",None,None,"auto reply",""),
+                (5,"douyin",1,"other","send_dm",None,"done","2026-12-10",None,None,"other",""),
+                (6,"douyin",1,"c:1","follow",None,"done","2026-12-10",None,None,"",""),
+            ])
+        rows=inbox.reply_status(self.source,1,"c:1")
+        self.assertEqual([(r["id"],r["status"]) for r in rows],[(2,"uncertain"),(1,"pending")])
+        self.assertNotIn("private",str(rows))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountactiontask SET status='done' WHERE id=2")
+        self.assertEqual(inbox.reply_status(self.source,1,"c:1")[0]["status"],"done")
