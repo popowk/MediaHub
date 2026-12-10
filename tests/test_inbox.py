@@ -176,3 +176,25 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(inbox.aggregate_conversations(self.source,archived=True),[])
         with self.assertRaises(ValueError):
             inbox.messages(self.source,1,"c:1")
+
+    def test_video_channel_history_is_real_but_read_only(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO douyinaccount VALUES(4,'shipinhao','wx','','','active','hybrid',0,0,'secret')")
+            db.execute("INSERT INTO dmconversation VALUES(4,'shipinhao',4,'wx:1','customer','uid','','recent',50,4)")
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",
+                [(100+i,"shipinhao",4,"wx:1",str(i),"unknown" if i==3 else "in",str(i),"text",i+40) for i in range(1,13)])
+        self.assertEqual(len(inbox.aggregate_conversations(self.source)),2)
+        self.assertEqual(len(inbox.aggregate_conversations(self.source,ident=4)),1)
+        result=inbox.messages(self.source,4,"wx:1",10)
+        self.assertTrue(result["read_only"])
+        self.assertEqual(result["real_count"],10)
+        self.assertEqual(result["messages"][0]["direction"],"unknown")
+        self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(3,13)])
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call") as call:
+            for action in (inbox.history,inbox.mark_read):
+                with self.assertRaises(ValueError):
+                    action(wb,4,"wx:1")
+            with self.assertRaises(ValueError):
+                inbox.reply(wb,4,"wx:1","hello","a"*32)
+            call.assert_not_called()
