@@ -202,7 +202,7 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertTrue(result["experimental"])
                 self.assertTrue(result["partial"])
                 self.assertEqual(result["under_ten"],1)
-                self.assertEqual(result["next_due"]-result["finished"],600)
+                self.assertEqual(result["next_due"]-result["finished"],300)
                 self.candidates.assert_not_called()
                 task.run(wb,automatic=True)
                 self.assertEqual(connection.call_count,1)
@@ -249,13 +249,13 @@ class InboxSyncTest(unittest.TestCase):
             # Migrate an older persisted generic 400 without clearing state.
             task.save(1,"shipinhao",{"state":"upstream_error","http_status":400,"finished":10000},13600)
             task=InboxSync(path)
-            with patch("mediahub.inbox_sync.time.time",return_value=10599),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            with patch("mediahub.inbox_sync.time.time",return_value=10299),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
                 blocked=task.sync_one(wb,a,experimental=True)
                 self.assertEqual(blocked["cooldown_scope"],"local")
-                self.assertEqual(blocked["next_due"],10600)
+                self.assertEqual(blocked["next_due"],10300)
                 self.assertEqual(blocked["previous_state"],"upstream_error")
                 connection.assert_not_called()
-            with patch("mediahub.inbox_sync.time.time",return_value=10600),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            with patch("mediahub.inbox_sync.time.time",return_value=10300),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
                 response=connection.return_value.getresponse.return_value
                 response.status=200
                 response.read.return_value=b'{"ok":true,"fetched":1,"messages":10}'
@@ -263,10 +263,10 @@ class InboxSyncTest(unittest.TestCase):
                 connection.assert_not_called()
                 result=task.sync_one(wb,a,experimental=True)
                 self.assertEqual(result["state"],"collected")
-                self.assertEqual(result["next_due"],11200)
+                self.assertEqual(result["next_due"],10600)
                 connection.assert_called_once()
-                self.assertEqual(task.next_due[1],11200)
-                self.assertEqual(task.public()["accounts"][0]["manual_next_due"],11200)
+                self.assertEqual(task.next_due[1],10600)
+                self.assertEqual(task.public()["accounts"][0]["manual_next_due"],10600)
                 self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
 
     def test_video_channel_manual_refresh_respects_full_risk_cooldowns(self):
@@ -320,11 +320,11 @@ class InboxSyncTest(unittest.TestCase):
             task.save(1,"shipinhao",{"state":"upstream_error","http_status":400,
                        "remote_http":201,"stage":"get-finder-username","finished":10000},13600)
             task=InboxSync(path)
-            self.assertEqual(task.public()["accounts"][0]["manual_next_due"],10600)
-            with patch("mediahub.inbox_sync.time.time",return_value=10599),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
-                self.assertEqual(task.sync_one(wb,account,experimental=True)["next_due"],10600)
+            self.assertEqual(task.public()["accounts"][0]["manual_next_due"],10300)
+            with patch("mediahub.inbox_sync.time.time",return_value=10299),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                self.assertEqual(task.sync_one(wb,account,experimental=True)["next_due"],10300)
                 connection.assert_not_called()
-            with patch("mediahub.inbox_sync.time.time",return_value=10600),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            with patch("mediahub.inbox_sync.time.time",return_value=10300),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
                 self.assertEqual(task.sync_one(wb,account,automatic=True)["next_due"],13600)
                 connection.assert_not_called()
                 response=connection.return_value.getresponse.return_value
@@ -407,9 +407,9 @@ class InboxSyncTest(unittest.TestCase):
             for ident,state in enumerate(("collected","empty","rate_limited","deferred","uncertain","upstream_error"),1):
                 task.save(ident,"shipinhao",{"state":state,"finished":10000,"next_due":13600},13600)
             task=InboxSync(path)
-            self.assertEqual(task.public()["channels_minimum_minutes"],10)
-            self.assertEqual(task.next_due[1],10600)
-            self.assertEqual(task.next_due[2],10600)
+            self.assertEqual(task.public()["channels_minimum_minutes"],5)
+            self.assertEqual(task.next_due[1],10300)
+            self.assertEqual(task.next_due[2],10300)
             for ident in range(3,7):
                 self.assertEqual(task.next_due[ident],13600)
-            self.assertEqual(task.results[1]["next_due"],10600)
+            self.assertEqual(task.results[1]["next_due"],10300)
