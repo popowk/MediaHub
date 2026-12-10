@@ -1,0 +1,233 @@
+"""Read-only video-channel inbox adapter for an explicitly selected account.
+
+Uses the account's existing CreatorHub browser session and same-origin helper
+read endpoints. No credential extraction, signature generation, send endpoints
+or external service. Endpoint/field evidence: social-harvest's public
+weixin-channels documentation and shared.js (Apache-2.0); this is an
+independent bounded Python implementation, not copied adapter source.
+"""
+from collections import defaultdict
+from datetime import datetime
+import json
+import time
+from urllib.parse import urlsplit
+
+ORIGIN="https://channels.weixin.qq.com"
+PAGE=ORIGIN+"/platform/private_msg"
+PREFIX="/micro/interaction/cgi-bin/mmfinderassistant-bin/private-msg/"
+READS={"get-history-msg","get-session-info","get-finder-username"}
+MAX_BYTES=4*1024*1024
+MAX_PAGES=3
+MAX_ROWS=1000
+MAX_THREADS=30
+
+
+class ReadError(ValueError):
+    pass
+
+
+def identifier(value):
+    if isinstance(value,bool) or not isinstance(value,(str,int)):
+        return ""
+    result=str(value)
+    return result if 0<len(result)<=512 and not any(ord(c)<32 for c in result) else ""
+
+
+def timestamp(value):
+    if isinstance(value,bool) or not isinstance(value,(int,str)):
+        return 0
+    try:
+        n=int(value)
+    except (ValueError,TypeError):
+        return 0
+    if n>10**12:
+        n//=1000
+    return n if 0<n<=int(time.time())+300 else 0
+
+
+def unwrap(raw):
+    if not isinstance(raw,dict):
+        raise ReadError("invalid_response:视频号响应格式异常")
+    data=raw.get("data",raw)
+    if not isinstance(data,dict):
+        raise ReadError("invalid_response:视频号响应格式异常")
+    base=data.get("baseResp",raw.get("baseResp",{}))
+    if not isinstance(base,dict):
+        raise ReadError("invalid_response:视频号响应格式异常")
+    for value in (raw.get("errCode",raw.get("errcode",0)),base.get("errcode",base.get("errCode",0))):
+        if value not in (0,"0",None):
+            # Do not return raw platform errors, which may include private data.
+            message=" ".join(str(x) for x in (raw.get("message",""),raw.get("errmsg",""),base.get("errmsg",""))).lower()
+            if any(x in message for x in ("登录","login","auth")):
+                raise ReadError("logged_out:视频号登录态失效")
+            if any(x in message for x in ("验证","权限","受限","verify","forbidden")):
+                raise ReadError("verification_required:视频号权限或验证限制")
+            raise ReadError("upstream_error:视频号读取接口返回错误")
+    return data
+
+
+def direction(row,self_uid,peer_uid):
+    sender=identifier(row.get("fromUsername") or row.get("fromUserName"))
+    receiver=identifier(row.get("toUsername") or row.get("toUserName"))
+    if self_uid and sender==self_uid and receiver!=self_uid:
+        return "out"
+    if self_uid and receiver==self_uid and sender!=self_uid:
+        return "in"
+    if peer_uid and sender==peer_uid and receiver!=peer_uid:
+        return "in"
+    if peer_uid and receiver==peer_uid and sender!=peer_uid:
+        return "out"
+    return "unknown"
+
+
+def normalize(rows,profiles,self_uid):
+    groups=defaultdict(dict)
+    for row in rows:
+        if not isinstance(row,dict):
+            continue
+        conv=identifier(row.get("sessionId"))
+        # Never manufacture IDs from text or nickname; JSON is parsed in Python
+        # so 64-bit platform IDs remain exact.
+        mid=identifier(row.get("svrMsgId") or row.get("msgId") or row.get("seq"))
+        stamp=timestamp(row.get("ts"))
+        if not conv or not mid or not stamp:
+            continue
+        info=profiles.get(conv,{})
+        peer=identifier(info.get("username"))
+        text_msg=row.get("textMsg")
+        body=text_msg.get("content") if isinstance(text_msg,dict) else None
+        kind="text" if isinstance(body,str) else "nontext"
+        if not isinstance(body,str):
+            body=""
+        groups[conv][mid]={"msg_id":mid,"direction":direction(row,self_uid,peer),
+                           "text":body[:16000],"msg_type":kind,"create_time":stamp}
+    output=[]
+    for conv,by_id in groups.items():
+        messages=sorted(by_id.values(),key=lambda m:(m["create_time"],m["msg_id"]))[-100:]
+        latest=messages[-1]
+        info=profiles.get(conv,{})
+        nick=info.get("nickname")
+        output.append({"conv_id":conv,"peer_uid":identifier(info.get("username")),
+                       "peer_nickname":nick[:256] if isinstance(nick,str) else "",
+                       "last_text":latest["text"],"last_time":latest["create_time"],
+                       "messages":messages})
+    return sorted(output,key=lambda c:c["last_time"],reverse=True)[:MAX_THREADS]
+
+
+async def read(page,name,payload):
+    if name not in READS or urlsplit(page.url).netloc!="channels.weixin.qq.com" or not page.url.startswith(ORIGIN+"/"):
+        raise ReadError("unavailable:视频号页面或读取接口未确认")
+    result=await page.evaluate("""async ({url,payload,maxBytes}) => {
+        const ctrl=new AbortController();
+        const timeout=setTimeout(()=>ctrl.abort(),15000);
+        try {
+            const r=await fetch(url,{method:"POST",credentials:"same-origin",redirect:"error",
+                headers:{"Content-Type":"application/json;charset=UTF-8","Accept":"application/json","X-Requested-With":"XMLHttpRequest"},
+                body:JSON.stringify(payload),signal:ctrl.signal});
+            if(!r.ok)return {status:r.status};
+            const body=await r.text();
+            return body.length<=maxBytes?{status:r.status,body}:{status:413};
+        } finally {clearTimeout(timeout);}
+    }""",{"url":ORIGIN+PREFIX+name,"payload":payload,"maxBytes":MAX_BYTES})
+    if not isinstance(result,dict):
+        raise ReadError("invalid_response:视频号读取响应异常")
+    if result.get("status") in (401,403):
+        raise ReadError("verification_required:视频号登录或权限检查")
+    if result.get("status")!=200 or not isinstance(result.get("body"),str):
+        raise ReadError("upstream_error:视频号读取请求未完成")
+    try:
+        return unwrap(json.loads(result["body"]))
+    except (ValueError,TypeError) as exc:
+        if isinstance(exc,ReadError):
+            raise
+        raise ReadError("invalid_response:视频号读取响应异常") from None
+
+
+async def collect(mgr,identity):
+    page=None
+    try:
+        page=await mgr.new_page(identity,block_media=False)
+        await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
+        if not page.url.startswith(ORIGIN+"/platform/private_msg"):
+            return [],"logged_out:视频号私信页面未就绪"
+        own=await read(page,"get-finder-username",{})
+        self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
+        if not self_uid:
+            return [],"logged_out:无法确认视频号登录账号"
+        rows=[]
+        cursor=""
+        for _ in range(MAX_PAGES):
+            data=await read(page,"get-history-msg",{"cookie":cursor})
+            batch=data.get("msg")
+            if not isinstance(batch,list):
+                raise ReadError("invalid_response:视频号历史消息字段未确认")
+            rows.extend(batch[:MAX_ROWS-len(rows)])
+            nxt=data.get("cookie")
+            if not data.get("isContinue") or not isinstance(nxt,str) or nxt==cursor or len(nxt)>8192 or len(rows)>=MAX_ROWS:
+                break
+            cursor=nxt
+        # Bound session lookups to the most recent observed conversations.
+        candidates=normalize(rows,{},self_uid)
+        profiles={}
+        if candidates:
+            info=await read(page,"get-session-info",{"sessionId":[c["conv_id"] for c in candidates]})
+            if not isinstance(info.get("sessionInfo"),list):
+                raise ReadError("invalid_response:视频号会话信息字段未确认")
+            wanted={c["conv_id"] for c in candidates}
+            profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
+                      if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
+        result=normalize(rows,profiles,self_uid)
+        if rows and not result:
+            return [],"not_captured:视频号返回消息但无法验证消息身份"
+        return result,""
+    except ReadError as exc:
+        return [],str(exc)
+    except Exception:
+        return [],"not_captured:视频号私信页面读取失败"
+    finally:
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+
+def persist(account_id,threads):
+    # Run inside the pinned CreatorHub process; use its existing transaction.
+    from app.db import get_session
+    from app.models import DouyinAccount,DmConversation,DmMessage
+    from sqlmodel import select
+    added=0
+    count=0
+    with get_session() as s:
+        acc=s.get(DouyinAccount,account_id)
+        if acc is None or acc.platform!="shipinhao" or acc.status!="active":
+            raise ReadError("账号不存在或未登录")
+        for thread in threads:
+            conv=thread["conv_id"]
+            c=s.exec(select(DmConversation).where(DmConversation.account_id==account_id,
+                    DmConversation.platform=="shipinhao",DmConversation.conv_id==conv)).first()
+            if c is None:
+                c=DmConversation(account_id=account_id,platform="shipinhao",conv_id=conv)
+            c.peer_uid=thread["peer_uid"] or c.peer_uid
+            c.peer_nickname=thread["peer_nickname"] or c.peer_nickname
+            if thread["last_time"]>=c.last_time:
+                c.last_time=thread["last_time"]
+                c.last_text=thread["last_text"]
+            c.fetched_at=datetime.utcnow()
+            s.add(c)
+            for row in thread["messages"]:
+                msg=s.exec(select(DmMessage).where(DmMessage.account_id==account_id,
+                    DmMessage.platform=="shipinhao",DmMessage.conv_id==conv,DmMessage.msg_id==row["msg_id"])).first()
+                if msg is None:
+                    msg=DmMessage(account_id=account_id,platform="shipinhao",conv_id=conv,msg_id=row["msg_id"])
+                    added+=1
+                if row["direction"]!="unknown" or msg.direction not in ("in","out") or msg.id is None:
+                    msg.direction=row["direction"]
+                msg.text=row["text"]
+                msg.msg_type=row["msg_type"]
+                msg.create_time=row["create_time"]
+                s.add(msg)
+                count+=1
+        s.commit()
+    return {"ok":True,"fetched":len(threads),"added":added,"messages":count,"source":"browser"}
