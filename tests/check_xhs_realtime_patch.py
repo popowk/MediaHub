@@ -48,7 +48,23 @@ def main(root):
         assert transform(raw+b"\n# modified\n",sha,edits)==(None,"skipped_unrecognized_source")
         if relative.endswith("dm_automation.py"):
             asyncio.run(test_coalescing(changed))
-    print("Native XHS push patch and coalescing verified")
+    import tempfile
+    from bootstrap import repair_dm_channels_reply
+    target=root/"app/engine/action_jobs.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        copy=Path(tmp)/"app/engine/action_jobs.py"
+        copy.parent.mkdir(parents=True)
+        original=target.read_bytes()
+        copy.write_bytes(original)
+        assert repair_dm_channels_reply(Path(tmp))=="applied"
+        changed=copy.read_bytes()
+        compile(changed,str(copy),"exec")
+        assert b"await send_existing(self.browser, identity, account_id," in changed
+        assert b"on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id)" in changed
+        assert repair_dm_channels_reply(Path(tmp))=="already_fixed"
+        copy.write_bytes(original+b"\n# modified\n")
+        assert repair_dm_channels_reply(Path(tmp))=="skipped_unrecognized_source"
+    print("Native XHS push and video-channel reply compatibility verified")
 
 
 if __name__=="__main__":
