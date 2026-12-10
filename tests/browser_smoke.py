@@ -60,6 +60,30 @@ def main():
                 expect(page.locator("#rank-rows tr").first.locator("td").nth(4)).to_have_text("175")
                 expect(page.locator("#rank-rows")).to_contain_text("运营账号 A")
                 expect(page.locator("#accounts").locator("..").locator("[data-period-column]").first).not_to_be_visible()
+                expect(page.locator('#report-periods [data-period="total"]')).to_have_attribute("aria-pressed","true")
+                expect(page.locator("#report-start-field")).not_to_be_visible()
+                expect(page.locator("#compare")).to_be_disabled()
+                # Calendar presets use Beijing time, independent of browser timezone.
+                fixed=page.evaluate("""()=>Object.fromEntries(["total","this-week","last-week","this-month","last-month"].map(p=>[p,periodWindow(p,Date.parse("2026-01-01T02:30:00Z"))]))""")
+                assert fixed=={
+                    "total":["1970-01-01T08:00","2026-01-01T10:30"],
+                    "this-week":["2025-12-29T00:00","2026-01-01T10:30"],
+                    "last-week":["2025-12-22T00:00","2025-12-29T00:00"],
+                    "this-month":["2026-01-01T00:00","2026-01-01T10:30"],
+                    "last-month":["2025-12-01T00:00","2026-01-01T00:00"],
+                },fixed
+                for period,label in (("this-week","本周"),("last-week","上周"),("this-month","本月"),("last-month","上月")):
+                    page.locator(f'#report-periods [data-period="{period}"]').click()
+                    expect(page.locator("#report-state")).to_have_attribute("data-state","ready")
+                    expect(page.locator("#report-state")).to_contain_text(label)
+                    expect(page.locator("#cards .kpi-label").first).to_have_text("播放增量")
+                    expect(page.locator("#platform-chart-basis")).to_have_value("delta")
+                page.locator('#report-periods [data-period="custom"]').click()
+                expect(page.locator("#report-start-field")).to_be_visible()
+                page.evaluate("""()=>{for(const [id,days] of [["start",7],["end",0]]){document.getElementById(id).value=new Date(Date.now()-days*86400000+8*3600000).toISOString().slice(0,16);}}""")
+                page.locator("#filters button[type=submit]").click()
+                expect(page.locator("#report-state")).to_have_attribute("data-state","ready")
+                expect(page.locator("#cards .number").first).to_have_text("315")
                 page.locator("#platform-chart-basis").select_option("delta")
                 expect(page.locator("#platform-chart .chart-value").first).to_have_text("75")
                 expect(page.locator("#accounts tr").first.locator("td").nth(4)).to_have_text("75")
@@ -94,12 +118,12 @@ def main():
                 expect(page.locator("#platform-chart .chart-value").first).to_have_text("10")
                 # Query a period containing only the first snapshot. Counts
                 # remain visible but the growth is genuinely unknown.
-                page.evaluate("""()=>{for(const [id,days] of [["start",9],["end",7]]){const el=document.getElementById(id),d=new Date(Date.now()-days*86400000);d.setMinutes(d.getMinutes()-d.getTimezoneOffset());el.value=d.toISOString().slice(0,16);el.dispatchEvent(new Event("change"));}}""")
+                page.evaluate("""()=>{for(const [id,days] of [["start",9],["end",7]]){const el=document.getElementById(id),d=new Date(Date.now()-days*86400000);d.setUTCHours(d.getUTCHours()+8);el.value=d.toISOString().slice(0,16);el.dispatchEvent(new Event("change"));}}""")
                 page.locator("#filters button[type=submit]").click()
                 expect(page.locator("#report-state")).to_contain_text("区间增量缺少可比较快照")
                 expect(page.locator("#cards .number").first).to_have_text("200")
                 expect(page.locator("#cards .period-change").first).to_contain_text("—")
-                page.locator("#week").click()
+                page.locator('#report-periods [data-period="total"]').click()
                 expect(page.locator("#cards .number").first).to_have_text("315")
                 page.locator("#tab-ai").click()
                 expect(page.locator("#ai-pane")).to_be_visible()
