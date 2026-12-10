@@ -552,11 +552,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 detail = log_error(workbench.logger, exc, "Web", "查询或导出")
                 self.response({"error": error_text(detail), "detail": detail}, 500)
 
-        def json_body(self):
+        def json_body(self,max_length=16384):
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 raise ValueError("expected JSON")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 16384:
+            if not 0 < length <= max_length:
                 raise ValueError("invalid body length")
             return json.loads(self.rfile.read(length))
 
@@ -966,6 +966,25 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if parts.path.startswith("/api/history/") and parts.path.endswith("/delete"):
                 record_id = parts.path.split("/")[3]
                 self.response({"deleted": workbench.history.delete(record_id)})
+                return
+            if parts.path in ("/api/ai-manual/prepare","/api/ai-manual/import"):
+                try:
+                    if parts.path.endswith("/prepare"):
+                        report=workbench.report(parse_qs(parts.query))
+                        result=workbench.history.prepare_manual(report,workbench.settings.get())
+                    else:
+                        data=self.json_body(max_length=1200000)
+                        if not isinstance(data,dict) or set(data)!={"response"}:
+                            raise ValueError("请粘贴完整 AI 回传 JSON")
+                        result=workbench.history.import_manual(data["response"])
+                    self.response(result)
+                except (ValueError,TypeError,UnicodeError,RecursionError) as exc:
+                    # Parser errors may contain fragments of the submitted report.
+                    message=str(exc) if isinstance(exc,ValueError) and str(exc).startswith(("暂无有效","请粘贴","回传","报告正文","找不到","该报告","该任务")) else "分析参数或回传格式无效"
+                    self.response({"error":message},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"AI","手动报告",stage="本地数据")
+                    self.response({"error":error_text(detail),"detail":detail},500)
                 return
             if parts.path != "/api/ai-report":
                 self.response({"error": "not found"}, 404)
