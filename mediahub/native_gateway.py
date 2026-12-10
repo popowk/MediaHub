@@ -52,10 +52,20 @@ def dm_sync_result(status, raw):
         # Never persist the upstream message itself: it may contain private data.
         result["state"]=("login_required" if any(x in detail for x in ("登录态已失效","logged_out","missing_cookie"))
                          else "verification_required" if any(x in detail for x in ("verification_required","安全验证"))
-                         else "unsupported" if any(x in detail for x in ("不支持","unsupported"))
+                         else "rate_limited" if "rate_limited:" in detail else "unsupported" if any(x in detail for x in ("不支持","unsupported"))
                          else "invalid_response" if "invalid_response:" in detail
                          else "not_captured" if "未拦截到会话" in detail or "not_captured:" in detail else "unavailable" if status in (409,503)
                          else "upstream_error")
+        # Only known stage names and numeric status codes may leave the adapter.
+        stage=re.search(r"(?:^|; )stage=(navigate|get-finder-username|get-history-msg|get-new-msg|get-session-info|normalize)(?:;|$)",detail)
+        if stage:
+            result["stage"]=stage.group(1)
+            remote=re.search(r"(?:^|; )remote_http=([1-5][0-9]{2})(?:;|$)",detail)
+            code=re.search(r"(?:^|; )business_code=(-?[0-9]{1,12})(?:;|$)",detail)
+            if remote:
+                result["remote_http"]=int(remote.group(1))
+            if code:
+                result["business_code"]=int(code.group(1))
         return result
     for key in ("fetched","added","messages","under_ten"):
         value=data.get(key)
