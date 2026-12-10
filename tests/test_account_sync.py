@@ -38,8 +38,12 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertEqual(AccountSync(path).public()["plans"][0]["due"],17200)
                 account["status"]="invalid"
                 service.tick(wb,17200)
-                self.assertEqual(service.public()["plans"][0]["enabled"],0)
+                self.assertEqual(service.public()["plans"][0]["enabled"],1)
+                self.assertEqual(service.public()["plans"][0]["due"],20800)
                 self.assertEqual(service.public()["runs"][0]["status"],"skipped")
+                account["status"]="active"
+                service.tick(wb,20800)
+                self.assertEqual(send.call_count,2)
 
     def test_busy_upstream_prevents_duplicate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -51,3 +55,18 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertFalse(result["accepted"])
                 send.assert_not_called()
                 self.assertFalse(service.public()["runs"])
+
+    def test_default_plans_preserve_explicit_off_and_intervals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            accounts=[{"id":i,"platform":"douyin","status":"active"} for i in (1,2,3)]
+            accounts.append({"id":4,"platform":"xhs","status":"invalid"})
+            with patch("mediahub.account_sync.catalog.accounts",return_value=accounts):
+                service.configure(None,1,6,False,now=100)
+                service.configure(None,2,12,True,now=100)
+                service.ensure_defaults(accounts,200)
+                plans={p["account_id"]:p for p in service.public()["plans"]}
+                self.assertEqual((plans[1]["enabled"],plans[1]["hours"]),(0,6))
+                self.assertEqual((plans[2]["enabled"],plans[2]["hours"]),(1,12))
+                self.assertEqual((plans[3]["enabled"],plans[3]["hours"],plans[3]["due"]),(1,1,200))
+                self.assertNotIn(4,plans)
