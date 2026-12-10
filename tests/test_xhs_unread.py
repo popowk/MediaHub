@@ -8,9 +8,10 @@ from mediahub.xhs_unread import unread_counts,apply_native_unread
 
 class NativeUnreadTest(unittest.TestCase):
     def test_only_explicit_counts(self):
-        self.assertEqual(unread_counts({"data":{"unread_map":{"a":2,"b":{"count":0},"c":True,"d":-1,"e":"3"}}}),{"a":2,"b":0})
+        self.assertEqual(unread_counts({"data":{"unread_map":{"a":2,"b":{"count":0},"c":True,"d":-1,"e":"3"}}}),{"a":2,"b":0,"e":3})
         self.assertEqual(unread_counts({"success":False,"data":{"a":2}}),{})
         self.assertEqual(unread_counts({"data":None}),{})
+        self.assertEqual(unread_counts({"data":{"a":{"unread_count":"0"},"b":"100001","c":"1.5","d":1.5,"e":"+1","f":"１２"}}),{"a":0})
 
     def test_count_change_publishes_without_synthetic_message(self):
         row=SimpleNamespace(conv_id="conversation",peer_uid="peer",unread_count=0)

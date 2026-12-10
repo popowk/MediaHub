@@ -13,6 +13,10 @@ def unread_counts(payload):
     for key,value in data.items():
         if isinstance(value,dict):
             value=value.get("count",value.get("unread_count"))
+        # Original CreatorHub also accepts decimal-string counts. Keep strict
+        # bounds, reject booleans/floats and never infer missing counts as zero.
+        if isinstance(value,str) and 1<=len(value)<=6 and value.isascii() and value.isdecimal():
+            value=int(value)
         if isinstance(key,str) and 0<len(key)<=512 and type(value) is int and 0<=value<=100000:
             result[key]=value
     return result
