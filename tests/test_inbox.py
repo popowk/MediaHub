@@ -326,3 +326,12 @@ class InboxTest(unittest.TestCase):
             self.assertEqual(inbox.contact_history(self.source,1,"c:1"),history)
         with self.assertRaises(ValueError):
             inbox.contact_history(self.source,1,"other")
+
+
+    def test_leads_ignore_xhs_emoji_metadata(self):
+        payload='{"subType":"greeting","image":"https://example.invalid/13800138000","emojiKey":"[谢谢宝R]"}'
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET text=? WHERE id=37",(payload,))
+        self.assertEqual(inbox.aggregate_conversations(self.source,ident=2,leads=True),[])
+        self.assertEqual(inbox.contact_history(self.source,2,"c:1"),{"phones":[],"truncated":False})
+        self.assertEqual(inbox.messages(self.source,2,"c:1",10)["contact_phones"],[])
