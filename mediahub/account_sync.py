@@ -38,6 +38,25 @@ def failure_reason(task,platform):
         return "浏览器读取异常，请检查 CreatorHub 浏览器状态"
     return "上游作品同步失败，具体原因未能安全识别，请查看 CreatorHub 对应任务日志"
 
+def xhs_traffic_detail(value):
+    if not isinstance(value,dict):
+        return ""
+    reason=value.get("reason")
+    counts=[value.get(k) for k in ("notes","reads","impressions")]
+    suffix=""
+    if all(type(v) is int and 0<=v<=100000 for v in counts):
+        suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
+    messages={
+        "read_observed":"已取得阅读量",
+        "exposure_only":"仅有曝光量，未取得阅读量",
+        "no_read_fields":"笔记接口未返回可识别的阅读量字段",
+        "creator_not_authorized":"未确认创作者中心读取授权",
+        "creator_fetch_error":"创作者中心读取失败，请检查对应日志",
+        "creator_no_notes":"创作者中心未返回笔记",
+        "not_attempted":"未执行创作者中心阅读量读取",
+    }
+    return suffix+("；"+messages[reason] if isinstance(reason,str) and reason in messages else "")
+
 def tasks(port):
     response=catalog.call(port,"/api/progress/tasks",method="GET")
     if not isinstance(response,dict) or not isinstance(response.get("tasks"),list):
@@ -122,6 +141,8 @@ class AccountSync:
                         counts=[result.get(k) for k in ("fetched","added")]
                         if all(type(v) is int and v>=0 for v in counts):
                             detail+=f"：读取 {counts[0]} 条，新增 {counts[1]} 条"
+                        if row["platform"]=="xhs":
+                            detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed=True
                 self.finish(row["id"],status,detail,now)
             elif now-row["started"]>3600 and not (fresh and task.get("status") in ACTIVE):
