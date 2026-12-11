@@ -246,3 +246,25 @@ class QueueTest(unittest.TestCase):
             self.assertIn("客户：已知客户",message)
             self.assertIn("13800138000 · 北京",message)
             self.assertNotIn("其他客户",message)
+
+
+    def test_xhs_summary_and_unverified_direction_do_not_trigger_webhook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"xhs",1,"c","last:c",now-10,"in","summary"),
+                    (2,"xhs",1,"c"," ",now-10,"in","blank id"),
+                    (3,"xhs",1,"c","m1",now-10,"unknown","unknown sender"),
+                    (4,"xhs",1,"c","m2",now-10,"in","real inbound")])
+            self.assertEqual(queue.scan(source,n),1)
+            with patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n,source=source),1)
+                self.assertIn("real inbound",deliver.call_args.args[1])
+                self.assertNotIn("summary",deliver.call_args.args[1])

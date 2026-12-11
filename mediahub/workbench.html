@@ -326,19 +326,27 @@ function inboxUnreadSummary(rows){const known=rows.filter(a=>a.supported!==false
 const inboxNativeStreams=new Map(),inboxNativeRetryAt=new Map();
 const INBOX_NATIVE_RETRY_MS=60000;
 function inboxCloseNativeStreams(){for(const stream of inboxNativeStreams.values())stream.close();inboxNativeStreams.clear();}
-let inboxNativeEventTimer=null,inboxNativeDirty=false;
+let inboxNativeEventTimer=null,inboxNativeDirty=false,inboxNativeUnreadDirty=false;
 function inboxNativeEvent(account,event){
  if(!event||event.account_id!==account||typeof event.conv_id!=="string"||!["message","unread"].includes(event.type))return;
- inboxNativeDirty=true;
+ inboxNativeDirty=true;inboxNativeUnreadDirty=true;
  if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);
 }
 async function inboxFlushNativeEvents(){
  inboxNativeEventTimer=null;
- if(!inboxNativeDirty)return;
- if(inboxBusy||inboxReading||inboxUnreadPending){inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,250);return;}
- inboxNativeDirty=false;
- await Promise.all([inboxUnreadRefresh(),visibleView("view-inbox-view")?inboxCachedRefresh():Promise.resolve()]);
- if(inboxNativeDirty&&inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);
+ if(!inboxNativeDirty&&!inboxNativeUnreadDirty)return;
+ const tasks=[];
+ // Global unread badges must not wait for a slow history fetch or send.
+ // All refreshes below read local data; no extra platform calls.
+ if(inboxNativeUnreadDirty&&!inboxUnreadPending){
+  inboxNativeUnreadDirty=false;tasks.push(inboxUnreadRefresh());
+ }
+ if(inboxNativeDirty&&!inboxBusy&&!inboxReading){
+  inboxNativeDirty=false;
+  if(visibleView("view-inbox-view"))tasks.push(inboxCachedRefresh());
+ }
+ await Promise.all(tasks);
+ if((inboxNativeDirty||inboxNativeUnreadDirty)&&inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,inboxBusy||inboxReading||inboxUnreadPending?500:100);
 }
 function inboxNativeSubscriptions(rows){
  if(!networkConfigurable||nativeMode||!("EventSource" in window)){inboxCloseNativeStreams();return;}
@@ -352,15 +360,15 @@ function inboxNativeSubscriptions(rows){
   if(inboxNativeStreams.has(id)||(inboxNativeRetryAt.get(id)||0)>Date.now())continue;
   inboxNativeRetryAt.delete(id);
   const stream=new EventSource("/creatorhub/api/dm/stream?"+new URLSearchParams({account_id:id}));
-  stream.onmessage=e=>{try{inboxNativeEvent(id,JSON.parse(e.data));}catch(_){}};
-  const retire=()=>{if(inboxNativeStreams.get(id)!==stream)return;stream.close();inboxNativeStreams.delete(id);inboxNativeRetryAt.set(id,Date.now()+INBOX_NATIVE_RETRY_MS);inboxNativeDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);};
+  stream.onmessage=e=>{if(inboxNativeStreams.get(id)!==stream)return;try{inboxNativeEvent(id,JSON.parse(e.data));}catch(_){}};
+  const retire=()=>{if(inboxNativeStreams.get(id)!==stream)return;stream.close();inboxNativeStreams.delete(id);inboxNativeRetryAt.set(id,Date.now()+INBOX_NATIVE_RETRY_MS);inboxNativeDirty=true;inboxNativeUnreadDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);};
   stream.addEventListener("superseded",retire);
   stream.onerror=()=>{if(stream.readyState===2)retire();};
-  stream.addEventListener("ready",()=>{inboxNativeDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);});
+  stream.addEventListener("ready",()=>{if(inboxNativeStreams.get(id)!==stream)return;inboxNativeDirty=true;inboxNativeUnreadDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);});
   inboxNativeStreams.set(id,stream);
  }
 }
-async function inboxUnreadRefresh(){if(!networkConfigurable||inboxUnreadPending||inboxBusy)return;inboxUnreadPending=true;const seq=inboxAccountGeneration;try{const rows=await request("/api/inbox/accounts");if(seq!==inboxAccountGeneration)return;if(inboxAccounts.length){inboxAccounts=rows;inboxActions();}inboxNativeSubscriptions(rows);inboxUnreadSummary(rows);const map=new Map(rows.map(a=>[String(a.id),a]));for(const option of $("inbox-account").options){const a=map.get(option.value);if(a)option.textContent=inboxAccountLabel(a);}}catch(_){}finally{inboxUnreadPending=false;}}
+async function inboxUnreadRefresh(){if(!networkConfigurable||inboxUnreadPending)return;inboxUnreadPending=true;const seq=inboxAccountGeneration;try{const rows=await request("/api/inbox/accounts");if(seq!==inboxAccountGeneration)return;if(inboxAccounts.length){inboxAccounts=rows;inboxActions();}inboxNativeSubscriptions(rows);inboxUnreadSummary(rows);const map=new Map(rows.map(a=>[String(a.id),a]));for(const option of $("inbox-account").options){const a=map.get(option.value);if(a)option.textContent=inboxAccountLabel(a);}}catch(_){}finally{inboxUnreadPending=false;}}
 let inboxXhsRealtimePending=false,inboxXhsRealtimeSaving=false;
 async function inboxXhsRealtimeStatus(){
  if(inboxXhsRealtimePending||inboxXhsRealtimeSaving)return;

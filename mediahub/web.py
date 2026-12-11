@@ -88,6 +88,7 @@ class Workbench:
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
+        self.notify_wake = threading.Event()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -103,6 +104,7 @@ class Workbench:
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
+        self.notify_scan_worker = threading.Thread(target=self.notification_scan_loop, daemon=True)
 
     def refresh(self):
         if not self.lock.acquire(blocking=False):
@@ -176,18 +178,26 @@ class Workbench:
                 next_sync = time.monotonic() + self.interval
             self.stop_event.wait(min(30, self.interval))
 
+    def notification_scan_loop(self):
+        # Keep scanning local committed messages even if a webhook is slow.
+        # No browser or platform polling is performed by this worker.
+        while not self.stop_event.is_set():
+            try:
+                added=self.dm_queue.scan(self.source,self.notifications)
+                if added:
+                    self.logger.info("dm queued=%d",added)
+                    self.notify_wake.set()
+            except Exception as exc:
+                log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
+            self.stop_event.wait(5)
+
     def notification_loop(self):
-        # Slow webhook deliveries must not block account sync or health checks.
+        # Serialize external sends, but never block the local scanner.
         next_alert=0.0
         while not self.stop_event.is_set():
+            self.notify_wake.clear()
             if self.notify_lock.acquire(blocking=False):
                 try:
-                    try:
-                        added=self.dm_queue.scan(self.source,self.notifications)
-                        if added:
-                            self.logger.info("dm queued=%d",added)
-                    except Exception as exc:
-                        log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
                     try:
                         sent=self.dm_queue.drain(self.notifications,source=self.source)
                         if sent:
@@ -202,7 +212,7 @@ class Workbench:
                             log_error(self.logger,exc,"数据异常提醒","计划任务调度")
                 finally:
                     self.notify_lock.release()
-            self.stop_event.wait(5)
+            self.notify_wake.wait(5)
 
     def report(self, query):
         def get(name, default=""):
@@ -1369,6 +1379,7 @@ def main():
         with network_servers(workbench,args.port) as server:
             workbench.worker.start()
             workbench.report_worker.start()
+            workbench.notify_scan_worker.start()
             workbench.notify_worker.start()
             print("MediaHub: http://127.0.0.1:" + str(server.server_address[1]), flush=True)
             try:
@@ -1377,6 +1388,7 @@ def main():
                 pass
             finally:
                 workbench.stop_event.set()
+                workbench.notify_wake.set()
 
 
 if __name__ == "__main__":
