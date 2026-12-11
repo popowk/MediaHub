@@ -211,6 +211,10 @@ UPGRADE_EDITS = {
 RECOVERY_EDITS = {
   "app/browser/xhs_fetcher.py": [
     [
+      "        if \"creator.xiaohongshu.com\" not in url or \"/api/\" not in url:\n            return",
+      "        if \"creator.xiaohongshu.com\" not in url or \"/api/galaxy/creator/note/user/posted\" not in url:\n            return"
+],
+    [
       "for k in (\"user_id\", \"red_id\", \"nickname\", \"images\", \"guest\"):",
       "for k in (\"user_id\", \"red_id\", \"nickname\", \"images\", \"guest\",\n                  \"fans\", \"fans_count\", \"fansCount\", \"fansNum\", \"follower_count\",\n                  \"followerCount\", \"notes\", \"note_count\", \"noteCount\", \"interactions\"):"
     ],
@@ -223,6 +227,12 @@ RECOVERY_EDITS = {
       "                from mediahub.xhs_stats_patch import note_id\n                for x in arr:\n                    nid = note_id(x)\n                    if nid:\n                        collected[nid] = x\n                api_seen.append(f\"{url.split('?')[0].split('xiaohongshu.com')[-1]} n={len(arr)}\")\n                if collected:\n                    break"
     ]
   ],
+  "app/services/account_profiles.py": [
+  [
+    "                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)\n                    if u and await _sync_browser_state(",
+    "                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)\n                    if u and not err and creator_state and not parse_xhs_self_user(u).get(\"follower_count\"):\n                        from mediahub.xhs_stats_patch import merge_creator_profile_counts\n                        creator_u, creator_err = await fetch_xhs_creator_profile(app_runtime.browser, identity)\n                        if creator_u and not creator_err:\n                            u = merge_creator_profile_counts(u, creator_u)\n                    if u and await _sync_browser_state("
+  ]
+],
   "app/api/account_works.py": [
     [
       "        if platform == \"xhs\" and items and xhs_creator_login and identity is not None:",
@@ -446,3 +456,20 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         if values and observations is not None:
             observations[str(work["item_id"])] = (when, values)
     return items
+
+
+def merge_creator_profile_counts(public, creator):
+    """Fill only missing counts from the authenticated same user's creator profile."""
+    if not isinstance(public,dict) or not isinstance(creator,dict):
+        return public
+    # A browser can contain several accounts. Do not blend mismatched identities.
+    public_uid=str(public.get("user_id") or public.get("userId") or "")
+    creator_uid=str(creator.get("user_id") or creator.get("userId") or "")
+    if not public_uid or public_uid!=creator_uid:
+        return public
+    result=dict(public)
+    for field in ("follower_count","note_count"):
+        value=_xhs_metric_count(creator.get(field))
+        if value is not None and value>0:
+            result[field]=value
+    return result
