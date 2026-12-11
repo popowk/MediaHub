@@ -63,7 +63,9 @@ def follower_report(source, start, end, directory, platform="", account="", keys
         left=known.get(first.isoformat())
         right=known.get(last.isoformat()) if first<=last else None
         delta=right-left if first<last and left is not None and right is not None else None
-        accounts.append({"platform":p,"account_id":a,"account_name":meta.get("alias") or meta.get("nickname") or a,
+        current=meta.get("follower_count")
+        current=current if type(current) is int and current>0 else None
+        accounts.append({"current_account_count":current,"platform":p,"account_id":a,"account_name":meta.get("alias") or meta.get("nickname") or a,
                          "latest":known.get(recent),"latest_date":recent,"start":left,"end":right,"delta":delta})
         for day,v in known.items():
             if trend_start.isoformat()<=day<=last.isoformat() and v is not None:
