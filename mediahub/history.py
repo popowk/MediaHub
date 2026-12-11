@@ -46,7 +46,7 @@ class History:
 
     def prepare_manual(self, report, config):
         if not has_report_metrics(report):
-            raise ValueError("暂无有效作品指标，请先同步作品数据")
+            raise ValueError("暂无有效作品或粉丝指标，请先同步账号数据")
         ident=uuid.uuid4().hex
         data=json.loads(compact_evidence(report))
         prompt=manual_prompt(ident,data,config)

@@ -1059,7 +1059,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             try:
                 report = workbench.report(parse_qs(parts.query))
                 if not has_report_metrics(report):
-                    self.response({"error": "暂无有效作品指标，请先同步作品数据"}, 400)
+                    self.response({"error": "暂无有效作品或粉丝指标，请先同步账号数据"}, 400)
                     return
                 report_stage = "调用模型接口 /chat/completions"
                 markdown = generate(report, model, progress=progress) if key else generate(report, model)
