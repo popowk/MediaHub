@@ -183,7 +183,7 @@ class Workbench:
         # No browser or platform polling is performed by this worker.
         while not self.stop_event.is_set():
             try:
-                added=self.dm_queue.scan(self.source,self.notifications)
+                added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True)
                 if added:
                     self.logger.info("dm queued=%d",added)
                     self.notify_wake.set()
