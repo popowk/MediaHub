@@ -151,12 +151,17 @@ def messages(source,ident,conv_id,limit=30):
             AND real.direction=m.direction AND real.text=m.text))
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],int(bool(c.get("archived"))),limit+1))
     window=display_rows(list(reversed(rows[:limit])),"text",a["platform"])
-    for message in window:
+    phone_cache={}
+    contacts={}
+    for message in reversed(window):
         if message["direction"]=="in" and not message["summary_only"]:
-            details=phone_details(message["text"])
+            details=phone_details(message["text"],cache=phone_cache)
             if details:
                 message["phones"]=details
-    return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
+                for phone in details:
+                    if len(contacts)<20:
+                        contacts.setdefault(phone["number"],phone)
+    return {"messages":window,"contact_phones":list(contacts.values()),"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
             "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
