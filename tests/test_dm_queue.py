@@ -268,3 +268,47 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(queue.drain(n,source=source),1)
                 self.assertIn("real inbound",deliver.call_args.args[1])
                 self.assertNotIn("summary",deliver.call_args.args[1])
+
+
+    def test_unchanged_scan_skips_sql_but_detects_wal_and_forces_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.execute("INSERT INTO dmmessage VALUES(1,'xhs',1,'c','m1',?,'in','message')",(now-20,))
+                db.commit()
+                self.assertEqual(queue.scan(source,n,skip_unchanged=True),1)
+                with patch.object(queue,"connect",wraps=queue.connect) as connect:
+                    self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
+                    connect.assert_not_called()
+                    db.execute("UPDATE dmmessage SET msg_id='m2' WHERE id=1")
+                    db.commit()
+                    self.assertEqual(queue.scan(source,n,skip_unchanged=True),1)
+                    self.assertEqual(connect.call_count,1)
+                    queue._last_scan_at-=31
+                    self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
+                    self.assertEqual(connect.call_count,2)
+
+    def test_unchanged_scan_still_drains_full_cursor_batches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,'xhs',1,'c',?,?,'in','old')",((i,str(i),now-120) for i in range(1,2002)))
+            self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
+            self.assertIsNone(queue._last_scan_signature)
+            self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
+            self.assertIsNotNone(queue._last_scan_signature)
+            with closing(queue.connect()) as db:
+                self.assertEqual(db.execute("SELECT last_id FROM dm_cursor").fetchone()[0],2001)
