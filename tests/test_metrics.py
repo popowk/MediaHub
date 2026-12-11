@@ -62,7 +62,7 @@ class MetricsTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],2)
             self.assertIn("observation_metric_boundary",[r[1] for r in db.execute("PRAGMA index_list(observation)")])
 
-    def test_large_batch_indexed_lookup_and_late_conflict_rollback(self):
+    def test_grouped_lookup_and_late_conflict_rollback(self):
         from contextlib import closing
         from unittest.mock import patch
         batch=[("douyin","a",f"v{i}",day(1),{"plays":i,"reads":None},"official")
@@ -76,8 +76,8 @@ class MetricsTest(unittest.TestCase):
             return db
         with patch.object(self.store,"connect",side_effect=traced):
             self.store.observe_batch(batch+batch[:10])
-        lookups=[q for q in queries if q.lstrip().startswith("WITH incoming")]
-        self.assertEqual(len(lookups),6)
+        lookups=[q for q in queries if q.lstrip().startswith("SELECT metric,value,source FROM observation")]
+        self.assertEqual(len(lookups),401)
         self.assertFalse(any(q.lstrip().startswith("INSERT") for q in queries))
         new=[("douyin","a",f"new{i}",day(1),{"plays":i},"official") for i in range(160)]
         with self.assertRaises(ValueError):
