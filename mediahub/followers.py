@@ -25,8 +25,15 @@ def follower_report(source, start, end, directory, platform="", account="", keys
                 # No cookies, raw JSON, or profile credentials enter the report.
                 rows=db.execute("""
                     WITH latest AS (
-                        SELECT platform,account_id,MAX(date) AS date
-                        FROM accountstatsnapshot WHERE date<=? GROUP BY platform,account_id
+                        SELECT platform,account_id,MAX(date) AS date FROM (
+                            SELECT platform,account_id,date
+                            FROM accountstatsnapshot
+                            WHERE date<=? AND length(date)=10 AND date(date,'+0 days')=date
+                            GROUP BY platform,account_id,date
+                            HAVING SUM(CASE WHEN typeof(follower_count)='integer' AND follower_count>0
+                                            THEN 0 ELSE 1 END)=0
+                               AND MIN(follower_count)=MAX(follower_count)
+                        ) GROUP BY platform,account_id
                     )
                     SELECT s.platform,s.account_id,s.date,s.follower_count
                     FROM accountstatsnapshot s
@@ -52,9 +59,9 @@ def follower_report(source, start, end, directory, platform="", account="", keys
     for (p,a),meta in sorted(allowed.items()):
         by_day=snapshots.get((p,a),{})
         known={d:count(v) for d,v in by_day.items()}
-        recent=max(known,default=None)
+        recent=max((d for d,v in known.items() if v is not None),default=None)
         left=known.get(first.isoformat())
-        right=known.get(last.isoformat())
+        right=known.get(last.isoformat()) if first<=last else None
         delta=right-left if first<last and left is not None and right is not None else None
         accounts.append({"platform":p,"account_id":a,"account_name":meta.get("alias") or meta.get("nickname") or a,
                          "latest":known.get(recent),"latest_date":recent,"start":left,"end":right,"delta":delta})
