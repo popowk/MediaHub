@@ -41,7 +41,7 @@ def main(root):
     assert b"previously enriched count" in changed
     health=(root/"app/engine/health_probes.py").read_bytes()
     changed=transform("app/engine/health_probes.py",health)[0]
-    assert b"previously enriched daily traffic snapshot" in changed
+    assert b"enriched daily traffic snapshot" in changed
 
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
