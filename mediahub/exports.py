@@ -65,6 +65,23 @@ def xlsx_bytes(report):
             for key,m in metrics.items():
                 append(ws,[label,LABELS.get(key,key),m["current"],m["previous"],m["difference"],m["percent"],m["matched"],m["common_works"]])
         sheets.append((ws,4))
+    if report.get("followers"):
+        f=report["followers"]
+        ws=wb.create_sheet("粉丝统计")
+        append(ws,["期初快照日期（北京）",f["start_date"]])
+        append(ws,["期末快照日期（北京）",f["end_date"]])
+        append(ws,["统计口径",f["method"]])
+        append(ws,["平台","账号ID","账号","最新快照日期","最新粉丝","期初粉丝","期末粉丝","净增粉"])
+        for row in f["accounts"]:
+            append(ws,[row[k] for k in ("platform","account_id","account_name","latest_date","latest","start","end","delta")])
+        append(ws,["合计",None,None,None,None,None,f["end"],f["delta"]])
+        append(ws,["覆盖账号",None,None,None,None,f["total_accounts"],f["end_covered"],f["covered"]])
+        sheets.append((ws,4))
+        trend=wb.create_sheet("粉丝趋势")
+        append(trend,["日期","已覆盖账号粉丝合计","覆盖账号","总账号"])
+        for row in f["trend"]:
+            append(trend,[row["date"],row["value"],row["covered"],f["total_accounts"]])
+        sheets.append((trend,1))
     for ws,header in sheets:
         for cell in ws[header]:
             cell.font = Font(color="FFFFFF",bold=True)
