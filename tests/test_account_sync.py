@@ -105,3 +105,26 @@ class AccountSyncTest(unittest.TestCase):
                 wb.refresh.assert_called_once()
                 self.assertEqual(send.call_count,2)
                 self.assertEqual([r["status"] for r in service.public()["runs"]],["running","completed"])
+
+    def test_failure_reason_classification_does_not_expose_raw_data(self):
+        from mediahub.account_sync import failure_reason
+        reason=failure_reason({"error":"未抓到作品:logged_out: private-cookie"},"kuaishou")
+        self.assertIn("快手主站",reason)
+        self.assertNotIn("private-cookie",reason)
+        self.assertIn("主页 ID",failure_reason({"error":"missing_uid:private"},"kuaishou"))
+        self.assertIn("超时",failure_reason({"error":"TimeoutError secret"},"xhs"))
+        self.assertIn("未能安全识别",failure_reason({"error":"secret"},"kuaishou"))
+
+    def test_xhs_traffic_detail_reports_coverage(self):
+        from mediahub.account_sync import xhs_traffic_detail
+        text=xhs_traffic_detail({"notes":9,"reads":0,"impressions":7,"reason":"exposure_only"})
+        self.assertIn("阅读量 0 条",text)
+        self.assertIn("仅有曝光量",text)
+        self.assertIn("未确认创作者中心读取授权",xhs_traffic_detail({"reason":"creator_not_authorized"}))
+        self.assertEqual(xhs_traffic_detail({"reason":"secret"}),"")
+
+    def test_kuaishou_empty_feed_not_misclassified_as_risk(self):
+        from mediahub.account_sync import failure_reason
+        self.assertIn("未返回可识别",failure_reason({"error":"未抓到作品:未拦截到作品数据(可能未登录/被风控/该用户无公开作品)"},"kuaishou"))
+        self.assertIn("未返回可识别",failure_reason({"error":"empty_feed:快手主页未返回可识别的作品数据"},"kuaishou"))
+        self.assertIn("限流",failure_reason({"error":"rate_limit"},"kuaishou"))

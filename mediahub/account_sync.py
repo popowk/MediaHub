@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import closing
 import sqlite3
+import logging
 import threading
 import time
 from pathlib import Path
@@ -13,6 +14,52 @@ DEFAULT_HOURS=1
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
+
+def failure_reason(task,platform):
+    # Return fixed descriptions only; upstream errors may contain URLs or secrets.
+    raw=task.get("error")
+    error=raw.lower()[:2000] if isinstance(raw,str) else ""
+    if "missing_uid" in error or "缺自身 uid" in error or "刷新资料" in error:
+        return "未取得本人主页 ID，请在 CreatorHub 刷新账号资料后重试"
+    if "logged_out" in error or "登录态失效" in error or "登录态已失效" in error:
+        return ("快手主站读取登录态失效；创作者中心登录正常不代表主站授权，请检查主站登录"
+                if platform=="kuaishou" else "平台读取登录态失效，请重新登录对应读取端")
+    if "verification_required" in error or "验证码" in error or "验证" in error:
+        return "平台要求安全验证，请在 CreatorHub 处理后重试"
+    if "empty_feed" in error or "未拦截到作品数据" in error:
+        return ("快手主页未返回可识别的作品；请检查主站本人主页是否显示作品"
+                if platform=="kuaishou" else "作品接口未返回可识别的数据")
+    if "rate_limit" in error or "风控" in error or "频率" in error:
+        return "平台限流或风控，等待正常同步间隔后重试"
+    if "timeout" in error or "超时" in error:
+        return "作品读取超时，请检查浏览器、代理与网络"
+    if "未抓到作品" in error or error in ("empty","no_data"):
+        return ("未抓到快手主站作品；账号状态正常仍可能缺少主站读取授权或本人主页 ID"
+                if platform=="kuaishou" else "未抓到作品，不能确认是空账号还是读取失败")
+    if "代理" in error or "proxy" in error:
+        return "账号代理或网络连接异常"
+    if "浏览器" in error or "browser" in error:
+        return "浏览器读取异常，请检查 CreatorHub 浏览器状态"
+    return "上游作品同步失败，具体原因未能安全识别，请查看 CreatorHub 对应任务日志"
+
+def xhs_traffic_detail(value):
+    if not isinstance(value,dict):
+        return ""
+    reason=value.get("reason")
+    counts=[value.get(k) for k in ("notes","reads","impressions")]
+    suffix=""
+    if all(type(v) is int and 0<=v<=100000 for v in counts):
+        suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
+    messages={
+        "read_observed":"已取得阅读量",
+        "exposure_only":"仅有曝光量，未取得阅读量",
+        "no_read_fields":"笔记接口未返回可识别的阅读量字段",
+        "creator_not_authorized":"未确认创作者中心读取授权",
+        "creator_fetch_error":"创作者中心读取失败，请检查对应日志",
+        "creator_no_notes":"创作者中心未返回笔记",
+        "not_attempted":"未执行创作者中心阅读量读取",
+    }
+    return suffix+("；"+messages[reason] if isinstance(reason,str) and reason in messages else "")
 
 def tasks(port):
     response=catalog.call(port,"/api/progress/tasks",method="GET")
@@ -89,6 +136,8 @@ class AccountSync:
                 status=task["status"]
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
+                if status=="failed":
+                    detail=failure_reason(task,row["platform"])
                 if status=="completed":
                     extra=task.get("extra")
                     result=extra.get("result") if isinstance(extra,dict) else None
@@ -96,8 +145,12 @@ class AccountSync:
                         counts=[result.get(k) for k in ("fetched","added")]
                         if all(type(v) is int and v>=0 for v in counts):
                             detail+=f"：读取 {counts[0]} 条，新增 {counts[1]} 条"
+                        if row["platform"]=="xhs":
+                            detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed=True
                 self.finish(row["id"],status,detail,now)
+                if status=="failed":
+                    logging.getLogger("mediahub.account_sync").warning("Works sync failed: platform=%s account=%s reason=%s",row["platform"],row["account_id"],detail)
             elif now-row["started"]>3600 and not (fresh and task.get("status") in ACTIVE):
                 self.finish(row["id"],"uncertain","未找到对应的上游终态，任务结果未知；不会立即重试",now)
         return completed

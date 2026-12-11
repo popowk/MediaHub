@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 import secrets
 import socket
+import re
+import subprocess
+import sys
 import threading
 
 from .access import Access, private_ipv4
@@ -43,6 +46,61 @@ def detect_host():
         except ValueError:
             continue
     raise ValueError("no private LAN address")
+
+def local_interfaces():
+    """List only locally bindable private IPv4 addresses; never probe remote hosts."""
+    candidates=[]
+    try:
+        if sys.platform=="darwin":
+            output=subprocess.run(["/sbin/ifconfig","-a"],capture_output=True,text=True,
+                                  timeout=3,check=True).stdout
+            interface=""
+            for line in output.splitlines():
+                if line and not line[0].isspace():
+                    interface=line.split(":",1)[0]
+                match=re.match(r"\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)",line)
+                if match and interface:
+                    candidates.append((interface,match[1]))
+        elif sys.platform=="win32":
+            command="Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Select-Object InterfaceAlias,IPAddress | ConvertTo-Json -Compress"
+            output=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",command],
+                                  capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=5,
+                                  check=True,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).stdout
+            data=json.loads(output)
+            for row in data if isinstance(data,list) else [data]:
+                if isinstance(row,dict):
+                    candidates.append((row.get("InterfaceAlias"),row.get("IPAddress")))
+        elif sys.platform.startswith("linux"):
+            output=subprocess.run(["ip","-j","-4","addr","show","up"],capture_output=True,text=True,
+                                  timeout=3,check=True).stdout
+            for row in json.loads(output):
+                if isinstance(row,dict):
+                    for addr in row.get("addr_info",[]):
+                        if isinstance(addr,dict):
+                            candidates.append((row.get("ifname"),addr.get("local")))
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        pass
+    # Default-route / hostname discovery remains available if OS enumeration fails.
+    try:
+        preferred=detect_host()
+        candidates.append(("默认路由",preferred))
+    except (OSError,ValueError):
+        preferred=""
+    found={}
+    for name,address in candidates:
+        if not isinstance(address,str) or address in found:
+            continue
+        try:
+            address=private_ipv4(address)
+            verify_local_host(address)
+        except (OSError,ValueError):
+            continue
+        label="".join(c for c in str(name or "网卡")[:100] if c.isprintable())
+        found[address]={"host":address,"interface":label,"default":address==preferred}
+        if len(found)>=64:
+            break
+    return sorted(found.values(),key=lambda item:(not item["default"],item["interface"],item["host"]))
+
 
 def verify_local_host(host):
     host=private_ipv4(host)

@@ -78,6 +78,9 @@ class NetworkTest(unittest.TestCase):
                             self.assertFalse(config["active"]["enabled"])
                             self.assertTrue(config["active"]["error"])
                             self.assertEqual(config["port"],server.server_address[1])
+                            with patch("mediahub.web.local_interfaces",return_value=[{"host":"192.168.1.5","interface":"en0","default":True}]):
+                                with OPENER.open(base+"/api/network/interfaces",timeout=5) as response:
+                                    self.assertEqual(json.load(response)["interfaces"][0]["host"],"192.168.1.5")
                             with self.assertRaises(HTTPError) as err:
                                 OPENER.open(Request(base+"/api/network",method="POST",data=b'{}',headers={"Origin":"https://evil.example","Content-Type":"application/json"}),timeout=5)
                             self.assertEqual(err.exception.code,403)
@@ -94,6 +97,9 @@ class NetworkTest(unittest.TestCase):
                         return server
                 with running(create_server(service,0,TestLan(password="long-private-password!"))) as base:
                     auth="Basic "+base64.b64encode(b"admin:long-private-password!").decode()
+                    with self.assertRaises(HTTPError) as err:
+                        OPENER.open(Request(base+"/api/network/interfaces",headers={"Authorization":auth}),timeout=5)
+                    self.assertEqual(err.exception.code,403)
                     for method in ("GET","POST"):
                         req=Request(base+"/api/network",method=method,data=b'{}' if method=="POST" else None,
                                     headers={"Authorization":auth,"Origin":base,"Content-Type":"application/json"})
@@ -238,3 +244,17 @@ class NetworkTest(unittest.TestCase):
                 for h in list(service.logger.handlers):
                     service.logger.removeHandler(h)
                     h.close()
+
+    def test_interface_discovery_filters_nonlocal_and_public_addresses(self):
+        from mediahub.network import local_interfaces
+        result=Mock(stdout="en0: flags=1\n    inet 172.16.37.253 netmask 0xffffff00\nen1: flags=1\n    inet 192.168.1.7 netmask 0xffffff00\nlo0: flags=1\n    inet 127.0.0.1 netmask 0xff000000\nen2: flags=1\n    inet 8.8.8.8 netmask 0xffffff00\n")
+        def verify(host):
+            if host=="192.168.1.7":
+                raise ValueError("not bindable")
+        with patch("mediahub.network.sys.platform","darwin"),patch("mediahub.network.subprocess.run",return_value=result),patch("mediahub.network.detect_host",return_value="172.16.37.253"),patch("mediahub.network.verify_local_host",side_effect=verify):
+            self.assertEqual(local_interfaces(),[{"host":"172.16.37.253","interface":"en0","default":True}])
+
+    def test_interface_discovery_fallback(self):
+        from mediahub.network import local_interfaces
+        with patch("mediahub.network.subprocess.run",side_effect=OSError("unavailable")),patch("mediahub.network.detect_host",return_value="192.168.1.5"),patch("mediahub.network.verify_local_host"):
+            self.assertEqual(local_interfaces(),[{"host":"192.168.1.5","interface":"默认路由","default":True}])

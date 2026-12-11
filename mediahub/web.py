@@ -29,7 +29,7 @@ from .maintenance_handoff import Handoff, TOKEN_ENV
 from .updates import release, stage as stage_update, current_version, UpdatePreferences
 from .diagnostics import record as log_error, display as error_text, service_host
 from .access import Access
-from .network import NetworkSettings, network_servers
+from .network import NetworkSettings, network_servers, local_interfaces
 from .lan_session import Sessions
 from .logs import Logs
 from .vault import Vault
@@ -490,6 +490,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
                                    "network_configurable":not access.lan,"session_login":bool(sessions)})
+                elif parts.path == "/api/network/interfaces":
+                    if access.lan:
+                        self.response({"error":"仅本机可查看网卡地址"},403)
+                    else:
+                        self.response({"interfaces":local_interfaces()})
                 elif parts.path == "/api/network":
                     if access.lan:
                         self.response({"error":"仅本机可管理网络设置"},403)
