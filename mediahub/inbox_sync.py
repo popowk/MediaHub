@@ -28,6 +28,7 @@ class InboxSync:
         self.results={}
         self.next_due={}
         self.history_due={}
+        self.history_prune_at=0
         self.state="idle"
         self.path=path
         self.enabled=True
@@ -39,7 +40,8 @@ class InboxSync:
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,minutes INTEGER NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_account(account_id INTEGER PRIMARY KEY,platform TEXT NOT NULL,due REAL NOT NULL,result TEXT NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_history_due(key TEXT PRIMARY KEY,due REAL NOT NULL)")
-                db.execute("DELETE FROM inbox_history_due WHERE due<?",(time.time()-86400,))
+                db.execute("CREATE INDEX IF NOT EXISTS inbox_history_expiry ON inbox_history_due(due)")
+                db.execute("DELETE FROM inbox_history_due WHERE due<=?",(time.time(),))
                 self.history_due=dict(db.execute("SELECT key,due FROM inbox_history_due"))
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_channels_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
                 db.execute("INSERT OR IGNORE INTO inbox_channels_config VALUES(1,0)")
@@ -165,12 +167,19 @@ class InboxSync:
         with self.lock:
             if self.history_due.get(key,0)>now:
                 return False
-            self.history_due={k:v for k,v in self.history_due.items() if v>now}
+            # Expiry is checked per key above regardless of when pruning runs.
+            # Batch garbage collection rather than rebuilding the dictionary
+            # and issuing a DELETE on every successful history reservation.
+            prune=now>=self.history_prune_at
             due=now+interval
             if self.path is not None:
                 with closing(self.connect()) as db,db:
-                    db.execute("DELETE FROM inbox_history_due WHERE due<=?",(now,))
+                    if prune:
+                        db.execute("DELETE FROM inbox_history_due WHERE due<=?",(now,))
                     db.execute("INSERT OR REPLACE INTO inbox_history_due VALUES(?,?)",(key,due))
+            if prune:
+                self.history_due={k:v for k,v in self.history_due.items() if v>now}
+                self.history_prune_at=now+60
             self.history_due[key]=due
             return True
 
