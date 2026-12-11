@@ -43,13 +43,23 @@ def clean_nickname(value):
     name=" ".join(value.split())[:256]
     return "" if name in _UNKNOWN_NAMES else name
 
-def nickname_sql(alias="c"):
+def nickname_sql(alias="c", *, follow=False):
     """Only reuse a name from the same account and verified peer identifiers."""
     # Alias is an internal SQL identifier, never supplied by a client.
     if alias not in ("c","p"):
         raise ValueError("invalid SQL alias")
     def known(a):
         return f"CASE WHEN TRIM(COALESCE({a}.peer_nickname,'')) NOT IN ('','未知客户','未知联系人','未知用户','未命名用户') THEN TRIM({a}.peer_nickname) END"
+    follow_name=""
+    if follow:
+        follow_name=f""", (SELECT TRIM(f.nickname) FROM followedge f
+            WHERE f.platform={alias}.platform AND f.account_id={alias}.account_id
+            AND TRIM(COALESCE(f.nickname,'')) NOT IN ('','未知客户','未知联系人','未知用户','未命名用户')
+            AND ((COALESCE({alias}.peer_uid,'')!='' AND f.uid={alias}.peer_uid)
+              OR (COALESCE({alias}.peer_sec_uid,'')!='' AND f.sec_uid={alias}.peer_sec_uid))
+            AND (COALESCE({alias}.peer_uid,'')='' OR COALESCE(f.uid,'')='' OR f.uid={alias}.peer_uid)
+            AND (COALESCE({alias}.peer_sec_uid,'')='' OR COALESCE(f.sec_uid,'')='' OR f.sec_uid={alias}.peer_sec_uid)
+            ORDER BY f.id DESC LIMIT 1)"""
     return f"""COALESCE({known(alias)}, (SELECT {known('h')} FROM dmconversation h
         WHERE h.platform={alias}.platform AND h.account_id={alias}.account_id
         AND {known('h')} IS NOT NULL
@@ -57,4 +67,15 @@ def nickname_sql(alias="c"):
           OR (COALESCE({alias}.peer_sec_uid,'')!='' AND h.peer_sec_uid={alias}.peer_sec_uid))
         AND (COALESCE({alias}.peer_uid,'')='' OR COALESCE(h.peer_uid,'')='' OR h.peer_uid={alias}.peer_uid)
         AND (COALESCE({alias}.peer_sec_uid,'')='' OR COALESCE(h.peer_sec_uid,'')='' OR h.peer_sec_uid={alias}.peer_sec_uid)
-        ORDER BY h.last_time DESC,h.id DESC LIMIT 1),'')"""
+        ORDER BY h.last_time DESC,h.id DESC LIMIT 1){follow_name},'')"""
+
+def nickname_rows(source, template, params=()):
+    """Read existing contact data; old schemas without followedge still work."""
+    import sqlite3
+    from . import catalog
+    try:
+        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql(follow=True)),params)
+    except sqlite3.OperationalError as exc:
+        if "no such table: followedge" not in str(exc).lower():
+            raise
+        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql()),params)
