@@ -113,5 +113,25 @@ class XhsMetricCountTest(unittest.TestCase):
         self.assertEqual(button.click.await_count,2)
         self.assertEqual(set(collected),{"first","second"})
 
+    def test_creator_note_endpoint_and_read_field_variants(self):
+        from mediahub.xhs_stats_patch import is_creator_note_response, creator_note_rows, note_metrics
+        self.assertTrue(is_creator_note_response("https://creator.xiaohongshu.com/api/galaxy/creator/note/user/list?page=2"))
+        self.assertFalse(is_creator_note_response("https://creator.xiaohongshu.com.example.org/api/galaxy/creator/note/user/list"))
+        self.assertFalse(is_creator_note_response("https://creator.xiaohongshu.com/api/galaxy/user/info"))
+        rows=[{"noteId":"n","statInfo":{"readNum":"2万","exposureNum":90000}}]
+        self.assertEqual(list(creator_note_rows(rows)),[rows])
+        self.assertEqual(note_metrics(rows[0]),{"reads":20000,"impressions":90000})
+
+    def test_traffic_diagnostics_distinguish_exposure_and_no_authorization(self):
+        async def fetcher(*args,**kwargs):
+            return [{"noteId":"n","impression":999}],""
+        info={}
+        rows=asyncio.run(enrich_xhs_work_metrics([{"item_id":"n","play_count":0}],fetcher,object(),object(),creator_login=True,diagnostics=info))
+        self.assertEqual(rows[0]["play_count"],0)
+        self.assertEqual(info,{"notes":1,"reads":0,"impressions":1,"reason":"exposure_only"})
+        info={}
+        asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=False,diagnostics=info))
+        self.assertEqual(info["reason"],"creator_not_authorized")
+
 if __name__=="__main__":
     unittest.main()
