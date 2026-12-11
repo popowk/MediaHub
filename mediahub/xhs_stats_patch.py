@@ -207,8 +207,36 @@ UPGRADE_EDITS = {
 }
 
 
+
+RECOVERY_EDITS = {
+  "app/browser/xhs_fetcher.py": [
+    [
+      "for k in (\"user_id\", \"red_id\", \"nickname\", \"images\", \"guest\"):",
+      "for k in (\"user_id\", \"red_id\", \"nickname\", \"images\", \"guest\",\n                  \"fans\", \"fans_count\", \"fansCount\", \"fansNum\", \"follower_count\",\n                  \"followerCount\", \"notes\", \"note_count\", \"noteCount\", \"interactions\"):"
+    ],
+    [
+      "        for key in (\"notes\", \"note_infos\", \"noteList\", \"list\", \"items\", \"noteInfos\"):\n            arr = d.get(key)",
+      "        from mediahub.xhs_stats_patch import creator_note_rows\n        for arr in creator_note_rows(d):"
+    ],
+    [
+      "                if any(k in it for k in (\"noteId\", \"note_id\", \"id\")):\n                    for x in arr:\n                        nid = str(x.get(\"noteId\") or x.get(\"note_id\") or x.get(\"id\") or \"\")\n                        if nid:\n                            collected[nid] = x\n                    api_seen.append(f\"{url.split('?')[0].split('xiaohongshu.com')[-1]} key={key} n={len(arr)}\")\n                    break",
+      "                from mediahub.xhs_stats_patch import note_id\n                for x in arr:\n                    nid = note_id(x)\n                    if nid:\n                        collected[nid] = x\n                api_seen.append(f\"{url.split('?')[0].split('xiaohongshu.com')[-1]} n={len(arr)}\")\n                if collected:\n                    break"
+    ]
+  ],
+  "app/api/account_works.py": [
+    [
+      "        if platform == \"xhs\" and items and xhs_creator_login and identity is not None:",
+      "        if platform == \"xhs\" and xhs_creator_login and identity is not None and not str(fetch_error or \"\").startswith((\"risk_\", \"verification_required\", \"rate_limit\")):"
+    ],
+    [
+      "                observations=xhs_metric_observations,\n            )\n        return items, fetch_error",
+      "                observations=xhs_metric_observations,\n                allow_creator_only=True,\n            )\n            if items:\n                fetch_error = \"\"\n        return items, fetch_error"
+    ]
+  ]
+}
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ())
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ()))
 
 
 
@@ -283,10 +311,74 @@ IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_coun
                    "exposureCount","exposure_count")
 
 
+def note_scopes(note):
+    if not isinstance(note,dict):
+        return []
+    scopes=[note]
+    for key in ("note","noteInfo","note_info","noteCard","note_card"):
+        child=note.get(key)
+        if isinstance(child,dict):
+            scopes.append(child)
+    for node in list(scopes):
+        for key in ("stat","stats","statistics","metrics","interactInfo","interact_info"):
+            if isinstance(node.get(key),dict):
+                scopes.append(node[key])
+    return scopes
+
+def note_id(note):
+    for node in note_scopes(note):
+        for key in ("noteId","note_id","id"):
+            value=node.get(key)
+            if isinstance(value,str) and 0<len(value.strip())<=128:
+                return value.strip()
+    return ""
+
+def creator_note_rows(data):
+    # Only known list containers from the authenticated creator response.
+    for node in (data, data.get("data"), data.get("result"), data.get("pageData")):
+        if isinstance(node,dict):
+            for key in ("notes","note_infos","noteList","list","items","noteInfos"):
+                rows=node.get(key)
+                if isinstance(rows,list) and rows:
+                    yield rows
+
+def creator_work(note):
+    ident=note_id(note)
+    if not ident:
+        return None
+    scopes=note_scopes(note)
+    def first(*keys):
+        for scope in scopes:
+            for key in keys:
+                value=scope.get(key)
+                if value is not None and value!="":
+                    return value
+        return None
+    # Omit unknown fields rather than overwriting previously collected values.
+    work={"item_id":ident}
+    for field,keys in (("desc",("title","display_title","desc")),("status",("status_desc","statusDesc","auditStatusDesc"))):
+        value=first(*keys)
+        if isinstance(value,str) and value.strip():
+            work[field]=value[:500]
+    for field,keys in (("like_count",("likes","likeCount","liked_count")),
+                       ("comment_count",("comments_count","commentCount","comment_count")),
+                       ("collect_count",("collected_count","collectCount","collect_count")),
+                       ("share_count",("shared_count","shareCount","share_count"))):
+        value=_xhs_metric_count(first(*keys))
+        if value is not None:
+            work[field]=value
+    stamp=_xhs_metric_count(first("createTime","create_time","publishTime","time"))
+    if stamp:
+        work["create_time"]=stamp//1000 if stamp>10**12 else stamp
+    kind=first("type","noteType","note_type")
+    if kind in ("video","normal","image","images"):
+        work["media_type"]="video" if kind=="video" else "images"
+    return work
+
 def note_metrics(note):
     result = {}
     for metric, keys in (("reads", READ_KEYS), ("impressions", IMPRESSION_KEYS)):
-        for scope in (note, note.get("stat")):
+        for scope in note_scopes(note):
             if not isinstance(scope, dict):
                 continue
             for key in keys:
@@ -320,9 +412,10 @@ def save_xhs_observations(account_id, observations, destination=None):
 
 
 async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
-                                 creator_login: bool, block_media: bool = False, observations=None):
+                                 creator_login: bool, block_media: bool = False, observations=None,
+                                 allow_creator_only=False):
     """Enrich own XHS works from Creator Center's note manager when authorized."""
-    if not items or not creator_login or browser is None or identity is None:
+    if (not items and not allow_creator_only) or not creator_login or browser is None or identity is None:
         return items
     try:
         notes, _error = await fetcher(
@@ -338,9 +431,11 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
     for note in notes:
         if not isinstance(note, dict):
             continue
-        note_id = str(note.get("noteId") or note.get("note_id") or note.get("id") or "").strip()
-        if note_id:
-            by_id[note_id] = note
+        ident = note_id(note)
+        if ident:
+            by_id[ident] = note
+    if not items and allow_creator_only:
+        items = [work for note in by_id.values() if (work:=creator_work(note)) is not None]
     for work in items:
         note = by_id.get(str(work.get("item_id") or ""))
         if not note:
