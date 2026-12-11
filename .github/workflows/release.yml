@@ -101,19 +101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p out
-          git archive --format=zip --output=out/mediahub-source.zip HEAD
-          python3 - <<'PY'
-          import hashlib, json, os, zipfile
-          from pathlib import Path
-          from mediahub.updates import inspect_archive
-          from mediahub.install_update import allowed_file
-          p=Path("out/mediahub-source.zip")
-          with zipfile.ZipFile(p,"a",compression=zipfile.ZIP_DEFLATED) as z:
-              managed={i.filename:hashlib.sha256(z.read(i.filename)).hexdigest() for i in z.infolist() if not i.is_dir() and allowed_file(i.filename)}
-              z.writestr("release-info.json",json.dumps({"tag":os.environ["RELEASE_TAG"],"sha":os.environ["RELEASE_SHA"],"managed_files":managed}))
-          inspect_archive(p)
-          PY
+          python3 packaging/build_source.py --output out/mediahub-source.zip --tag "$RELEASE_TAG" --sha "$RELEASE_SHA"
           (cd out && sha256sum mediahub-source.zip > source.sha256)
       - uses: actions/upload-artifact@v4
         with:
