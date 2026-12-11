@@ -106,6 +106,22 @@ PATCHES = {
             return _done("ok")'''),
         ),
     ),
+    "app/engine/health_probes.py": (
+        "111dd88600066b0ad31cfe3c7ee36d02a642542a",
+        (
+            ('''            if items:
+                snap.total_like = sum((w.get("like_count") or 0) for w in items)
+                snap.total_comment = sum((w.get("comment_count") or 0) for w in items)
+                snap.total_play = sum((w.get("play_count") or 0) for w in items)''',
+             '''            if items:
+                snap.total_like = sum((w.get("like_count") or 0) for w in items)
+                snap.total_comment = sum((w.get("comment_count") or 0) for w in items)
+                # XHS profile cards omit read counts; don't replace a previously
+                # enriched daily traffic snapshot with the placeholder zero.
+                if platform != "xhs" or any(int(w.get("play_count") or 0) > 0 for w in items):
+                    snap.total_play = sum((w.get("play_count") or 0) for w in items)'''),
+        ),
+    ),
     "app/api/account_works.py": (
         "3e021ced87293c4727c614d686c474f303055e9e",
         (

@@ -91,6 +91,7 @@ jobs:
             app/api/account_works.py
             app/platforms/xhs/extract.py
             app/platforms/xhs/creator_api.py
+            app/engine/health_probes.py
       - name: Resolve previous CreatorHub revision
         id: previous_revision
         run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"

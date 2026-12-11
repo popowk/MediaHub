@@ -39,6 +39,9 @@ def main(root):
     changed=transform("app/api/account_works.py",works)[0]
     assert b"enrich_xhs_work_metrics" in changed and b"fetch_creator_published" in changed
     assert b"previously enriched count" in changed
+    health=(root/"app/engine/health_probes.py").read_bytes()
+    changed=transform("app/engine/health_probes.py",health)[0]
+    assert b"previously enriched daily traffic snapshot" in changed
 
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
