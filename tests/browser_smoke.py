@@ -217,7 +217,7 @@ def main():
                 # Capture subscriptions without relying on a live account or a
                 # reconnecting HTTP mock. Feed a native event via onmessage.
                 page.evaluate("""()=>{for(const stream of inboxNativeStreams.values())stream.close();inboxNativeStreams.clear();
-                  window.EventSource=class {constructor(url){this.url=url;} addEventListener(){} close(){} };}""")
+                  window.EventSource=class {constructor(url){this.url=url;this.events={};this.readyState=1;} addEventListener(name,cb){this.events[name]=cb;} close(){this.readyState=2;} };}""")
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
                     {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True,"unread":3},
                     {"id":2,"platform":"xhs","name":"运营账号 B","status":"active","supported":True,"unread":0},
@@ -304,6 +304,17 @@ def main():
                 conversations[1]["unread_count"]=0
                 page.evaluate("""()=>inboxNativeStreams.get(2).onmessage({data:JSON.stringify({type:"unread",account_id:2,conv_id:"c:1",unread_count:0})})""")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 B").locator(".inbox-conversation-badge")).to_have_count(0,timeout=2500)
+                # A superseded stream must not stay in the active map or reconnect
+                # immediately. After the cooldown, it is eligible again.
+                page.evaluate("""()=>{const stream=inboxNativeStreams.get(2);stream.events.superseded();
+                  if(stream.readyState!==2||inboxNativeStreams.has(2))throw Error("stale stream retained");
+                  inboxNativeSubscriptions(inboxAccounts);
+                  if(inboxNativeStreams.has(2))throw Error("immediate reconnect");
+                  inboxNativeRetryAt.set(2,Date.now()-1);
+                  inboxNativeSubscriptions(inboxAccounts);
+                  if(!inboxNativeStreams.has(2)||inboxNativeStreams.get(2)===stream)throw Error("recovery failed");
+                  stream.events.superseded();
+                  if(!inboxNativeStreams.has(2))throw Error("old stream retired replacement");}""")
                 expect(page.locator("#inbox-receive-settings")).not_to_have_attribute("open","")
                 expect(page.locator("#inbox-receive-summary")).to_contain_text("自动收取")
                 page.locator("#inbox-receive-settings summary").click()
