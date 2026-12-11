@@ -288,6 +288,12 @@ def main():
                         return
                     route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit,"can_reply":True,"contact_phones":[{"number":"13800138000","region":"北京"}] if q.get("account")==["1"] else []})
                 page.route("**/api/inbox/messages?*",inbox_messages)
+                def contact_history(route):
+                    from urllib.parse import urlsplit,parse_qs
+                    q=parse_qs(urlsplit(route.request.url).query)
+                    rows=[{"number":"13800138000","region":"北京","last_seen":1700000001}] if q.get("account")==["1"] else []
+                    route.fulfill(json={"phones":rows,"truncated":False})
+                page.route("**/api/inbox/contact-history?*",contact_history)
                 replies=[]
                 receipts=[]
                 page.route("**/api/inbox/reply-status?*",lambda route: route.fulfill(json=receipts))
@@ -386,6 +392,9 @@ def main():
                 expect(page.locator("#inbox-peer")).to_contain_text("运营账号 A")
                 expect(page.locator("#inbox-contact-phones")).to_contain_text("13800138000（北京）")
                 expect(page.locator("#inbox-contact-phones button")).to_have_text("复制")
+                page.locator("#inbox-contact-history-load").click()
+                expect(page.locator("#inbox-contact-history")).to_contain_text("最近留资")
+                expect(page.locator("#inbox-contact-history")).to_contain_text("13800138000")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
                 # Identical local snapshots should not rebuild the conversation
                 # list or chat bubble DOM (and should retain scroll position).
@@ -417,6 +426,7 @@ def main():
                 page.locator("#inbox-conversations button").filter(has_text="历史会话").click()
                 expect(page.locator("#inbox-thread")).to_contain_text("历史内容")
                 expect(page.locator("#inbox-contact-phones")).to_be_hidden()
+                expect(page.locator("#inbox-contact-history")).to_be_hidden()
                 expect(page.locator("#inbox-thread-status")).to_contain_text("仅供查看")
                 expect(page.locator("#inbox-send")).to_be_disabled()
                 expect(page.locator("#inbox-history")).to_be_disabled()
