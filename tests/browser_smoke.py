@@ -318,6 +318,13 @@ def main():
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
                 expect(page.locator("#inbox-nav-unread")).to_be_visible()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
+                page.evaluate("""()=>{inboxUnreadSummary(inboxAccounts);inboxActions();updateReportActions();
+                    const observer=new MutationObserver(()=>{});
+                    for(const id of ["inbox-nav-unread","inbox-unread-total","inbox-desktop","inbox-send","inbox-text","export","ai"])
+                      observer.observe(document.getElementById(id),{subtree:true,childList:true,attributes:true,characterData:true});
+                    inboxUnreadSummary(inboxAccounts);inboxActions();updateReportActions();
+                    const mutations=observer.takeRecords();observer.disconnect();
+                    if(mutations.length)throw Error("unchanged status caused DOM mutations");}""")
                 expect(page.locator("#location-title")).to_have_text("私信管理")
                 expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 A").locator(".inbox-conversation-badge")).to_have_text("1")
@@ -351,6 +358,45 @@ def main():
                 expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(4)
                 for control,status in (("inbox-auto","inbox-poll-status"),("inbox-realtime","inbox-realtime-status"),("inbox-xhs-realtime","inbox-xhs-realtime-status")):
                     assert page.locator("#"+control).evaluate("(node,id)=>node.closest('.inbox-setting-row').contains(document.getElementById(id))",status)
+                # An XHS read for the old selection must not overwrite the
+                # new account or suppress its queued refresh.
+                page.evaluate("""async()=>{await inboxXhsRealtimeStatus();
+                    const original=request, select=document.querySelector("#inbox-account"), old=select.value;
+                    let rejectOld, calls=[];
+                    try{
+                      request=(url,options)=>{if(!url.startsWith("/api/inbox-xhs-realtime"))return original(url,options);
+                        calls.push(url);
+                        if(calls.length===1)return new Promise((_,reject)=>{rejectOld=reject;});
+                        return Promise.resolve({enabled:true,auto_reply_enabled:false});};
+                      select.value="2";
+                      const first=inboxXhsRealtimeStatus();
+                      select.value="1";
+                      const second=inboxXhsRealtimeStatus();
+                      rejectOld(Error("old account error"));
+                      await Promise.all([first,second]);
+                      if(calls.length!==2||!calls[0].endsWith("account=2")||calls[1]!=="/api/inbox-xhs-realtime")throw Error("new account status refresh dropped");
+                      const label=document.querySelector("#inbox-xhs-realtime-status");
+                      if(label.textContent.includes("old account error")||!label.textContent.includes("已启用"))throw Error("old account overwrote status");
+                      // Non-XHS accounts share a global query; its response
+                      // remains valid even if the selected account changes.
+                      let resolveGlobal;calls=[];
+                      request=(url,options)=>{if(!url.startsWith("/api/inbox-xhs-realtime"))return original(url,options);
+                        calls.push(url);return new Promise(resolve=>{resolveGlobal=resolve;});};
+                      select.value="1";const globalRead=inboxXhsRealtimeStatus();
+                      select.value="3";const sameRead=inboxXhsRealtimeStatus();
+                      resolveGlobal({enabled:false,auto_reply_enabled:false});
+                      await Promise.all([globalRead,sameRead]);
+                      if(calls.length!==1||label.textContent!=="实时接收已关闭")throw Error("shared status response discarded");
+                    }finally{request=original;select.value=old;await inboxXhsRealtimeStatus();}
+                }""")
+                page.evaluate("""()=>{const select=document.querySelector("#inbox-account"),field=document.querySelector("#inbox-text");
+                    const old=[select.value,inboxConv,inboxSelectedAccount,field.value];
+                    try{select.value="1";inboxConv="test-empty-draft";inboxSelectedAccount=1;
+                      field.value="pending draft";inboxRememberDraft();
+                      if(inboxDrafts.get(inboxContext())!=="pending draft")throw Error("draft not retained");
+                      field.value="  ";inboxRememberDraft();
+                      if(inboxDrafts.has(inboxContext()))throw Error("empty draft retained");
+                    }finally{[select.value,inboxConv,inboxSelectedAccount,field.value]=old;}}""")
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
@@ -573,6 +619,7 @@ def main():
                 expect(page.locator("#update-install")).to_be_visible()
                 page.evaluate("""()=>{maintenanceManaged=false;stagedFile="";stagedPreferences="";maintenanceButtons(false);}""")
                 assert page.locator("#maintenance-message").bounding_box()["y"]<page.locator("#backup-list").bounding_box()["y"]
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"settings-maintenance.png"),full_page=True)
                 page.route("**/api/network/interfaces",lambda route: route.fulfill(json={"interfaces":[{"host":"172.16.37.253","interface":"en0","default":True}]}))
                 page.locator("#settings-tab-network").click()
@@ -591,6 +638,7 @@ def main():
                 page.locator("#network-enabled").uncheck()
                 page.locator("#network-save").click()
                 expect(page.locator("#network-message")).to_contain_text("配置已保存")
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"settings-network.png"),full_page=True)
                 # No external sends: only mock the safe local target listing.
                 page.route("**/api/notifications",lambda route: route.fulfill(json=[
@@ -632,6 +680,7 @@ def main():
                 expect(page.locator("#notify-feishu")).not_to_be_visible()
                 page.locator("#alert-config summary").click()
                 expect(page.locator("#alert-account option")).to_have_count(3)
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"notifications.png"),full_page=True)
                 page.locator('.nav-button[data-tab="report"]').click()
                 page.locator("#report-group").select_option("产品组")
