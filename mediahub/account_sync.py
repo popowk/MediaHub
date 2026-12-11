@@ -82,6 +82,12 @@ class AccountSync:
                 platform TEXT NOT NULL, trigger TEXT NOT NULL, started REAL NOT NULL,
                 status TEXT NOT NULL, previous_start TEXT NOT NULL DEFAULT '',
                 detail TEXT NOT NULL DEFAULT '', finished REAL);
+            CREATE INDEX IF NOT EXISTS account_sync_plan_due
+                ON account_sync_plan(due,account_id) WHERE enabled=1;
+            CREATE INDEX IF NOT EXISTS account_sync_run_pending
+                ON account_sync_run(status) WHERE status IN ('submitting','running');
+            CREATE INDEX IF NOT EXISTS account_sync_run_uncertain
+                ON account_sync_run(account_id,started) WHERE status='uncertain';
             """)
             db.execute("UPDATE account_sync_run SET status='uncertain',detail='服务重启，之前任务结果未知',finished=? WHERE status IN ('submitting','running')",(time.time(),))
 
@@ -113,12 +119,25 @@ class AccountSync:
         # A missing plan means automatic by default. An explicit disabled
         # plan or a longer operator-selected interval is never overwritten.
         with self.lock,closing(self.connect()) as db,db:
-            existing={r[0] for r in db.execute("SELECT account_id FROM account_sync_plan")}
-            missing=[(a["id"],a["platform"],DEFAULT_HOURS,1,now) for a in accounts
-                     if a.get("platform") in AUTO_PLATFORMS and a.get("status")=="active"
-                     and type(a.get("id")) is int and a["id"]>0 and a["id"] not in existing]
-            if missing:
-                db.executemany("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",missing)
+            self._ensure_defaults(db,accounts,now)
+
+    @staticmethod
+    def _ensure_defaults(db,accounts,now):
+        eligible=[a for a in accounts if a.get("platform") in AUTO_PLATFORMS
+                  and a.get("status")=="active" and type(a.get("id")) is int and a["id"]>0]
+        if not eligible:
+            return
+        # Deleted or disabled accounts may leave many historical plans.
+        # Only look up currently eligible account IDs, within SQLite limits.
+        existing=set()
+        for start in range(0,len(eligible),500):
+            ids=[a["id"] for a in eligible[start:start+500]]
+            marks=",".join("?" for _ in ids)
+            existing.update(r[0] for r in db.execute(
+                f"SELECT account_id FROM account_sync_plan WHERE account_id IN ({marks})",ids))
+        missing=[(a["id"],a["platform"],DEFAULT_HOURS,1,now) for a in eligible if a["id"] not in existing]
+        if missing:
+            db.executemany("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",missing)
 
     def finish(self,ident,status,detail,now):
         with closing(self.connect()) as db,db:
@@ -200,14 +219,16 @@ class AccountSync:
             if not wb.upstream_status.status()["ready"]:
                 return
             accounts=catalog.accounts(wb.source)
-            self.ensure_defaults(accounts,now)
-            with closing(self.connect()) as db:
+            # The scheduler already holds the same lock as configure/submit.
+            # Discover default plans and read pending/due state in one connection.
+            with closing(self.connect()) as db,db:
+                self._ensure_defaults(db,accounts,now)
                 pending=db.execute("SELECT 1 FROM account_sync_run WHERE status IN ('submitting','running') LIMIT 1").fetchone()
                 due=db.execute("SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id LIMIT 1",(now,)).fetchone()
             if not pending and not due:
                 return
             progress=tasks(wb.upstream_port)
-            if self.reconcile(progress,now):
+            if pending and self.reconcile(progress,now):
                 wb.refresh()
             if due:
                 account=next((a for a in accounts if a["id"]==due["account_id"]),None)
