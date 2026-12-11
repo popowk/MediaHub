@@ -23,7 +23,7 @@ ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|g
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
 # Known route words only; never write query strings, credentials, arbitrary
 # IDs or upstream response bodies to the shared application log.
-ROUTE_WORDS=set("creatorhub api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers bitbrowser config".split())
+ROUTE_WORDS=set("creatorhub api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers adspower config".split())
 
 def safe_route(path):
     return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
@@ -189,6 +189,11 @@ def _native_request(handler,wb,access):
     sent=False
     try:
         headers={k:handler.headers[k] for k in ("Accept","Content-Type","Range","Last-Event-ID","X-CreatorHub-Admin-Token","X-CreatorHub-Actor","Idempotency-Key") if handler.headers.get(k)}
+        # v0.11 identifies SSE clients by host and user-agent. Preserve the
+        # browser identity rather than pooling every web client with the
+        # MediaHub background collector.
+        if decoded=="/api/dm/stream" and handler.headers.get("User-Agent"):
+            headers["User-Agent"]=handler.headers["User-Agent"][:160]
         headers["Host"]=target
         headers["Accept-Encoding"]="identity"
         if handler.headers.get("Origin"):

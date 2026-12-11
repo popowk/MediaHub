@@ -12,7 +12,7 @@ import time
 
 from . import catalog
 
-MAX_STREAMS=4
+MAX_STREAMS=2
 RENEW_SECONDS=600
 MAX_LINE=65536
 
@@ -98,7 +98,7 @@ class InboxRealtime:
         try:
             conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=40)
             conn.request("GET",f"/api/dm/stream?account_id={ident}",
-                         headers={"Accept":"text/event-stream","Connection":"close"})
+                         headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
             response=conn.getresponse()
             if response.status!=200 or not response.getheader("Content-Type","").lower().startswith("text/event-stream"):
                 return
@@ -117,6 +117,10 @@ class InboxRealtime:
                 elif line.startswith(b"data:"):
                     has_data=True
                 elif not line:
+                    if event=="superseded":
+                        # Upstream owns its stream cap. Do not reconnect in a
+                        # tight loop or evict another native client.
+                        break
                     if has_data and event in ("","message"):
                         self.set_state(ident,"receiving",last_event=int(time.time()))
                     event=""

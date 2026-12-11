@@ -18,8 +18,10 @@ from mediahub.source_patch import blob_sha, source_file, replace_source
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
-REVISION = "91e08f32c4b4d5d728e00ef0984d5fac58003f30"
-DM_SCOPE_ORIGINAL_SHA = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
+REVISION = "9e5d191d6a0f27c9abb6315e248b1c13a536e25a"
+PREVIOUS_REVISION = "91e08f32c4b4d5d728e00ef0984d5fac58003f30"
+PREVIOUS_DM_SHA = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
+DM_SCOPE_ORIGINAL_SHA = "318ab6dd97b5dd9d02909b63f7bcbe0a43bc4d1a"
 DM_SCOPE_OLD = b"    async def _fetch_conversations():\n        nonlocal source\n"
 DM_SCOPE_NEW = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
 DM_HISTORY_OLD = (b'        if msgs and platform != "xhs":\n'
@@ -67,6 +69,73 @@ def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
     return (result.stdout or "").strip()
 
 
+def canonical_dm_source(raw):
+    canonical=raw.replace(b"\r\n",b"\n")
+    for before,after in ((DM_CHANNELS_OLD,DM_CHANNELS_NEW),
+                         (DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
+        if canonical.count(after)==1:
+            canonical=canonical.replace(after,before,1)
+    return canonical
+
+
+def backup_upstream_database(source):
+    """Retain a private local SQLite snapshot before upstream schema migration."""
+    import sqlite3
+    import tempfile
+    from contextlib import closing
+    db=source/"data"/"creatorhub.db"
+    if not db.exists():
+        return
+    if db.is_symlink() or not db.is_file():
+        raise RuntimeError("CreatorHub 数据库路径异常，已停止升级")
+    directory=source.parent/"migration-backups"
+    directory.mkdir(mode=0o700,exist_ok=True)
+    if directory.is_symlink():
+        raise RuntimeError("CreatorHub 迁移备份目录异常")
+    target=directory/(PREVIOUS_REVISION[:12]+"-before-"+REVISION[:12]+".sqlite")
+    if target.exists():
+        if not target.is_file() or target.is_symlink():
+            raise RuntimeError("CreatorHub 迁移备份路径异常")
+        return
+    with tempfile.NamedTemporaryFile(dir=directory,prefix=".migration-",delete=False) as out:
+        temporary=Path(out.name)
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=15)) as src, closing(sqlite3.connect(temporary)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone()[0]!="ok":
+                raise RuntimeError("CreatorHub 数据库备份校验失败")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def upgrade_source(source):
+    """Upgrade the one previously supported revision without force/reset/clean."""
+    if git("rev-parse","HEAD",cwd=source,capture=True)!=PREVIOUS_REVISION:
+        raise RuntimeError("上游版本未知；保留已有文件，请勿强制覆盖")
+    if git("diff","--cached","--name-only",cwd=source,capture=True):
+        raise RuntimeError("CreatorHub 存在暂存修改；保留本地文件")
+    git("fetch","--no-tags","origin",REVISION,cwd=source)
+    # Only this previously patched file changed in the new revision. Other
+    # compatible patches stay in the working tree. Reject unknown edits.
+    relative="app/api/messages.py"
+    target=source_file(source,relative)
+    if target is None:
+        raise RuntimeError("CreatorHub 私信源码路径异常")
+    raw=target.read_bytes()
+    if blob_sha(canonical_dm_source(raw))!=PREVIOUS_DM_SHA:
+        raise RuntimeError("CreatorHub 私信源码存在未知修改；未覆盖")
+    backup_upstream_database(source)
+    try:
+        git("restore","--source=HEAD","--worktree","--",relative,cwd=source)
+        git("checkout","--no-overwrite-ignore","--detach",REVISION,cwd=source)
+    except (OSError,subprocess.CalledProcessError):
+        # Git refuses conflicting local changes; restore our old known patch.
+        if git("rev-parse","HEAD",cwd=source,capture=True)==PREVIOUS_REVISION:
+            target.write_bytes(raw)
+        raise
+
+
 def prepare() -> Path:
     if not shutil.which("git"):
         raise RuntimeError("请先安装 Git")
@@ -85,7 +154,7 @@ def prepare() -> Path:
     if git("remote", "get-url", "origin", cwd=UPSTREAM, capture=True) != SOURCE:
         raise RuntimeError("上游来源不匹配")
     if git("rev-parse", "HEAD", cwd=UPSTREAM, capture=True) != REVISION:
-        raise RuntimeError("上游版本已变化；请勿覆盖已有数据或本地修改")
+        upgrade_source(UPSTREAM)
     return UPSTREAM
 
 
@@ -96,11 +165,7 @@ def repair_dm_messages(source: Path, old: bytes, new: bytes) -> str:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
     lf=raw.replace(b"\r\n",b"\n")
-    canonical=lf
-    for before,after in ((DM_CHANNELS_OLD,DM_CHANNELS_NEW),
-                         (DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
-        if canonical.count(after)==1:
-            canonical=canonical.replace(after,before,1)
+    canonical=canonical_dm_source(raw)
     if blob_sha(canonical)!=DM_SCOPE_ORIGINAL_SHA or canonical.count(old)!=1:
         return "skipped_unrecognized_source"
     if lf.count(new)==1:

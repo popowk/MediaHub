@@ -72,6 +72,8 @@ jobs:
             app/web
             app/engine
             app/browser
+            app/api/messages.py
+            app/windowing.py
       - name: Validate native XHS push compatibility patch
         run: python tests/check_xhs_realtime_patch.py .native-compat
         env:

@@ -100,3 +100,15 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertEqual(status["account"]["last_push_read"],1767225602)
             self.assertEqual(status["account"]["last_poll"],1767225603)
             self.assertNotIn("private",str(status))
+
+    def test_superseded_stream_does_not_count_as_message(self):
+        task=InboxRealtime(self.path)
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            response.readline.side_effect=[b"event: superseded\n",b"data: {}\n",b"\n"]
+            task.run(self.wb,1,threading.Event())
+            self.assertEqual(task.public()["accounts"][0]["state"],"fallback")
+            self.assertNotIn("last_event",task.public()["accounts"][0])
+            self.assertEqual(response.readline.call_count,3)

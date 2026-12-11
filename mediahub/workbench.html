@@ -337,12 +337,13 @@ async function inboxFlushNativeEvents(){
 }
 function inboxNativeSubscriptions(rows){
  if(!networkConfigurable||!("EventSource" in window))return;
- const wanted=new Set(rows.filter(a=>a.platform==="xhs"&&a.status==="active").slice(0,4).map(a=>a.id));
+ const wanted=new Set(rows.filter(a=>a.platform==="xhs"&&a.status==="active").slice(0,2).map(a=>a.id));
  for(const [id,stream] of inboxNativeStreams)if(!wanted.has(id)){stream.close();inboxNativeStreams.delete(id);}
  for(const id of wanted){
   if(inboxNativeStreams.has(id))continue;
   const stream=new EventSource("/creatorhub/api/dm/stream?"+new URLSearchParams({account_id:id}));
   stream.onmessage=e=>{try{inboxNativeEvent(id,JSON.parse(e.data));}catch(_){}};
+  stream.addEventListener("superseded",()=>{stream.close();inboxNativeDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);});
   stream.addEventListener("ready",()=>{inboxNativeDirty=true;if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);});
   inboxNativeStreams.set(id,stream);
  }

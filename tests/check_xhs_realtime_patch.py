@@ -55,7 +55,7 @@ def main(root):
             assert b"apply_native_unread(account_id, counts, previous)" in upgraded
             asyncio.run(test_coalescing(upgraded))
     import tempfile
-    from bootstrap import repair_dm_channels_reply
+    from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
     with tempfile.TemporaryDirectory() as tmp:
         copy=Path(tmp)/"app/engine/action_jobs.py"
@@ -70,7 +70,19 @@ def main(root):
         assert repair_dm_channels_reply(Path(tmp))=="already_fixed"
         copy.write_bytes(original+b"\n# modified\n")
         assert repair_dm_channels_reply(Path(tmp))=="skipped_unrecognized_source"
-    print("Native XHS push and video-channel reply compatibility verified")
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp)
+        for relative,repairs in (("app/api/messages.py",(repair_dm_scope,repair_dm_history,repair_dm_channels)),
+                                 ("app/windowing.py",(repair_mac_windowing,))):
+            copy=base/relative
+            copy.parent.mkdir(parents=True,exist_ok=True)
+            copy.write_bytes((root/relative).read_bytes())
+            for repair in repairs:
+                assert repair(base)=="applied",relative
+            for repair in repairs:
+                assert repair(base)=="already_fixed",relative
+            compile(copy.read_bytes(),str(copy),"exec")
+    print("Native XHS, message API, macOS and video-channel compatibility verified")
 
 
 if __name__=="__main__":
