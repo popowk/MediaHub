@@ -175,7 +175,10 @@ def main():
         if git("ls-remote","--refs","origin",ref)!=tags[current["tag_name"]]+"\t"+ref:
             raise RuntimeError("retained tag changed during cleanup; aborting")
         old_name=candidate["tag_name"]
-        if old_name not in tags or git("rev-parse","refs/tags/"+old_name)!=tags[old_name] or not ancestor(tag_commit(old_name),verified[retained["id"]]):
+        old_ref="refs/tags/"+old_name
+        if (old_name not in tags or git("rev-parse",old_ref)!=tags[old_name]
+                or git("ls-remote","--refs","origin",old_ref)!=tags[old_name]+"\t"+old_ref
+                or not ancestor(tag_commit(old_name),verified[retained["id"]])):
             print("Preserving release with unverifiable or divergent tag:",old_name,flush=True)
             continue
         api(path+"/"+str(old["id"]), "-X", "DELETE")
