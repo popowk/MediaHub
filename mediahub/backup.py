@@ -10,8 +10,8 @@ import sqlite3
 import uuid
 import re
 import time
-import os
-import tempfile
+
+from .maintenance_handoff import atomic
 
 FILES = ("metrics.sqlite", "reports.sqlite", "notifications.sqlite")
 BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
@@ -39,11 +39,7 @@ def backup(directory: Path, automatic=False):
                     source.backup(target)
                     if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("backup integrity check failed")
-            digest = hashlib.sha256()
-            with dst.open("rb") as f:
-                for chunk in iter(lambda:f.read(1024*1024),b""):
-                    digest.update(chunk)
-            entries.append({"file":filename,"size":dst.stat().st_size,"sha256":digest.hexdigest()})
+            entries.append({"file":filename,"size":dst.stat().st_size,"sha256":file_digest(dst)})
         manifest = {"id":name,"created_at":datetime.now(timezone.utc).isoformat(),
                     "files":entries,"automatic":bool(automatic),"scope":"MediaHub SQLite databases; excludes upstream and OS credentials"}
         (staging/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
@@ -135,7 +131,7 @@ def file_digest(path):
 
 
 def verified_backup(directory, ident):
-    if not isinstance(ident,str) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}",ident):
+    if not isinstance(ident,str) or not BACKUP_ID.fullmatch(ident):
         raise ValueError("invalid backup ID")
     root=Path(directory)/"backups"
     folder=root/ident
@@ -199,20 +195,11 @@ class BackupSchedule:
         try:
             value=json.loads(self.path.read_text(encoding="utf-8"))
             return {"enabled":value.get("enabled") is True,"last":float(value.get("last",0))}
-        except (OSError,ValueError,TypeError):
+        except (OSError,ValueError,TypeError,AttributeError):
             return {"enabled":False,"last":0.0}
 
     def write(self,value):
-        self.directory.mkdir(parents=True,exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=self.directory,delete=False,mode="w",encoding="utf-8") as f:
-            temporary=Path(f.name)
-            json.dump(value,f)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            temporary.replace(self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic(self.path,value)
 
     def set_enabled(self,enabled):
         if type(enabled) is not bool:
