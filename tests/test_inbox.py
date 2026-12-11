@@ -208,3 +208,34 @@ class InboxTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inbox.reply(wb,4,"wx:1","hello","b"*32)
             self.assertEqual(call.call_count,1)
+
+    def test_unavailable_source_does_not_report_zero_unread(self):
+        accounts=inbox.inbox_accounts(self.source)
+        missing=self.source.with_name("missing.db")
+        self.assertTrue(all(a["unread"] is None and a["unread_conversations"] is None
+                            for a in inbox.account_directory(missing,accounts)))
+
+    def test_unverified_identifiers_are_not_real_history_or_reply_targets(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmmessage WHERE account_id=1")
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",[
+                (1,"douyin",1,"c:1","","in","preview","text",35),
+                (2,"douyin",1,"c:1",None,"in","unknown","text",36),
+                (3,"douyin",1,"c:1","  ","in","blank","text",37),
+                (4,"douyin",1,"c:1","last:c:1","in","preview","text",35),
+            ])
+            db.execute("UPDATE dmconversation SET peer_uid='',peer_sec_uid='' WHERE account_id=1")
+        result=inbox.messages(self.source,1,"c:1",10)
+        self.assertEqual(result["real_count"],0)
+        self.assertEqual(result["summary_count"],4)
+        self.assertFalse(result["can_reply"])
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call") as call:
+            with self.assertRaises(ValueError):
+                inbox.reply(wb,1,"c:1","hello","a"*32)
+            call.assert_not_called()
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmconversation WHERE account_id=1")
+        self.assertEqual(inbox.aggregate_conversations(self.source,archived=True),[])
+        with self.assertRaises(ValueError):
+            inbox.messages(self.source,1,"c:1",10)
