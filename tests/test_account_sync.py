@@ -122,3 +122,9 @@ class AccountSyncTest(unittest.TestCase):
         self.assertIn("仅有曝光量",text)
         self.assertIn("未确认创作者中心读取授权",xhs_traffic_detail({"reason":"creator_not_authorized"}))
         self.assertEqual(xhs_traffic_detail({"reason":"secret"}),"")
+
+    def test_kuaishou_empty_feed_not_misclassified_as_risk(self):
+        from mediahub.account_sync import failure_reason
+        self.assertIn("未返回可识别",failure_reason({"error":"未抓到作品:未拦截到作品数据(可能未登录/被风控/该用户无公开作品)"},"kuaishou"))
+        self.assertIn("未返回可识别",failure_reason({"error":"empty_feed:快手主页未返回可识别的作品数据"},"kuaishou"))
+        self.assertIn("限流",failure_reason({"error":"rate_limit"},"kuaishou"))
