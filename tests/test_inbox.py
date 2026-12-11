@@ -239,3 +239,19 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(inbox.aggregate_conversations(self.source,archived=True),[])
         with self.assertRaises(ValueError):
             inbox.messages(self.source,1,"c:1",10)
+
+    def test_customer_nickname_fallback_is_scoped_to_verified_peer(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmconversation SET peer_nickname='' WHERE id=1")
+            db.executemany("INSERT INTO dmconversation VALUES(?,?,?,?,?,?,?,?,?,?)",[
+                (3,"douyin",1,"older","已知客户","uid","sec","",1,0),
+                (4,"douyin",1,"conflict","错误名称","uid","different-sec","",99,0),
+                (5,"xhs",2,"other","其他账号","uid","sec","",100,0)])
+            db.execute("UPDATE dmmessage SET text='联系 138 0013 8000' WHERE id=35")
+        with patch("mediahub.contact_details.phone_region",return_value="北京"):
+            rows=inbox.aggregate_conversations(self.source,search="已知客户")
+            self.assertTrue(any(r["conv_id"]=="c:1" and r["peer_nickname"]=="已知客户" for r in rows))
+            result=inbox.messages(self.source,1,"c:1",10)
+            self.assertEqual(result["peer_nickname"],"已知客户")
+            self.assertEqual(result["messages"][-1]["phones"],[{"number":"13800138000","region":"北京"}])
+            self.assertNotIn("错误名称",str(result))
