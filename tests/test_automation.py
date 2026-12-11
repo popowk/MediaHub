@@ -23,20 +23,40 @@ class AutomationTest(unittest.TestCase):
         self.assertFalse(a.tested([run],pr(),"main-sha",False))
         self.assertFalse(a.tested([run,{**run,"run_number":2,"conclusion":"failure"}],pr(),"main-sha",True))
         self.assertFalse(a.tested([{**run,"head_sha":"old"}],pr(),"main-sha",True))
-    def test_interrupted_pr_ci_recovery_is_bounded_and_current(self):
+    @patch.object(a,"run_jobs",return_value=[{"name":"test (macos-15)","status":"completed","conclusion":"cancelled"}])
+    def test_interrupted_pr_ci_recovery_is_bounded_and_current(self,jobs):
         run={"id":123,"event":"pull_request","head_sha":"a","status":"completed",
              "conclusion":"cancelled","run_number":1,"run_attempt":1}
         self.assertEqual(a.recoverable_pr_run([run],pr(),"main",True),123)
         self.assertIsNone(a.recoverable_pr_run([run],pr(),"main",False))
         matching={**run,"pull_requests":[{"number":1,"head":{"sha":"a"},"base":{"sha":"main"}}]}
         self.assertEqual(a.recoverable_pr_run([matching],pr(),"main"),123)
-        for change in ({"conclusion":"failure"},{"conclusion":"success"},{"status":"queued"},
+        for change in ({"conclusion":"success"},{"status":"queued"},
                        {"run_attempt":2},{"head_sha":"old"},{"event":"push"},{"id":None}):
             with self.subTest(change=change):
                 self.assertIsNone(a.recoverable_pr_run([{**run,**change}],pr(),"main",True))
         self.assertIsNone(a.recoverable_pr_run([run,{**run,"id":124,"run_number":2,
                                                     "status":"in_progress"}],pr(),"main",True))
         self.assertFalse(a.tested([run],pr(),"main",True))
+        self.assertEqual(a.recoverable_pr_run([{**run,"conclusion":"failure"}],pr(),"main",True),123)
+        jobs.return_value=[{"name":"browser","status":"completed","conclusion":"failure"}]
+        self.assertIsNone(a.recoverable_pr_run([{**run,"conclusion":"failure"}],pr(),"main",True))
+        self.assertIsNone(a.recoverable_pr_run([run],pr(),"main",True))
+
+    def test_mixed_matrix_cancellation_is_not_a_test_failure(self):
+        green={"name":"browser","status":"completed","conclusion":"success"}
+        cancelled={"name":"test (macos-15)","status":"completed","conclusion":"cancelled"}
+        windows={**green,"name":"test (windows-latest)"}
+        dispatch={"name":"publish-dispatch","status":"completed","conclusion":"skipped"}
+        self.assertTrue(a.interrupted_jobs([green,windows,cancelled,dispatch]))
+        self.assertFalse(a.interrupted_jobs([]))
+        self.assertFalse(a.interrupted_jobs([green,windows,dispatch]))
+        for job in ({**green,"conclusion":"failure"},
+                    {**cancelled,"steps":[{"conclusion":"failure"}]},
+                    {**cancelled,"status":"in_progress"},
+                    {**windows,"conclusion":"skipped"}):
+            with self.subTest(job=job):
+                self.assertFalse(a.interrupted_jobs([green,cancelled,job,dispatch]))
 
     def test_only_unchanged_merged_branches(self):
         branches=[{"name":"fix/a","commit":{"sha":"a"},"protected":False},
