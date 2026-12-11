@@ -199,6 +199,33 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(sorted(r["target"] for r in queue.list()),["new","old","old"])
             self.assertEqual(queue.scan(source,n),0)
 
+
+    def test_local_preparation_failure_is_retryable_without_sending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            route=n.routes()["a"]["route_id"]
+            now=int(time.time())
+            with closing(queue.connect()) as db,db:
+                db.execute("INSERT INTO dm_delivery (route_id,event_id,target,platform,account,event_time) VALUES (?,?,?,?,?,?)",
+                           (route,"event","a","douyin","1",now))
+            with patch("mediahub.dm_queue.time.time",return_value=now),patch(
+                "mediahub.dm_queue.dm_message",side_effect=OSError("private path")),patch("mediahub.dm_queue.deliver") as send:
+                self.assertEqual(queue.drain(n),0)
+                send.assert_not_called()
+                row=queue.list()[0]
+                self.assertEqual((row["status"],row["attempts"]),("pending",1))
+                self.assertNotIn("private path",str(row))
+                self.assertEqual(queue.drain(n),0)
+                self.assertEqual(queue.list()[0]["attempts"],1)
+            with patch("mediahub.dm_queue.time.time",return_value=now+61),patch("mediahub.dm_queue.deliver") as send:
+                self.assertEqual(queue.drain(n),1)
+                self.assertEqual(queue.drain(n),0)
+                send.assert_called_once()
+            self.assertEqual(queue.list()[0]["status"],"sent")
+
+
     def test_phone_region_and_recovered_name_in_webhook(self):
         from mediahub.dm_queue import dm_message,message_identity
         with tempfile.TemporaryDirectory() as tmp:
