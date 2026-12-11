@@ -55,5 +55,24 @@ class XhsMetricCountTest(unittest.TestCase):
         result=asyncio.run(enrich_xhs_work_metrics(items,fail,object(),object(),creator_login=False))
         self.assertEqual(result,items)
 
+    def test_creator_only_nested_note_recovery_and_missing_fields(self):
+        from mediahub.xhs_stats_patch import creator_note_rows
+        data={"result":{"notes":[{"noteInfo":{"noteId":"n1","title":"笔记","stats":{"viewCount":"2万","impressionCount":90000}}}]}}
+        notes=list(creator_note_rows(data))[0]
+        async def fetcher(*args,**kwargs):
+            return notes,""
+        seen={}
+        result=asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=True,observations=seen,allow_creator_only=True))
+        self.assertEqual(result,[{"item_id":"n1","desc":"笔记","play_count":20000}])
+        self.assertEqual(seen["n1"][1],{"reads":20000,"impressions":90000})
+        self.assertEqual(asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=False,allow_creator_only=True)),[])
+
+    def test_profile_count_fallback_requires_same_identity(self):
+        from mediahub.xhs_stats_patch import merge_creator_profile_counts
+        public={"user_id":"u","nickname":"账号"}
+        creator={"user_id":"u","follower_count":"1.2万"}
+        self.assertEqual(merge_creator_profile_counts(public,creator)["follower_count"],12000)
+        self.assertEqual(merge_creator_profile_counts(public,{**creator,"user_id":"other"}),public)
+
 if __name__=="__main__":
     unittest.main()
