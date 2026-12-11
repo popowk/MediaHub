@@ -8,7 +8,7 @@ import sqlite3
 import uuid
 
 from . import catalog
-from .metrics import METRICS,PLATFORMS,instant
+from .metrics import METRICS,instant
 from .notifications import beijing_time, account_display, PLATFORM_NAMES
 from .report import build_report
 from .diagnostics import record,display
