@@ -173,11 +173,28 @@ def install(root, archive):
             path=checked(root,name)
             if path.exists() and not path.is_file():
                 raise ValueError("application path is not a regular file")
+        # The manifest has already been checked against every archive member.
+        # Skip identical regular files only; legacy packages still follow the
+        # full replacement path. The version marker is always journaled.
+        changed=[]
+        for name in names:
+            path=checked(root,name)
+            digest=manifest.get(name)
+            same=False
+            if digest and path.is_file():
+                try:
+                    same=sha256(path)==digest
+                    if same and os.name!="nt" and name in {"start.sh","setup.command"}:
+                        same=stat.S_IMODE(path.stat().st_mode)==0o755
+                except OSError:
+                    same=False
+            if not same:
+                changed.append(name)
         backup(data)
         folder=parent/uuid.uuid4().hex
         folder.mkdir()
         journal={"tag":marker["tag"],"status":"preparing","files":[],"created_ns":__import__("time").time_ns()}
-        for name in names+removed:
+        for name in changed+removed:
             path=checked(root,name)
             entry={"name":name,"existed":path.is_file()}
             if path.exists() and not path.is_file():
@@ -192,7 +209,7 @@ def install(root, archive):
         journal["status"]="installing"
         write_journal(folder,journal)
         try:
-            for name in names:
+            for name in changed:
                 destination=checked(root,name)
                 atomic_write(destination,z.read(name))
                 if name in {"start.sh","setup.command"} and os.name!="nt":
