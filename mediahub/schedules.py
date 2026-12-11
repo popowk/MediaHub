@@ -10,6 +10,8 @@ import uuid
 from .metrics import PLATFORMS
 from .report import build_comparison, build_report, compare_reports
 from .ai import generate
+from . import catalog
+from .followers import follower_report
 from .notifications import report_summary
 from .diagnostics import record as log_error, display
 
@@ -143,6 +145,17 @@ class Schedules:
                     else:
                         report=build_comparison(workbench.store,start,end,plan["platform"],plan["account"],plan["compare"],
                                                 weekly_now=now if plan["frequency"]=="weekly" else None)
+                    # Only Beijing-aligned periods have matching daily follower
+                    # boundaries. Other schedule time zones retain work metrics.
+                    if plan["offset"]==480 and workbench.source.is_file():
+                        try:
+                            directory={(a["platform"],str(a["id"])):a for a in catalog.accounts(workbench.source)}
+                        except sqlite3.OperationalError as exc:
+                            if "no such table" not in str(exc):
+                                raise
+                            directory={}
+                        report["followers"]=follower_report(workbench.source,start,end,directory,
+                                                            plan["platform"],plan["account"],now=now)
                     markdown=generate(report,model)
                     saved=workbench.history.save(report,model.model,markdown)
                     report_id=saved["id"]
