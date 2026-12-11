@@ -182,6 +182,15 @@ def export_csv(report: dict) -> bytes:
         for g in report["account_groups"]:
             for metric,m in g["metrics"].items():
                 w.writerow([safe_cell("未知分组" if g["group"] is None else g["group"] or "未分组"),g["account_count"],g["work_count"],metric,m["delta"],m["covered"],m["total"]])
+    if report.get("followers"):
+        f=report["followers"]
+        w.writerow([])
+        w.writerow(["粉丝统计",f["start_date"],f["end_date"],f["method"]])
+        w.writerow(["平台","账号ID","账号","最新快照日期","最新粉丝","期初粉丝","期末粉丝","净增粉"])
+        for row in f["accounts"]:
+            w.writerow([safe_cell(row[k]) for k in ("platform","account_id","account_name","latest_date","latest","start","end","delta")])
+        w.writerow(["合计","","","","","",f["end"],f["delta"]])
+        w.writerow(["覆盖账号","","","","","",f["end_covered"],f["covered"]])
     return out.getvalue().encode("utf-8-sig")
 
 def previous_year(value):

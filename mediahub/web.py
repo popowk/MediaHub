@@ -48,6 +48,7 @@ from .work_labels import WorkLabels
 from .notifications import Notifications, report_summary
 from .metrics import Store
 from .report import build_comparison, export_csv
+from .followers import follower_report
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
 
 PAGE = Path(__file__).with_name("workbench.html")
@@ -225,11 +226,14 @@ class Workbench:
         if selected:
             selected_keys={(p,a) for p in ("douyin","shipinhao","xhs","kuaishou","tiktok") for a in selected}
             keys=selected_keys if keys is None else keys&selected_keys
-        return build_comparison(self.store, datetime.fromisoformat(get("start").replace("Z", "+00:00")),
-                            datetime.fromisoformat(get("end").replace("Z", "+00:00")),
+        start=datetime.fromisoformat(get("start").replace("Z", "+00:00"))
+        end=datetime.fromisoformat(get("end").replace("Z", "+00:00"))
+        result=build_comparison(self.store, start,end,
                             get("platform"), get("account"), get("compare"),keys,directory,
                             weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" or get("calendar")=="1" else None,
                             include_calendar=get("calendar")=="1")
+        result["followers"]=follower_report(self.source,start,end,directory,get("platform"),get("account"),keys)
+        return result
 
 
 def create_server(workbench: Workbench, port: int, access: Access | None = None, *, configure_bridge=True):

@@ -1,0 +1,38 @@
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from mediahub.followers import follower_report
+
+class FollowersTest(unittest.TestCase):
+    def test_scope_missing_and_daily_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/"creatorhub.db"
+            with closing(sqlite3.connect(src)) as db,db:
+                db.execute("CREATE TABLE accountstatsnapshot(platform TEXT, account_id INTEGER,date TEXT,follower_count INTEGER)")
+                db.executemany("INSERT INTO accountstatsnapshot VALUES (?,?,?,?)",[
+                    ("xhs",1,"2026-12-01",100),("xhs",1,"2026-12-03",95),
+                    ("xhs",1,"2026-12-04",999), # unfinished day, excluded
+                    ("douyin",2,"2026-12-01",200),("douyin",2,"2026-12-03",0),
+                    ("xhs",3,"2026-12-01",50),("xhs",3,"2026-12-02",60),
+                    ("xhs",4,"2026-12-01",20),("xhs",4,"2026-12-03",30),
+                    ("xhs",4,"2026-12-03",31),
+                ])
+            directory={("xhs","1"):{"nickname":"A"},("douyin","2"):{"nickname":"B"},
+                       ("xhs","3"):{"nickname":"C"},("xhs","4"):{"nickname":"D"}}
+            a=datetime(2026,12,1,16,tzinfo=timezone.utc)
+            b=datetime(2026,12,3,16,tzinfo=timezone.utc)
+            r=follower_report(src,a,b,directory)
+            self.assertEqual((r["start_date"],r["end_date"]),("2026-12-01","2026-12-03"))
+            self.assertEqual((r["end"],r["delta"],r["covered"],r["end_covered"]),(95,-5,1,1))
+            self.assertEqual(r["total_accounts"],4)
+            self.assertEqual(r["accounts"][0]["end"],None)
+            self.assertEqual(r["trend"][-1],{"date":"2026-12-03","value":95,"covered":1})
+            scoped=follower_report(src,a,b,directory,"xhs",keys={("xhs","3")})
+            self.assertEqual(scoped["accounts"][0]["latest"],60)
+            self.assertIsNone(scoped["delta"])
+            self.assertIsNone(scoped["end"])
+            self.assertEqual(follower_report(src,a,a+__import__("datetime").timedelta(hours=1),directory)["covered"],0)
+            self.assertEqual(follower_report(Path(tmp)/"missing.db",a,b,directory)["covered"],0)
