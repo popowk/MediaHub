@@ -268,3 +268,20 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(inbox.messages(self.source,1,"c:1",10)["peer_nickname"],"已有粉丝昵称")
         rows=inbox.aggregate_conversations(self.source,search="已有粉丝昵称")
         self.assertEqual([r["conv_id"] for r in rows],["c:1"])
+
+    def test_contact_summary_only_contains_unique_verified_inbound_numbers(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmmessage WHERE account_id=1")
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",[
+                (1,"douyin",1,"c:1","m1","in","13800138000","text",10),
+                (2,"douyin",1,"c:1","m2","in","138-0013-8000","text",11),
+                (3,"douyin",1,"c:1","m3","out","13900000000","text",12),
+                (4,"douyin",1,"c:1","last:c:1","in","13700000000","text",13),
+                (5,"douyin",1,"c:1","m5","unknown","13600000000","text",14),
+                (6,"douyin",1,"c:1","m6","in","订单号：13500000000","text",15),
+            ])
+        with patch("mediahub.contact_details.phone_region",return_value="北京") as lookup:
+            result=inbox.messages(self.source,1,"c:1",10)
+            self.assertEqual(result["contact_phones"],[{"number":"13800138000","region":"北京"}])
+            self.assertEqual(sum(bool(m.get("phones")) for m in result["messages"]),2)
+            lookup.assert_called_once()
