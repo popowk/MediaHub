@@ -199,8 +199,19 @@ class DMQueue:
                                      "WHERE route_id=? AND event_id=? AND status='pending'",key).rowcount
             if not claimed:
                 continue
-            message = dm_message(source,r)
             attempts = r["attempts"]+1
+            # Preparing a local message cannot have reached the remote robot.
+            # Retry bounded local failures separately from ambiguous sends.
+            try:
+                message = dm_message(source,r)
+            except Exception as exc:
+                reason = display(describe(exc, "MediaHub", "准备私信提醒", platform=r["platform"], account=r["account"]))
+                status = "pending" if attempts < 4 else "failed"
+                due = int(time.time())+min(3600,60*2**(attempts-1)) if status=="pending" else 0
+                with closing(self.connect()) as db, db:
+                    db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE route_id=? AND event_id=?",
+                               (status,reason,due,*key))
+                continue
             status, reason, due = "sent","",0
             try:
                 deliver(target,message)
