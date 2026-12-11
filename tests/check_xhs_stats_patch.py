@@ -51,6 +51,13 @@ def main(root):
     health=(root/"app/engine/health_probes.py").read_bytes()
     changed=transform("app/engine/health_probes.py",health)[0]
     assert b"enriched daily traffic snapshot" in changed
+    assert b"AccountWork.platform == platform" in changed
+    works=transform("app/api/account_works.py",(root/"app/api/account_works.py").read_bytes())[0]
+    assert b'acc_row.follower_count = xhs_author_stats["follower_count"]' in works
+    hub=transform("app/browser/hub_works.py",(root/"app/browser/hub_works.py").read_bytes())[0]
+    assert b"own_profile_metrics(_author, uid)" in hub
+    fetcher=transform("app/browser/xhs_fetcher.py",(root/"app/browser/xhs_fetcher.py").read_bytes())[0]
+    assert b"await collect_creator_pages(page, responses, on_response, collected)" in fetcher
 
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
