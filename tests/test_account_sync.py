@@ -105,3 +105,12 @@ class AccountSyncTest(unittest.TestCase):
                 wb.refresh.assert_called_once()
                 self.assertEqual(send.call_count,2)
                 self.assertEqual([r["status"] for r in service.public()["runs"]],["running","completed"])
+
+    def test_failure_reason_classification_does_not_expose_raw_data(self):
+        from mediahub.account_sync import failure_reason
+        reason=failure_reason({"error":"未抓到作品:logged_out: private-cookie"},"kuaishou")
+        self.assertIn("快手主站",reason)
+        self.assertNotIn("private-cookie",reason)
+        self.assertIn("主页 ID",failure_reason({"error":"missing_uid:private"},"kuaishou"))
+        self.assertIn("超时",failure_reason({"error":"TimeoutError secret"},"xhs"))
+        self.assertIn("未能安全识别",failure_reason({"error":"secret"},"kuaishou"))

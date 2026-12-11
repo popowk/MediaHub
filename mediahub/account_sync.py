@@ -14,6 +14,30 @@ AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
 
+def failure_reason(task,platform):
+    # Return fixed descriptions only; upstream errors may contain URLs or secrets.
+    raw=task.get("error")
+    error=raw.lower()[:2000] if isinstance(raw,str) else ""
+    if "missing_uid" in error or "缺自身 uid" in error or "刷新资料" in error:
+        return "未取得本人主页 ID，请在 CreatorHub 刷新账号资料后重试"
+    if "logged_out" in error or "登录态失效" in error or "登录态已失效" in error:
+        return ("快手主站读取登录态失效；创作者中心登录正常不代表主站授权，请检查主站登录"
+                if platform=="kuaishou" else "平台读取登录态失效，请重新登录对应读取端")
+    if "verification_required" in error or "验证码" in error or "验证" in error:
+        return "平台要求安全验证，请在 CreatorHub 处理后重试"
+    if "rate_limit" in error or "风控" in error or "频率" in error:
+        return "平台限流或风控，等待正常同步间隔后重试"
+    if "timeout" in error or "超时" in error:
+        return "作品读取超时，请检查浏览器、代理与网络"
+    if "未抓到作品" in error or error in ("empty","no_data"):
+        return ("未抓到快手主站作品；账号状态正常仍可能缺少主站读取授权或本人主页 ID"
+                if platform=="kuaishou" else "未抓到作品，不能确认是空账号还是读取失败")
+    if "代理" in error or "proxy" in error:
+        return "账号代理或网络连接异常"
+    if "浏览器" in error or "browser" in error:
+        return "浏览器读取异常，请检查 CreatorHub 浏览器状态"
+    return "上游作品同步失败，具体原因未能安全识别，请查看 CreatorHub 对应任务日志"
+
 def tasks(port):
     response=catalog.call(port,"/api/progress/tasks",method="GET")
     if not isinstance(response,dict) or not isinstance(response.get("tasks"),list):
@@ -89,6 +113,8 @@ class AccountSync:
                 status=task["status"]
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
+                if status=="failed":
+                    detail=failure_reason(task,row["platform"])
                 if status=="completed":
                     extra=task.get("extra")
                     result=extra.get("result") if isinstance(extra,dict) else None

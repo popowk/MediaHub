@@ -55,5 +55,63 @@ class XhsMetricCountTest(unittest.TestCase):
         result=asyncio.run(enrich_xhs_work_metrics(items,fail,object(),object(),creator_login=False))
         self.assertEqual(result,items)
 
+    def test_creator_only_nested_note_recovery_and_missing_fields(self):
+        from mediahub.xhs_stats_patch import creator_note_rows
+        data={"result":{"notes":[{"noteInfo":{"noteId":"n1","title":"笔记","stats":{"viewCount":"2万","impressionCount":90000}}}]}}
+        notes=list(creator_note_rows(data))[0]
+        async def fetcher(*args,**kwargs):
+            return notes,""
+        seen={}
+        result=asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=True,observations=seen,allow_creator_only=True))
+        self.assertEqual(result,[{"item_id":"n1","desc":"笔记","play_count":20000}])
+        self.assertEqual(seen["n1"][1],{"reads":20000,"impressions":90000})
+        self.assertEqual(asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=False,allow_creator_only=True)),[])
+
+    def test_profile_count_fallback_requires_same_identity(self):
+        from mediahub.xhs_stats_patch import merge_creator_profile_counts
+        public={"user_id":"u","nickname":"账号"}
+        creator={"user_id":"u","follower_count":"1.2万"}
+        self.assertEqual(merge_creator_profile_counts(public,creator)["follower_count"],12000)
+        self.assertEqual(merge_creator_profile_counts(public,{**creator,"user_id":"other"}),public)
+
+    def test_native_profile_counts_require_verified_identity_and_ignore_likes(self):
+        from mediahub.xhs_stats_patch import own_profile_metrics, flatten_creator_profile
+        author={"user_id":"u","basic_info":{"nickname":"账号"},
+                "interactions":[{"type":"fans","count":"1.2万"},{"type":"liked","count":99999}],
+                "statistics":{"noteCount":"38"}}
+        self.assertEqual(own_profile_metrics(author,"u"),{"follower_count":12000,"aweme_count":38})
+        self.assertEqual(own_profile_metrics(author,"other"),{})
+        self.assertEqual(own_profile_metrics({**author,"basic_info":{"userId":"other"}},"u"),{})
+        profile=flatten_creator_profile({"userInfo":{"userId":"u","userName":"账号","fansCount":{"count":"123"}}})
+        self.assertEqual((profile["userId"],profile["follower_count"]),("u",123))
+
+    def test_creator_collection_extends_partial_public_list(self):
+        async def fetcher(*args,**kwargs):
+            return [{"noteId":"first","viewCount":20},{"noteId":"second","readCount":30,"impression":40}],""
+        seen={}
+        items=[{"item_id":"first","play_count":0}]
+        result=asyncio.run(enrich_xhs_work_metrics(items,fetcher,object(),object(),creator_login=True,allow_creator_only=True,observations=seen))
+        self.assertEqual({w["item_id"]:w["play_count"] for w in result},{"first":20,"second":30})
+        self.assertEqual(seen["second"][1],{"reads":30,"impressions":40})
+
+    def test_native_pagination_stops_when_no_new_rows(self):
+        from mediahub.xhs_stats_patch import collect_creator_pages
+        from unittest.mock import AsyncMock, Mock
+        collected={"first":{}}
+        button=Mock()
+        button.is_visible=AsyncMock(return_value=True)
+        button.is_enabled=AsyncMock(return_value=True)
+        button.get_attribute=AsyncMock(return_value=None)
+        button.click=AsyncMock()
+        page=Mock()
+        page.get_by_role.return_value.first=button
+        responses=Mock()
+        async def wait(*args,**kwargs):
+            collected["second"]={}
+        responses.wait=AsyncMock(side_effect=wait)
+        asyncio.run(collect_creator_pages(page,responses,None,collected,max_pages=10))
+        self.assertEqual(button.click.await_count,2)
+        self.assertEqual(set(collected),{"first","second"})
+
 if __name__=="__main__":
     unittest.main()

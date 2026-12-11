@@ -81,3 +81,15 @@ class FollowersTest(unittest.TestCase):
             self.assertEqual(future["end_covered"],0)
             self.assertEqual(future["trend"],[])
             self.assertEqual(future["accounts"][1]["latest"],90)
+
+    def test_current_account_count_is_separate_from_completed_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a=datetime(2026,12,1,16,tzinfo=timezone.utc)
+            b=datetime(2026,12,3,16,tzinfo=timezone.utc)
+            directory={("xhs","1"):{"follower_count":123},("xhs","2"):{"follower_count":0}}
+            r=follower_report(Path(tmp)/"missing.db",a,b,directory,now=b)
+            self.assertEqual(r["accounts"][0]["current_account_count"],123)
+            self.assertIsNone(r["accounts"][1]["current_account_count"])
+            self.assertIsNone(r["accounts"][0]["latest"])
+            self.assertIsNone(r["end"])
+            self.assertIsNone(r["delta"])
