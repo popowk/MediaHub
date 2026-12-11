@@ -5,7 +5,6 @@ import logging
 from logging.handlers import RotatingFileHandler
 import queue
 import threading
-from pathlib import Path
 
 from .supervisor import Supervisor, open_workbench
 from .instance import instance_lock

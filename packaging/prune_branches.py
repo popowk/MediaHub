@@ -1,16 +1,49 @@
-"""Remove merged, unchanged development branches only; protect active work."""
+"""Remove merged or explicitly verified superseded branches; protect active work."""
 from __future__ import annotations
 import os
 from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
-def plan(branches,closed,opened):
+# These exact branch heads were verified file-by-file after #38 was squash
+# merged. #32 is deliberately excluded because its implementation changed.
+# Keep this narrow migration list until the old branches are removed.
+INTEGRATION_SHA="f6458c69676ccf2f5489f6df0a0603802cc1b47b"
+SUPERSEDED={
+    28:("fix/recover-interrupted-pr-ci","fab9e4c3a5613a2851681e2980348d88df8d8ce6"),
+    29:("fix/gateway-stream-error-attribution","94dea409a140ac17cb97a7cd2de53aa7a2ed1318"),
+    31:("fix/account-scheduler-idle-query-efficiency","f424bfd38a4f6e57ddd8f6130f43bc58dbcbcb5f"),
+    33:("fix/skip-unchanged-managed-update-files","24396367f7d4601b9da292860674d51deee16ac8"),
+    35:("fix/realtime-stream-resource-release","9854b83f408c882dca96c709849e81da620b76a1"),
+    36:("fix/cleanup-recheck-protected-branches","97c27a7aa831d05f114f487e4e3ed501eb1f80fd"),
+    37:("fix/resume-interrupted-update-download","168f3be0bbd6cbb31cf9433c41fc25a21082"),
+}
+
+def integrated(root):
+    # Verify the specific covering commit is still in the current main history.
+    main=api(root+"/git/ref/heads/main")["object"]["sha"]
+    comparison=api(root+"/compare/"+INTEGRATION_SHA+"..."+main)
+    return (comparison.get("behind_by")==0
+            and comparison.get("status") in ("ahead","identical"))
+
+def verified_superseded(closed):
+    return {SUPERSEDED[p["number"]] for p in closed
+            if p.get("number") in SUPERSEDED and p.get("state")=="closed"
+            and not p.get("merged_at")
+            and (p.get("user") or {}).get("login")=="popowk"
+            and (p.get("head",{}).get("repo") or {}).get("full_name")==REPO
+            and (p.get("base",{}).get("repo") or {}).get("full_name")==REPO
+            and p["base"].get("ref")=="main"
+            and (p["head"].get("ref"),p["head"].get("sha"))==SUPERSEDED[p["number"]]}
+
+def plan(branches,closed,opened,allow_superseded=False):
     active={part.get("ref") for pr in opened for part in (pr.get("head") or {},pr.get("base") or {})
             if (part.get("repo") or {}).get("full_name")==REPO}
     merged={(p["head"]["ref"],p["head"]["sha"]) for p in closed
             if p.get("merged_at") and (p.get("head",{}).get("repo") or {}).get("full_name")==REPO
             and (p.get("base",{}).get("repo") or {}).get("full_name")==REPO
             and p["base"].get("ref")=="main"}
+    if allow_superseded:
+        merged.update(verified_superseded(closed))
     return [(b["name"],b["commit"]["sha"]) for b in branches
             if b["name"].startswith(PREFIXES) and b.get("protected") is False and b["name"] not in active
             and (b["name"],b["commit"]["sha"]) in merged]
@@ -19,7 +52,14 @@ def main():
     if os.environ.get("GITHUB_REPOSITORY")!=REPO:
         raise RuntimeError("restricted repository")
     root=f"repos/{REPO}"
-    candidates=plan(pages(root+"/branches"),pages(root+"/pulls?state=closed&base=main"),pages(root+"/pulls?state=open"))
+    branches=pages(root+"/branches")
+    closed=pages(root+"/pulls?state=closed&base=main")
+    opened=pages(root+"/pulls?state=open")
+    # No additional API requests on ordinary merged-only cleanup runs.
+    superseded=verified_superseded(closed)
+    has_superseded=any((b["name"],b["commit"]["sha"]) in superseded for b in branches)
+    allow_superseded=has_superseded and integrated(root)
+    candidates=plan(branches,closed,opened,allow_superseded)
     for name,sha in candidates:
         # Re-read live branch metadata, including protection, rather than
         # assuming the initial unprotected snapshot is still valid.
@@ -28,11 +68,13 @@ def main():
                 or current.get("commit",{}).get("sha")!=sha):
             print("Skipped changed or protected branch:",name,flush=True)
             continue
-        if not plan([current],pages(root+"/pulls?state=closed&base=main"),pages(root+"/pulls?state=open")):
+        verified=(name,sha) in SUPERSEDED.values()
+        if not plan([current],pages(root+"/pulls?state=closed&base=main"),pages(root+"/pulls?state=open"),
+                    allow_superseded and verified and integrated(root)):
             continue
         ref="refs/heads/"+name
         git("push","--force-with-lease="+ref+":"+sha,"origin",":"+ref)
-        print("Deleted merged branch:",name,flush=True)
+        print("Deleted verified integrated branch:",name,flush=True)
 
 if __name__=="__main__":
     main()
