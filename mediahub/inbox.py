@@ -3,7 +3,7 @@ from urllib.parse import quote
 from . import catalog
 from .native_gateway import dm_sync_result
 from .message_display import display_rows
-from .contact_details import nickname_rows, phone_details
+from .contact_details import nickname_rows, phone_details, phone_search, matches_phone
 import json
 import re
 from pathlib import Path
@@ -55,19 +55,37 @@ def conversations(source, ident):
         FROM dmconversation c WHERE c.account_id=? AND c.platform=?
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
 
-def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False):
+# Explicit lead filters inspect locally stored, verified inbound messages only.
+# Normal inbox refreshes do not scan historical message bodies.
+def lead_filter(alias, enabled, number):
+    if not enabled:
+        return "",(),{}
+    if alias not in ("c","l"):
+        raise ValueError("invalid lead scope")
+    sql=f""" AND EXISTS (SELECT 1 FROM dmmessage m
+        WHERE m.account_id={alias}.account_id AND m.platform={alias}.platform
+        AND m.conv_id={alias}.conv_id AND m.direction='in'
+        AND COALESCE(TRIM(m.msg_id),'')!='' AND m.msg_id NOT LIKE 'last:%'
+        AND mediahub_matches_phone(m.text,?)=1)"""
+    return sql,(number,),{"functions":(("mediahub_matches_phone",2,matches_phone),)}
+
+def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False,leads=False):
     """Experimental summaries only appear in an explicitly selected account."""
     selected=account(source,ident,experimental=True) if ident is not None else None
     experiment=bool(selected and selected["platform"] in EXPERIMENTAL)
     if type(unread) is not bool or not isinstance(search,str) or len(search)>100:
         raise ValueError("无效会话筛选")
     search=search.strip()
-    if type(archived) is not bool:
+    if type(archived) is not bool or type(leads) is not bool:
         raise ValueError("无效历史会话筛选")
+    number=phone_search(search)
+    if number:
+        search=""
     if archived:
         if unread or experiment:
             return []
-        return archived_conversations(source,ident,search)
+        return archived_conversations(source,ident,search,leads=leads,number=number)
+    clause,extra,kwargs=lead_filter("c",leads or bool(number),number)
     return display_rows(nickname_rows(source,"""SELECT c.account_id,c.platform,c.conv_id,__PEER_NAME__ AS peer_nickname,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
@@ -78,13 +96,14 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         AND (?='' OR instr(lower(__PEER_NAME__),lower(?))>0
         OR instr(lower(COALESCE(c.last_text,'')),lower(?))>0
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
-        OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
+        OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)"""+clause+"""
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
-        (int(experiment),ident,ident,int(unread),search,search,search,search,search)),"last_text")
+        (int(experiment),ident,ident,int(unread),search,search,search,search,search)+extra,**kwargs),"last_text")
 
-def archived_conversations(source,ident,search):
+def archived_conversations(source,ident,search,*,leads=False,number=""):
     # Only real messages for existing supported accounts, never orphan summaries.
     # Query this larger history set only when the operator explicitly opens it.
+    clause,extra,kwargs=lead_filter("l",leads or bool(number),number)
     return display_rows(catalog.rows(source,"""WITH latest AS (
         SELECT m.account_id,m.platform,m.conv_id,m.text,m.create_time,m.id,
         ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
@@ -101,8 +120,8 @@ def archived_conversations(source,ident,search):
         FROM latest l JOIN douyinaccount a ON a.id=l.account_id AND a.platform=l.platform
         WHERE l.rn=1 AND (?='' OR instr(lower(COALESCE(l.text,'')),lower(?))>0
             OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
-            OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
-        ORDER BY l.create_time DESC,l.id DESC LIMIT 200""",(ident,ident,search,search,search,search)),"last_text")
+            OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)"""+clause+"""
+        ORDER BY l.create_time DESC,l.id DESC LIMIT 200""",(ident,ident,search,search,search,search)+extra,**kwargs),"last_text")
 
 
 def mark_read(wb,ident,conv_id):
