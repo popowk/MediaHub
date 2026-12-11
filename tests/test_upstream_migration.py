@@ -1,5 +1,4 @@
 """Verify migration with a real local Git repository and synthetic source."""
-import hashlib
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -57,3 +56,26 @@ class UpstreamMigrationTest(unittest.TestCase):
                 for path in (db,snapshot):
                     with closing(sqlite3.connect(path)) as con:
                         self.assertEqual(con.execute("SELECT id FROM preserved").fetchone()[0],42)
+
+    def test_retry_keeps_original_and_fresh_database_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"creatorhub"
+            data=source/"data"
+            data.mkdir(parents=True)
+            db=data/"creatorhub.db"
+            with closing(sqlite3.connect(db)) as con,con:
+                con.execute("CREATE TABLE preserved (id INTEGER)")
+                con.execute("INSERT INTO preserved VALUES (42)")
+            bootstrap.backup_upstream_database(source)
+            parent=root/"migration-backups"
+            old=next(parent.glob("*.sqlite"))
+            with closing(sqlite3.connect(db)) as con,con:
+                con.execute("INSERT INTO preserved VALUES (43)")
+            bootstrap.backup_upstream_database(source)
+            files=list(parent.glob("*.sqlite"))
+            self.assertEqual(len(files),2)
+            for path in files:
+                with closing(sqlite3.connect(path)) as con:
+                    self.assertEqual(con.execute("SELECT id FROM preserved ORDER BY id").fetchall(),
+                                     [(42,)] if path==old else [(42,),(43,)])

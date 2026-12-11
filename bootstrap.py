@@ -93,10 +93,13 @@ def backup_upstream_database(source):
     if directory.is_symlink():
         raise RuntimeError("CreatorHub 迁移备份目录异常")
     target=directory/(PREVIOUS_REVISION[:12]+"-before-"+REVISION[:12]+".sqlite")
-    if target.exists():
+    if target.exists() or target.is_symlink():
         if not target.is_file() or target.is_symlink():
             raise RuntimeError("CreatorHub 迁移备份路径异常")
-        return
+        # A failed checkout may be retried after the old service collected
+        # more data. Keep the original snapshot and take a fresh one.
+        import uuid
+        target=target.with_name(target.stem+"-"+uuid.uuid4().hex[:12]+target.suffix)
     with tempfile.NamedTemporaryFile(dir=directory,prefix=".migration-",delete=False) as out:
         temporary=Path(out.name)
     try:
@@ -255,7 +258,8 @@ def main() -> int:
         parser.error("需要 Python 3.10+")
     try:
         if args.prepare_only:
-            prepare()
+            with instance_lock(ROOT/"data"):
+                prepare()
             return 0
         from mediahub.web import Workbench
         from mediahub.network import network_servers

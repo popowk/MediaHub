@@ -84,6 +84,29 @@ jobs:
             app/browser
             app/api/messages.py
             app/windowing.py
+            app/db.py
+            app/models.py
+            app/__init__.py
+      - name: Resolve previous CreatorHub revision
+        id: previous_revision
+        run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"
+      - name: Fetch previous database model for migration checks
+        uses: actions/checkout@v4
+        with:
+          repository: 3441293738/creatorhub
+          ref: ${{ steps.previous_revision.outputs.sha }}
+          path: .native-old
+          persist-credentials: false
+          sparse-checkout: |
+            app/db.py
+            app/models.py
+            app/__init__.py
+      - name: Validate actual upstream database migration
+        run: |
+          python -m pip install sqlmodel==0.0.22
+          python tests/check_native_migration.py .native-old .native-compat
+        env:
+          PYTHONPATH: .
       - name: Validate native XHS push compatibility patch
         run: python tests/check_xhs_realtime_patch.py .native-compat
         env:
