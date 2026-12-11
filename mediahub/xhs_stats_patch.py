@@ -245,8 +245,71 @@ RECOVERY_EDITS = {
   ]
 }
 
+# These edits affect the CreatorHub native read and snapshot paths, not just MediaHub's report.
+PATCHES["app/browser/hub_works.py"] = ("98a5bc3d0d705e2696ea8e4413e49b12f7868f0f", ())
+NATIVE_EDITS = {
+  "app/browser/hub_works.py": [
+    [
+      "            norm = _norm_xhs_work\n        elif platform == \"kuaishou\":",
+      "            if author_stats_out is not None:\n                from mediahub.xhs_stats_patch import own_profile_metrics\n                author_stats_out.update(own_profile_metrics(_author, uid))\n            norm = _norm_xhs_work\n        elif platform == \"kuaishou\":"
+    ]
+  ],
+  "app/api/account_works.py": [
+    [
+      "        xhs_metric_observations = {}",
+      "        xhs_metric_observations = {}\n        xhs_author_stats = {}"
+    ],
+    [
+      "            author_stats_out=tk_author_stats if platform == \"tiktok\" else None,",
+      "            author_stats_out=tk_author_stats if platform == \"tiktok\" else xhs_author_stats if platform == \"xhs\" else None,"
+    ],
+    [
+      "                elif not acc_row.aweme_count or acc_row.aweme_count < total_works:",
+      "                elif platform == \"xhs\" and xhs_author_stats:\n                    if xhs_author_stats.get(\"follower_count\") is not None:\n                        acc_row.follower_count = xhs_author_stats[\"follower_count\"]\n                    acc_row.aweme_count = max(int(acc_row.aweme_count or 0), int(xhs_author_stats.get(\"aweme_count\") or 0), total_works)\n                    acc_dirty = True\n                elif not acc_row.aweme_count or acc_row.aweme_count < total_works:"
+    ]
+  ],
+  "app/browser/xhs_fetcher.py": [
+    [
+      "                await responses.wait(\n                    10000, on_response, ready=lambda: bool(collected))\n                if collected:\n                    break\n                await _scroll_collection(mgr, page, collected, 4)\n                if collected:\n                    break",
+      "                await responses.wait(\n                    10000, on_response, ready=lambda: bool(collected))\n                if not collected:\n                    await _scroll_collection(mgr, page, collected, 4)\n                if collected:\n                    # Follow the native UI pagination only, with a bounded page budget.\n                    from mediahub.xhs_stats_patch import collect_creator_pages\n                    await collect_creator_pages(page, responses, on_response, collected)\n                    break"
+    ],
+    [
+      "            \"/api/galaxy/creator/home/personal_info\",\n            \"/api/galaxy/creator/note/user/posted\",",
+      "            \"/api/galaxy/creator/home/personal_info\","
+    ],
+    [
+      "            if isinstance(data, dict):\n                for key in (\"user_id\", \"userId\", \"red_id\", \"redId\", \"nickname\",",
+      "            if isinstance(data, dict):\n                from mediahub.xhs_stats_patch import flatten_creator_profile\n                data = flatten_creator_profile(data)\n                for key in (\"user_id\", \"userId\", \"red_id\", \"redId\", \"nickname\","
+    ],
+    [
+      "                            \"nick_name\", \"nickName\", \"name\", \"avatar\", \"head_img\",",
+      "                            \"nick_name\", \"nickName\", \"name\", \"userName\", \"avatar\", \"head_img\", \"userImage\","
+    ],
+    [
+      "            or creator_data.get(\"name\")\n            or \"\"",
+      "            or creator_data.get(\"name\")\n            or creator_data.get(\"userName\")\n            or \"\""
+    ],
+    [
+      "        \"images\": str(creator_data.get(\"avatar\") or creator_data.get(\"head_img\") or \"\"),",
+      "        \"images\": str(creator_data.get(\"avatar\") or creator_data.get(\"head_img\") or creator_data.get(\"userImage\") or \"\"),"
+    ]
+  ],
+  "app/platforms/xhs/extract.py": [
+    [
+      "                          \"publishNoteCount\", \"aweme_count\", \"ndiscovery\", default=0)) or \\\n        _interaction(u, \"notes\", \"note\")\n    return {",
+      "                          \"publishNoteCount\", \"aweme_count\", \"ndiscovery\", default=0)) or \\\n        _interaction(u, \"notes\", \"note\")\n    from mediahub.xhs_stats_patch import profile_counts\n    counts = profile_counts(u)\n    fans = counts.get(\"follower_count\", fans)\n    notes = counts.get(\"aweme_count\", notes)\n    return {"
+    ]
+  ],
+  "app/engine/health_probes.py": [
+    [
+      "                if platform != \"xhs\" or any(int(w.get(\"play_count\") or 0) > 0 for w in items):\n                    snap.total_play = sum((w.get(\"play_count\") or 0) for w in items)",
+      "                if platform == \"xhs\":\n                    stored = s.exec(select(AccountWork).where(\n                        AccountWork.account_id == account_id,\n                        AccountWork.platform == platform)).all()\n                    # Public profile counts are missing; use the already collected creator-center totals.\n                    if any(int(w.play_count or 0) > 0 for w in stored):\n                        snap.total_play = sum(int(w.play_count or 0) for w in stored)\n                else:\n                    snap.total_play = sum((w.get(\"play_count\") or 0) for w in items)"
+    ]
+  ]
+}
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ()))
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ()))
 
 
 
@@ -444,8 +507,14 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         ident = note_id(note)
         if ident:
             by_id[ident] = note
-    if not items and allow_creator_only:
-        items = [work for note in by_id.values() if (work:=creator_work(note)) is not None]
+    if allow_creator_only:
+        existing={str(work.get("item_id") or "") for work in items}
+        items=list(items)
+        for ident,note in by_id.items():
+            if ident not in existing:
+                work=creator_work(note)
+                if work is not None:
+                    items.append(work)
     for work in items:
         note = by_id.get(str(work.get("item_id") or ""))
         if not note:
@@ -473,3 +542,86 @@ def merge_creator_profile_counts(public, creator):
         if value is not None and value>0:
             result[field]=value
     return result
+
+
+PROFILE_SCOPES=("basic_info","basicInfo","user","userInfo","user_info","personalInfo","personal_info","statistics","stats")
+PROFILE_COUNTS={
+    "follower_count":("fans","fans_count","fansCount","fansNum","followerCount","follower_count"),
+    "aweme_count":("notes","note_count","noteCount","notesCount","publishNoteCount","aweme_count","ndiscovery"),
+}
+
+def profile_nodes(data):
+    if not isinstance(data,dict):
+        return []
+    nodes=[data]
+    for node in (data,):
+        for key in PROFILE_SCOPES:
+            if isinstance(node.get(key),dict):
+                nodes.append(node[key])
+    for node in list(nodes[1:]):
+        for key in PROFILE_SCOPES:
+            if isinstance(node.get(key),dict):
+                nodes.append(node[key])
+    return nodes
+
+def profile_counts(data):
+    """Explicit profile count fields only; never treat likes or follows as fans."""
+    result={}
+    for node in profile_nodes(data):
+        for field,aliases in PROFILE_COUNTS.items():
+            if field in result:
+                continue
+            for key in aliases:
+                value=node.get(key)
+                if isinstance(value,dict):
+                    value=value.get("count",value.get("value"))
+                count=_xhs_metric_count(value)
+                if count is not None and count>0:
+                    result[field]=count
+                    break
+        for item in node.get("interactions",[]) if isinstance(node.get("interactions"),list) else []:
+            if not isinstance(item,dict):
+                continue
+            kind=str(item.get("type") or item.get("name") or "").lower()
+            field={"fans":"follower_count","follower":"follower_count","notes":"aweme_count","note":"aweme_count"}.get(kind)
+            count=_xhs_metric_count(item.get("count"))
+            if field and field not in result and count is not None and count>0:
+                result[field]=count
+    return result
+
+def flatten_creator_profile(data):
+    result=dict(data)
+    for node in profile_nodes(data):
+        for key in ("user_id","userId","red_id","redId","nickname","nick_name","nickName","name","userName","avatar","head_img","userImage"):
+            value=node.get(key)
+            if isinstance(value,str) and value and not result.get(key):
+                result[key]=value
+    result.update(profile_counts(data))
+    if "aweme_count" in result:
+        result["note_count"]=result["aweme_count"]
+    return result
+
+def own_profile_metrics(author, expected_uid):
+    if not expected_uid or not isinstance(author,dict):
+        return {}
+    ids={str(n[k]) for n in profile_nodes(author) for k in ("user_id","userId") if isinstance(n.get(k),str) and n[k]}
+    if ids!={str(expected_uid)}:
+        return {}
+    return profile_counts(author)
+
+async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12):
+    """Collect further pages only via the explicit next-page button in the current session."""
+    for _ in range(max_pages-1):
+        before=len(collected)
+        try:
+            button=page.get_by_role("button",name="下一页",exact=True).first
+            if not await button.is_visible() or not await button.is_enabled():
+                break
+            if await button.get_attribute("aria-disabled")=="true":
+                break
+            await button.click(timeout=3000)
+            await responses.wait(5000,handler,ready=lambda:len(collected)>before)
+        except Exception:
+            break
+        if len(collected)<=before:
+            break
