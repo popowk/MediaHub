@@ -33,3 +33,17 @@ class AutomationTest(unittest.TestCase):
     def test_main_dispatch_recovery_state(self):
         self.assertEqual(a.main_ci_state([]),"missing")
         self.assertEqual(a.main_ci_state([{"head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}]),"success")
+
+    def test_release_recovery_deduplicates_exact_complete_revision(self):
+        from release_ready import needs_release
+        from prune_releases import REQUIRED
+        assets=[{"name":name,"state":"uploaded","size":1,"digest":"sha256:"+"a"*64} for name in REQUIRED]
+        release={"id":1,"target_commitish":"sha","tag_name":"v0.1.541-dev","draft":False,
+                 "prerelease":True,"published_at":"2026-12-11","assets":assets}
+        self.assertFalse(needs_release([release],"sha"))
+        self.assertTrue(needs_release([release],"different"))
+        self.assertTrue(needs_release([{**release,"draft":True}],"sha"))
+        self.assertTrue(needs_release([{**release,"assets":[]}],"sha"))
+        self.assertTrue(needs_release([release],"sha","v0.2.0"))
+        stable={**release,"tag_name":"v0.2.0","prerelease":False}
+        self.assertFalse(needs_release([stable],"sha","v0.2.0"))

@@ -4,10 +4,16 @@ on:
     workflows: ["Core CI"]
     types: [completed]
     branches: [main]
+  schedule:
+    - cron: '12,27,42,57 * * * *'
   workflow_dispatch:
     inputs:
       tag:
         description: "Stable tag (vX.Y.Z, points to tested main HEAD); leave empty for dev"
+        required: false
+        type: string
+      ci_run_id:
+        description: "Exact main Core CI run dispatched by automation"
         required: false
         type: string
 permissions:
@@ -18,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   resolve:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.target.outputs.tag }}
@@ -28,6 +34,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
       REQUESTED_TAG: ${{ inputs.tag }}
+      REQUESTED_CI: ${{ inputs.ci_run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,8 +49,24 @@ jobs:
             echo "Skipping superseded commit: $TESTED_SHA"
             exit 0
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            gh run list --workflow ci.yml --commit "$sha" --status success --json databaseId,event --jq '[.[] | select(.event=="push" or .event=="workflow_dispatch")] | length' | grep -Eq '^[1-9][0-9]*$'
+          if [[ -n "$REQUESTED_CI" ]]; then
+            [[ "$REQUESTED_CI" =~ ^[0-9]+$ ]]
+            # The dispatch job may finish just after the release resolver starts.
+            for attempt in {1..18}; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REQUESTED_CI" > requested-ci.json
+              jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '.path==".github/workflows/ci.yml" and .head_sha==$sha and .head_branch=="main" and .head_repository.full_name==$repo and .event=="workflow_dispatch"' requested-ci.json >/dev/null || exit 0
+              if jq -e '.status=="completed"' requested-ci.json >/dev/null; then
+                jq -e '.conclusion=="success"' requested-ci.json >/dev/null || exit 0
+                break
+              fi
+              sleep 5
+            done
+            jq -e '.status=="completed" and .conclusion=="success"' requested-ci.json >/dev/null || exit 0
+          fi
+          # Scheduled recovery also requires the latest exact main CI to be green.
+          if ! python3 packaging/release_ready.py "$sha" "$REQUESTED_TAG"; then
+            echo "No eligible unpublished tested revision"
+            exit 0
           fi
           if [[ -n "$REQUESTED_TAG" ]]; then
             tag="$REQUESTED_TAG"
