@@ -321,17 +321,19 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 return False
             # Briefly queue safe reads during a burst of local UI requests.
             # Writes still fail fast and are never replayed.
-            admitted=(self.server.native_slots.acquire(timeout=0.75)
+            is_dm_stream=self.command=="GET" and urlsplit(self.path).path=="/creatorhub/api/dm/stream"
+            slots=self.server.native_stream_slots if is_dm_stream else self.server.native_slots
+            admitted=(slots.acquire(timeout=0.75)
                       if self.command in ("GET","HEAD")
-                      else self.server.native_slots.acquire(blocking=False))
+                      else slots.acquire(blocking=False))
             if not admitted:
-                self.server.note("native_busy")
+                self.server.note("native_stream_busy" if is_dm_stream else "native_busy")
                 self.response({"error":"CreatorHub 请求繁忙，请稍后刷新"},503)
                 return True
             try:
                 return native_request(self,workbench,access)
             finally:
-                self.server.native_slots.release()
+                slots.release()
 
         def response(self, body, status=200, content_type="application/json; charset=utf-8", filename=None, cookie=None):
             if not self._response_started:
@@ -1131,12 +1133,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         bridge_thread=None
         max_workers=64
         max_native=16
+        max_native_streams=8
 
         def __init__(self,*args,**kwargs):
             self.worker_slots=threading.BoundedSemaphore(self.max_workers)
             self.native_slots=threading.BoundedSemaphore(self.max_native)
+            self.native_stream_slots=threading.BoundedSemaphore(self.max_native_streams)
             self.stats_lock=threading.Lock()
-            self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"dispatch_timeout":0,"access_denied":0}
+            self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"native_stream_busy":0,"dispatch_timeout":0,"access_denied":0}
             self.trace_lock=threading.Lock()
             self.traces=OrderedDict()
             self.browser_history=deque(maxlen=40)
@@ -1162,7 +1166,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
 
         def finish_trace(self,handler):
             entry=self.save_trace(handler,True)
-            if entry["error"] or not entry["headers_started"]:
+            if entry["stage"]=="stream_client_closed" and entry["status"]==200 and entry["headers_started"]:
+                workbench.logger.info("DM stream closed normally id=%s elapsed_ms=%d",entry["id"],entry["elapsed_ms"])
+            elif entry["error"] or not entry["headers_started"]:
                 workbench.logger.warning("HTTP trace %s",json.dumps(entry,ensure_ascii=False))
 
         def transport_summary(self):
@@ -1252,7 +1258,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
 
         def listener_stats(self):
             with self.stats_lock:
-                return {**self.stats,"max_workers":self.max_workers,"max_native":self.max_native}
+                return {**self.stats,"max_workers":self.max_workers,"max_native":self.max_native,"max_native_streams":self.max_native_streams}
 
         def reject_connection(self,request):
             # Read the request headers before replying: closing a socket with
