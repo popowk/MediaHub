@@ -274,8 +274,8 @@ NATIVE_EDITS = {
       "                await responses.wait(\n                    10000, on_response, ready=lambda: bool(collected))\n                if not collected:\n                    await _scroll_collection(mgr, page, collected, 4)\n                if collected:\n                    # Follow the native UI pagination only, with a bounded page budget.\n                    from mediahub.xhs_stats_patch import collect_creator_pages\n                    await collect_creator_pages(page, responses, on_response, collected)\n                    break"
     ],
     [
-      "            \"/api/galaxy/creator/home/personal_info\",\n            \"/api/galaxy/creator/note/user/posted\",",
-      "            \"/api/galaxy/creator/home/personal_info\","
+      "            \"/api/galaxy/creator/home/personal_info\",\n            \"/api/galaxy/creator/note/user/posted\",\n        )):\n            return",
+      "            \"/api/galaxy/creator/home/personal_info\",\n        )):\n            return"
     ],
     [
       "            if isinstance(data, dict):\n                for key in (\"user_id\", \"userId\", \"red_id\", \"redId\", \"nickname\",",
