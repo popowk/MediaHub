@@ -80,9 +80,30 @@ def dm_message(source, queued):
             +("\n手机号归属地（号段）："+"；".join(p["number"]+" · "+(p["region"] or "未知") for p in phones) if phones else ""))
 
 
+def scan_signature(source, routes):
+    """Cheap local change hint, not a replacement for bounded reconciliation."""
+    try:
+        path=source.resolve()
+        files=[]
+        for candidate in (path,Path(str(path)+"-wal"),Path(str(path)+"-journal")):
+            try:
+                stat=candidate.stat()
+                files.append((stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns))
+            except FileNotFoundError:
+                if candidate==path:
+                    return None
+                files.append(None)
+        scope=tuple(sorted((name,r["route_id"],r["enabled_at"],r["platform"],r["account"]) for name,r in routes.items()))
+        return (str(path),tuple(files),scope)
+    except (OSError,ValueError,TypeError):
+        return None
+
+
 class DMQueue:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._last_scan_signature=None
+        self._last_scan_at=0.0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -116,10 +137,19 @@ class DMQueue:
                 "SELECT target,platform,account,event_time,status,attempts,reason FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
 
-    def scan(self, source: Path, notifications):
+    def scan(self, source: Path, notifications, *, skip_unchanged=False):
         routes = notifications.routes()
         if not routes or not source.is_file():
+            self._last_scan_signature=None
             return 0
+        signature=scan_signature(source,routes) if skip_unchanged else None
+        scan_at=time.monotonic()
+        if signature is not None and signature==self._last_scan_signature and scan_at-self._last_scan_at<30:
+            return 0
+        # Record the signature only after a complete scan; changes during a
+        # scan are detected on the next pass, and a full cursor batch must drain.
+        self._last_scan_signature=None
+        complete=True
         added = 0
         now=int(time.time())
         with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro",uri=True,timeout=15)) as src:
@@ -147,6 +177,8 @@ class DMQueue:
                         cursor_rows[last_id]=src.execute(
                             f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
                     rows=cursor_rows[last_id]
+                    if len(rows)>=2000:
+                        complete=False
                     if rows:
                         last_id=rows[-1]["id"]
                     candidates={r["id"]:r for r in rows}
@@ -174,6 +206,9 @@ class DMQueue:
                         ).rowcount
                     db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
                                "DO UPDATE SET last_id=excluded.last_id", (route_id,last_id))
+        if complete and signature is not None:
+            self._last_scan_signature=signature
+            self._last_scan_at=scan_at
         return added
 
     def drain(self, notifications, limit=10, source=None):

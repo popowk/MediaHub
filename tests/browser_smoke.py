@@ -402,6 +402,23 @@ def main():
                   if(list!==document.querySelector("#inbox-conversations button") ||
                      message!==document.querySelector("#inbox-thread .inbox-message"))
                      throw Error("unchanged inbox snapshot re-rendered");}""")
+                # An XHS push for another account must not re-read the
+                # open Douyin thread or its outgoing reply status.
+                page.wait_for_function("()=>!inboxReading&&!inboxBusy&&!inboxUnreadPending")
+                page.evaluate("""async()=>{const original=inboxCachedRefresh,calls=[];
+                  inboxCachedRefresh=async opts=>{calls.push(opts);};
+                  try{
+                    clearTimeout(inboxNativeEventTimer);inboxNativeEventTimer=null;
+                    inboxNativeDirty=false;inboxNativeUnreadDirty=false;inboxNativeThreadDirty=false;
+                    inboxNativeEvent(2,{type:"message",account_id:2,conv_id:"c:1"});
+                    clearTimeout(inboxNativeEventTimer);await inboxFlushNativeEvents();
+                    if(calls.length!==1||calls[0].thread!==false||calls[0].reply!==false)
+                      throw Error("unrelated event refreshed open conversation");
+                    inboxNativeEvent(inboxAccount(),{type:"message",account_id:inboxAccount(),conv_id:inboxConv});
+                    clearTimeout(inboxNativeEventTimer);await inboxFlushNativeEvents();
+                    if(calls.length!==2||calls[1].thread!==true||calls[1].reply!==false)
+                      throw Error("matching event failed to refresh open conversation");
+                  }finally{inboxCachedRefresh=original;}}""")
                 expect(page.locator("#inbox-thread-status")).to_contain_text("最近 30 条")
                 page.locator("#inbox-limit").select_option("10")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(10)
