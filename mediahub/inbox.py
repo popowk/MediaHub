@@ -3,7 +3,7 @@ from urllib.parse import quote
 from . import catalog
 from .native_gateway import dm_sync_result
 from .message_display import display_rows
-from .contact_details import nickname_sql, phone_details
+from .contact_details import nickname_rows, phone_details
 import json
 import re
 from pathlib import Path
@@ -51,7 +51,7 @@ def account(source, ident, *, experimental=False):
 
 def conversations(source, ident):
     a=account(source,ident)
-    return display_rows(catalog.rows(source, f"""SELECT c.conv_id,{nickname_sql()} AS peer_nickname,c.last_text,c.last_time,c.unread_count
+    return display_rows(nickname_rows(source, """SELECT c.conv_id,__PEER_NAME__ AS peer_nickname,c.last_text,c.last_time,c.unread_count
         FROM dmconversation c WHERE c.account_id=? AND c.platform=?
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
 
@@ -68,14 +68,14 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         if unread or experiment:
             return []
         return archived_conversations(source,ident,search)
-    return display_rows(catalog.rows(source,f"""SELECT c.account_id,c.platform,c.conv_id,{nickname_sql()} AS peer_nickname,
+    return display_rows(nickname_rows(source,"""SELECT c.account_id,c.platform,c.conv_id,__PEER_NAME__ AS peer_nickname,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
         WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform IN ('kuaishou','shipinhao')))
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
-        AND (?='' OR instr(lower({nickname_sql()}),lower(?))>0
+        AND (?='' OR instr(lower(__PEER_NAME__),lower(?))>0
         OR instr(lower(COALESCE(c.last_text,'')),lower(?))>0
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
@@ -118,7 +118,7 @@ def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):
     a=account(source,ident,experimental=experimental)
     if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
         raise ValueError("无效会话")
-    rows=catalog.rows(source,f"""SELECT c.conv_id,{nickname_sql()} AS peer_nickname,c.peer_uid,c.peer_sec_uid
+    rows=nickname_rows(source,"""SELECT c.conv_id,__PEER_NAME__ AS peer_nickname,c.peer_uid,c.peer_sec_uid
         FROM dmconversation c WHERE c.account_id=? AND c.platform=? AND c.conv_id=? ORDER BY c.id DESC LIMIT 1""",
         (ident,a["platform"],conv_id))
     if not rows:
