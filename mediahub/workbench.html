@@ -484,17 +484,24 @@ function updateAccountSyncState(){
  for(const r of accountSyncData.runs)if(!latest.has(String(r.account_id)))latest.set(String(r.account_id),r);
  for(const b of $("catalog-accounts").querySelectorAll("button[data-sync-account]")){
    const row=latest.get(b.dataset.syncAccount),state=row?.status||"";
-   b.disabled=accountSubmitPending||busy||b.dataset.active!=="true"||!upstreamReady;
-   b.textContent=["running","submitting"].includes(state)?(syncStates[state]||state):"同步作品";
-   const caption=b.closest("td").querySelector(".sync-inline");caption.dataset.state=state;
-   caption.textContent=row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"";
-   caption.title=row?.detail||"";
-   if(row&&["failed","uncertain","skipped"].includes(state)&&row.detail){caption.textContent+=" · "+row.detail;caption.style.whiteSpace="normal";}else caption.style.whiteSpace="";
+   const disabled=accountSubmitPending||busy||b.dataset.active!=="true"||!upstreamReady;
+   if(b.disabled!==disabled)b.disabled=disabled;
+   const buttonText=["running","submitting"].includes(state)?(syncStates[state]||state):"同步作品";
+   if(b.textContent!==buttonText)b.textContent=buttonText;
+   const caption=b.closest("td").querySelector(".sync-inline");
+   if(caption.dataset.state!==state)caption.dataset.state=state;
+   const detail=row?.detail||"",showDetail=!!(row&&["failed","uncertain","skipped"].includes(state)&&detail);
+   const captionText=(row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"")+(showDetail?" · "+detail:"");
+   if(caption.textContent!==captionText)caption.textContent=captionText;
+   if(caption.title!==detail)caption.title=detail;
+   const whiteSpace=showDetail?"normal":"";
+   if(caption.style.whiteSpace!==whiteSpace)caption.style.whiteSpace=whiteSpace;
  }
- $("account-sync-history-count").textContent=accountSyncData.runs.length?accountSyncData.runs.length+" 条记录":"";
+ const count=$("account-sync-history-count"),countText=accountSyncData.runs.length?accountSyncData.runs.length+" 条记录":"";
+ if(count.textContent!==countText)count.textContent=countText;
 }
 async function refreshAccountSyncData(){
- if(!accountSyncPending)accountSyncPending=request("/api/account-sync").then(data=>{accountSyncData=data;renderAccountSyncRuns(data.runs);updateAccountSyncState();$("account-sync-status").textContent="";return data;}).finally(()=>{accountSyncPending=null;});
+ if(!accountSyncPending)accountSyncPending=request("/api/account-sync").then(data=>{accountSyncData=data;renderAccountSyncRuns(data.runs);updateAccountSyncState();if($("account-sync-status").textContent)$("account-sync-status").textContent="";return data;}).finally(()=>{accountSyncPending=null;});
  return accountSyncPending;
 }
 async function loadAccountSyncRuns(){try{await refreshAccountSyncData();}catch(e){$("account-sync-status").textContent="记录刷新失败："+e.message;}}
