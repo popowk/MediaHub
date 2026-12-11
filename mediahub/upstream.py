@@ -63,6 +63,10 @@ def sync(source: Path, destination: Path) -> dict:
                 metric: row[field] if type(row[field]) is int and row[field] > 0 else None
                 for field, metric in FIELD_MAP.items()
             }
+            # Legacy XHS play_count may contain reads or exposure and cannot establish provenance.
+            # Native creator-center observations record both independently.
+            if row["platform"] == "xhs":
+                values.pop("plays", None)
             pending.append((row["platform"], str(row["account_id"]), row["item_id"],
                             when, values, "creatorhub_accountwork"))
             if len(pending)>=200:

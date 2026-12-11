@@ -24,7 +24,9 @@ def build_report(store: Store, start: datetime, end: datetime,
     # Use equality predicates for selected scopes, instead of OR-with-empty
     # parameters which inhibit index use. A temporary key table also avoids
     # SQLite variable limits for large account groups.
-    filters=["observed_at <= ?"]
+    # Keep legacy rows inspectable in history, but exclude ambiguous XHS traffic
+    # from all report totals, comparisons and rankings.
+    filters=["observed_at <= ?", "NOT (platform = 'xhs' AND metric = 'plays' AND source = 'creatorhub_accountwork')"]
     args=[a,b]
     if platform:
         filters.append("platform = ?")

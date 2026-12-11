@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+import re
 from pathlib import Path
 
 from .source_patch import blob_sha, replace_source, source_file
@@ -166,24 +169,77 @@ PATCHES = {
     ),
 }
 
+# Upgrade the known 0.1.519 patch without overwriting unrelated local changes.
+UPGRADE_EDITS = {
+    "app/engine/health_probes.py": (
+        ('''                    for k, v in w.items():
+                        setattr(rec, k, v)''',
+         '''                    for k, v in w.items():
+                        # The public XHS profile reader has no reliable read count.
+                        if platform == "xhs" and k == "play_count":
+                            continue
+                        setattr(rec, k, v)'''),
+    ),
+    "app/api/account_works.py": (
+        ('''        tk_author_stats: dict = {}''',
+         '''        tk_author_stats: dict = {}
+        xhs_metric_observations = {}
+        xhs_creator_login = bool(acc.creator_storage_state) if platform == "xhs" else False'''),
+        ('''        if platform == "xhs" and items and acc.creator_storage_state and identity is not None:''',
+         '''        if platform == "xhs" and items and xhs_creator_login and identity is not None:'''),
+        ('''                creator_login=True,
+                block_media=bool(getattr(app_runtime.cfg.engine, "block_media_resources", False)),
+            )
+        return items, fetch_error''',
+         '''                creator_login=True,
+                block_media=bool(getattr(app_runtime.cfg.engine, "block_media_resources", False)),
+                observations=xhs_metric_observations,
+            )
+        return items, fetch_error'''),
+        ('''            s.commit()
+        thumb_cache.schedule_thumb_prewarm(''',
+         '''            s.commit()
+        if platform == "xhs" and xhs_metric_observations:
+            from mediahub.xhs_stats_patch import save_xhs_observations
+            save_xhs_observations(account_id, xhs_metric_observations)
+        thumb_cache.schedule_thumb_prewarm('''),
+    ),
+}
+
+
+def all_edits(relative):
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ())
+
+
 
 def transform(relative: str, raw: bytes):
     entry = PATCHES.get(relative)
     if entry is None:
         return None, "unknown_file"
-    expected, edits = entry
-    if blob_sha(raw) == expected:
-        changed = raw
-        for before, after in edits:
-            before_bytes = before.encode("utf-8")
-            if changed.count(before_bytes) != 1:
-                return None, "skipped_unrecognized_source"
-            changed = changed.replace(before_bytes, after.encode("utf-8"), 1)
-        compile(changed, relative, "exec")
-        return changed, "applied"
-    if all(after.encode("utf-8") in raw for _, after in edits):
+    expected, _ = entry
+    edits = all_edits(relative)
+    lf = raw.replace(b"\r\n", b"\n")
+    canonical = lf
+    # Reverse only exact known replacements; verify the original blob before
+    # accepting either the previous or current patched file.
+    for before, after in reversed(edits):
+        a, b = before.encode(), after.encode()
+        if canonical.count(b) == 1:
+            canonical = canonical.replace(b, a, 1)
+    if blob_sha(canonical) != expected:
+        return None, "skipped_unrecognized_source"
+    changed = canonical
+    for before, after in edits:
+        a, b = before.encode(), after.encode()
+        if changed.count(a) != 1:
+            return None, "skipped_unrecognized_source"
+        changed = changed.replace(a, b, 1)
+    if changed == lf:
         return None, "already_fixed"
-    return None, "skipped_unrecognized_source"
+    if b"\r\n" in raw:
+        changed = changed.replace(b"\n", b"\r\n")
+    compile(changed, relative, "exec")
+    return changed, "applied"
 
 
 def repair_xhs_stats(source: Path) -> dict[str, str]:
@@ -202,34 +258,69 @@ def repair_xhs_stats(source: Path) -> dict[str, str]:
 
 
 def _xhs_metric_count(value):
-    """Parse Creator Center read counts without treating missing values as zero."""
-    if value is None or isinstance(value, bool):
+    """Bounded counts: invalid, negative and non-finite values remain unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
-    if isinstance(value, (int, float)):
-        return max(0, int(value))
-    text = str(value).strip().replace(",", "").replace("+", "")
-    if not text or text in {"-", "--", "—", "暂无", "N/A"}:
+    text = str(value).strip().replace(",", "")
+    if len(text) > 32 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:万|亿|[wW]|千)?\+?", text):
         return None
-    multiplier = 1
-    if text.endswith("万"):
-        multiplier, text = 10000, text[:-1]
-    elif text.endswith("亿"):
-        multiplier, text = 100000000, text[:-1]
-    elif text.lower().endswith("w"):
-        multiplier, text = 10000, text[:-1]
-    elif text.endswith("千"):
-        multiplier, text = 1000, text[:-1]
+    text = text.removesuffix("+")
+    units = {"万":10000,"亿":100000000,"w":10000,"W":10000,"千":1000}
+    multiplier = units.get(text[-1], 1)
+    if text[-1] in units:
+        text = text[:-1]
     try:
-        number = float(text)
-    except (TypeError, ValueError):
+        number = Decimal(text) * multiplier
+        if not number.is_finite() or not 0 <= number <= 2**63-1:
+            return None
+        return int(number)
+    except (InvalidOperation, ValueError, OverflowError):
         return None
-    if number < 0:
-        return None
-    return int(number * multiplier)
+
+
+READ_KEYS = ("readCount","read_count","viewCount","view_count","views","playCount","play_count")
+IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",
+                   "exposureCount","exposure_count")
+
+
+def note_metrics(note):
+    result = {}
+    for metric, keys in (("reads", READ_KEYS), ("impressions", IMPRESSION_KEYS)):
+        for scope in (note, note.get("stat")):
+            if not isinstance(scope, dict):
+                continue
+            for key in keys:
+                count = _xhs_metric_count(scope.get(key))
+                if count is not None:
+                    result[metric] = count
+                    break
+            if metric in result:
+                break
+    return result
+
+
+def save_xhs_observations(account_id, observations, destination=None):
+    """Store separately sourced metrics only after upstream work commit."""
+    from .metrics import Store
+    from .upstream import DEFAULT_STORE
+    try:
+        store = Store(destination or DEFAULT_STORE)
+        pending = []
+        for item_id, (when, values) in observations.items():
+            pending.append(("xhs", str(account_id), item_id, when, values, "xhs_creator_note_manager"))
+            if len(pending) >= 200:
+                store.observe_batch(pending)
+                pending.clear()
+        if pending:
+            store.observe_batch(pending)
+    except (OSError, ValueError, OverflowError) as exc:
+        log.warning("XHS metric observation save failed: %s", type(exc).__name__)
+    except Exception as exc:
+        log.warning("XHS metric observation save failed: %s", type(exc).__name__)
 
 
 async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
-                                 creator_login: bool, block_media: bool = False):
+                                 creator_login: bool, block_media: bool = False, observations=None):
     """Enrich own XHS works from Creator Center's note manager when authorized."""
     if not items or not creator_login or browser is None or identity is None:
         return items
@@ -240,8 +331,9 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
     except Exception as exc:
         log.debug("小红书创作者中心阅读量补全暂不可用: %s", type(exc).__name__)
         return items
-    if not notes:
+    if _error or not notes:
         return items
+    when = datetime.now(timezone.utc)
     by_id = {}
     for note in notes:
         if not isinstance(note, dict):
@@ -253,16 +345,9 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         note = by_id.get(str(work.get("item_id") or ""))
         if not note:
             continue
-        view_raw = next((note.get(key) for key in (
-            "viewCount", "view_count", "readCount", "read_count",
-            "views", "playCount", "play_count", "impression",
-        ) if note.get(key) is not None and note.get(key) != ""), None)
-        stat = note.get("stat") if isinstance(note.get("stat"), dict) else {}
-        if view_raw is None:
-            view_raw = next((stat.get(key) for key in (
-                "viewCount", "view_count", "readCount", "read_count", "views",
-            ) if stat.get(key) is not None and stat.get(key) != ""), None)
-        count = _xhs_metric_count(view_raw)
-        if count is not None:
-            work["play_count"] = count
+        values = note_metrics(note)
+        if "reads" in values:
+            work["play_count"] = values["reads"]  # Native CreatorHub legacy display field.
+        if values and observations is not None:
+            observations[str(work["item_id"])] = (when, values)
     return items

@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import tempfile
 
-from mediahub.xhs_stats_patch import PATCHES, transform, repair_xhs_stats
+from mediahub.xhs_stats_patch import PATCHES, all_edits, transform, repair_xhs_stats
 
 def main(root):
     root=Path(root)
@@ -15,7 +15,16 @@ def main(root):
         assert transform(relative,changed)==(None,"already_fixed"),relative
         assert transform(relative,raw+b"\n# unrecognized local edit\n")==(
             None,"skipped_unrecognized_source"),relative
-        assert all(after.encode() in changed for _,after in edits),relative
+        # Some v1 replacements are intentionally further edited by the upgrade.
+        old = raw
+        for before, after in edits:
+            assert old.count(before.encode()) == 1
+            old = old.replace(before.encode(), after.encode(), 1)
+        upgraded, state = transform(relative, old)
+        assert (upgraded == changed and state == "applied") or (old == changed and state == "already_fixed"), relative
+        assert transform(relative, changed+b"\n# local edit\n") == (None,"skipped_unrecognized_source"), relative
+        crlf = raw.replace(b"\n", b"\r\n")
+        assert transform(relative, crlf) == (changed.replace(b"\n", b"\r\n"), "applied"), relative
 
     extract=transform("app/platforms/xhs/extract.py",(root/"app/platforms/xhs/extract.py").read_bytes())[0]
     tree=ast.parse(extract)
