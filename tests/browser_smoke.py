@@ -370,8 +370,26 @@ def main():
                       if(calls.length!==2||!calls[0].endsWith("account=2")||calls[1]!=="/api/inbox-xhs-realtime")throw Error("new account status refresh dropped");
                       const label=document.querySelector("#inbox-xhs-realtime-status");
                       if(label.textContent.includes("old account error")||!label.textContent.includes("已启用"))throw Error("old account overwrote status");
+                      // Non-XHS accounts share a global query; its response
+                      // remains valid even if the selected account changes.
+                      let resolveGlobal;calls=[];
+                      request=(url,options)=>{if(!url.startsWith("/api/inbox-xhs-realtime"))return original(url,options);
+                        calls.push(url);return new Promise(resolve=>{resolveGlobal=resolve;});};
+                      select.value="1";const globalRead=inboxXhsRealtimeStatus();
+                      select.value="3";const sameRead=inboxXhsRealtimeStatus();
+                      resolveGlobal({enabled:false,auto_reply_enabled:false});
+                      await Promise.all([globalRead,sameRead]);
+                      if(calls.length!==1||label.textContent!=="实时接收已关闭")throw Error("shared status response discarded");
                     }finally{request=original;select.value=old;await inboxXhsRealtimeStatus();}
                 }""")
+                page.evaluate("""()=>{const select=document.querySelector("#inbox-account"),field=document.querySelector("#inbox-text");
+                    const old=[select.value,inboxConv,inboxSelectedAccount,field.value];
+                    try{select.value="1";inboxConv="test-empty-draft";inboxSelectedAccount=1;
+                      field.value="pending draft";inboxRememberDraft();
+                      if(inboxDrafts.get(inboxContext())!=="pending draft")throw Error("draft not retained");
+                      field.value="  ";inboxRememberDraft();
+                      if(inboxDrafts.has(inboxContext()))throw Error("empty draft retained");
+                    }finally{[select.value,inboxConv,inboxSelectedAccount,field.value]=old;}}""")
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
