@@ -44,3 +44,40 @@ class FollowersTest(unittest.TestCase):
             csv=export_csv({"works":[],"start":a.isoformat(),"end":b.isoformat(),"followers":r}).decode("utf-8-sig")
             self.assertIn("净增粉",csv)
             self.assertIn("xhs,1,A,2026-12-03,95,100,95,-5",csv)
+
+    def test_latest_valid_fallback_and_future_only_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/"creatorhub.db"
+            with closing(sqlite3.connect(src)) as db,db:
+                db.execute("CREATE TABLE accountstatsnapshot(platform TEXT, account_id INTEGER,date TEXT,follower_count INTEGER)")
+                db.executemany("INSERT INTO accountstatsnapshot VALUES (?,?,?,?)",[
+                    ("xhs",1,"2026-09-01",100),
+                    ("xhs",1,"2026-11-31",999), # invalid calendar date
+                    ("xhs",1,"2026-12-02",101),
+                    ("xhs",1,"2026-12-02",102), # conflicting values
+                    ("xhs",1,"2026-12-03",0), # legacy default, not a valid observation
+                    ("xhs",1,"2026-12-04",999), # unfinished day
+                    ("xhs",2,"2026-12-01",80),
+                    ("xhs",2,"2026-12-03",90),
+                    ("xhs",3,"2026-12-03",0),
+                ])
+            directory={("xhs",str(i)):{} for i in range(1,4)}
+            a=datetime(2026,12,1,16,tzinfo=timezone.utc)
+            b=datetime(2026,12,3,16,tzinfo=timezone.utc)
+            now=datetime(2026,12,4,1,tzinfo=timezone.utc)
+            r=follower_report(src,a,b,directory,now=now)
+            stale,fresh,unknown=r["accounts"]
+            self.assertEqual((stale["latest_date"],stale["latest"]),("2026-09-01",100))
+            self.assertIsNone(stale["end"])
+            self.assertIsNone(stale["delta"])
+            self.assertEqual((fresh["end"],fresh["delta"]),(90,10))
+            self.assertIsNone(unknown["latest"])
+            self.assertIsNone(unknown["latest_date"])
+            self.assertEqual((r["end"],r["delta"],r["end_covered"],r["covered"]),(90,10,1,1))
+            self.assertEqual(r["trend"][-1],{"date":"2026-12-03","value":90,"covered":1})
+            future=follower_report(src,a+timedelta(days=10),b+timedelta(days=10),directory,now=now)
+            self.assertIsNone(future["end"])
+            self.assertIsNone(future["delta"])
+            self.assertEqual(future["end_covered"],0)
+            self.assertEqual(future["trend"],[])
+            self.assertEqual(future["accounts"][1]["latest"],90)
