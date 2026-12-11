@@ -307,3 +307,31 @@ class InboxTest(unittest.TestCase):
             db.execute("DELETE FROM dmconversation WHERE account_id=1")
         self.assertEqual(inbox.aggregate_conversations(self.source,leads=True),[])
         self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,archived=True,search="13800138000")],[1])
+
+    def test_contact_history_includes_older_verified_phones_and_latest_timestamp(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET text='电话13800138000' WHERE id IN (1,3)")
+            db.execute("UPDATE dmmessage SET text='13900000000' WHERE id=2")
+            db.execute("UPDATE dmmessage SET text='订单号：13700000000' WHERE id=5")
+            db.execute("UPDATE dmmessage SET text='13600000000' WHERE id=36")
+            db.execute("UPDATE dmmessage SET text='13500000000' WHERE id=37")
+        self.assertEqual(inbox.messages(self.source,1,"c:1",10)["contact_phones"],[])
+        with patch("mediahub.contact_details.phone_region",return_value="北京") as lookup:
+            history=inbox.contact_history(self.source,1,"c:1")
+            self.assertEqual(history,{"phones":[{"number":"13800138000","region":"北京","last_seen":3}],"truncated":False})
+            lookup.assert_called_once()
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmconversation WHERE account_id=1")
+        with patch("mediahub.contact_details.phone_region",return_value="北京"):
+            self.assertEqual(inbox.contact_history(self.source,1,"c:1"),history)
+        with self.assertRaises(ValueError):
+            inbox.contact_history(self.source,1,"other")
+
+
+    def test_leads_ignore_xhs_emoji_metadata(self):
+        payload='{"subType":"greeting","image":"https://example.invalid/13800138000","emojiKey":"[谢谢宝R]"}'
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET text=? WHERE id=37",(payload,))
+        self.assertEqual(inbox.aggregate_conversations(self.source,ident=2,leads=True),[])
+        self.assertEqual(inbox.contact_history(self.source,2,"c:1"),{"phones":[],"truncated":False})
+        self.assertEqual(inbox.messages(self.source,2,"c:1",10)["contact_phones"],[])

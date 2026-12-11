@@ -2,7 +2,7 @@
 from urllib.parse import quote
 from . import catalog
 from .native_gateway import dm_sync_result
-from .message_display import display_rows
+from .message_display import display_rows, display_message
 from .contact_details import nickname_rows, phone_details, phone_search, matches_phone
 import json
 import re
@@ -57,6 +57,13 @@ def conversations(source, ident):
 
 # Explicit lead filters inspect locally stored, verified inbound messages only.
 # Normal inbox refreshes do not scan historical message bodies.
+def matches_display_phone(platform,text,number):
+    # Never search hidden fields of a recognized structured emoji message.
+    if platform=="kuaishou":
+        return 0
+    return matches_phone(display_message(platform,text),number)
+
+
 def lead_filter(alias, enabled, number):
     if not enabled:
         return "",(),{}
@@ -66,8 +73,8 @@ def lead_filter(alias, enabled, number):
         WHERE m.account_id={alias}.account_id AND m.platform={alias}.platform
         AND m.conv_id={alias}.conv_id AND m.direction='in'
         AND COALESCE(TRIM(m.msg_id),'')!='' AND m.msg_id NOT LIKE 'last:%'
-        AND mediahub_matches_phone(m.text,?)=1)"""
-    return sql,(number,),{"functions":(("mediahub_matches_phone",2,matches_phone),)}
+        AND mediahub_matches_phone(m.platform,m.text,?)=1)"""
+    return sql,(number,),{"functions":(("mediahub_matches_phone",3,matches_display_phone),)}
 
 def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False,leads=False):
     """Experimental summaries only appear in an explicitly selected account."""
@@ -185,6 +192,33 @@ def messages(source,ident,conv_id,limit=30):
             "summary_count":sum(bool(r["summary_only"]) for r in window),
             "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
             "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
+
+def contact_history(source,ident,conv_id):
+    """Explicit, bounded lookup of stored verified inbound phone messages."""
+    a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
+    if a["platform"]=="kuaishou":
+        return {"phones":[],"truncated":False}
+    rows=catalog.rows(source,"""SELECT text,create_time FROM dmmessage
+        WHERE account_id=? AND platform=? AND conv_id=? AND direction='in'
+        AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%'
+        AND mediahub_matches_phone(platform,text,'')=1
+        ORDER BY create_time DESC,id DESC LIMIT 501""",
+        (ident,a["platform"],c["conv_id"]),
+        functions=(("mediahub_matches_phone",3,matches_display_phone),))
+    cache={}
+    contacts={}
+    truncated=len(rows)>500
+    for row in rows[:500]:
+        for phone in phone_details(display_message(a["platform"],row["text"]),cache=cache):
+            number=phone["number"]
+            if number in contacts:
+                continue
+            if len(contacts)>=100:
+                truncated=True
+                continue
+            stamp=row["create_time"]
+            contacts[number]={**phone,"last_seen":stamp if type(stamp) is int and stamp>0 else None}
+    return {"phones":list(contacts.values()),"truncated":truncated}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
