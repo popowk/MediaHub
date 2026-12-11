@@ -35,6 +35,11 @@ def main():
         upstream_thread.start()
         service=Workbench(source,root/"data"/"metrics.sqlite",upstream.server_address[1])
         now=datetime.now(timezone.utc)
+        yesterday=(now.astimezone(timezone(timedelta(hours=8))).date()-timedelta(days=1)).isoformat()
+        with sqlite3.connect(source) as fixture:
+            fixture.execute("CREATE TABLE accountstatsnapshot(platform TEXT,account_id INTEGER,date TEXT,follower_count INTEGER)")
+            fixture.executemany("INSERT INTO accountstatsnapshot VALUES (?,?,?,?)",[("douyin",1,yesterday,1000),("xhs",2,yesterday,800)])
+        fixture.close()
         for p,a,item,delta in [("douyin","1","demo-1",75),("xhs","2","demo-2",40)]:
             service.store.observe(p,a,item,now-timedelta(days=8),{"plays":100,"likes":10},"demo")
             service.store.observe(p,a,item,now-timedelta(days=1),{"plays":100+delta,"likes":20},"demo")
@@ -51,6 +56,11 @@ def main():
                 page.on("request",lambda req: initial_requests.append(req.url))
                 page.goto("http://127.0.0.1:"+str(server.server_address[1]))
                 expect(page.locator("#cards .kpi")).to_have_count(7)
+                expect(page.locator("#followers-panel")).to_be_visible()
+                expect(page.locator("#followers-summary")).to_contain_text("1,800")
+                expect(page.locator("#followers-accounts tr")).to_have_count(2)
+                expect(page.locator("#followers-accounts tr").last).to_contain_text("运营账号 B")
+                expect(page.locator("#followers-trend tr")).to_have_count(1)
                 expect(page.locator("#platform-chart .chart-row")).to_have_count(2)
                 expect(page.locator("#platform-chart .chart-value").first).to_have_text("175")
                 expect(page.locator("#cards .number").first).to_have_text("315")

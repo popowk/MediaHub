@@ -2,7 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from mediahub.followers import follower_report
 
@@ -24,15 +24,23 @@ class FollowersTest(unittest.TestCase):
                        ("xhs","3"):{"nickname":"C"},("xhs","4"):{"nickname":"D"}}
             a=datetime(2026,12,1,16,tzinfo=timezone.utc)
             b=datetime(2026,12,3,16,tzinfo=timezone.utc)
-            r=follower_report(src,a,b,directory)
+            now=datetime(2026,12,4,1,tzinfo=timezone.utc)
+            r=follower_report(src,a,b,directory,now=now)
             self.assertEqual((r["start_date"],r["end_date"]),("2026-12-01","2026-12-03"))
             self.assertEqual((r["end"],r["delta"],r["covered"],r["end_covered"]),(95,-5,1,1))
             self.assertEqual(r["total_accounts"],4)
             self.assertEqual(r["accounts"][0]["end"],None)
             self.assertEqual(r["trend"][-1],{"date":"2026-12-03","value":95,"covered":1})
-            scoped=follower_report(src,a,b,directory,"xhs",keys={("xhs","3")})
+            scoped=follower_report(src,a,b,directory,"xhs",keys={("xhs","3")},now=now)
             self.assertEqual(scoped["accounts"][0]["latest"],60)
             self.assertIsNone(scoped["delta"])
             self.assertIsNone(scoped["end"])
-            self.assertEqual(follower_report(src,a,a+__import__("datetime").timedelta(hours=1),directory)["covered"],0)
-            self.assertEqual(follower_report(Path(tmp)/"missing.db",a,b,directory)["covered"],0)
+            self.assertEqual(follower_report(src,a,a+timedelta(hours=1),directory,now=now)["covered"],0)
+            self.assertEqual(follower_report(Path(tmp)/"missing.db",a,b,directory,now=now)["covered"],0)
+            future=follower_report(src,a,b+timedelta(days=10),directory,now=now)
+            self.assertEqual(future["end_date"],"2026-12-03")
+            self.assertEqual(future["end"],95)
+            from mediahub.report import export_csv
+            csv=export_csv({"works":[],"start":a.isoformat(),"end":b.isoformat(),"followers":r}).decode("utf-8-sig")
+            self.assertIn("净增粉",csv)
+            self.assertIn("xhs,1,A,2026-12-03,95,100,95,-5",csv)

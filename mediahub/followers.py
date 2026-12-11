@@ -1,16 +1,17 @@
 """Daily follower snapshots are account-level, never work-level counters."""
 from contextlib import closing
-from datetime import timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 
 BEIJING = timezone(timedelta(hours=8))
 
-def follower_report(source, start, end, directory, platform="", account="", keys=None):
+def follower_report(source, start, end, directory, platform="", account="", keys=None, *, now=None):
     # A daily row is mutable during its Beijing calendar day. We cannot
     # reconstruct an intraday value from its creation time.
     first = start.astimezone(BEIJING).date() - timedelta(days=1)
-    last = end.astimezone(BEIJING).date() - timedelta(days=1)
+    today = (now or datetime.now(timezone.utc)).astimezone(BEIJING).date()
+    last = min(end.astimezone(BEIJING).date(), today) - timedelta(days=1)
     trend_start = max(first, last-timedelta(days=29))
     allowed = {k:v for k,v in directory.items() if
                (not platform or k[0]==platform) and (not account or k[1]==account)
@@ -34,8 +35,14 @@ def follower_report(source, start, end, directory, platform="", account="", keys
                 """,(last.isoformat(),last.isoformat(),trend_start.isoformat(),first.isoformat()))
                 for p,a,d,v in rows:
                     k=(p,str(a))
-                    if k in allowed and isinstance(d,str) and len(d)==10:
-                        snapshots.setdefault(k,{}).setdefault(d,set()).add(v if type(v) is int and v>0 else None)
+                    if k not in allowed or not isinstance(d,str) or len(d)!=10:
+                        continue
+                    try:
+                        if date.fromisoformat(d).isoformat()!=d:
+                            continue
+                    except ValueError:
+                        continue
+                    snapshots.setdefault(k,{}).setdefault(d,set()).add(v if type(v) is int and v>0 else None)
     def count(values):
         # Old snapshots default to zero; conflicting duplicate rows or zeros
         # cannot prove an actual zero-follower account.
@@ -54,7 +61,6 @@ def follower_report(source, start, end, directory, platform="", account="", keys
         for day,v in known.items():
             if trend_start.isoformat()<=day<=last.isoformat() and v is not None:
                 dates.setdefault(day,[]).append(v)
-    latest=[a["latest"] for a in accounts if a["latest"] is not None]
     changes=[a["delta"] for a in accounts if a["delta"] is not None]
     # For a cross-account total, use only the same end date. Never sum
     # observations from different days and call that a period endpoint.
