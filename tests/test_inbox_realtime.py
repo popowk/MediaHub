@@ -112,3 +112,29 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertEqual(task.public()["accounts"][0]["state"],"fallback")
             self.assertNotIn("last_event",task.public()["accounts"][0])
             self.assertEqual(response.readline.call_count,3)
+
+
+    def test_cancelled_worker_does_not_subscribe_or_process_last_event(self):
+        task=InboxRealtime(self.path)
+        stop=threading.Event()
+        stop.set()
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            task.run(self.wb,1,stop)
+            connection.assert_not_called()
+            stop.clear()
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            def cancel_on_read():
+                stop.set()
+                return b"\n"
+            # Trigger cancellation when the blank event separator arrives.
+            def read(*args):
+                if response.readline.call_count==1:
+                    return b"data: private-message\n"
+                return cancel_on_read()
+            response.readline.side_effect=read
+            task.run(self.wb,1,stop)
+            self.assertEqual(response.readline.call_count,2)
+            self.assertNotIn("last_event",task.public()["accounts"][0])
+            connection.return_value.close.assert_called_once()
