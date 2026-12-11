@@ -99,6 +99,48 @@ class InstallTest(unittest.TestCase):
             if os.name!="nt":
                 self.assertEqual((root/"start.sh").stat().st_mode & 0o777,0o755)
 
+    def test_manifest_update_skips_identical_files_and_rolls_back_changed_only(self):
+        import hashlib
+        import os
+        from mediahub.install_update import atomic_write
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"mediahub").mkdir()
+            unchanged=root/"mediahub"/"__init__.py"
+            unchanged.write_bytes(b"VALUE=1")
+            (root/"bootstrap.py").write_bytes(b"print('old')")
+            (root/"start.sh").write_bytes(b"#!/bin/sh\\n")
+            if os.name!="nt":
+                (root/"start.sh").chmod(0o644)
+            initial_stat=unchanged.stat()
+            new={"bootstrap.py":b"print('new')","mediahub/__init__.py":b"VALUE=1",
+                 "start.sh":b"#!/bin/sh\\n"}
+            marker={"tag":"v0.2.0","sha":"a"*40,
+                    "managed_files":{k:hashlib.sha256(v).hexdigest() for k,v in new.items()}}
+            archive=root/"download.zip"
+            with zipfile.ZipFile(archive,"w") as z:
+                for name,raw in new.items():
+                    z.writestr(name,raw)
+                z.writestr("release-info.json",json.dumps(marker))
+            with patch("mediahub.install_update.verify",return_value=marker), patch(
+                    "mediahub.install_update.atomic_write",wraps=atomic_write) as write:
+                ident=install(root,archive)
+                self.assertNotIn(unchanged,[call.args[0] for call in write.call_args_list])
+            folder=root/"data"/"rollbacks"/ident
+            journal=json.loads((folder/"journal.json").read_text(encoding="utf-8"))
+            names={entry["name"] for entry in journal["files"]}
+            self.assertNotIn("mediahub/__init__.py",names)
+            self.assertIn("bootstrap.py",names)
+            self.assertIn("release-info.json",names)
+            if os.name!="nt":
+                self.assertIn("start.sh",names)
+                self.assertEqual((root/"start.sh").stat().st_mode & 0o777,0o755)
+            restore(root,folder)
+            self.assertEqual((root/"bootstrap.py").read_bytes(),b"print('old')")
+            self.assertEqual(unchanged.stat().st_mtime_ns,initial_stat.st_mtime_ns)
+            if os.name!="nt":
+                self.assertEqual((root/"start.sh").stat().st_mode & 0o777,0o644)
+
     def test_invalid_destination_preflight_does_not_create_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
