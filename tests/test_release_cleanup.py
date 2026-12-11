@@ -84,7 +84,7 @@ class ReleaseCleanupTest(unittest.TestCase):
         tags={old["tag_name"]:"b"*40,new["tag_name"]:"a"*40}
         def git(*args):
             if args[0]=="ls-remote":
-                return "a"*40+"\\t"+args[-1]
+                return tags[args[-1].removeprefix("refs/tags/")]+"\t"+args[-1]
             return tags[args[-1].removeprefix("refs/tags/")]
         with patch.dict(prune.os.environ,{"GITHUB_REPOSITORY":prune.REPO}),patch.object(
                 prune,"api",side_effect=[[[old,new]],new,new,old]) as api,patch.object(
