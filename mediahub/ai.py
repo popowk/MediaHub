@@ -45,6 +45,27 @@ class ModelConfig:
         return self.base_url.rstrip("/") + "/chat/completions"
 
 
+def follower_evidence(report):
+    """Whitelist account-level totals; never expose account names or IDs."""
+    source=report.get("followers")
+    if not source:
+        return None
+    data={k:source[k] for k in ("start_date","end_date","total_accounts","end",
+                                "end_covered","delta","covered","method")}
+    data["trend"]=[{k:r[k] for k in ("date","value","covered")} for r in source["trend"][-30:]]
+    groups={}
+    for row in source["accounts"]:
+        groups.setdefault(row["platform"],[]).append(row)
+    data["platforms"]=[]
+    for platform,rows in sorted(groups.items()):
+        ends=[r["end"] for r in rows if r["end"] is not None]
+        changes=[r["delta"] for r in rows if r["delta"] is not None]
+        data["platforms"].append({"platform":platform,"total_accounts":len(rows),
+                                  "end":sum(ends) if ends else None,"end_covered":len(ends),
+                                  "delta":sum(changes) if changes else None,"covered":len(changes)})
+    return data
+
+
 def evidence(report):
     # No account IDs, work IDs, titles, private messages, or credentials.
     # Limit account rows and identify them only by anonymous sequence numbers.
@@ -57,7 +78,9 @@ def evidence(report):
         comparison={k:v for k,v in comparison.items() if k not in ("accounts","account_groups")}
         comparison["accounts"]=[{"label":labels[(r["platform"],r["account_id"])],"platform":r["platform"],"metrics":r["metrics"]} for r in report["comparison"].get("accounts",[]) if (r["platform"],r["account_id"]) in labels]
         comparison["account_groups"]=[{"label":group_labels[r["group"]],"metrics":r["metrics"]} for r in report["comparison"].get("account_groups",[]) if r["group"] in group_labels]
+    followers=follower_evidence(report)
     return {
+        **({"followers":followers} if followers is not None else {}),
         "start": report["start"], "end": report["end"],
         "method": report["method"], "work_count": report["work_count"],
         "account_count": report["account_count"], "totals": report["totals"],
@@ -80,7 +103,7 @@ SYSTEM = """你是新媒体运营分析助手。依据给定的结构化观测�
 所有数值必须来自证据；不得把缺失、来源变化或无新观测视为零，不得将播放、
 曝光、阅读混为一谈，不得凭空推断内容选题、因果关系、环比或用户人数。仅在 comparison 存在时分析周期对比，明确同作品匹配范围，不把匹配范围当成全平台增长。
 覆盖不足时明确注明；累计下降标记为数据回落，不解释成真实负播放。期末累计指标可独立用于现状分析，不等于区间新增。weekly 中上周为完整北京时间自然周，本周仅截至当前统计时刻；分别说明两周累计、可计算增量和覆盖范围，不对未结束周与完整周计算环比。缺少历史快照时直接分析已知累计指标并说明不能判断增长，禁止编造历史。
-无证据的建议只能写成待验证假设。区分事实与假设，不编造目标值、受众画像或作品主题。使用 Markdown 二级标题和短段落，不输出 HTML，不重复完整数据表。"""
+followers 是独立账号级粉丝统计，不属于作品指标。净增粉允许负数；仅使用有效期初、期末快照，覆盖账号变化时不可把趋势合计之差当成净增粉。不要将部分账号期末合计描述为全量粉丝。\n无证据的建议只能写成待验证假设。区分事实与假设，不编造目标值、受众画像或作品主题。使用 Markdown 二级标题和短段落，不输出 HTML，不重复完整数据表。"""
 
 
 REPORT_STYLES = {
@@ -90,6 +113,9 @@ REPORT_STYLES = {
 }
 
 def has_report_metrics(report):
+    followers=report.get("followers") or {}
+    if followers.get("end") is not None or followers.get("delta") is not None or followers.get("trend"):
+        return True
     periods=[report]+[report["weekly"][key] for key in ("previous","current") if report.get("weekly")]
     return any(m.get("end") is not None or m.get("delta") is not None
                for p in periods for m in p["totals"].values())
