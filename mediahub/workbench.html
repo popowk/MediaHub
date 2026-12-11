@@ -449,6 +449,7 @@ function updateAccountSyncState(){
    const caption=b.closest("td").querySelector(".sync-inline");caption.dataset.state=state;
    caption.textContent=row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"";
    caption.title=row?.detail||"";
+   if(row&&["failed","uncertain","skipped"].includes(state)&&row.detail){caption.textContent+=" · "+row.detail;caption.style.whiteSpace="normal";}else caption.style.whiteSpace="";
  }
  $("account-sync-history-count").textContent=accountSyncData.runs.length?accountSyncData.runs.length+" 条记录":"";
 }
