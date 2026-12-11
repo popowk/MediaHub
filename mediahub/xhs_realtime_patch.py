@@ -224,6 +224,62 @@ def transform_identity(raw, original_sha, edits, relative):
     return candidate,"applied"
 
 
+UNREAD_CONSISTENCY_EDITS = {
+  "app/engine/dm_automation.py": [
+    [
+      "                        if counts and counts != previous:\n",
+      "                        if counts:\n"
+    ],
+    [
+      "                        setattr(old, field, item.get(field) or (0 if field in {\n                            \"last_time\", \"unread_count\"} else \"\"))",
+      "                        if field == \"unread_count\" and not item.get(\"unread_observed\", True):\n                            continue\n                        setattr(old, field, item.get(field) or (0 if field in {\n                            \"last_time\", \"unread_count\"} else \"\"))"
+    ],
+    [
+      "                        cache[\"unread\"] = body\n                        counts = unread_counts(body)",
+      "                        cache[\"unread\"] = body\n                        cache[\"native_unread_at\"] = time.monotonic()\n                        counts = unread_counts(body)"
+    ]
+  ],
+  "app/browser/xhs_im.py": [
+    [
+      "        unread = item.get(\"unread_count\")\n        if unread is None:\n            unread = unread_map.get(peer_uid, unread_map.get(conv_id, 0))\n        if isinstance(unread, dict):\n            unread = unread.get(\"count\") or unread.get(\"unread_count\") or 0\n        try:\n            unread = max(0, int(unread or 0))\n        except (TypeError, ValueError):\n            unread = 0",
+      "        from mediahub.xhs_unread import conversation_unread\n        unread = conversation_unread(item, unread_map, peer_uid, conv_id)"
+    ],
+    [
+      "            \"unread_count\": unread,\n            \"conv_short_id\": \"\",",
+      "            \"unread_count\": unread if unread is not None else 0,\n            \"unread_observed\": unread is not None,\n            \"conv_short_id\": \"\","
+    ],
+    [
+      "        for payload in payloads:\n            if payload.get(\"success\") is False",
+      "        if time.monotonic() - cache.get(\"native_unread_at\", -1e9) <= 10:\n            unread_payload = cache.get(\"unread\", unread_payload)\n        for payload in payloads:\n            if payload.get(\"success\") is False"
+    ]
+  ]
+}
+
+def transform_consistent_unread(raw, original_sha, edits, relative):
+    pairs=[(a.encode(),b.encode()) for a,b in UNREAD_CONSISTENCY_EDITS.get(relative,())]
+    lf=raw.replace(b"\r\n",b"\n")
+    previous=lf
+    for old,new in reversed(pairs):
+        if previous.count(new)!=1:
+            break
+        previous=previous.replace(new,old,1)
+    else:
+        if transform_identity(previous,original_sha,edits,relative)==(None,"already_fixed"):
+            return None,"already_fixed"
+    changed,status=transform_identity(raw,original_sha,edits,relative)
+    if status not in ("applied","already_fixed"):
+        return changed,status
+    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
+    for old,new in pairs:
+        if candidate.count(old)!=1:
+            return None,"skipped_unrecognized_source"
+        candidate=candidate.replace(old,new,1)
+    if b"\r\n" in raw:
+        candidate=candidate.replace(b"\n",b"\r\n")
+    compile(candidate,"<xhs-unread-consistency>","exec")
+    return candidate,"applied"
+
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -232,7 +288,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_identity(raw, original_sha, edits, relative)
+        changed, status = transform_consistent_unread(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:
