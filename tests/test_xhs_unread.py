@@ -33,6 +33,19 @@ class NativeUnreadTest(unittest.TestCase):
             receiver.publish.assert_called_once_with(7,{"type":"unread","account_id":7,"conv_id":"conversation","unread_count":2})
             self.assertFalse(apply_native_unread(7,{"peer":2},{"peer":2}))
             self.assertEqual(receiver.publish.call_count,1)
+            row.unread_count=0  # Stale periodic snapshot must not suppress native correction.
+            self.assertFalse(apply_native_unread(7,{"peer":2},{"peer":2}))
+            self.assertEqual(row.unread_count,2)
+            self.assertEqual(receiver.publish.call_count,2)
             self.assertFalse(apply_native_unread(7,{"peer":0},{"peer":2}))
             self.assertEqual(row.unread_count,0)
-            self.assertEqual(receiver.publish.call_count,2)
+            self.assertEqual(receiver.publish.call_count,3)
+
+
+    def test_missing_and_conflicting_counts_are_not_zero(self):
+        from mediahub.xhs_unread import conversation_unread
+        self.assertEqual(conversation_unread({"unread_count":0},{"peer":3},"peer","conv"),3)
+        self.assertEqual(conversation_unread({"unread_count":5},{"peer":0},"peer","conv"),0)
+        self.assertIsNone(conversation_unread({},{},"peer","conv"))
+        self.assertIsNone(conversation_unread({"unread_count":2},{"peer":3,"conv":0},"peer","conv"))
+        self.assertEqual(conversation_unread({"unread_count":"4"},{},"peer","conv"),4)

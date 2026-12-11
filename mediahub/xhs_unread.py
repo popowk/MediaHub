@@ -22,6 +22,25 @@ def unread_counts(payload):
     return result
 
 
+def explicit_count(value):
+    if isinstance(value,dict):
+        value=value.get("count",value.get("unread_count"))
+    if isinstance(value,str) and 1<=len(value)<=6 and value.isascii() and value.isdecimal():
+        value=int(value)
+    return value if type(value) is int and 0<=value<=100000 else None
+
+
+def conversation_unread(item, counts, peer, conv):
+    """A native unread map takes priority over an older conversation preview."""
+    observed={explicit_count(counts[k]) for k in {peer,conv} if k and k in counts}
+    observed.discard(None)
+    if len(observed)==1:
+        return observed.pop()
+    if len(observed)>1:
+        return None
+    return explicit_count(item.get("unread_count"))
+
+
 def apply_native_unread(account_id, counts, previous):
     """Update known scoped conversation badges from explicit platform counts.
     A new positive count wakes guarded history collection; no synthetic messages.
@@ -35,10 +54,11 @@ def apply_native_unread(account_id, counts, previous):
         rows=db.exec(select(DmConversation).where(
             DmConversation.account_id==account_id,DmConversation.platform=="xhs")).all()
         for row in rows:
-            key=next((k for k in (row.conv_id,row.peer_uid) if k and k in counts),None)
-            if key is None or previous.get(key)==counts[key]:
+            count=conversation_unread({},counts,row.peer_uid,row.conv_id)
+            if count is None:
                 continue
-            count=counts[key]
+            # A periodic stale snapshot may have overwritten the DB after the
+            # previous native frame. Compare with the actual stored count.
             if row.unread_count!=count:
                 row.unread_count=count
                 db.add(row)
