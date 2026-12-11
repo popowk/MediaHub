@@ -11,7 +11,7 @@ from .diagnostics import record, display
 HOURS=(1,3,6,12,24)
 DEFAULT_HOURS=1
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
-ACTIVE={"queued","running","waiting","paused"}
+ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
 
 def tasks(port):
@@ -66,11 +66,12 @@ class AccountSync:
         # A missing plan means automatic by default. An explicit disabled
         # plan or a longer operator-selected interval is never overwritten.
         with self.lock,closing(self.connect()) as db,db:
-            for a in accounts:
-                if (a.get("platform") in AUTO_PLATFORMS and a.get("status")=="active"
-                        and type(a.get("id")) is int and a["id"]>0):
-                    db.execute("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",
-                               (a["id"],a["platform"],DEFAULT_HOURS,1,now))
+            existing={r[0] for r in db.execute("SELECT account_id FROM account_sync_plan")}
+            missing=[(a["id"],a["platform"],DEFAULT_HOURS,1,now) for a in accounts
+                     if a.get("platform") in AUTO_PLATFORMS and a.get("status")=="active"
+                     and type(a.get("id")) is int and a["id"]>0 and a["id"] not in existing]
+            if missing:
+                db.executemany("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",missing)
 
     def finish(self,ident,status,detail,now):
         with closing(self.connect()) as db,db:
@@ -89,7 +90,8 @@ class AccountSync:
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
                 if status=="completed":
-                    result=(task.get("extra") or {}).get("result") or {}
+                    extra=task.get("extra")
+                    result=extra.get("result") if isinstance(extra,dict) else None
                     if isinstance(result,dict):
                         counts=[result.get(k) for k in ("fetched","added")]
                         if all(type(v) is int and v>=0 for v in counts):
@@ -100,15 +102,17 @@ class AccountSync:
                 self.finish(row["id"],"uncertain","未找到对应的上游终态，任务结果未知；不会立即重试",now)
         return completed
 
-    def submit(self,wb,account_id,trigger="manual",now=None,progress=None):
+    def submit(self,wb,account_id,trigger="manual",now=None,progress=None,*,_accounts=None):
         now=time.time() if now is None else now
         with self.lock:
             wb.upstream_status.require()
-            account=next((a for a in catalog.accounts(wb.source) if a["id"]==account_id and a["status"]=="active"),None)
+            accounts=catalog.accounts(wb.source) if _accounts is None else _accounts
+            account=next((a for a in accounts if a["id"]==account_id and a["status"]=="active"),None)
             if type(account_id) is not int or account is None:
                 raise ValueError("account missing or inactive")
             progress=tasks(wb.upstream_port) if progress is None else progress
-            self.reconcile(progress,now)
+            if self.reconcile(progress,now):
+                wb.refresh()
             # A single active works sync across accounts, including upstream UI.
             if any(t.get("status") not in TERMINAL for t in progress.values()):
                 return {"accepted":False,"status":"busy","message":"已有作品同步任务，稍后再试"}
@@ -162,4 +166,4 @@ class AccountSync:
                         db.execute("INSERT INTO account_sync_run(account_id,platform,trigger,started,status,detail,finished) VALUES (?,?,?,?,?,?,?)",
                             (due["account_id"],due["platform"],"auto",now,"skipped","账号不存在、身份变化或登录失效，暂缓同步",now))
                     return
-                self.submit(wb,due["account_id"],"auto",now,progress)
+                self.submit(wb,due["account_id"],"auto",now,progress,_accounts=accounts)
