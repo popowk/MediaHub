@@ -27,3 +27,16 @@ class ContactDetailsTest(unittest.TestCase):
             self.assertEqual(rows,[{"number":"13800138000","region":"北京"}])
             self.assertEqual(phone_details("电话138\u00a00013\u202f8000",cache=cache),rows)
             lookup.assert_called_once_with("13800138000")
+
+    def test_preserve_nickname_only_for_same_verified_peer(self):
+        from types import SimpleNamespace
+        from mediahub.contact_details import preserve_nickname
+        previous=SimpleNamespace(conv_id="c",peer_uid="uid",peer_sec_uid="sec",peer_nickname="客户甲")
+        base={"conv_id":"c","peer_uid":"uid","peer_sec_uid":"sec","peer_nickname":""}
+        self.assertEqual(preserve_nickname(base,previous),"客户甲")
+        self.assertEqual(preserve_nickname({**base,"peer_nickname":"新昵称"},previous),"新昵称")
+        self.assertEqual(preserve_nickname({**base,"peer_nickname":"未知客户"},previous),"客户甲")
+        self.assertEqual(preserve_nickname({**base,"peer_sec_uid":"conflict"},previous),"")
+        self.assertEqual(preserve_nickname({**base,"peer_uid":"","peer_sec_uid":""},previous),"")
+        self.assertEqual(preserve_nickname({**base,"conv_id":"different"},previous),"")
+        self.assertEqual(preserve_nickname(base,None),"")
