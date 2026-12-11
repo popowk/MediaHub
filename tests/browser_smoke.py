@@ -336,6 +336,9 @@ def main():
                 expect(page.locator("#inbox-receive-summary")).to_contain_text("自动收取")
                 page.locator("#inbox-receive-settings summary").click()
                 expect(page.locator("#inbox-receive-settings")).to_have_attribute("open","")
+                expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(4)
+                for control,status in (("inbox-auto","inbox-poll-status"),("inbox-realtime","inbox-realtime-status"),("inbox-xhs-realtime","inbox-xhs-realtime-status")):
+                    assert page.locator("#"+control).evaluate("(node,id)=>node.closest('.inbox-setting-row').contains(document.getElementById(id))",status)
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
