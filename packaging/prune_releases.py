@@ -84,6 +84,19 @@ def tag_commit(name):
     return git("rev-parse","refs/tags/"+name+"^{commit}")
 
 
+def retained_commit(item, tags):
+    """Trust only a complete release whose tag resolves to its published SHA."""
+    name=item.get("tag_name")
+    target=item.get("target_commitish")
+    if (not channel(item) or not complete(item) or name not in tags
+            or not isinstance(target,str) or not re.fullmatch(r"[0-9a-f]{40}",target)):
+        raise RuntimeError("cannot verify retained release and tag; preserve history")
+    ref="refs/tags/"+name
+    if git("rev-parse",ref)!=tags[name] or tag_commit(name)!=target:
+        raise RuntimeError("retained release tag does not match published commit; preserve history")
+    return target
+
+
 def ancestor(old,new):
     result=subprocess.run(["git","merge-base","--is-ancestor",old,new],check=False)
     if result.returncode not in (0,1):
@@ -106,9 +119,9 @@ def prune_tags(path,keep,deleted):
     for retained in keep:
         fresh=api(path+"/"+str(retained["id"]))
         name=retained["tag_name"]
-        if not complete(fresh) or fresh.get("tag_name")!=name or name not in tags:
+        if fresh.get("tag_name")!=name or channel(fresh)!=channel(retained):
             raise RuntimeError("retained release or tag changed; abort tag cleanup")
-        newest=tag_commit(name)
+        newest=retained_commit(fresh,tags)
         for old,sha in tags.items():
             if old in protected or old==name:
                 continue
@@ -136,16 +149,38 @@ def main():
     releases = [item for page in pages for item in page]
     keep, remove = cleanup_plan(releases)
     print("Keeping complete releases:", [r["tag_name"] for r in keep], flush=True)
+    # Validate every retained tag before the first destructive action.
+    # A missing or mismatched published tag must not cost a recovery package.
+    tags=tag_snapshot() if keep else {}
+    verified={}
+    for retained in keep:
+        fresh=api(path+"/"+str(retained["id"]))
+        if fresh.get("tag_name")!=retained["tag_name"] or channel(fresh)!=channel(retained):
+            raise RuntimeError("retained release changed; preserve history")
+        verified[retained["id"]]=retained_commit(fresh,tags)
     deleted={}
     for old in remove:
         # Recheck the retained release and the specific old release before mutation.
         retained = next(r for r in keep if channel(r) == channel(old))
         current = api(path+"/"+str(retained["id"]))
         candidate = api(path+"/"+str(old["id"]))
-        if (not complete(current) or channel(current) != channel(candidate)
+        if (not complete(current) or current.get("tag_name")!=retained["tag_name"]
+                or channel(current)!=channel(retained) or channel(current) != channel(candidate)
                 or channel(candidate) is None or rank(candidate) >= rank(current)
-                or candidate["tag_name"] != old["tag_name"]):
+                or candidate["tag_name"] != old["tag_name"]
+                or current.get("target_commitish")!=verified[retained["id"]]):
             raise RuntimeError("release changed during cleanup; aborting")
+        # Re-read the retained remote ref before deleting the old release.
+        ref="refs/tags/"+current["tag_name"]
+        if git("ls-remote","--refs","origin",ref)!=tags[current["tag_name"]]+"\t"+ref:
+            raise RuntimeError("retained tag changed during cleanup; aborting")
+        old_name=candidate["tag_name"]
+        old_ref="refs/tags/"+old_name
+        if (old_name not in tags or git("rev-parse",old_ref)!=tags[old_name]
+                or git("ls-remote","--refs","origin",old_ref)!=tags[old_name]+"\t"+old_ref
+                or not ancestor(tag_commit(old_name),verified[retained["id"]])):
+            print("Preserving release with unverifiable or divergent tag:",old_name,flush=True)
+            continue
         api(path+"/"+str(old["id"]), "-X", "DELETE")
         print("Deleted old release and assets:", old["tag_name"], flush=True)
         deleted[old["tag_name"]]=channel(old)
