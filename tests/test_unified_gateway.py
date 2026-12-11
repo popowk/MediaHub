@@ -544,6 +544,19 @@ class UnifiedGatewayTest(unittest.TestCase):
                             with self.assertRaises(HTTPError) as err:
                                 OPENER.open(Request(base+"/creatorhub/api/browser-runtimes",method="POST",data=b"{}",headers={"Authorization":authorization,"Origin":base}),timeout=5)
                             self.assertEqual(err.exception.code,403)
+                            for method,path in (
+                                ("GET","/api/external-browsers/adspower/profiles"),
+                                ("POST","/api/external-browsers/adspower/import-account"),
+                                ("POST","/api/external-browsers/adspower/test"),
+                                ("PUT","/api/external-browsers/adspower/config"),
+                                ("PUT","/api/accounts/1/browser-backend"),
+                                ("GET","/api/%65xternal-browsers/adspower/profiles"),
+                            ):
+                                with self.subTest(path=path),self.assertRaises(HTTPError) as blocked:
+                                    OPENER.open(Request(base+"/creatorhub"+path,method=method,
+                                        data=None if method=="GET" else b"{}",
+                                        headers={"Authorization":authorization,"Origin":base}),timeout=5)
+                                self.assertEqual(blocked.exception.code,403)
                         else:
                             with self.assertRaises(HTTPError) as err:
                                 OPENER.open(req,timeout=5)

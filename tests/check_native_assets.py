@@ -11,8 +11,11 @@ class Assets(HTMLParser):
     def __init__(self):
         super().__init__()
         self.urls=[]
+        self.tabs=set()
     def handle_starttag(self,tag,attrs):
         values=dict(attrs)
+        if values.get("data-tab"):
+            self.tabs.add(values["data-tab"])
         if tag=="script" and values.get("src"):
             self.urls.append(values["src"])
         elif tag=="link" and values.get("href"):
@@ -28,6 +31,10 @@ def main():
     assert b"mediahub-embed-style" in transformed and b"CreatorHub" in transformed
     adapted.feed(transformed.decode("utf-8"))
     assert original.urls and len(original.urls)==len(adapted.urls)
+    assert "growth-monitor" in original.tabs and original.tabs==adapted.tabs
+    assert b'data-panel="growth-monitor"' in transformed
+    # New growth monitor must remain reachable in both navigation modes.
+    assert b'.navitem[data-tab="growth-monitor"]' not in transformed.split(b'<style id="mediahub-embed-style">',1)[1].split(b'</style>',1)[0]
     for before,after in zip(original.urls,adapted.urls):
         if before.startswith("/static/"):
             assert after=="/creatorhub"+before,(before,after)

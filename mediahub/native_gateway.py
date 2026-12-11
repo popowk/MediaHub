@@ -23,7 +23,7 @@ ROOT_LITERAL=re.compile(r"""(?P<lead>["'\x60]|url\(\s*)(?P<root>/(?:api|static|g
 TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","application/x-javascript","application/json"}
 # Known route words only; never write query strings, credentials, arbitrary
 # IDs or upstream response bodies to the shared application log.
-ROUTE_WORDS=set("creatorhub api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers adspower config".split())
+ROUTE_WORDS=set("creatorhub api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers adspower config profiles import-account growth-watches capabilities alerts health-summary adopt-account scan trend compare export.xlsx trend.csv parse-link".split())
 
 def safe_route(path):
     return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
@@ -165,9 +165,14 @@ def _native_request(handler,wb,access):
     # The read-only runtime catalog is needed by the original accounts UI.
     # Retain the host-side operation restrictions, including encoded paths.
     runtime_catalog=decoded=="/api/browser-runtimes" and handler.command in ("GET","HEAD")
+    # AdsPower replaces BitBrowser in CreatorHub v0.11. Its profile listing,
+    # imports, connection tests and configuration writes touch the host's
+    # browser environment. Keep only the sanitized config read available.
+    external_config=decoded=="/api/external-browsers/adspower/config" and handler.command in ("GET","HEAD")
     if access.lan and (decoded.startswith(("/api/login/","/api/browser/"))
                        or (decoded.startswith("/api/browser-runtimes") and not runtime_catalog)
-                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser)(?:/|$)",decoded)):
+                       or (decoded.startswith("/api/external-browsers/") and not external_config)
+                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser|browser-backend)(?:/|$)",decoded)):
         gateway_error(handler,wb,decoded,403,"此操作需要在运行 MediaHub 的电脑上进行")
         return True
     if handler.headers.get("Upgrade") or handler.headers.get("Transfer-Encoding"):
