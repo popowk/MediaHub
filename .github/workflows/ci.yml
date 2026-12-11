@@ -21,7 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install 'openpyxl>=3.1,<4' 'python-docx>=1.1,<2'
+      - run: python -m pip install 'openpyxl>=3.1,<4' 'python-docx>=1.1,<2' 'phonenumbers==9.0.45'
+      - name: Verify real offline Chinese phone attribution
+        run: python -c "from mediahub.contact_details import require_phone_metadata; require_phone_metadata()"
       - name: Verify native Cocoa dependencies
         if: runner.os == 'macOS'
         run: |

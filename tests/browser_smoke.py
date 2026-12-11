@@ -259,7 +259,8 @@ def main():
                     unread=q.get("unread",["0"])[0]=="1"
                     search=q.get("search",[""])[0]
                     archived=q.get("archived",["0"])[0]=="1"
-                    route.fulfill(json=[c for c in conversations if bool(c.get("archived"))==archived and ((scope=="all" and c["platform"] not in ("kuaishou","shipinhao")) or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not search or search in c["peer_nickname"])])
+                    leads=q.get("leads",["0"])[0]=="1"
+                    route.fulfill(json=[c for c in conversations if bool(c.get("archived"))==archived and ((scope=="all" and c["platform"] not in ("kuaishou","shipinhao")) or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not leads or c["account_id"]==1 and not archived) and (not search or search in c["peer_nickname"] or search=="13800138000" and c["account_id"]==1 and not archived)])
                 page.route("**/api/inbox/aggregate?*",aggregate)
                 reads=[]
                 def mark_read(route):
@@ -361,6 +362,15 @@ def main():
                 expect(page.locator("#inbox-receive-settings")).not_to_have_attribute("open","")
                 page.locator("#inbox-account").select_option("all")
                 expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                page.locator("#inbox-leads-only").check()
+                expect(page.locator("#inbox-conversations button")).to_have_count(1)
+                page.locator("#inbox-leads-only").uncheck()
+                expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                page.locator("#inbox-search").fill("13800138000")
+                expect(page.locator("#inbox-conversations button").filter(has_text="客户 A")).to_have_count(1)
+                expect(page.locator("#inbox-conversations button")).to_have_count(1)
+                page.locator("#inbox-search").fill("")
+                expect(page.locator("#inbox-conversations button")).to_have_count(2)
                 page.locator("#inbox-unread-only").check()
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
                 page.locator("#inbox-unread-only").uncheck()
@@ -375,6 +385,7 @@ def main():
                 page.locator("#inbox-conversations button").first.click()
                 expect(page.locator("#inbox-peer")).to_contain_text("运营账号 A")
                 expect(page.locator("#inbox-contact-phones")).to_contain_text("13800138000（北京）")
+                expect(page.locator("#inbox-contact-phones button")).to_have_text("复制")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
                 # Identical local snapshots should not rebuild the conversation
                 # list or chat bubble DOM (and should retain scroll position).

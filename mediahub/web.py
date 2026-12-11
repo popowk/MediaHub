@@ -438,9 +438,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             scope=param("account","all")
                             unread=param("unread","0")
                             archived=param("archived","0")
-                            if unread not in ("0","1") or archived not in ("0","1"):
+                            leads=param("leads","0")
+                            if unread not in ("0","1") or archived not in ("0","1") or leads not in ("0","1"):
                                 raise ValueError("无效会话筛选")
-                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1")
+                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1",leads=leads=="1")
                         elif parts.path.endswith("/reply-status"):
                             result=inbox.reply_status(workbench.source,int(param("account")),param("conv"))
                         else:
