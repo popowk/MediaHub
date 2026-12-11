@@ -44,8 +44,17 @@ def main_ci_state(runs):
     runs=[r for r in runs if r.get("head_branch")=="main" and r.get("event") in ("push","workflow_dispatch")]
     if not runs:
         return "missing"
-    last=max(runs,key=lambda r:(r.get("run_number",0),r.get("run_attempt",0)))
-    return last.get("conclusion") if last.get("status")=="completed" else "running"
+    ordered=sorted(runs,key=lambda r:(r.get("run_number",0),r.get("run_attempt",0)),reverse=True)
+    transient={"cancelled","timed_out","stale"}
+    # A cancelled duplicate cannot invalidate a successful test of this
+    # exact SHA. Still block newer active runs or genuine test failures.
+    for run in ordered:
+        if run.get("status")!="completed":
+            return "running"
+        conclusion=run.get("conclusion")
+        if conclusion not in transient:
+            return conclusion or "failure"
+    return ordered[0].get("conclusion")
 
 def dispatch():
     subprocess.run(["gh","workflow","run","ci.yml","--repo",REPO,"--ref","main"],check=True)

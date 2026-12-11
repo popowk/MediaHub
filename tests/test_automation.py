@@ -56,3 +56,15 @@ class AutomationTest(unittest.TestCase):
             with self.subTest(conclusion=conclusion), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"dispatch") as dispatch:
                 a.main()
                 self.assertEqual(dispatch.call_count,int(conclusion!="failure"))
+
+
+    def test_cancelled_duplicate_does_not_hide_success_or_failure(self):
+        green={"head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success","run_number":1}
+        cancelled={**green,"event":"push","conclusion":"cancelled","run_number":3}
+        failed={**green,"conclusion":"failure","run_number":2}
+        running={**green,"status":"in_progress","conclusion":None,"run_number":2}
+        self.assertEqual(a.main_ci_state([green,cancelled]),"success")
+        self.assertEqual(a.main_ci_state([green,failed,cancelled]),"failure")
+        self.assertEqual(a.main_ci_state([green,running,cancelled]),"running")
+        self.assertEqual(a.main_ci_state([cancelled]),"cancelled")
+        self.assertEqual(a.main_ci_state([green,{**green,"head_branch":"feature","conclusion":"failure","run_number":4}]),"success")
