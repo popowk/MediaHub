@@ -206,6 +206,13 @@ def main():
                 page.evaluate("""()=>{const row=document.querySelector("#account-sync-runs tr");
                   renderAccountSyncRuns(accountSyncData.runs);
                   if(row!==document.querySelector("#account-sync-runs tr"))throw Error("unchanged sync history rendered again");}""")
+                page.evaluate("""()=>{updateAccountSyncState();
+                    const observer=new MutationObserver(()=>{});
+                    const box=document.querySelector("#catalog-accounts");
+                    observer.observe(box,{subtree:true,childList:true,attributes:true,characterData:true});
+                    updateAccountSyncState();
+                    const mutations=observer.takeRecords();observer.disconnect();
+                    if(mutations.length)throw Error("unchanged account status mutated DOM");}""")
                 page.locator('.nav-button[data-tab="work-list"]').click()
                 expect(page.locator("#catalog-works tr")).to_have_count(2)
                 expect(page.locator("#catalog-works tr").first.locator("td")).to_have_count(10)
