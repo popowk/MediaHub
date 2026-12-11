@@ -11,12 +11,14 @@ from urllib.error import HTTPError
 from .ai import NoRedirect
 from .metrics import PLATFORMS
 
-def rows(source, sql, params=()):
+def rows(source, sql, params=(), *, functions=()):
     source = Path(source).resolve()
     if not source.is_file():
         return []
     with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
         db.row_factory=sqlite3.Row
+        for name,arity,callback in functions:
+            db.create_function(name,arity,callback,deterministic=True)
         return [dict(r) for r in db.execute(sql,params)]
 
 def filter_platform(platform):

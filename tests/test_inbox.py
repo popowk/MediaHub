@@ -285,3 +285,25 @@ class InboxTest(unittest.TestCase):
             self.assertEqual(result["contact_phones"],[{"number":"13800138000","region":"北京"}])
             self.assertEqual(sum(bool(m.get("phones")) for m in result["messages"]),2)
             lookup.assert_called_once()
+
+    def test_lead_filter_searches_verified_inbound_history(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmmessage WHERE account_id=1")
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",[
+                (1,"douyin",1,"c:1","m1","in","电话：＋８６　１３８－００１３－８０００","text",1),
+                (2,"douyin",1,"c:1","m2","out","13900000000","text",2),
+                (3,"douyin",1,"c:1","last:c:1","in","13700000000","text",3),
+                (4,"douyin",1,"c:1","m4","in","订单号：13600000000","text",4),
+                (5,"douyin",1,"c:1","m5","unknown","13500000000","text",5),
+            ])
+        for query in ("13800138000","+86 138-0013-8000"):
+            rows=inbox.aggregate_conversations(self.source,search=query)
+            self.assertEqual([(r["account_id"],r["conv_id"]) for r in rows],[(1,"c:1")])
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,leads=True)],[1])
+        for query in ("13900000000","13700000000","13600000000","13500000000"):
+            self.assertEqual(inbox.aggregate_conversations(self.source,search=query),[])
+        self.assertEqual(inbox.aggregate_conversations(self.source,ident=2,leads=True),[])
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM dmconversation WHERE account_id=1")
+        self.assertEqual(inbox.aggregate_conversations(self.source,leads=True),[])
+        self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,archived=True,search="13800138000")],[1])

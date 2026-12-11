@@ -28,6 +28,15 @@ class ContactDetailsTest(unittest.TestCase):
             self.assertEqual(phone_details("电话138\u00a00013\u202f8000",cache=cache),rows)
             lookup.assert_called_once_with("13800138000")
 
+    def test_phone_matching_does_not_resolve_regions(self):
+        from mediahub.contact_details import phone_search, matches_phone
+        with patch("mediahub.contact_details.phone_region") as lookup:
+            self.assertEqual(phone_search("＋８６　１３８－００１３－８０００"),"13800138000")
+            self.assertEqual(phone_search("客户13800138000"),"")
+            self.assertEqual(matches_phone("电话：138-0013-8000","13800138000"),1)
+            self.assertEqual(matches_phone("订单号：13800138000",""),0)
+            lookup.assert_not_called()
+
     def test_preserve_nickname_only_for_same_verified_peer(self):
         from types import SimpleNamespace
         from mediahub.contact_details import preserve_nickname
