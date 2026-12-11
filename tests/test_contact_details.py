@@ -57,3 +57,29 @@ class ContactDetailsTest(unittest.TestCase):
             rows=phone_details("008613800138000，86 138-0013-8000，+86 13800138000")
             self.assertEqual(rows,[{"number":"13800138000","region":"北京"}])
             lookup.assert_called_once_with("13800138000")
+
+
+class XhsPeerIdentityTest(unittest.TestCase):
+    def test_peer_profile_matches_actual_customer(self):
+        from mediahub.contact_details import xhs_peer_name
+        self.assertEqual(xhs_peer_name({"info":{"nickname":"客户A"}},"u"),"客户A")
+        self.assertEqual(xhs_peer_name({"userInfo":{"userId":"u","nickName":"客户B"}},"u"),"客户B")
+        self.assertEqual(xhs_peer_name({"userInfo":{"userId":"other","nickName":"陌生人"}},"u"),"")
+        self.assertEqual(xhs_peer_name({"info":{"nickname":"u"}},"u"),"")
+        self.assertEqual(xhs_peer_name({"info":{"nickname":"小红书用户"}},"u"),"")
+
+    def test_partial_verified_peer_update(self):
+        from types import SimpleNamespace
+        from mediahub.contact_details import merge_verified_peer
+        old=SimpleNamespace(conv_id="c",peer_uid="u",peer_sec_uid="sec",peer_nickname="客户",peer_avatar="avatar")
+        self.assertEqual(merge_verified_peer({"conv_id":"c","peer_uid":"u"},old),{"conv_id":"c","peer_uid":"u","peer_sec_uid":"sec","peer_nickname":"客户","peer_avatar":"avatar"})
+        self.assertEqual(merge_verified_peer({"conv_id":"c","peer_uid":"other"},old),{"conv_id":"c","peer_uid":"other","peer_nickname":""})
+        self.assertEqual(merge_verified_peer({"conv_id":"c"},old),{"conv_id":"c","peer_nickname":""})
+
+    def test_only_verified_peer_message_is_inbound(self):
+        from mediahub.contact_details import xhs_message_direction
+        self.assertEqual(xhs_message_direction("u","me","u","me"),"in")
+        self.assertEqual(xhs_message_direction("me","u","u","me"),"out")
+        self.assertEqual(xhs_message_direction("u","","u",""),"in")
+        for sender,receiver in (("other","me"),("","me"),("u","other")):
+            self.assertEqual(xhs_message_direction(sender,receiver,"u","me"),"unknown")

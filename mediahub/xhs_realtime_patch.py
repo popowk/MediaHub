@@ -160,6 +160,70 @@ def transform_native(raw, original_sha, edits, relative):
     return candidate,"applied"
 
 
+IDENTITY_EDITS = {
+  "app/engine/dm_automation.py": [
+    [
+      "        self._pending_wakes[account_id] = (reason, delay)\n        previous = self._wake_tasks.get(account_id)",
+      "        pending = self._pending_wakes.get(account_id)\n        if pending is None or reason == \"push\" or pending[0] != \"push\":\n            self._pending_wakes[account_id] = (reason, delay)\n        previous = self._wake_tasks.get(account_id)"
+    ],
+    [
+      "                def on_websocket(socket: Any) -> None:\n                    url = str(getattr(socket, \"url\", \"\") or \"\")",
+      "                def on_websocket(socket: Any) -> None:\n                    if self._observer_pages.get(account_id) is not page or not bool(self.cfg.engine.xhs_dm_realtime_enabled):\n                        return\n                    url = str(getattr(socket, \"url\", \"\") or \"\")"
+    ],
+    [
+      "                    from mediahub.contact_details import preserve_nickname\n                    item = dict(item)\n                    item[\"peer_nickname\"] = preserve_nickname(item, old)",
+      "                    from mediahub.contact_details import merge_verified_peer\n                    item = merge_verified_peer(item, old)"
+    ],
+    [
+      "                        DmConversation.account_id == account_id,\n                        DmConversation.conv_id == conv_id,",
+      "                        DmConversation.account_id == account_id,\n                        DmConversation.platform == \"xhs\",\n                        DmConversation.conv_id == conv_id,"
+    ],
+    [
+      "                        row.direction = str(msg.get(\"direction\") or \"in\")",
+      "                        row.direction = str(msg.get(\"direction\") or \"unknown\")"
+    ]
+  ],
+  "app/browser/xhs_im.py": [
+    [
+      "            \"peer_nickname\": str(info.get(\"nickname\") or info.get(\"name\") or \"\"),",
+      "            \"peer_nickname\": xhs_peer_name(item, peer_uid),"
+    ],
+    [
+      "    result: list[dict] = []\n    seen: set[str] = set()",
+      "    from mediahub.contact_details import xhs_peer_name\n    result: list[dict] = []\n    seen: set[str] = set()"
+    ],
+    [
+      "        direction = \"out\" if self_uid and sender == self_uid else \"in\"\n        if not self_uid and peer_uid:\n            direction = \"in\" if sender == peer_uid else \"out\"",
+      "        from mediahub.contact_details import xhs_message_direction\n        direction = xhs_message_direction(sender, receiver, peer_uid, self_uid)"
+    ]
+  ]
+}
+
+def transform_identity(raw, original_sha, edits, relative):
+    pairs=[(a.encode(),b.encode()) for a,b in IDENTITY_EDITS.get(relative,())]
+    lf=raw.replace(b"\r\n",b"\n")
+    previous=lf
+    for old,new in reversed(pairs):
+        if previous.count(new)!=1:
+            break
+        previous=previous.replace(new,old,1)
+    else:
+        if transform_native(previous,original_sha,edits,relative)==(None,"already_fixed"):
+            return None,"already_fixed"
+    changed,status=transform_native(raw,original_sha,edits,relative)
+    if status not in ("applied","already_fixed"):
+        return changed,status
+    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
+    for old,new in pairs:
+        if candidate.count(old)!=1:
+            return None,"skipped_unrecognized_source"
+        candidate=candidate.replace(old,new,1)
+    if b"\r\n" in raw:
+        candidate=candidate.replace(b"\n",b"\r\n")
+    compile(candidate,"<xhs-peer-identity>","exec")
+    return candidate,"applied"
+
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -168,7 +232,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_native(raw, original_sha, edits, relative)
+        changed, status = transform_identity(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:

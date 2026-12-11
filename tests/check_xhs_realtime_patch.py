@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native
+from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native, transform_identity
 
 
 async def test_coalescing(changed):
@@ -32,6 +32,7 @@ async def test_coalescing(changed):
     task=obj._wake_tasks[1]
     wake(obj,1,"push",delay=0.1)
     wake(obj,1,"push",delay=0.1)
+    wake(obj,1,"reconnect",delay=5.0)
     assert obj._wake_tasks[1] is task and not task.cancelled()
     release.set()
     await asyncio.wait_for(task,2)
@@ -57,7 +58,19 @@ def main(root):
             assert status=="applied"
             assert transform_native(old_release,sha,edits,relative)==(upgraded,"applied")
             assert b'item["peer_nickname"] = preserve_nickname(item, old)' in upgraded
-            asyncio.run(test_coalescing(upgraded))
+            current,state=transform_identity(upgraded,sha,edits,relative)
+            assert state=="applied"
+            assert b"merge_verified_peer(item, old)" in current
+            assert transform_identity(raw,sha,edits,relative)==(current,"applied")
+            assert transform_identity(current,sha,edits,relative)==(None,"already_fixed")
+            asyncio.run(test_coalescing(current))
+        else:
+            current,state=transform_identity(changed,sha,edits,relative)
+            assert state=="applied"
+            assert b"xhs_peer_name(item, peer_uid)" in current
+            assert b"xhs_message_direction(sender, receiver, peer_uid, self_uid)" in current
+            assert transform_identity(raw,sha,edits,relative)==(current,"applied")
+            assert transform_identity(current,sha,edits,relative)==(None,"already_fixed")
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
