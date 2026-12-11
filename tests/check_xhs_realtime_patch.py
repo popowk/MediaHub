@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native, transform_identity
+from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native, transform_identity, transform_consistent_unread
 
 
 async def test_coalescing(changed):
@@ -71,6 +71,15 @@ def main(root):
             assert b"xhs_message_direction(sender, receiver, peer_uid, self_uid)" in current
             assert transform_identity(raw,sha,edits,relative)==(current,"applied")
             assert transform_identity(current,sha,edits,relative)==(None,"already_fixed")
+        final,state=transform_consistent_unread(current,sha,edits,relative)
+        assert state=="applied",(relative,state)
+        assert transform_consistent_unread(raw,sha,edits,relative)==(final,"applied")
+        assert transform_consistent_unread(final,sha,edits,relative)==(None,"already_fixed")
+        assert transform_consistent_unread(final+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+        if relative.endswith("dm_automation.py"):
+            assert b'not item.get("unread_observed", True)' in final
+        else:
+            assert b"conversation_unread(item, unread_map, peer_uid, conv_id)" in final
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
