@@ -59,6 +59,11 @@ def main(root):
     fetcher=transform("app/browser/xhs_fetcher.py",(root/"app/browser/xhs_fetcher.py").read_bytes())[0]
     assert b"await collect_creator_pages(page, responses, on_response, collected)" in fetcher
 
+    ks=transform("app/browser/ks_fetcher.py",(root/"app/browser/ks_fetcher.py").read_bytes())[0]
+    assert b"it = normalize_ks_feed(it)" in ks
+    assert b"feed = normalize_ks_feed(feed)" in ks
+    assert b"empty_feed:" in ks
+    assert b"feed = normalize_ks_feed(feed)" in hub
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
         for relative in PATCHES:

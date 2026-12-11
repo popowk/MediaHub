@@ -133,5 +133,16 @@ class XhsMetricCountTest(unittest.TestCase):
         asyncio.run(enrich_xhs_work_metrics([],fetcher,object(),object(),creator_login=False,diagnostics=info))
         self.assertEqual(info["reason"],"creator_not_authorized")
 
+    def test_kuaishou_flat_and_nested_profile_feed_normalization(self):
+        from mediahub.xhs_stats_patch import normalize_ks_feed
+        nested=normalize_ks_feed({"photo":{"photoId":"p1","viewCount":20}})
+        self.assertEqual(nested["photo"]["id"],"p1")
+        flat=normalize_ks_feed({"photo_id":"p2","caption":"作品","createTime":1800000000000,"playCount":123})
+        self.assertEqual(flat["photo"]["id"],"p2")
+        self.assertEqual(flat["photo"]["timestamp"],1800000000000)
+        self.assertEqual(flat["photo"]["playCount"],123)
+        self.assertEqual(normalize_ks_feed({"id":"user1","name":"账号"}),{})
+        self.assertEqual(normalize_ks_feed(None),{})
+
 if __name__=="__main__":
     unittest.main()

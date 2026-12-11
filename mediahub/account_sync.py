@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import closing
 import sqlite3
+import logging
 import threading
 import time
 from pathlib import Path
@@ -25,6 +26,9 @@ def failure_reason(task,platform):
                 if platform=="kuaishou" else "平台读取登录态失效，请重新登录对应读取端")
     if "verification_required" in error or "验证码" in error or "验证" in error:
         return "平台要求安全验证，请在 CreatorHub 处理后重试"
+    if "empty_feed" in error or "未拦截到作品数据" in error:
+        return ("快手主页未返回可识别的作品；请检查主站本人主页是否显示作品"
+                if platform=="kuaishou" else "作品接口未返回可识别的数据")
     if "rate_limit" in error or "风控" in error or "频率" in error:
         return "平台限流或风控，等待正常同步间隔后重试"
     if "timeout" in error or "超时" in error:
@@ -145,6 +149,8 @@ class AccountSync:
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed=True
                 self.finish(row["id"],status,detail,now)
+                if status=="failed":
+                    logging.getLogger("mediahub.account_sync").warning("Works sync failed: platform=%s account=%s reason=%s",row["platform"],row["account_id"],detail)
             elif now-row["started"]>3600 and not (fresh and task.get("status") in ACTIVE):
                 self.finish(row["id"],"uncertain","未找到对应的上游终态，任务结果未知；不会立即重试",now)
         return completed
