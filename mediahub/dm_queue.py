@@ -10,6 +10,7 @@ import time
 from urllib.error import HTTPError
 
 from .message_display import display_message
+from .contact_details import clean_nickname, nickname_sql, phone_details
 from .metrics import PLATFORMS
 from .notifications import deliver, beijing_time, account_display, PLATFORM_NAMES, provider_name
 from .diagnostics import describe, display, service_host
@@ -26,6 +27,7 @@ def dm_message(source, queued):
     name=account_display(source,platform,account) if source else "未知账号"
     customer="未知客户"
     body="正文暂不可用，请前往账号后台查看"
+    phones=[]
     if source:
         try:
             with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
@@ -43,6 +45,7 @@ def dm_message(source, queued):
                             and message_identity(item)==queued["event_id"]):
                         text=display_message(platform,item["text"])
                         if isinstance(text,str) and text.strip():
+                            phones=phone_details(text)
                             body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
                         else:
                             body="非文本消息或平台未返回正文，请前往账号后台查看"
@@ -55,7 +58,15 @@ def dm_message(source, queued):
                                 ORDER BY id DESC LIMIT 1""",
                                 (item["platform"],item["account_id"],item["conv_id"])).fetchone()
                             if peer and isinstance(peer["peer_nickname"],str):
-                                customer=" ".join(peer["peer_nickname"].split())[:256] or customer
+                                customer=clean_nickname(peer["peer_nickname"]) or customer
+                            if customer=="未知客户":
+                                has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
+                                peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
+                                    WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
+                                    ORDER BY c.id DESC LIMIT 1""",
+                                    (item["platform"],item["account_id"],item["conv_id"])).fetchone()
+                                if peer:
+                                    customer=clean_nickname(peer["peer_nickname"]) or customer
                         except sqlite3.Error:
                             # Older or incomplete source databases can still
                             # deliver the verified message without a nickname.
@@ -65,7 +76,8 @@ def dm_message(source, queued):
             pass
     return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
             +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(queued["event_time"])
-            +"\n私信内容：\n"+body)
+            +"\n私信内容：\n"+body
+            +("\n手机号归属地（号段）："+"；".join(p["number"]+" · "+(p["region"] or "未知") for p in phones) if phones else ""))
 
 
 class DMQueue:

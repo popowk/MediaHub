@@ -285,7 +285,7 @@ def main():
                     if q.get("account")==["3"]:
                         route.fulfill(json={"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":{"last_text":"试验摘要","last_time":1700000036}})
                         return
-                    route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit})
+                    route.fulfill(json={"messages":[{"id":i,"text":f"消息 {i}","direction":"in" if i%2 else "out","create_time":1700000000+i,"msg_type":"text"} for i in range(max(1,36-limit),36)],"has_more":limit<35,"limit":limit,"can_reply":True})
                 page.route("**/api/inbox/messages?*",inbox_messages)
                 replies=[]
                 receipts=[]

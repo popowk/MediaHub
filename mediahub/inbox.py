@@ -3,8 +3,10 @@ from urllib.parse import quote
 from . import catalog
 from .native_gateway import dm_sync_result
 from .message_display import display_rows
+from .contact_details import nickname_rows, phone_details
 import json
 import re
+from pathlib import Path
 
 SUPPORTED=("douyin","xhs")
 EXPERIMENTAL=("kuaishou","shipinhao")
@@ -18,7 +20,7 @@ def account_directory(source,accounts):
             COUNT(CASE WHEN unread_count>0 THEN 1 END) AS unread_conversations
             FROM dmconversation WHERE platform IN ('douyin','xhs')
             GROUP BY platform,account_id""")
-        known=True
+        known=Path(source).is_file()
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc).lower():
             raise
@@ -49,9 +51,9 @@ def account(source, ident, *, experimental=False):
 
 def conversations(source, ident):
     a=account(source,ident)
-    return display_rows(catalog.rows(source, """SELECT conv_id,peer_nickname,last_text,last_time,unread_count
-        FROM dmconversation WHERE account_id=? AND platform=?
-        ORDER BY last_time DESC,id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
+    return display_rows(nickname_rows(source, """SELECT c.conv_id,__PEER_NAME__ AS peer_nickname,c.last_text,c.last_time,c.unread_count
+        FROM dmconversation c WHERE c.account_id=? AND c.platform=?
+        ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
 
 def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False):
     """Experimental summaries only appear in an explicitly selected account."""
@@ -66,14 +68,14 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         if unread or experiment:
             return []
         return archived_conversations(source,ident,search)
-    return display_rows(catalog.rows(source,"""SELECT c.account_id,c.platform,c.conv_id,c.peer_nickname,
+    return display_rows(nickname_rows(source,"""SELECT c.account_id,c.platform,c.conv_id,__PEER_NAME__ AS peer_nickname,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
         WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform IN ('kuaishou','shipinhao')))
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
-        AND (?='' OR instr(lower(COALESCE(c.peer_nickname,'')),lower(?))>0
+        AND (?='' OR instr(lower(__PEER_NAME__),lower(?))>0
         OR instr(lower(COALESCE(c.last_text,'')),lower(?))>0
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)
@@ -88,7 +90,7 @@ def archived_conversations(source,ident,search):
         ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
                            ORDER BY m.create_time DESC,m.id DESC) AS rn
         FROM dmmessage m JOIN douyinaccount a ON a.id=m.account_id AND a.platform=m.platform
-        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND m.msg_id!=''
+        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND COALESCE(TRIM(m.msg_id),'')!=''
         AND m.msg_id NOT LIKE 'last:%' AND (? IS NULL OR m.account_id=?)
         AND NOT EXISTS (SELECT 1 FROM dmconversation c
             WHERE c.account_id=m.account_id AND c.platform=m.platform AND c.conv_id=m.conv_id)
@@ -116,13 +118,13 @@ def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):
     a=account(source,ident,experimental=experimental)
     if not isinstance(conv_id,str) or not conv_id or len(conv_id)>1024 or any(ord(c)<32 for c in conv_id):
         raise ValueError("无效会话")
-    rows=catalog.rows(source,"""SELECT conv_id,peer_nickname,peer_uid,peer_sec_uid
-        FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1""",
+    rows=nickname_rows(source,"""SELECT c.conv_id,__PEER_NAME__ AS peer_nickname,c.peer_uid,c.peer_sec_uid
+        FROM dmconversation c WHERE c.account_id=? AND c.platform=? AND c.conv_id=? ORDER BY c.id DESC LIMIT 1""",
         (ident,a["platform"],conv_id))
     if not rows:
         if allow_archive and a["platform"] in SUPPORTED and catalog.rows(source,
                 """SELECT 1 FROM dmmessage WHERE account_id=? AND platform=? AND conv_id=?
-                   AND msg_id!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
+                   AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
             return a,{"conv_id":conv_id,"archived":True}
         raise ValueError("会话不存在，请先同步")
     return a,rows[0]
@@ -138,21 +140,27 @@ def messages(source,ident,conv_id,limit=30):
         return {"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":rows[0] if rows else None}
     # Real message IDs supersede exact matching last-message placeholders.
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
-        CASE WHEN msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
+        CASE WHEN COALESCE(TRIM(msg_id),'')='' OR msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
-        AND (?=0 OR (msg_id!='' AND msg_id NOT LIKE 'last:%'))
-        AND (msg_id NOT LIKE 'last:%' OR NOT EXISTS (
+        AND (?=0 OR (COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%'))
+        AND (COALESCE(msg_id,'') NOT LIKE 'last:%' OR NOT EXISTS (
             SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
             AND real.platform=m.platform AND real.conv_id=m.conv_id
+            AND COALESCE(TRIM(real.msg_id),'')!=''
             AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
             AND real.direction=m.direction AND real.text=m.text))
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],int(bool(c.get("archived"))),limit+1))
     window=display_rows(list(reversed(rows[:limit])),"text",a["platform"])
+    for message in window:
+        if message["direction"]=="in" and not message["summary_only"]:
+            details=phone_details(message["text"])
+            if details:
+                message["phones"]=details
     return {"messages":window,"has_more":len(rows)>limit,"limit":limit,
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
-            "archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
-            "can_reply":a["status"]=="active" and not c.get("archived") and (a["platform"] in SUPPORTED or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
+            "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
+            "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 

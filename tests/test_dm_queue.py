@@ -224,3 +224,25 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(queue.drain(n),0)
                 send.assert_called_once()
             self.assertEqual(queue.list()[0]["status"],"sent")
+
+
+    def test_phone_region_and_recovered_name_in_webhook(self):
+        from mediahub.dm_queue import dm_message,message_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            now=int(time.time())
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.execute("INSERT INTO dmmessage VALUES(1,'xhs',1,'c','m',?,'in','电话13800138000')",(now,))
+                db.execute("CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,peer_nickname TEXT,peer_uid TEXT,peer_sec_uid TEXT,last_time INTEGER)")
+                db.executemany("INSERT INTO dmconversation VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"xhs",1,"c","","u","",now),
+                    (2,"xhs",1,"older","已知客户","u","",now-10),
+                    (3,"xhs",2,"c","其他客户","u","",now)])
+            queued={"platform":"xhs","account":"1","event_time":now,"source_id":1,
+                    "event_id":message_identity({"platform":"xhs","account_id":1,"conv_id":"c","msg_id":"m"})}
+            with patch("mediahub.dm_queue.account_display",return_value="账号"),patch("mediahub.contact_details.phone_region",return_value="北京"):
+                message=dm_message(source,queued)
+            self.assertIn("客户：已知客户",message)
+            self.assertIn("13800138000 · 北京",message)
+            self.assertNotIn("其他客户",message)
