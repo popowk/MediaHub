@@ -1,28 +1,51 @@
 """Local, presentation-only customer details. No network queries or new PII store."""
 import re
+import logging
+from functools import lru_cache
+
+log=logging.getLogger(__name__)
 
 # Mainland China mobiles, including +86 and common 3-4-4 formatting.
-_MOBILE=re.compile(r"(?<![\d+])(?:\+86[ -]?)?(1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4})(?!\d)")
+_MOBILE=re.compile(r"(?<![\d+])(?:(?:\+86|0086)[ -]?|86[ -]+)?(1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4})(?!\d)")
 _NON_PHONE_LABEL=re.compile(r"(?:订单号|订单编号|快递单号|运单号|物流单号|商品编号|设备编号|序列号|身份证号|验证码|order\s*(?:id|no\.?))\s*[:：#=]?\s*$",re.I)
 _FOREIGN_PREFIX=re.compile(r"\+[0-9]{1,3}[ -]+$")
 _DIGITS=str.maketrans("０１２３４５６７８９＋－　\u00a0\u202f","0123456789+-   ")
 _UNKNOWN_NAMES=("未知客户","未知联系人","未知用户","未命名用户")
 
-def phone_region(number):
-    """Use local libphonenumber metadata, never an external lookup service."""
+@lru_cache(maxsize=1)
+def _phone_backend():
     try:
         import phonenumbers
         from phonenumbers import geocoder
-        parsed=phonenumbers.parse(number,"CN")
-        if not phonenumbers.is_valid_number(parsed) or parsed.country_code!=86:
+        return phonenumbers,geocoder
+    except (ImportError,OSError):
+        # No customer numbers or private message text in logs.
+        log.warning("Offline phone attribution dependency unavailable; run MediaHub dependency repair")
+        return None
+
+def phone_region(number):
+    """Use local libphonenumber metadata, never an external lookup service."""
+    backend=_phone_backend()
+    if backend is None:
+        return None
+    lib,geocoder=backend
+    try:
+        parsed=lib.parse(number,"CN")
+        if not lib.is_valid_number(parsed) or parsed.country_code!=86:
             return None
-        if phonenumbers.number_type(parsed) not in (phonenumbers.PhoneNumberType.MOBILE,
-                                                    phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE):
+        if lib.number_type(parsed) not in (lib.PhoneNumberType.MOBILE,
+                                          lib.PhoneNumberType.FIXED_LINE_OR_MOBILE):
             return None
         region=geocoder.description_for_number(parsed,"zh")
-        return region if region and region not in ("中国","China") else None
-    except (ImportError,ValueError,OSError):
+        return region if region and region not in ("中国","China","中国大陆") else None
+    except (lib.NumberParseException,ValueError,OSError):
         return None
+
+def require_phone_metadata():
+    """Installation/CI health probe using a public synthetic lookup fixture."""
+    if "北京" not in (phone_region("13800138000") or ""):
+        raise RuntimeError("手机号离线归属地数据库不可用，请修复 MediaHub 依赖")
+    return True
 
 def phone_numbers(text):
     if not isinstance(text,str):
