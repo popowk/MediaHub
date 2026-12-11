@@ -26,6 +26,16 @@ def sections(evidence):
                 rows.append([name,metric,delta,covered])
         if rows:
             yield (title,("范围","指标","区间增量","有效作品 / 总作品"),rows)
+    followers=evidence.get("followers")
+    if followers:
+        rows=[]
+        for label,row in [("全部",followers)]+[(PLATFORMS.get(p["platform"],p["platform"]),p) for p in followers.get("platforms",[])]:
+            rows.append([label,value(row["end"]),f"{row['end_covered']}/{row['total_accounts']}",
+                         value(row["delta"]),f"{row['covered']}/{row['total_accounts']}"])
+        yield ("粉丝统计",("范围","期末粉丝","期末覆盖账号","净增粉","增量覆盖账号"),rows)
+        if followers.get("trend"):
+            yield ("每日粉丝快照",("日期","已覆盖粉丝合计","覆盖账号"),
+                   [[r["date"],value(r["value"]),f"{r['covered']}/{followers['total_accounts']}"] for r in followers["trend"]])
     comp=evidence.get("comparison")
     if comp:
         rows=[]
@@ -42,6 +52,10 @@ def notes(evidence):
     total=evidence.get("account_count")
     if included is not None and total is not None and included<total:
         yield f"账号明细仅包含 {included}/{total} 个账号；总体统计仍包含本次查询范围。"
+    if evidence.get("followers"):
+        f=evidence["followers"]
+        yield f"粉丝快照日期（北京时间）：{f['start_date']} — {f['end_date']}。{f['method']}"
+        yield "粉丝覆盖账号可能随日期变化；每日合计之差不代表净增粉。"
     if evidence.get("comparison"):
         comp=evidence["comparison"]
         yield f"基期（UTC）：{comp['start']} — {comp['end']}。{comp['method']}"
