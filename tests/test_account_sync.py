@@ -70,3 +70,38 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertEqual((plans[2]["enabled"],plans[2]["hours"]),(1,12))
                 self.assertEqual((plans[3]["enabled"],plans[3]["hours"],plans[3]["due"]),(1,1,200))
                 self.assertNotIn(4,plans)
+
+    def test_waiting_user_and_blocked_tasks_stay_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),
+                logger=logging.getLogger("sync-test"),refresh=Mock())
+            account={"id":1,"platform":"douyin","status":"active"}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]),patch(
+                "mediahub.account_sync.catalog.sync_account",return_value={"accepted":True}) as send:
+                self.assertTrue(service.submit(wb,1,now=10000,progress={})["accepted"])
+                for status in ("waiting_user","blocked"):
+                    progress={"works_sync:1":{"started_at":"new","status":status}}
+                    self.assertFalse(service.reconcile(progress,14000))
+                    self.assertEqual(service.public()["runs"][0]["status"],"running")
+                    self.assertFalse(service.submit(wb,1,now=14000,progress=progress)["accepted"])
+                send.assert_called_once()
+                # A malformed optional result must not prevent a real terminal state.
+                progress={"works_sync:1":{"started_at":"new","status":"completed","extra":["unexpected"]}}
+                self.assertTrue(service.reconcile(progress,14001))
+                self.assertEqual(service.public()["runs"][0]["status"],"completed")
+
+    def test_manual_submission_refreshes_previously_completed_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),
+                logger=logging.getLogger("sync-test"),refresh=Mock())
+            accounts=[{"id":i,"platform":"douyin","status":"active"} for i in (1,2)]
+            with patch("mediahub.account_sync.catalog.accounts",return_value=accounts),patch(
+                "mediahub.account_sync.catalog.sync_account",return_value={"accepted":True}) as send:
+                self.assertTrue(service.submit(wb,1,now=10000,progress={})["accepted"])
+                progress={"works_sync:1":{"started_at":"new","status":"completed","extra":None}}
+                self.assertTrue(service.submit(wb,2,now=10030,progress=progress)["accepted"])
+                wb.refresh.assert_called_once()
+                self.assertEqual(send.call_count,2)
+                self.assertEqual([r["status"] for r in service.public()["runs"]],["running","completed"])
