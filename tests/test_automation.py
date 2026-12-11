@@ -47,3 +47,12 @@ class AutomationTest(unittest.TestCase):
         self.assertTrue(needs_release([release],"sha","v0.2.0"))
         stable={**release,"tag_name":"v0.2.0","prerelease":False}
         self.assertFalse(needs_release([stable],"sha","v0.2.0"))
+
+
+    def test_cancelled_main_ci_is_recovered_without_bypassing_failed_tests(self):
+        from unittest.mock import Mock
+        run={"head_branch":"main","event":"push","status":"completed","conclusion":"cancelled"}
+        for conclusion in ("cancelled","timed_out","stale","failure"):
+            with self.subTest(conclusion=conclusion), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"dispatch") as dispatch:
+                a.main()
+                self.assertEqual(dispatch.call_count,int(conclusion!="failure"))

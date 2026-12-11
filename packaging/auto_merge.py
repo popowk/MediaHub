@@ -56,9 +56,9 @@ def main():
     root=f"repos/{REPO}"
     main_sha=api(root+"/git/ref/heads/main")["object"]["sha"]
     state=main_ci_state(ci_runs(main_sha))
-    if state=="missing":
+    if state in ("missing","cancelled","timed_out","stale"):
         dispatch()
-        print("Dispatched missing main CI; merge deferred")
+        print("Dispatched recovery main CI; merge deferred:",state)
         return
     if state!="success":
         print("Main CI not green; automatic merge paused:",state)
