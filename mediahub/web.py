@@ -423,7 +423,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"仅本机可检查运行进程"},403)
                     else:
                         self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
-                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status","/api/inbox/aggregate"):
+                elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status","/api/inbox/aggregate","/api/inbox/contact-history"):
                     if access.lan:
                         self.response({"error":"私信工作区仅限本机访问"},403)
                         return
@@ -442,6 +442,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             if unread not in ("0","1") or archived not in ("0","1") or leads not in ("0","1"):
                                 raise ValueError("无效会话筛选")
                             result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1",leads=leads=="1")
+                        elif parts.path.endswith("/contact-history"):
+                            result=inbox.contact_history(workbench.source,int(param("account")),param("conv"))
                         elif parts.path.endswith("/reply-status"):
                             result=inbox.reply_status(workbench.source,int(param("account")),param("conv"))
                         else:
