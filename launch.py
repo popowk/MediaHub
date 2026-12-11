@@ -43,13 +43,20 @@ def setup(root, force=False):
                 current = json.loads(marker.read_text(encoding="utf-8")).get("fingerprint")==signature
             except (OSError,ValueError):
                 pass
+        phone_probe="from mediahub.contact_details import require_phone_metadata; require_phone_metadata()"
+        if current:
+            try:
+                subprocess.run([str(env_python),"-c",phone_probe],cwd=root,check=True)
+            except subprocess.CalledProcessError:
+                current=False
+                print("Repairing missing phone attribution metadata...",flush=True)
         if not current:
-            print("Installing MediaHub dependencies (Office exports and OS credential store)...",flush=True)
+            print("Installing MediaHub dependencies (Office, credential store and phone attribution)...",flush=True)
             subprocess.run([str(env_python),"-m","pip","install","--disable-pip-version-check",
                             "--timeout","30","--retries","3","-r",str(root/"requirements-optional.txt")],
                            cwd=root,check=True)
             smoke = "import keyring, openpyxl, docx, PIL; " + ("import AppKit, Foundation, objc" if sys.platform=="darwin" else "import pystray" if os.name=="nt" else "")
-            subprocess.run([str(env_python),"-c",smoke],cwd=root,check=True)
+            subprocess.run([str(env_python),"-c",smoke+"; "+phone_probe],cwd=root,check=True)
             temporary = marker.with_suffix(".tmp")
             temporary.write_text(json.dumps({"fingerprint":signature}),encoding="utf-8")
             temporary.replace(marker)
