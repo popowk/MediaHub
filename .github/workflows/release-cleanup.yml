@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/release-cleanup.yml'
       - 'packaging/prune_releases.py'
+      - 'packaging/prune_branches.py'
   workflow_dispatch:
   schedule:
     - cron: '35 3 * * *'
@@ -28,3 +29,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python packaging/prune_releases.py
+      - name: Clean merged development branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python packaging/prune_branches.py

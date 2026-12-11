@@ -1,0 +1,35 @@
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"packaging"))
+import auto_merge as a
+import prune_branches as b
+
+def pr(n=1,head="fix/a",sha="a",**kw):
+    return {"number":n,"state":"open","draft":False,"user":{"login":"popowk"},
+            "head":{"ref":head,"sha":sha,"repo":{"full_name":a.REPO}},
+            "base":{"ref":"main","repo":{"full_name":a.REPO}},"labels":[],**kw}
+
+class AutomationTest(unittest.TestCase):
+    def test_trusted_and_held(self):
+        self.assertTrue(a.eligible(pr()))
+        self.assertFalse(a.eligible(pr(labels=[{"name":"hold"}])))
+        self.assertFalse(a.eligible(pr(user={"login":"other"})))
+        self.assertFalse(a.eligible(pr(draft=True)))
+    def test_exact_ci_and_base(self):
+        run={"event":"pull_request","head_sha":"a","status":"completed","conclusion":"success","run_number":1}
+        self.assertTrue(a.tested([run],pr(),"main-sha",True))
+        self.assertFalse(a.tested([run],pr(),"main-sha",False))
+        self.assertFalse(a.tested([run,{**run,"run_number":2,"conclusion":"failure"}],pr(),"main-sha",True))
+        self.assertFalse(a.tested([{**run,"head_sha":"old"}],pr(),"main-sha",True))
+    def test_only_unchanged_merged_branches(self):
+        branches=[{"name":"fix/a","commit":{"sha":"a"},"protected":False},
+                  {"name":"fix/b","commit":{"sha":"new"},"protected":False},
+                  {"name":"main","commit":{"sha":"a"},"protected":False}]
+        closed=[pr(1,merged_at="yes"),pr(2,"fix/b","old",merged_at="yes")]
+        self.assertEqual(b.plan(branches,closed,[]),[("fix/a","a")])
+        self.assertEqual(b.plan(branches,closed,[pr()]),[])
+    def test_main_dispatch_recovery_state(self):
+        self.assertEqual(a.main_ci_state([]),"missing")
+        self.assertEqual(a.main_ci_state([{"head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}]),"success")

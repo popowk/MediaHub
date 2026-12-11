@@ -2,6 +2,7 @@ name: Core CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 # Only the current revision needs a complete release-gating CI run.
