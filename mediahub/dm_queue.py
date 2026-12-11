@@ -166,6 +166,7 @@ class DMQueue:
                 WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
                 (cutoff,)).fetchall()
             cursor_rows={}
+            identities={}
             with closing(self.connect()) as db, db:
                 for name, route in routes.items():
                     route_id = route["route_id"]
@@ -176,6 +177,7 @@ class DMQueue:
                     if last_id not in cursor_rows:
                         cursor_rows[last_id]=src.execute(
                             f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
+                    previous_id=last_id
                     rows=cursor_rows[last_id]
                     if len(rows)>=2000:
                         complete=False
@@ -185,6 +187,7 @@ class DMQueue:
                     route_cutoff=max(route["enabled_at"],now-172800)
                     candidates.update({r["id"]:r for r in recent
                                        if isinstance(r["create_time"],int) and r["create_time"]>route_cutoff})
+                    pending={}
                     for r in sorted(candidates.values(),key=lambda r:r["id"]):
                         if (r["direction"] != "in" or r["platform"] not in PLATFORMS
                             or not r["msg_id"] or not r["conv_id"] or r["account_id"] is None
@@ -198,14 +201,32 @@ class DMQueue:
                         # ID to avoid notifying twice or losing subsequent DMs.
                         if not str(r["msg_id"]).strip() or str(r["msg_id"]).startswith("last:"):
                             continue
-                        event_id = message_identity(r)
-                        added += db.execute(
-                            "INSERT OR IGNORE INTO dm_delivery "
-                            "(route_id,event_id,target,platform,account,event_time,source_id) VALUES (?,?,?,?,?,?,?)",
-                            (route_id,event_id,name,r["platform"],str(r["account_id"]),r["create_time"],r["id"])
-                        ).rowcount
-                    db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
-                               "DO UPDATE SET last_id=excluded.last_id", (route_id,last_id))
+                        identity=(r["platform"],r["account_id"],r["conv_id"],r["msg_id"])
+                        if identity not in identities:
+                            identities[identity]=message_identity(r)
+                        event_id=identities[identity]
+                        # Preserve the first source reference for each stable ID.
+                        pending.setdefault(event_id,(route_id,event_id,name,r["platform"],
+                                                      str(r["account_id"]),r["create_time"],r["id"]))
+                    # Reconciliation often sees the same recent messages. Read
+                    # existing IDs in bounded batches before attempting writes.
+                    # Keep INSERT OR IGNORE for concurrent scans.
+                    events=list(pending)
+                    for start in range(0,len(events),500):
+                        batch=events[start:start+500]
+                        marks=",".join("?" for _ in batch)
+                        existing={r[0] for r in db.execute(
+                            f"SELECT event_id FROM dm_delivery WHERE route_id=? AND event_id IN ({marks})",
+                            (route_id,*batch))}
+                        new=[pending[event_id] for event_id in batch if event_id not in existing]
+                        if new:
+                            added+=db.executemany(
+                                "INSERT OR IGNORE INTO dm_delivery "
+                                "(route_id,event_id,target,platform,account,event_time,source_id) VALUES (?,?,?,?,?,?,?)",
+                                new).rowcount
+                    if cursor is None or last_id!=previous_id:
+                        db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
+                                   "DO UPDATE SET last_id=max(last_id,excluded.last_id)", (route_id,last_id))
         if complete and signature is not None:
             self._last_scan_signature=signature
             self._last_scan_at=scan_at
@@ -217,12 +238,13 @@ class DMQueue:
         ids = [r["route_id"] for r in routes.values()]
         with closing(self.connect()) as db, db:
             if notifications.secure_storage:
+                # Avoid entering a SQLite write transaction on every idle
+                # delivery tick when no pending route needs cancellation.
+                where="status='pending'"
                 if ids:
-                    marks = ",".join("?" for _ in ids)
-                    db.execute(f"UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' "
-                               f"WHERE status='pending' AND route_id NOT IN ({marks})", ids)
-                else:
-                    db.execute("UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' WHERE status='pending'")
+                    where+=" AND route_id NOT IN ("+",".join("?" for _ in ids)+")"
+                if db.execute(f"SELECT 1 FROM dm_delivery WHERE {where} LIMIT 1",ids).fetchone():
+                    db.execute(f"UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' WHERE {where}",ids)
             if not ids:
                 return 0
             marks = ",".join("?" for _ in ids)
