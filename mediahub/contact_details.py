@@ -24,11 +24,9 @@ def phone_region(number):
     except (ImportError,ValueError,OSError):
         return None
 
-def phone_details(text, *, cache=None):
+def phone_numbers(text):
     if not isinstance(text,str):
         return []
-    # The cache belongs only to one request, not a persistent contact store.
-    cache={} if cache is None else cache
     seen=set()
     result=[]
     normalized=text[:32768].translate(_DIGITS)
@@ -40,12 +38,29 @@ def phone_details(text, *, cache=None):
         if number in seen:
             continue
         seen.add(number)
-        if number not in cache:
-            cache[number]=phone_region(number)
-        result.append({"number":number,"region":cache[number]})
+        result.append(number)
         if len(result)>=10:
             break
     return result
+
+def phone_details(text, *, cache=None):
+    cache={} if cache is None else cache
+    result=[]
+    for number in phone_numbers(text):
+        if number not in cache:
+            cache[number]=phone_region(number)
+        result.append({"number":number,"region":cache[number]})
+    return result
+
+def phone_search(value):
+    if not isinstance(value,str):
+        return ""
+    match=_MOBILE.fullmatch(value.strip().translate(_DIGITS))
+    return re.sub(r"[^0-9]","",match.group(1)) if match else ""
+
+def matches_phone(text, number):
+    numbers=phone_numbers(text)
+    return int(number in numbers if number else bool(numbers))
 
 def clean_nickname(value):
     if not isinstance(value,str):
@@ -79,13 +94,13 @@ def nickname_sql(alias="c", *, follow=False):
         AND (COALESCE({alias}.peer_sec_uid,'')='' OR COALESCE(h.peer_sec_uid,'')='' OR h.peer_sec_uid={alias}.peer_sec_uid)
         ORDER BY h.last_time DESC,h.id DESC LIMIT 1){follow_name},'')"""
 
-def nickname_rows(source, template, params=()):
+def nickname_rows(source, template, params=(), **kwargs):
     """Read existing contact data; old schemas without followedge still work."""
     import sqlite3
     from . import catalog
     try:
-        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql(follow=True)),params)
+        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql(follow=True)),params,**kwargs)
     except sqlite3.OperationalError as exc:
         if "no such table: followedge" not in str(exc).lower():
             raise
-        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql()),params)
+        return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql()),params,**kwargs)
