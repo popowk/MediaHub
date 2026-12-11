@@ -8,3 +8,5 @@ python-docx>=1.1,<2
 pystray>=0.19,<0.20; sys_platform != "darwin"
 pyobjc-framework-Cocoa>=10; sys_platform == "darwin"
 Pillow>=10,<13
+# Offline mobile number metadata (loaded only for phone messages)
+phonenumbers==9.0.45
