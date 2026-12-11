@@ -4,8 +4,6 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
-import time
-import traceback
 
 from .supervisor import Supervisor, open_workbench
 from .instance import instance_lock
