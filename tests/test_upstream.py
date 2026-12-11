@@ -43,6 +43,14 @@ class UpstreamTest(unittest.TestCase):
             from mediahub.report import build_report
             report=build_report(store,datetime(2026,11,30,tzinfo=timezone.utc),datetime(2026,12,2,tzinfo=timezone.utc))
             self.assertEqual(report["totals"]["plays"]["end"],100)
+            for day,reads,exposure in ((1,100,700),(2,140,950)):
+                store.observe("xhs","2","x1",datetime(2026,12,day,tzinfo=timezone.utc),
+                              {"reads":reads,"impressions":exposure},"xhs_creator_note_manager")
+            report=build_report(store,datetime(2026,12,1,tzinfo=timezone.utc),datetime(2026,12,2,tzinfo=timezone.utc))
+            self.assertEqual(report["totals"]["reads"]["delta"],40)
+            self.assertEqual(report["totals"]["impressions"]["delta"],250)
+            self.assertEqual(report["rankings"]["reads"]["rows"][0]["value"],40)
+            self.assertEqual(report["rankings"]["impressions"]["rows"][0]["value"],250)
             with closing(sqlite3.connect(source)) as db, db:
                 db.execute("UPDATE accountwork SET fetched_at='2026-12-02 00:00:00', play_count=150")
             sync(source, destination)

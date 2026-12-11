@@ -311,7 +311,7 @@ def interaction_rate(row):
 
 def rankings(works,limit=20):
     result={}
-    for metric in ("plays","likes","comments","shares","favorites","interaction_rate"):
+    for metric in (*METRICS,"interaction_rate"):
         eligible=0
         def candidates():
             nonlocal eligible
