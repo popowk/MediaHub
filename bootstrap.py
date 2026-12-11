@@ -314,6 +314,9 @@ def main() -> int:
                                 from mediahub.xhs_realtime_patch import repair_xhs_realtime
                                 xhs_result=repair_xhs_realtime(source)
                                 workbench.logger.info("CreatorHub XHS native push repair: %s",xhs_result)
+                                from mediahub.xhs_stats_patch import repair_xhs_stats
+                                xhs_stats_result=repair_xhs_stats(source)
+                                workbench.logger.info("CreatorHub XHS profile/traffic stats repair: %s",xhs_stats_result)
                                 reply_result=repair_dm_channels_reply(source)
                                 workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
                                 if sys.platform=="darwin":

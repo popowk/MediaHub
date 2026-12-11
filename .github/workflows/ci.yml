@@ -87,6 +87,10 @@ jobs:
             app/db.py
             app/models.py
             app/__init__.py
+            app/services/account_profiles.py
+            app/api/account_works.py
+            app/platforms/xhs/extract.py
+            app/platforms/xhs/creator_api.py
       - name: Resolve previous CreatorHub revision
         id: previous_revision
         run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"
@@ -109,6 +113,10 @@ jobs:
           PYTHONPATH: .
       - name: Validate native XHS push compatibility patch
         run: python tests/check_xhs_realtime_patch.py .native-compat
+        env:
+          PYTHONPATH: .
+      - name: Validate XHS follower and traffic statistics repair
+        run: python tests/check_xhs_stats_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate adapted original assets
