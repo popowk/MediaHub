@@ -24,15 +24,17 @@ def validate(action, target):
 
 def atomic(path, value):
     path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent,mode="w",encoding="utf-8",delete=False) as f:
-        tmp=Path(f.name)
-        json.dump(value,f,ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
+    tmp=None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,mode="w",encoding="utf-8",delete=False) as f:
+            tmp=Path(f.name)
+            json.dump(value,f,ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 class Handoff:
     def __init__(self,directory):
