@@ -619,6 +619,7 @@ def main():
                 expect(page.locator("#update-install")).to_be_visible()
                 page.evaluate("""()=>{maintenanceManaged=false;stagedFile="";stagedPreferences="";maintenanceButtons(false);}""")
                 assert page.locator("#maintenance-message").bounding_box()["y"]<page.locator("#backup-list").bounding_box()["y"]
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"settings-maintenance.png"),full_page=True)
                 page.route("**/api/network/interfaces",lambda route: route.fulfill(json={"interfaces":[{"host":"172.16.37.253","interface":"en0","default":True}]}))
                 page.locator("#settings-tab-network").click()
@@ -637,6 +638,7 @@ def main():
                 page.locator("#network-enabled").uncheck()
                 page.locator("#network-save").click()
                 expect(page.locator("#network-message")).to_contain_text("配置已保存")
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"settings-network.png"),full_page=True)
                 # No external sends: only mock the safe local target listing.
                 page.route("**/api/notifications",lambda route: route.fulfill(json=[
@@ -678,6 +680,7 @@ def main():
                 expect(page.locator("#notify-feishu")).not_to_be_visible()
                 page.locator("#alert-config summary").click()
                 expect(page.locator("#alert-account option")).to_have_count(3)
+                assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"notifications.png"),full_page=True)
                 page.locator('.nav-button[data-tab="report"]').click()
                 page.locator("#report-group").select_option("产品组")
