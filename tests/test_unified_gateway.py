@@ -323,6 +323,56 @@ class UnifiedGatewayTest(unittest.TestCase):
                     for _ in range(server.max_native):
                         server.native_slots.release()
 
+    def test_native_stream_distinguishes_upstream_and_browser_reset(self):
+        from unittest.mock import MagicMock
+        from mediahub.native_gateway import _native_request
+        for upstream_reset in (True,False):
+            with self.subTest(upstream_reset=upstream_reset):
+                handler=MagicMock()
+                handler.path="/creatorhub/api/dm/stream?account_id=1"
+                handler.command="GET"
+                handler.headers={}
+                handler._response_started=False
+                wb=MagicMock()
+                wb.upstream_port=12345
+                wb.upstream_status.status.return_value={"ready":True}
+                access=MagicMock(lan=False)
+                with patch("mediahub.native_gateway.http.client.HTTPConnection") as conn, patch("mediahub.native_gateway.record") as diagnostic:
+                    response=conn.return_value.getresponse.return_value
+                    response.status=200
+                    response.length=None
+                    response.getheader.side_effect=lambda k,d="": "text/event-stream" if k=="Content-Type" else d
+                    response.getheaders.return_value=[]
+                    if upstream_reset:
+                        response.read1.side_effect=ConnectionResetError
+                    else:
+                        response.read1.return_value=b"data: {}\\n\\n"
+                        handler.wfile.write.side_effect=BrokenPipeError
+                    self.assertTrue(_native_request(handler,wb,access))
+                    handler.trace_stage.assert_called_with("upstream_body" if upstream_reset else "stream_client_closed",
+                        error="ConnectionResetError" if upstream_reset else "BrokenPipeError")
+                    self.assertEqual(diagnostic.call_count,int(upstream_reset))
+                    conn.return_value.close.assert_called_once()
+                    handler.response.assert_not_called()
+
+    def test_native_upstream_timeout_returns_gateway_timeout_without_replay(self):
+        from unittest.mock import MagicMock
+        from mediahub.native_gateway import _native_request
+        handler=MagicMock()
+        handler.path="/creatorhub/api/dm/1"
+        handler.command="GET"
+        handler.headers={}
+        handler._response_started=False
+        wb=MagicMock()
+        wb.upstream_port=12345
+        wb.upstream_status.status.return_value={"ready":True}
+        with patch("mediahub.native_gateway.http.client.HTTPConnection") as conn, patch("mediahub.native_gateway.record",return_value={}), patch("mediahub.native_gateway.display",return_value="timeout"):
+            conn.return_value.getresponse.side_effect=TimeoutError
+            self.assertTrue(_native_request(handler,wb,MagicMock(lan=False)))
+            handler.response.assert_called_once_with({"detail":"timeout","error":"timeout","diagnostics":{}},504)
+            conn.return_value.request.assert_called_once()
+            conn.return_value.close.assert_called_once()
+
     def test_native_read_waits_briefly_for_capacity_without_replay(self):
         temporary=tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

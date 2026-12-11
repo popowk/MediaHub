@@ -197,6 +197,7 @@ def _native_request(handler,wb,access):
     # connection without shortening ordinary API or write request timeouts.
     connection=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=45 if dm_stream else 120)
     sent=False
+    phase="request_body"
     try:
         headers={k:handler.headers[k] for k in ("Accept","Content-Type","Range","Last-Event-ID","X-CreatorHub-Admin-Token","X-CreatorHub-Actor","Idempotency-Key") if handler.headers.get(k)}
         # v0.11 identifies SSE clients by host and user-agent. Preserve the
@@ -215,11 +216,14 @@ def _native_request(handler,wb,access):
                 raise OSError("incomplete body")
             headers["Content-Length"]=str(length)
         path=urlunsplit(("","",relative,parts.query,""))
-        handler.trace_stage("upstream_request")
+        phase="upstream_request"
+        handler.trace_stage(phase)
         connection.request(handler.command,path,body=body,headers=headers)
-        handler.trace_stage("upstream_headers")
+        phase="upstream_headers"
+        handler.trace_stage(phase)
         response=connection.getresponse()
-        handler.trace_stage("upstream_body",expected=response.length)
+        phase="upstream_body"
+        handler.trace_stage(phase,expected=response.length)
         if response.status>=400:
             gateway_log(wb,handler.command,decoded,response.status,"上游接口返回错误")
         mime=response.getheader("Content-Type","").split(";",1)[0].strip().lower()
@@ -290,7 +294,8 @@ def _native_request(handler,wb,access):
                     adapted=embed_document(adapted)
             else:
                 adapted=b""
-        handler.trace_stage("downstream_headers")
+        phase="downstream_headers"
+        handler.trace_stage(phase)
         handler.send_response(response.status)
         for key,value in response.getheaders():
             low=key.lower()
@@ -327,16 +332,21 @@ def _native_request(handler,wb,access):
         sent=True
         handler.close_connection=True
         if has_body:
-            handler.trace_stage("downstream_body")
+            phase="downstream_body"
+            handler.trace_stage(phase)
             if buffered:
                 handler.wfile.write(adapted)
                 handler.trace_stage("downstream_body",written=len(adapted))
             else:
                 transferred=0
                 while True:
+                    # Distinguish the two sockets without adding a shared
+                    # trace-lock acquisition for every streamed chunk.
+                    phase="upstream_body"
                     chunk=response.read1(65536)
                     if not chunk:
                         break
+                    phase="downstream_body"
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
                     transferred+=len(chunk)
@@ -347,17 +357,19 @@ def _native_request(handler,wb,access):
                     raise http.client.IncompleteRead(b"",expected-transferred)
         handler.trace_stage("complete")
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
-        if dm_stream and sent and mime=="text/event-stream" and response.status==200 and isinstance(exc,(BrokenPipeError,ConnectionResetError)):
-            # A browser leaving the page or replacing its subscription is
-            # expected. Keep trace timing, but do not count it as an API failure.
+        downstream_closed=phase in ("downstream_headers","downstream_body") and isinstance(exc,(BrokenPipeError,ConnectionResetError))
+        if dm_stream and sent and mime=="text/event-stream" and response.status==200 and downstream_closed:
+            # Only a failure writing to the browser is a normal stream
+            # disconnect. An upstream reset must remain visible as a fault.
             handler.trace_stage("stream_client_closed",error=type(exc).__name__)
         else:
-            handler.trace_stage(handler._trace_stage,error=type(exc).__name__)
-        if not isinstance(exc,(BrokenPipeError,ConnectionResetError)) or not sent:
+            handler.trace_stage(phase,error=type(exc).__name__)
+        if not downstream_closed:
             detail=record(wb.logger,exc,"CreatorHub","网关转发",host="127.0.0.1",
-                          stage=handler.command+" "+safe_route(decoded))
+                          stage=handler.command+" "+safe_route(decoded)+" "+phase)
             if not sent and not getattr(handler,"_response_started",False):
-                handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},502)
+                status=504 if isinstance(exc,TimeoutError) and phase.startswith("upstream_") else 502
+                handler.response({"detail":display(detail),"error":display(detail),"diagnostics":detail},status)
         handler.close_connection=True
     finally:
         connection.close()

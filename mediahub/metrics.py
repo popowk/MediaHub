@@ -74,17 +74,31 @@ class Store:
                 raise ValueError("observation batch too large")
         if not rows:
             return
+        # Group metrics by the existing primary-key prefix. This avoids
+        # materializing a large VALUES join and repeating the identity for
+        # every returned metric. Validate input conflicts before the write lock.
+        groups={}
+        for row in rows:
+            metrics=groups.setdefault(row[:4],{})
+            name,value=row[4],row[5:]
+            if name in metrics and metrics[name]!=value:
+                raise ValueError("conflicting duplicate observation")
+            metrics[name]=value
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            for row in rows:
-                previous = db.execute(
-                    "SELECT value, source FROM observation WHERE platform=? AND account_id=? "
-                    "AND item_id=? AND observed_at=? AND metric=?", row[:5]
-                ).fetchone()
-                if previous is not None and tuple(previous) != row[5:]:
-                    raise ValueError("conflicting duplicate observation")
-                if previous is None:
-                    db.execute("INSERT INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+            new=[]
+            for key,metrics in groups.items():
+                existing={m:(v,source) for m,v,source in db.execute(
+                    "SELECT metric,value,source FROM observation WHERE "
+                    "platform=? AND account_id=? AND item_id=? AND observed_at=?",key)}
+                for name,value in metrics.items():
+                    if name in existing:
+                        if existing[name]!=value:
+                            raise ValueError("conflicting duplicate observation")
+                    else:
+                        new.append((*key,name,*value))
+            if new:
+                db.executemany("INSERT INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)",new)
 
     def interval(self, platform: str, account_id: str, item_id: str,
                  start: datetime, end: datetime) -> dict:
@@ -93,6 +107,9 @@ class Store:
             raise ValueError("start must precede end")
         result = {}
         with closing(self.connect()) as db, db:
+            # Keep all endpoint reads on a single SQLite snapshot while the
+            # background collector may be committing new observations.
+            db.execute("BEGIN")
             for metric in METRICS:
                 endpoints = []
                 for boundary in (a, b):

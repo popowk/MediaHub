@@ -6,6 +6,7 @@ handled here. CreatorHub owns the connection, risk controls and database writes.
 from contextlib import closing
 from datetime import datetime, timezone
 import http.client
+import socket
 import sqlite3
 import threading
 import time
@@ -22,6 +23,7 @@ class InboxRealtime:
         self.path=path
         self.lock=threading.Lock()
         self.workers={}
+        self.stream_sockets={}
         self.states={}
         self.next_due={}
         with closing(self.connect()) as db,db:
@@ -45,9 +47,20 @@ class InboxRealtime:
                 db.execute("UPDATE inbox_realtime SET enabled=? WHERE id=1",(int(enabled),))
             self.enabled=enabled
             if not enabled:
-                for stop,_ in self.workers.values():
-                    stop.set()
+                for ident,(stop,_) in self.workers.items():
+                    self._stop_worker(ident,stop)
         return self.public()
+
+    def _stop_worker(self,ident,stop):
+        # Caller holds self.lock. Shutdown wakes the reader without closing a
+        # buffered HTTPResponse from a different thread.
+        stop.set()
+        current=self.stream_sockets.get(ident)
+        if current and current[0] is stop:
+            try:
+                current[1].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def set_state(self,ident,state,**extra):
         with self.lock:
@@ -66,7 +79,7 @@ class InboxRealtime:
                 if not worker.is_alive():
                     del self.workers[ident]
                 elif ident not in ids or not self.enabled:
-                    stop.set()
+                    self._stop_worker(ident,stop)
             for ident in list(self.states):
                 if ident not in ids and ident not in self.workers:
                     self.states.pop(ident,None)
@@ -92,6 +105,7 @@ class InboxRealtime:
 
     def run(self,wb,ident,stop):
         conn=None
+        response=None
         delay=300
         self.set_state(ident,"connecting")
         started=time.monotonic()
@@ -101,6 +115,13 @@ class InboxRealtime:
             conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=40)
             conn.request("GET",f"/api/dm/stream?account_id={ident}",
                          headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
+            # Capture the transport before getresponse: http.client can
+            # detach it for Connection: close while the response owns it.
+            with self.lock:
+                if stop.is_set() or wb.stop_event.is_set():
+                    return
+                if conn.sock is not None:
+                    self.stream_sockets[ident]=(stop,conn.sock)
             response=conn.getresponse()
             if stop.is_set() or wb.stop_event.is_set():
                 return
@@ -134,11 +155,21 @@ class InboxRealtime:
         except (OSError,http.client.HTTPException,ValueError):
             pass
         finally:
-            if conn is not None:
-                conn.close()
-            self.set_state(ident,"fallback")
             with self.lock:
-                self.next_due[ident]=time.monotonic()+delay
+                current=self.stream_sockets.get(ident)
+                if current and current[0] is stop:
+                    self.stream_sockets.pop(ident,None)
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                try:
+                    if conn is not None:
+                        conn.close()
+                finally:
+                    self.set_state(ident,"fallback")
+                    with self.lock:
+                        self.next_due[ident]=time.monotonic()+delay
 
 def _utc_stamp(value):
     # Upstream stores naive UTC timestamps. Return only a bounded numeric

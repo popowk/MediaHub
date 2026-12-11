@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import zipfile
 
@@ -190,19 +192,48 @@ def stage(directory: Path, channel="stable", proxy=""):
     with tempfile.NamedTemporaryFile(dir=root,suffix=".partial",delete=False) as f:
         temp=Path(f.name)
     try:
-        request=Request(url,headers={"User-Agent":"MediaHub-Updater"})
-        with urlopen(request,timeout=30) as response, temp.open("wb") as f:
-            if urlsplit(response.geturl()).scheme!="https":
-                raise ValueError("update transport must remain HTTPS")
-            while True:
-                chunk=response.read(65536)
-                if not chunk:
-                    break
-                size+=len(chunk)
-                if size>info["size"] or size>MAX_SIZE:
-                    raise ValueError("update size mismatch")
-                digest.update(chunk)
-                f.write(chunk)
+        # Resume once within this download, never trust partial files across
+        # sessions. The official size and SHA-256 remain authoritative.
+        for attempt in range(2):
+            headers={"User-Agent":"MediaHub-Updater","Accept-Encoding":"identity"}
+            if size:
+                headers["Range"]=f"bytes={size}-"
+            request=Request(url,headers=headers)
+            try:
+                with urlopen(request,timeout=30) as response:
+                    if urlsplit(response.geturl()).scheme!="https":
+                        raise ValueError("update transport must remain HTTPS")
+                    status=getattr(response,"status",200)
+                    if status==206:
+                        expected=f"bytes {size}-{info['size']-1}/{info['size']}"
+                        if not size or response.headers.get("Content-Range")!=expected:
+                            raise ValueError("invalid update range response")
+                    elif status==200:
+                        # Some proxies ignore Range. Safely restart rather than
+                        # appending a second copy of the archive.
+                        size=0
+                        digest=hashlib.sha256()
+                    else:
+                        raise ValueError("unexpected update HTTP status")
+                    with temp.open("ab" if size else "wb") as f:
+                        while True:
+                            chunk=response.read(256*1024)
+                            if not chunk:
+                                break
+                            if size+len(chunk)>info["size"] or size+len(chunk)>MAX_SIZE:
+                                raise ValueError("update size mismatch")
+                            f.write(chunk)
+                            digest.update(chunk)
+                            size+=len(chunk)
+            except HTTPError:
+                # Respect server limits and explicit HTTP failures.
+                raise
+            except (URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+                if attempt or size==info["size"]:
+                    raise
+                continue
+            if size==info["size"]:
+                break
         if size!=info["size"] or "sha256:"+digest.hexdigest()!=info["digest"]:
             raise ValueError("update SHA-256 or size mismatch")
         inspect_archive(temp)

@@ -45,6 +45,35 @@ class AccountSyncTest(unittest.TestCase):
                 service.tick(wb,20800)
                 self.assertEqual(send.call_count,2)
 
+    def test_idle_scheduler_uses_one_connection_and_no_upstream_task_read(self):
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            account={"id":1,"platform":"douyin","status":"active"}
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),
+                stop_event=threading.Event(),refresh=Mock())
+            wb.upstream_status.status.return_value={"ready":True}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]):
+                service.configure(None,1,6,False,now=100)
+                with patch.object(service,"connect",wraps=service.connect) as connect,patch("mediahub.account_sync.tasks") as tasks:
+                    service.tick(wb,200)
+                    connect.assert_called_once()
+                    tasks.assert_not_called()
+            with closing(service.connect()) as db:
+                indexes={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                self.assertTrue({"account_sync_plan_due","account_sync_run_pending",
+                                 "account_sync_run_uncertain"} <= indexes)
+                self.assertEqual(db.execute("SELECT enabled,hours FROM account_sync_plan").fetchone()[:],(0,6))
+
+    def test_default_plan_lookup_batches_current_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            accounts=[{"id":i,"platform":"xhs","status":"active"} for i in range(1,1002)]
+            service.ensure_defaults(accounts,100)
+            service.ensure_defaults(accounts,200)
+            self.assertEqual(len(service.public()["plans"]),1001)
+            self.assertTrue(all(p["due"]==100 for p in service.public()["plans"]))
+
     def test_busy_upstream_prevents_duplicate(self):
         with tempfile.TemporaryDirectory() as tmp:
             service=AccountSync(Path(tmp)/"state.db")

@@ -62,6 +62,31 @@ class MetricsTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],2)
             self.assertIn("observation_metric_boundary",[r[1] for r in db.execute("PRAGMA index_list(observation)")])
 
+    def test_grouped_lookup_and_late_conflict_rollback(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        batch=[("douyin","a",f"v{i}",day(1),{"plays":i,"reads":None},"official")
+               for i in range(401)]
+        self.store.observe_batch(batch)
+        queries=[]
+        original=self.store.connect
+        def traced():
+            db=original()
+            db.set_trace_callback(queries.append)
+            return db
+        with patch.object(self.store,"connect",side_effect=traced):
+            self.store.observe_batch(batch+batch[:10])
+        lookups=[q for q in queries if q.lstrip().startswith("SELECT metric,value,source FROM observation")]
+        self.assertEqual(len(lookups),401)
+        self.assertFalse(any(q.lstrip().startswith("INSERT") for q in queries))
+        new=[("douyin","a",f"new{i}",day(1),{"plays":i},"official") for i in range(160)]
+        with self.assertRaises(ValueError):
+            self.store.observe_batch(new+[("douyin","a","v400",day(1),{"plays":999},"official")])
+        with closing(self.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],802)
+        with self.assertRaises(ValueError):
+            self.store.observe_batch([new[0],("douyin","a","new0",day(1),{"plays":2},"official")])
+
     def test_naive_timestamp(self):
         with self.assertRaises(ValueError):
             self.store.observe("douyin", "a", "video", datetime(2026,12,1),
