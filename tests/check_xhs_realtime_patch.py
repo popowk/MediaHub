@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from mediahub.xhs_realtime_patch import PATCHES, transform, transform_native
+from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native
 
 
 async def test_coalescing(changed):
@@ -53,9 +53,13 @@ def main(root):
             assert transform_native(upgraded,sha,edits,relative)==(None,"already_fixed")
             assert transform_native(upgraded+b"\n# local edit\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
             assert b"apply_native_unread(account_id, counts, previous)" in upgraded
+            old_release,status=transform_unread(raw,sha,edits,relative)
+            assert status=="applied"
+            assert transform_native(old_release,sha,edits,relative)==(upgraded,"applied")
+            assert b'item["peer_nickname"] = preserve_nickname(item, old)' in upgraded
             asyncio.run(test_coalescing(upgraded))
     import tempfile
-    from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_mac_windowing
+    from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
     with tempfile.TemporaryDirectory() as tmp:
         copy=Path(tmp)/"app/engine/action_jobs.py"
@@ -72,7 +76,7 @@ def main(root):
         assert repair_dm_channels_reply(Path(tmp))=="skipped_unrecognized_source"
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
-        for relative,repairs in (("app/api/messages.py",(repair_dm_scope,repair_dm_history,repair_dm_channels)),
+        for relative,repairs in (("app/api/messages.py",(repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname)),
                                  ("app/windowing.py",(repair_mac_windowing,))):
             copy=base/relative
             copy.parent.mkdir(parents=True,exist_ok=True)

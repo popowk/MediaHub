@@ -112,7 +112,10 @@ def transform(raw, original_sha, edits):
 UNREAD_EDITS = [["                    if path == _UNREAD_PATH:\n                        cache[\"unread\"] = body\n                        return\n","                    if path == _UNREAD_PATH:\n                        from mediahub.xhs_unread import unread_counts, apply_native_unread\n                        cache[\"unread\"] = body\n                        counts = unread_counts(body)\n                        previous = cache.get(\"native_unread_counts\", {})\n                        if counts and counts != previous:\n                            try:\n                                increased = apply_native_unread(account_id, counts, previous)\n                            except Exception:\n                                increased = any(v > previous.get(k, 0) for k, v in counts.items())\n                            else:\n                                cache[\"native_unread_counts\"] = {**previous, **counts}\n                            if increased:\n                                self._schedule_wake(account_id, \"push\", delay=0.3)\n                        return\n"]]
 
 
-def transform_native(raw, original_sha, edits, relative):
+NICKNAME_EDITS = [["                    for field in (\n                        \"peer_uid\", \"peer_sec_uid\", \"peer_nickname\", \"peer_avatar\",", "                    from mediahub.contact_details import preserve_nickname\n                    item = dict(item)\n                    item[\"peer_nickname\"] = preserve_nickname(item, old)\n                    for field in (\n                        \"peer_uid\", \"peer_sec_uid\", \"peer_nickname\", \"peer_avatar\","]]
+
+
+def transform_unread(raw, original_sha, edits, relative):
     if relative != "app/engine/dm_automation.py":
         return transform(raw, original_sha, edits)
     lf=raw.replace(b"\r\n",b"\n")
@@ -133,6 +136,29 @@ def transform_native(raw, original_sha, edits, relative):
         candidate=candidate.replace(b"\n",b"\r\n")
     compile(candidate,"<xhs-native-unread>","exec")
     return candidate,"applied"
+
+def transform_native(raw, original_sha, edits, relative):
+    if relative != "app/engine/dm_automation.py":
+        return transform_unread(raw, original_sha, edits, relative)
+    lf=raw.replace(b"\r\n",b"\n")
+    old,new=(v.encode() for v in NICKNAME_EDITS[0])
+    if lf.count(new)==1:
+        previous=lf.replace(new,old,1)
+        if transform_unread(previous,original_sha,edits,relative)==(None,"already_fixed"):
+            return None,"already_fixed"
+        return None,"skipped_unrecognized_source"
+    changed,status=transform_unread(raw,original_sha,edits,relative)
+    if status not in ("applied","already_fixed"):
+        return changed,status
+    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
+    if candidate.count(old)!=1:
+        return None,"skipped_unrecognized_source"
+    candidate=candidate.replace(old,new,1)
+    if b"\r\n" in raw:
+        candidate=candidate.replace(b"\n",b"\r\n")
+    compile(candidate,"<xhs-nickname>","exec")
+    return candidate,"applied"
+
 
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
