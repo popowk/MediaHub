@@ -61,6 +61,23 @@ DM_CHANNELS_NEW = (b'    if platform == "shipinhao":\n'
     + DM_CHANNELS_OLD)
 
 
+DM_NICKNAME_OLD = (b"        for old in s.exec(select(DmConversation).where(\n"
+    b"                DmConversation.account_id == account_id)).all():\n"
+    b"            s.delete(old)\n")
+DM_NICKNAME_NEW = (b"        from mediahub.contact_details import preserve_nickname\n"
+    b"        previous_conversations = {}\n"
+    b"        for old in s.exec(select(DmConversation).where(\n"
+    b"                DmConversation.account_id == account_id,\n"
+    b"                DmConversation.platform == platform)).all():\n"
+    b"            previous_conversations[old.conv_id] = old\n"
+    b"            s.delete(old)\n")
+DM_NICKNAME_LOOP_OLD = b"        for c in convs:\n            s.add(DmConversation(platform=platform, account_id=account_id,\n"
+DM_NICKNAME_LOOP_NEW = (b"        for c in convs:\n"
+    b"            c = dict(c)\n"
+    b"            c['peer_nickname'] = preserve_nickname(c, previous_conversations.get(c.get('conv_id')))\n"
+    b"            s.add(DmConversation(platform=platform, account_id=account_id,\n")
+
+
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
     result = subprocess.run(
         ["git", *args], cwd=cwd, check=True, text=True,
@@ -72,7 +89,8 @@ def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
 def canonical_dm_source(raw):
     canonical=raw.replace(b"\r\n",b"\n")
     for before,after in ((DM_CHANNELS_OLD,DM_CHANNELS_NEW),
-                         (DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW)):
+                         (DM_SCOPE_OLD,DM_SCOPE_NEW),(DM_HISTORY_OLD,DM_HISTORY_NEW),
+                         (DM_NICKNAME_OLD,DM_NICKNAME_NEW),(DM_NICKNAME_LOOP_OLD,DM_NICKNAME_LOOP_NEW)):
         if canonical.count(after)==1:
             canonical=canonical.replace(after,before,1)
     return canonical
@@ -194,6 +212,28 @@ def repair_dm_channels(source: Path) -> str:
     return repair_dm_messages(source,DM_CHANNELS_OLD,DM_CHANNELS_NEW)
 
 
+def repair_dm_nickname(source: Path) -> str:
+    target=source_file(source,"app/api/messages.py")
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    if blob_sha(canonical_dm_source(raw))!=DM_SCOPE_ORIGINAL_SHA:
+        return "skipped_unrecognized_source"
+    changed=lf
+    for old,new in ((DM_NICKNAME_OLD,DM_NICKNAME_NEW),(DM_NICKNAME_LOOP_OLD,DM_NICKNAME_LOOP_NEW)):
+        if changed.count(new)==1:
+            continue
+        if changed.count(old)!=1:
+            return "skipped_unrecognized_source"
+        changed=changed.replace(old,new,1)
+    if changed==lf:
+        return "already_fixed"
+    if b"\r\n" in raw:
+        changed=changed.replace(b"\n",b"\r\n")
+    return replace_source(target,raw,changed)
+
+
 MAC_WINDOWING_SHA="603ce0b77144d17e09b6b3d21ae50d5681b48bd2"
 MAC_WINDOWING_SUFFIX=b"""
 # MediaHub: restore the prior application after background browser launch on macOS.
@@ -311,6 +351,8 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
                                 channels_result=repair_dm_channels(source)
                                 workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
+                                nickname_result=repair_dm_nickname(source)
+                                workbench.logger.info("CreatorHub DM nickname retention: %s",nickname_result)
                                 from mediahub.xhs_realtime_patch import repair_xhs_realtime
                                 xhs_result=repair_xhs_realtime(source)
                                 workbench.logger.info("CreatorHub XHS native push repair: %s",xhs_result)
