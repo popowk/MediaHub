@@ -125,6 +125,34 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertEqual(restored.sync_one(wb,account)["state"],"deferred")
                 self.assertFalse(restored.reserve_history(account,"thread:1",__import__("time").time()))
 
+    def test_history_pruning_batched_without_shortening_cooldowns(self):
+        import time
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as tmp:
+            task=InboxSync(Path(tmp)/"notifications.sqlite")
+            account={"id":1,"platform":"xhs"}
+            now=int(time.time())
+            statements=[]
+            original=task.connect
+            def traced():
+                db=original()
+                db.set_trace_callback(statements.append)
+                return db
+            with patch.object(task,"connect",side_effect=traced):
+                self.assertTrue(task.reserve_history(account,"short",now,interval=10))
+                for i in range(200):
+                    self.assertTrue(task.reserve_history(account,str(i),now+1))
+                self.assertFalse(task.reserve_history(account,"short",now+5))
+                self.assertTrue(task.reserve_history(account,"short",now+11))
+                self.assertEqual(sum(q.startswith("DELETE FROM inbox_history_due") for q in statements),1)
+                self.assertTrue(task.reserve_history(account,"next",now+61))
+                self.assertEqual(sum(q.startswith("DELETE FROM inbox_history_due") for q in statements),2)
+            restored=InboxSync(task.path)
+            self.assertFalse(restored.reserve_history(account,"short",now+62))
+            self.assertTrue(restored.reserve_history(account,"short",now+912))
+            with closing(task.connect()) as db:
+                self.assertTrue(any(r[1]=="inbox_history_expiry" for r in db.execute("PRAGMA index_list(inbox_history_due)")))
+
     def test_history_stops_on_upstream_deferral(self):
         wb=Mock()
         wb.stop_event=threading.Event()
