@@ -308,8 +308,44 @@ NATIVE_EDITS = {
   ]
 }
 
+TRAFFIC_EDITS = {
+  "app/browser/xhs_fetcher.py": [
+    [
+      "        if \"creator.xiaohongshu.com\" not in url or \"/api/galaxy/creator/note/user/posted\" not in url:\n            return",
+      "        from mediahub.xhs_stats_patch import is_creator_note_response\n        if not is_creator_note_response(url) or resp.status != 200:\n            return"
+    ],
+    [
+      "        d = data.get(\"data\") if isinstance(data, dict) else None\n        if not isinstance(d, dict):\n            return\n        from mediahub.xhs_stats_patch import creator_note_rows",
+      "        d = data.get(\"data\") if isinstance(data, dict) else None\n        if not isinstance(d, (dict, list)) or data.get(\"success\") is False:\n            return\n        from mediahub.xhs_stats_patch import creator_note_rows"
+    ],
+    [
+      "                    \"creator.xiaohongshu.com\" in r.url\n                    and \"/api/\" in r.url and r.status == 200))",
+      "                    is_creator_note_response(r.url) and r.status == 200))"
+    ],
+    [
+      "    collected: Dict[str, dict] = {}\n    api_seen: list = []\n    error = \"\"",
+      "    from mediahub.xhs_stats_patch import is_creator_note_response\n    collected: Dict[str, dict] = {}\n    api_seen: list = []\n    error = \"\""
+    ]
+  ],
+  "app/api/account_works.py": [
+    [
+      "        xhs_author_stats = {}",
+      "        xhs_author_stats = {}\n        xhs_traffic = {}"
+    ],
+    [
+      "                allow_creator_only=True,\n            )",
+      "                allow_creator_only=True,\n                diagnostics=xhs_traffic,\n            )"
+    ],
+    [
+      "        return {\"ok\": True, \"fetched\": len(items), \"added\": added,\n                \"source\": source,",
+      "        if platform == \"xhs\" and not xhs_traffic:\n            xhs_traffic[\"reason\"] = \"creator_not_authorized\" if not xhs_creator_login else \"not_attempted\"\n        return {\"ok\": True, \"fetched\": len(items), \"added\": added,\n                **({\"xhs_traffic\": xhs_traffic} if platform == \"xhs\" else {}),\n                \"source\": source,"
+    ]
+  ]
+}
+
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ()))
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ()))
 
 
 
@@ -379,9 +415,11 @@ def _xhs_metric_count(value):
         return None
 
 
-READ_KEYS = ("readCount","read_count","viewCount","view_count","views","playCount","play_count")
+READ_KEYS = ("readCount","read_count","viewCount","view_count","views","playCount","play_count",
+             "readNum","read_num","viewNum","view_num","playNum","play_num",
+             "watchCount","watch_count","watchNum","watch_num")
 IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",
-                   "exposureCount","exposure_count")
+                   "exposureCount","exposure_count","exposureNum","exposure_num","impressionNum","impression_num")
 
 
 def note_scopes(note):
@@ -393,7 +431,7 @@ def note_scopes(note):
         if isinstance(child,dict):
             scopes.append(child)
     for node in list(scopes):
-        for key in ("stat","stats","statistics","metrics","interactInfo","interact_info"):
+        for key in ("stat","stats","statistics","metrics","interactInfo","interact_info","statInfo","stat_info","dataInfo","data_info"):
             if isinstance(node.get(key),dict):
                 scopes.append(node[key])
     return scopes
@@ -408,9 +446,14 @@ def note_id(note):
 
 def creator_note_rows(data):
     # Only known list containers from the authenticated creator response.
+    if isinstance(data,list):
+        yield data
+        return
+    if not isinstance(data,dict):
+        return
     for node in (data, data.get("data"), data.get("result"), data.get("pageData")):
         if isinstance(node,dict):
-            for key in ("notes","note_infos","noteList","list","items","noteInfos"):
+            for key in ("notes","note_infos","noteList","list","items","noteInfos","records"):
                 rows=node.get(key)
                 if isinstance(rows,list) and rows:
                     yield rows
@@ -486,9 +529,12 @@ def save_xhs_observations(account_id, observations, destination=None):
 
 async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
                                  creator_login: bool, block_media: bool = False, observations=None,
-                                 allow_creator_only=False):
+                                 allow_creator_only=False, diagnostics=None):
     """Enrich own XHS works from Creator Center's note manager when authorized."""
+    if diagnostics is None:
+        diagnostics={}
     if (not items and not allow_creator_only) or not creator_login or browser is None or identity is None:
+        diagnostics["reason"]="creator_not_authorized" if not creator_login else "not_attempted"
         return items
     try:
         notes, _error = await fetcher(
@@ -496,8 +542,10 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         )
     except Exception as exc:
         log.debug("小红书创作者中心阅读量补全暂不可用: %s", type(exc).__name__)
+        diagnostics["reason"]="creator_fetch_error"
         return items
     if _error or not notes:
+        diagnostics["reason"]="creator_not_authorized" if str(_error).startswith("logged_out") else "creator_fetch_error" if _error else "creator_no_notes"
         return items
     when = datetime.now(timezone.utc)
     by_id = {}
@@ -515,6 +563,7 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
                 work=creator_work(note)
                 if work is not None:
                     items.append(work)
+    diagnostics.update({"notes":len(by_id),"reads":0,"impressions":0})
     for work in items:
         note = by_id.get(str(work.get("item_id") or ""))
         if not note:
@@ -522,8 +571,13 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         values = note_metrics(note)
         if "reads" in values:
             work["play_count"] = values["reads"]  # Native CreatorHub legacy display field.
+            diagnostics["reads"]+=1
+        if "impressions" in values:
+            diagnostics["impressions"]+=1
         if values and observations is not None:
             observations[str(work["item_id"])] = (when, values)
+    diagnostics["reason"]="read_observed" if diagnostics["reads"] else "exposure_only" if diagnostics["impressions"] else "no_read_fields"
+    log.info("XHS creator traffic: notes=%d reads=%d impressions=%d status=%s",diagnostics["notes"],diagnostics["reads"],diagnostics["impressions"],diagnostics["reason"])
     return items
 
 
@@ -625,3 +679,16 @@ async def collect_creator_pages(page, responses, handler, collected, *, max_page
             break
         if len(collected)<=before:
             break
+
+
+def is_creator_note_response(url):
+    """Accept only HTTPS creator-center note list responses, never arbitrary hosts."""
+    from urllib.parse import urlsplit
+    try:
+        parts=urlsplit(url)
+    except (ValueError,TypeError):
+        return False
+    if parts.scheme!="https" or parts.hostname!="creator.xiaohongshu.com":
+        return False
+    path=parts.path.lower().rstrip("/")
+    return path.startswith("/api/galaxy/creator/note/") and path.rsplit("/",1)[-1] in {"posted","list","notes","page","records"}

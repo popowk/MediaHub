@@ -114,3 +114,11 @@ class AccountSyncTest(unittest.TestCase):
         self.assertIn("主页 ID",failure_reason({"error":"missing_uid:private"},"kuaishou"))
         self.assertIn("超时",failure_reason({"error":"TimeoutError secret"},"xhs"))
         self.assertIn("未能安全识别",failure_reason({"error":"secret"},"kuaishou"))
+
+    def test_xhs_traffic_detail_reports_coverage(self):
+        from mediahub.account_sync import xhs_traffic_detail
+        text=xhs_traffic_detail({"notes":9,"reads":0,"impressions":7,"reason":"exposure_only"})
+        self.assertIn("阅读量 0 条",text)
+        self.assertIn("仅有曝光量",text)
+        self.assertIn("未确认创作者中心读取授权",xhs_traffic_detail({"reason":"creator_not_authorized"}))
+        self.assertEqual(xhs_traffic_detail({"reason":"secret"}),"")
