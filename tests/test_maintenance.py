@@ -75,6 +75,41 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual((Path(tmp)/"updates"/result["filename"]).read_bytes(),data)
             self.assertEqual(len(list((Path(tmp)/"updates").glob("*.partial"))),0)
 
+    def test_update_download_resumes_once_or_restarts_when_range_ignored(self):
+        data=archive({"bootstrap.py":"print('test')","mediahub/__init__.py":""})
+        tag="v0.2.0"
+        url=DOWNLOAD+tag+"/"+ASSET
+        info={"available":True,"tag":tag,"size":len(data),
+              "digest":"sha256:"+hashlib.sha256(data).hexdigest(),"url":url}
+        split=len(data)//2
+        class Response(io.BytesIO):
+            def __init__(self,body,status=200,content_range=None):
+                super().__init__(body)
+                self.status=status
+                self.headers={"Content-Range":content_range}
+            def geturl(self):
+                return url
+        class Interrupted(Response):
+            def read(self,n=-1):
+                if self.tell():
+                    raise ConnectionResetError("interrupted")
+                return super().read(split)
+        for status in (200,206):
+            with self.subTest(status=status),tempfile.TemporaryDirectory() as tmp,patch("mediahub.updates.release",return_value=info):
+                second=Response(data[split:] if status==206 else data,status,
+                    f"bytes {split}-{len(data)-1}/{len(data)}")
+                with patch("mediahub.updates.urlopen",side_effect=[Interrupted(data),second]) as get:
+                    result=stage(Path(tmp))
+                    self.assertEqual(get.call_count,2)
+                    self.assertEqual(get.call_args.args[0].get_header("Range"),f"bytes={split}-")
+                self.assertEqual((Path(tmp)/"updates"/result["filename"]).read_bytes(),data)
+                self.assertFalse(list((Path(tmp)/"updates").glob("*.partial")))
+        with tempfile.TemporaryDirectory() as tmp,patch("mediahub.updates.release",return_value=info):
+            with patch("mediahub.updates.urlopen",side_effect=[Interrupted(data),Response(data[split:],206,"bytes 0-1/2")]):
+                with self.assertRaisesRegex(ValueError,"range response"):
+                    stage(Path(tmp))
+            self.assertFalse(list((Path(tmp)/"updates").iterdir()))
+
     def test_unsafe_archives_and_proxy(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"archive.zip"
