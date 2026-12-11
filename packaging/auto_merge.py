@@ -41,16 +41,53 @@ def tested(runs,pr,main_sha,up_to_date=False):
                 run.get("conclusion")=="success" and
                 run_matches_base(run,pr,main_sha,up_to_date))
 
+INTERRUPTED={"cancelled","stale","timed_out"}
+
+def interrupted_jobs(jobs):
+    # A matrix run may report failure when a required runner was cancelled.
+    # Require positive evidence from every job; never retry a failed test.
+    # Skipped optional release dispatch is normal on pull requests.
+    if not jobs:
+        return False
+    interrupted=False
+    for job in jobs:
+        if job.get("status")!="completed":
+            return False
+        conclusion=job.get("conclusion")
+        if conclusion in INTERRUPTED:
+            # A timed-out/cancelled job may already contain a failed step.
+            if any(step.get("conclusion")=="failure" for step in job.get("steps",[])):
+                return False
+            interrupted=True
+        elif conclusion=="success":
+            continue
+        elif conclusion=="skipped" and job.get("name")=="publish-dispatch":
+            continue
+        else:
+            return False
+    return interrupted
+
+def run_jobs(run_id,attempt):
+    return [row for page in api(f"repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+                                "--paginate","--slurp") for row in page.get("jobs",[])]
+
 def recoverable_pr_run(runs,pr,main_sha,up_to_date=False):
     # Retry interrupted infrastructure runs once, never genuine failures,
     # obsolete revisions, already running jobs or an exhausted retry.
     run=latest_pr_run(runs,pr)
-    if not run or run.get("status")!="completed" or run.get("conclusion") not in {"cancelled","stale","timed_out"}:
+    if not run or run.get("status")!="completed":
         return None
     run_id=run.get("id")
     if type(run_id) is not int or run_id<=0 or run.get("run_attempt")!=1:
         return None
     if not run_matches_base(run,pr,main_sha,up_to_date):
+        return None
+    conclusion=run.get("conclusion")
+    if conclusion not in INTERRUPTED and conclusion!="failure":
+        return None
+    # Inspect jobs even for aggregate cancellations: do not mask an already
+    # failed sibling or a failed step inside an interrupted job.
+    if not interrupted_jobs(run_jobs(run_id,1)):
         return None
     return run_id
 
@@ -109,7 +146,7 @@ def main():
                     continue
                 # Recheck the latest attempt immediately before requesting a retry.
                 if recoverable_pr_run(ci_runs(head),fresh,main_sha,up_to_date)==retry_id:
-                    subprocess.run(["gh","run","rerun",str(retry_id),"--repo",REPO],check=True)
+                    subprocess.run(["gh","run","rerun",str(retry_id),"--failed","--repo",REPO],check=True)
                     print("Retried interrupted PR CI; merge deferred:",pr["number"])
                     return
             print("PR needs current passing CI:",pr["number"])
