@@ -1,0 +1,21 @@
+import unittest
+from unittest.mock import patch
+from mediahub.contact_details import phone_details, phone_region, clean_nickname
+
+class ContactDetailsTest(unittest.TestCase):
+    def test_normalization_dedup_and_unknown(self):
+        with patch("mediahub.contact_details.phone_region",side_effect=["北京",None]) as lookup:
+            rows=phone_details("联系 +86 138-0013-8000，１３８００１３８０００，139 0000 0000；订单 12313800138000123")
+            self.assertEqual(rows,[{"number":"13800138000","region":"北京"},{"number":"13900000000","region":None}])
+            self.assertEqual(lookup.call_count,2)
+        self.assertEqual(phone_details("订单123456789012345678"),[])
+        self.assertEqual(clean_nickname(" 未知客户 "),"")
+        self.assertEqual(clean_nickname(" 客户 A "),"客户 A")
+
+    def test_offline_metadata_when_installed(self):
+        try:
+            import phonenumbers
+        except ImportError:
+            self.skipTest("optional offline phone metadata unavailable")
+        region=phone_region("13800138000")
+        self.assertTrue(region and "北京" in region,region)
