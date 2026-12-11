@@ -26,6 +26,8 @@ TEXT_MIMES={"text/html","text/css","text/javascript","application/javascript","a
 ROUTE_WORDS=set("creatorhub api accounts account-work account-works workbench overview summary chart stats task-queue matrix hub hub-analytics media-hub browser-runtimes browser-backends browser login settings proxies progress tasks agent channels risk risk-control notifications collections comments comment-watches comment-rules comment-tasks danmaku monitors contents publish reports transcripts remix protocol health static guide start poll relogin engine transport-matrix douyin open-cli status dm inbox announcements refresh thumb projects external-browsers adspower config profiles import-account growth-watches capabilities alerts health-summary adopt-account scan trend compare export.xlsx trend.csv parse-link".split())
 
 def safe_route(path):
+    if path in ("/creatorhub/api/dm/stream","/api/dm/stream"):
+        return path
     return "/"+"/".join(x if x in ROUTE_WORDS else ":id" for x in path.split("/") if x)[:240]
 
 def gateway_log(wb,method,path,status,reason):
@@ -190,7 +192,10 @@ def _native_request(handler,wb,access):
         gateway_error(handler,wb,decoded,503,"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态")
         return True
     target=f"127.0.0.1:{wb.upstream_port}"
-    connection=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=120)
+    dm_stream=handler.command=="GET" and decoded=="/api/dm/stream"
+    # The native stream emits a heartbeat every 25 seconds. Recover a silent
+    # connection without shortening ordinary API or write request timeouts.
+    connection=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=45 if dm_stream else 120)
     sent=False
     try:
         headers={k:handler.headers[k] for k in ("Accept","Content-Type","Range","Last-Event-ID","X-CreatorHub-Admin-Token","X-CreatorHub-Actor","Idempotency-Key") if handler.headers.get(k)}
@@ -342,7 +347,12 @@ def _native_request(handler,wb,access):
                     raise http.client.IncompleteRead(b"",expected-transferred)
         handler.trace_stage("complete")
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
-        handler.trace_stage(handler._trace_stage,error=type(exc).__name__)
+        if dm_stream and sent and mime=="text/event-stream" and response.status==200 and isinstance(exc,(BrokenPipeError,ConnectionResetError)):
+            # A browser leaving the page or replacing its subscription is
+            # expected. Keep trace timing, but do not count it as an API failure.
+            handler.trace_stage("stream_client_closed",error=type(exc).__name__)
+        else:
+            handler.trace_stage(handler._trace_stage,error=type(exc).__name__)
         if not isinstance(exc,(BrokenPipeError,ConnectionResetError)) or not sent:
             detail=record(wb.logger,exc,"CreatorHub","网关转发",host="127.0.0.1",
                           stage=handler.command+" "+safe_route(decoded))

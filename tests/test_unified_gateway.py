@@ -59,6 +59,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"4\r\nfake\r\n3\r\njpg\r\n0\r\n\r\n")
         elif self.path=="/api/thumb?fixture=ok":
             self.output(b"fakejpg",content_type="image/jpeg")
+        elif self.path.startswith("/api/dm/stream?"):
+            self.output(b"event: ready\ndata: {}\n\n",content_type="text/event-stream")
         elif self.path=="/api/browser-runtimes":
             self.output({"runtimes":[]})
         elif self.path=="/static/submissions.js":
@@ -283,6 +285,41 @@ class UnifiedGatewayTest(unittest.TestCase):
                         server.native_slots.release()
                 with OPENER.open(base+"/creatorhub/api/matrix/accounts",timeout=5) as response:
                     self.assertEqual(response.status,200)
+
+    def test_dm_stream_capacity_is_independent_of_native_reads(self):
+        from mediahub.native_gateway import safe_route
+        self.assertEqual(safe_route("/creatorhub/api/dm/stream"),"/creatorhub/api/dm/stream")
+        self.assertEqual(safe_route("/creatorhub/api/dm/private-customer-id"),"/creatorhub/api/dm/:id")
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream=self.fixture()
+            with running(upstream):
+                wb=self.make_workbench(Path(tmp),upstream.server_address[1])
+                server=create_server(wb,0)
+                with running(server) as base:
+                    for _ in range(server.max_native_streams):
+                        self.assertTrue(server.native_stream_slots.acquire(blocking=False))
+                    try:
+                        with self.assertRaises(HTTPError) as err:
+                            OPENER.open(base+"/creatorhub/api/dm/stream?account_id=1",timeout=5)
+                        self.assertEqual(err.exception.code,503)
+                        err.exception.close()
+                        with OPENER.open(base+"/creatorhub/api/dm/messages?account_id=1",timeout=5) as response:
+                            self.assertEqual(response.status,200)
+                        with OPENER.open(base+"/api/http-diagnostics",timeout=5) as response:
+                            stats=json.load(response)
+                            self.assertEqual(stats["native_stream_busy"],1)
+                            self.assertEqual(stats["native_busy"],0)
+                    finally:
+                        for _ in range(server.max_native_streams):
+                            server.native_stream_slots.release()
+                    for _ in range(server.max_native):
+                        self.assertTrue(server.native_slots.acquire(blocking=False))
+                    try:
+                        with OPENER.open(base+"/creatorhub/api/dm/stream?account_id=1",timeout=5) as response:
+                            self.assertIn(b"event: ready",response.read())
+                    finally:
+                        for _ in range(server.max_native):
+                            server.native_slots.release()
 
     def test_native_read_waits_briefly_for_capacity_without_replay(self):
         temporary=tempfile.TemporaryDirectory()
