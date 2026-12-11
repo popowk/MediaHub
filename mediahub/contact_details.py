@@ -104,3 +104,17 @@ def nickname_rows(source, template, params=(), **kwargs):
         if "no such table: followedge" not in str(exc).lower():
             raise
         return catalog.rows(source,template.replace("__PEER_NAME__",nickname_sql()),params,**kwargs)
+
+
+def preserve_nickname(incoming, previous):
+    """Only retain an established nickname for a positively matching peer."""
+    current=clean_nickname(incoming.get("peer_nickname"))
+    if current:
+        return current
+    if previous is None or str(incoming.get("conv_id") or "")!=str(previous.conv_id or ""):
+        return ""
+    pairs=[(str(incoming.get(field) or "").strip(),str(getattr(previous,field,"") or "").strip())
+           for field in ("peer_uid","peer_sec_uid")]
+    if any(a and b and a!=b for a,b in pairs) or not any(a and b and a==b for a,b in pairs):
+        return ""
+    return clean_nickname(previous.peer_nickname)
