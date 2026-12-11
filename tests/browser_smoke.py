@@ -199,8 +199,13 @@ def main():
                 page.locator("#accounts-search").fill("")
                 expect(page.locator("#catalog-accounts tr")).to_have_count(2)
                 expect(page.locator("#account-sync-runs")).not_to_be_visible()
+                expect(page.locator("#account-sync-runs tr")).to_have_count(0)
                 page.locator("#account-sync-history summary").click()
                 expect(page.locator("#account-sync-runs")).to_be_visible()
+                expect(page.locator("#account-sync-runs tr").first).to_be_visible()
+                page.evaluate("""()=>{const row=document.querySelector("#account-sync-runs tr");
+                  renderAccountSyncRuns(accountSyncData.runs);
+                  if(row!==document.querySelector("#account-sync-runs tr"))throw Error("unchanged sync history rendered again");}""")
                 page.locator('.nav-button[data-tab="work-list"]').click()
                 expect(page.locator("#catalog-works tr")).to_have_count(2)
                 expect(page.locator("#catalog-works tr").first.locator("td")).to_have_count(10)
@@ -336,6 +341,9 @@ def main():
                 expect(page.locator("#inbox-receive-summary")).to_contain_text("自动收取")
                 page.locator("#inbox-receive-settings summary").click()
                 expect(page.locator("#inbox-receive-settings")).to_have_attribute("open","")
+                expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(4)
+                for control,status in (("inbox-auto","inbox-poll-status"),("inbox-realtime","inbox-realtime-status"),("inbox-xhs-realtime","inbox-xhs-realtime-status")):
+                    assert page.locator("#"+control).evaluate("(node,id)=>node.closest('.inbox-setting-row').contains(document.getElementById(id))",status)
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
