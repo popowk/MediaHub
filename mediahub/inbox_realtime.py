@@ -96,10 +96,14 @@ class InboxRealtime:
         self.set_state(ident,"connecting")
         started=time.monotonic()
         try:
+            if stop.is_set() or wb.stop_event.is_set():
+                return
             conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=40)
             conn.request("GET",f"/api/dm/stream?account_id={ident}",
                          headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
             response=conn.getresponse()
+            if stop.is_set() or wb.stop_event.is_set():
+                return
             if response.status!=200 or not response.getheader("Content-Type","").lower().startswith("text/event-stream"):
                 return
             # A ready event only acknowledges the local SSE subscription. It
@@ -109,7 +113,7 @@ class InboxRealtime:
             has_data=False
             while not stop.is_set() and not wb.stop_event.is_set() and time.monotonic()-started<RENEW_SECONDS:
                 line=response.readline(MAX_LINE+1)
-                if not line or len(line)>MAX_LINE:
+                if stop.is_set() or wb.stop_event.is_set() or not line or len(line)>MAX_LINE:
                     break
                 line=line.rstrip(b"\r\n")
                 if line.startswith(b"event:"):
