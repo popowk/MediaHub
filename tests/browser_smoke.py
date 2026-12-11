@@ -318,6 +318,13 @@ def main():
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
                 expect(page.locator("#inbox-nav-unread")).to_be_visible()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
+                page.evaluate("""()=>{inboxUnreadSummary(inboxAccounts);inboxActions();updateReportActions();
+                    const observer=new MutationObserver(()=>{});
+                    for(const id of ["inbox-nav-unread","inbox-unread-total","inbox-desktop","inbox-send","inbox-text","export","ai"])
+                      observer.observe(document.getElementById(id),{subtree:true,childList:true,attributes:true,characterData:true});
+                    inboxUnreadSummary(inboxAccounts);inboxActions();updateReportActions();
+                    const mutations=observer.takeRecords();observer.disconnect();
+                    if(mutations.length)throw Error("unchanged status caused DOM mutations");}""")
                 expect(page.locator("#location-title")).to_have_text("私信管理")
                 expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 A").locator(".inbox-conversation-badge")).to_have_text("1")
