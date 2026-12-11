@@ -31,34 +31,56 @@ class SharedAI:
         self.token=secrets.token_hex(32)
         self.base_url=""
         self.lock=threading.Lock()
+        self.state_lock=threading.Lock()
+        self.revision=0
         self.next_check=0
         self.state={"status":"waiting","message":"配置 MediaHub 模型后自动同步"}
         self.channel_id=""
         self.signature=None
     def public(self):
-        return dict(self.state)
+        with self.state_lock:
+            return dict(self.state)
     def invalidate(self):
-        self.next_check=0
-        self.state={"status":"pending","message":"已保存模型，等待 CreatorHub 同步"}
+        with self.state_lock:
+            self.revision+=1
+            self.next_check=0
+            self.state={"status":"pending","message":"已保存模型，等待 CreatorHub 同步"}
     def configure(self,port):
         self.base_url=f"http://127.0.0.1:{port}"+PREFIX
     def tick(self,now=None):
         now=time.monotonic() if now is None else now
-        cfg=self.wb.settings.get()
-        if not cfg.enabled:
-            self.state={"status":"waiting","message":"尚未配置 MediaHub 模型；保留原 CreatorHub 配置"}
-            return
-        if not self.base_url or now<self.next_check or not self.wb.upstream_status.status()["ready"]:
-            return
+        # Never queue another probe or sync behind an active network operation.
         if not self.lock.acquire(blocking=False):
             return
-        self.next_check=now+60
         try:
-            self.sync(cfg)
-            self.state={"status":"ok","message":"CreatorHub 已使用 MediaHub 共享模型","model":cfg.model}
-        except Exception as exc:
-            d=record(self.wb.logger,exc,"CreatorHub","同步共享 AI 模型",stage="模型渠道与文案配置")
-            self.state={"status":"error","message":display(d)}
+            with self.state_lock:
+                revision=self.revision
+            cfg=self.wb.settings.get()
+            with self.state_lock:
+                if revision!=self.revision:
+                    return
+                if not cfg.enabled:
+                    self.state={"status":"waiting","message":"尚未配置 MediaHub 模型；保留原 CreatorHub 配置"}
+                    return
+                if not self.base_url or now<self.next_check:
+                    return
+            if not self.wb.upstream_status.status()["ready"]:
+                return
+            with self.state_lock:
+                if revision!=self.revision:
+                    return
+                self.next_check=now+60
+            try:
+                self.sync(cfg)
+                state={"status":"ok","message":"CreatorHub 已使用 MediaHub 共享模型","model":cfg.model}
+            except Exception as exc:
+                d=record(self.wb.logger,exc,"CreatorHub","同步共享 AI 模型",stage="模型渠道与文案配置")
+                state={"status":"error","message":display(d)}
+            with self.state_lock:
+                # Saving a model while network I/O is in progress must keep
+                # the new revision pending, with no stale cooldown or status.
+                if revision==self.revision:
+                    self.state=state
         finally:
             self.lock.release()
 
