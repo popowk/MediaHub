@@ -24,8 +24,12 @@ class InboxRealtimeTest(unittest.TestCase):
         self.assertTrue(InboxRealtime(self.path).public()["enabled"])
         stop=threading.Event()
         task.workers[1]=(stop,Mock())
+        transport=Mock()
+        task.stream_sockets[1]=(stop,transport)
         task.configure(False)
         self.assertTrue(stop.is_set())
+        import socket
+        transport.shutdown.assert_called_once_with(socket.SHUT_RDWR)
         self.assertFalse(InboxRealtime(self.path).public()["enabled"])
         with self.assertRaises(ValueError):
             task.configure("true")
@@ -45,8 +49,36 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertNotIn("private-message",str(task.public()))
             self.assertIn("last_event",task.public()["accounts"][0])
             connection.return_value.close.assert_called_once()
+            response.close.assert_called_once()
+            self.assertFalse(task.stream_sockets)
             self.assertEqual(connection.return_value.request.call_args.args[:2],
                              ("GET","/api/dm/stream?account_id=1"))
+
+    def test_detached_response_transport_is_shutdown_and_released(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        stop=threading.Event()
+        task.workers[1]=(stop,Mock())
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            conn=connection.return_value
+            transport=conn.sock
+            response=conn.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            def headers():
+                conn.sock=None
+                return response
+            conn.getresponse.side_effect=headers
+            def blocked_read(*args):
+                task.configure(False)
+                raise OSError("interrupted")
+            response.readline.side_effect=blocked_read
+            task.run(self.wb,1,stop)
+            self.assertTrue(stop.is_set())
+            transport.shutdown.assert_called_once()
+            response.close.assert_called_once()
+            conn.close.assert_called_once()
+            self.assertFalse(task.stream_sockets)
 
     def test_account_limit_and_disabled_tick(self):
         task=InboxRealtime(self.path)
