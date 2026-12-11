@@ -5,6 +5,7 @@ from .native_gateway import dm_sync_result
 from .message_display import display_rows
 import json
 import re
+from pathlib import Path
 
 SUPPORTED=("douyin","xhs")
 EXPERIMENTAL=("kuaishou","shipinhao")
@@ -18,7 +19,7 @@ def account_directory(source,accounts):
             COUNT(CASE WHEN unread_count>0 THEN 1 END) AS unread_conversations
             FROM dmconversation WHERE platform IN ('douyin','xhs')
             GROUP BY platform,account_id""")
-        known=True
+        known=Path(source).is_file()
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc).lower():
             raise
@@ -88,7 +89,7 @@ def archived_conversations(source,ident,search):
         ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
                            ORDER BY m.create_time DESC,m.id DESC) AS rn
         FROM dmmessage m JOIN douyinaccount a ON a.id=m.account_id AND a.platform=m.platform
-        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND m.msg_id!=''
+        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND COALESCE(TRIM(m.msg_id),'')!=''
         AND m.msg_id NOT LIKE 'last:%' AND (? IS NULL OR m.account_id=?)
         AND NOT EXISTS (SELECT 1 FROM dmconversation c
             WHERE c.account_id=m.account_id AND c.platform=m.platform AND c.conv_id=m.conv_id)
@@ -122,7 +123,7 @@ def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):
     if not rows:
         if allow_archive and a["platform"] in SUPPORTED and catalog.rows(source,
                 """SELECT 1 FROM dmmessage WHERE account_id=? AND platform=? AND conv_id=?
-                   AND msg_id!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
+                   AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
             return a,{"conv_id":conv_id,"archived":True}
         raise ValueError("会话不存在，请先同步")
     return a,rows[0]
@@ -138,12 +139,13 @@ def messages(source,ident,conv_id,limit=30):
         return {"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":rows[0] if rows else None}
     # Real message IDs supersede exact matching last-message placeholders.
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
-        CASE WHEN msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
+        CASE WHEN COALESCE(TRIM(msg_id),'')='' OR msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
-        AND (?=0 OR (msg_id!='' AND msg_id NOT LIKE 'last:%'))
-        AND (msg_id NOT LIKE 'last:%' OR NOT EXISTS (
+        AND (?=0 OR (COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%'))
+        AND (COALESCE(msg_id,'') NOT LIKE 'last:%' OR NOT EXISTS (
             SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
             AND real.platform=m.platform AND real.conv_id=m.conv_id
+            AND COALESCE(TRIM(real.msg_id),'')!=''
             AND real.msg_id NOT LIKE 'last:%' AND real.create_time=m.create_time
             AND real.direction=m.direction AND real.text=m.text))
         ORDER BY create_time DESC,id DESC LIMIT ?""",(ident,a["platform"],c["conv_id"],int(bool(c.get("archived"))),limit+1))
@@ -152,7 +154,7 @@ def messages(source,ident,conv_id,limit=30):
             "real_count":sum(not r["summary_only"] for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
             "archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
-            "can_reply":a["status"]=="active" and not c.get("archived") and (a["platform"] in SUPPORTED or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
+            "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
 
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
