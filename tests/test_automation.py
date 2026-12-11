@@ -23,6 +23,21 @@ class AutomationTest(unittest.TestCase):
         self.assertFalse(a.tested([run],pr(),"main-sha",False))
         self.assertFalse(a.tested([run,{**run,"run_number":2,"conclusion":"failure"}],pr(),"main-sha",True))
         self.assertFalse(a.tested([{**run,"head_sha":"old"}],pr(),"main-sha",True))
+    def test_interrupted_pr_ci_recovery_is_bounded_and_current(self):
+        run={"id":123,"event":"pull_request","head_sha":"a","status":"completed",
+             "conclusion":"cancelled","run_number":1,"run_attempt":1}
+        self.assertEqual(a.recoverable_pr_run([run],pr(),"main",True),123)
+        self.assertIsNone(a.recoverable_pr_run([run],pr(),"main",False))
+        matching={**run,"pull_requests":[{"number":1,"head":{"sha":"a"},"base":{"sha":"main"}}]}
+        self.assertEqual(a.recoverable_pr_run([matching],pr(),"main"),123)
+        for change in ({"conclusion":"failure"},{"conclusion":"success"},{"status":"queued"},
+                       {"run_attempt":2},{"head_sha":"old"},{"event":"push"},{"id":None}):
+            with self.subTest(change=change):
+                self.assertIsNone(a.recoverable_pr_run([{**run,**change}],pr(),"main",True))
+        self.assertIsNone(a.recoverable_pr_run([run,{**run,"id":124,"run_number":2,
+                                                    "status":"in_progress"}],pr(),"main",True))
+        self.assertFalse(a.tested([run],pr(),"main",True))
+
     def test_only_unchanged_merged_branches(self):
         branches=[{"name":"fix/a","commit":{"sha":"a"},"protected":False},
                   {"name":"fix/b","commit":{"sha":"new"},"protected":False},
