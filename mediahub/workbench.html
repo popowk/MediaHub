@@ -388,14 +388,25 @@ function inboxNativeSubscriptions(rows){
  }
 }
 async function inboxUnreadRefresh(){if(!networkConfigurable||inboxUnreadPending)return;inboxUnreadPending=true;const seq=inboxAccountGeneration;try{const rows=await request("/api/inbox/accounts");if(seq!==inboxAccountGeneration)return;if(inboxAccounts.length){inboxAccounts=rows;inboxActions();}inboxNativeSubscriptions(rows);inboxUnreadSummary(rows);const map=new Map(rows.map(a=>[String(a.id),a]));for(const option of $("inbox-account").options){const a=map.get(option.value);if(a)option.textContent=inboxAccountLabel(a);}}catch(_){}finally{inboxUnreadPending=false;}}
-let inboxXhsRealtimePending=false,inboxXhsRealtimeSaving=false;
+let inboxXhsRealtimePending=null,inboxXhsRealtimeSaving=false;
 async function inboxXhsRealtimeStatus(){
- if(inboxXhsRealtimePending||inboxXhsRealtimeSaving)return;
- inboxXhsRealtimePending=true;
+ if(inboxXhsRealtimeSaving)return;
  const account=inboxAccount(),selected=inboxAccounts.some(a=>a.id===account&&a.platform==="xhs");
+ const scope=selected?String(account):"all";
+ if(inboxXhsRealtimePending){
+  const previous=inboxXhsRealtimePending;
+  await previous.done;
+  // A different account or a settings write must get a fresh read.
+  if(previous.scope===scope&&!previous.invalidated&&account===inboxAccount())return;
+  return inboxXhsRealtimeStatus();
+ }
+ const token={scope,invalidated:false};let finish;
+ token.done=new Promise(resolve=>{finish=resolve;});
+ inboxXhsRealtimePending=token;
+ const current=()=>!token.invalidated&&!inboxXhsRealtimeSaving&&account===inboxAccount();
  try{
   const data=await request("/api/inbox-xhs-realtime"+(selected?"?"+new URLSearchParams({account}):""));
-  if(account!==inboxAccount())return;
+  if(!current())return;
   inboxReceiveFlags.xhs=data.enabled===true;inboxReceiveSummary();
   $("inbox-xhs-realtime").checked=data.enabled===true;
   $("inbox-xhs-realtime").disabled=false;
@@ -403,12 +414,12 @@ async function inboxXhsRealtimeStatus(){
   $("inbox-xhs-realtime-status").textContent=data.enabled?(data.account?(data.account.connected?"已连接":states[data.account.state]||"等待连接"):"已启用，等待后台监听"):"实时接收已关闭";
   if(data.enabled&&data.account){const a=data.account;$("inbox-xhs-realtime-status").textContent+=(a.last_event?" · 最近推送 "+inboxStamp(a.last_event):" · 尚无推送记录")+(a.last_push_read?" · 推送收取 "+inboxStamp(a.last_push_read):"")+(a.last_poll?" · 最近收取 "+inboxStamp(a.last_poll):"");}
   if(data.auto_reply_enabled)$("inbox-xhs-realtime-status").textContent+=" · 原版自动回复已开启";
- }catch(e){inboxReceiveFlags.xhs=null;inboxReceiveSummary();$("inbox-xhs-realtime").disabled=true;$("inbox-xhs-realtime-status").textContent="小红书实时状态不可用："+e.message;}
- finally{inboxXhsRealtimePending=false;}
+ }catch(e){if(current()){inboxReceiveFlags.xhs=null;inboxReceiveSummary();$("inbox-xhs-realtime").disabled=true;$("inbox-xhs-realtime-status").textContent="小红书实时状态不可用："+e.message;}}
+ finally{inboxXhsRealtimePending=null;finish();}
 }
 $("inbox-xhs-realtime").onchange=async()=>{
  if(inboxXhsRealtimeSaving)return;
- inboxXhsRealtimeSaving=true;const enabled=$("inbox-xhs-realtime").checked;$("inbox-xhs-realtime").disabled=true;let error="";
+ inboxXhsRealtimeSaving=true;if(inboxXhsRealtimePending)inboxXhsRealtimePending.invalidated=true;const enabled=$("inbox-xhs-realtime").checked;$("inbox-xhs-realtime").disabled=true;let error="";
  try{await postJSON("/api/inbox-xhs-realtime",{enabled});}catch(e){error=e.message;}
  finally{inboxXhsRealtimeSaving=false;await inboxXhsRealtimeStatus();if(error)$("inbox-xhs-realtime-status").textContent="保存失败："+error;}
 };
