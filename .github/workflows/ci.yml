@@ -133,3 +133,25 @@ jobs:
           name: workbench-preview
           path: browser-preview/
           if-no-files-found: warn
+
+  publish-dispatch:
+    needs: [test, browser]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'popowk/MediaHub'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Explicitly dispatch release after all tests pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "Main advanced; skip superseded revision"
+            exit 0
+          fi
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f ci_run_id="$GITHUB_RUN_ID"
