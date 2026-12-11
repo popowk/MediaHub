@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import unittest
 from mediahub.xhs_stats_patch import _xhs_metric_count, enrich_xhs_work_metrics, note_metrics, save_xhs_observations
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ class XhsMetricCountTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/"metrics.sqlite"
             save_xhs_observations(5,seen,path)
-            with Store(path).connect() as db:
+            with closing(Store(path).connect()) as db:
                 data=[tuple(row) for row in db.execute("SELECT item_id, metric, value FROM observation ORDER BY item_id")]
             self.assertEqual(data,[("m","reads",50),("n","impressions",500)])
 

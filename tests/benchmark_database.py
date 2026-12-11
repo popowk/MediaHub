@@ -38,8 +38,10 @@ def main():
         result=build_comparison(store,base+timedelta(days=1),base+timedelta(days=2),mode="previous")
         report_time=round(time.perf_counter()-start,3)
         assert result["work_count"]==count
-        assert result["comparison"]["totals"]["plays"]["matched"]==count
-        assert result["totals"]["plays"]["delta"]==count*20
+        assert result["comparison"]["totals"]["plays"]["matched"]==count//2
+        assert result["totals"]["plays"]["delta"]==count//2*20
+        assert result["totals"]["reads"]["delta"] is None
+        assert result["totals"]["impressions"]["delta"] is None
         start=time.perf_counter()
         filtered=build_comparison(store,base+timedelta(days=1),base+timedelta(days=2),platform="douyin",account="2")
         filtered_time=round(time.perf_counter()-start,3)
@@ -47,7 +49,7 @@ def main():
         _,peak=tracemalloc.get_traced_memory()
         tracemalloc.stop()
         db.close()
-        print(json.dumps({"fixture_works":count,"accounts":40,"snapshot_periods":3,"observation_rows":count*3*5,
+        print(json.dumps({"fixture_works":count,"accounts":40,"snapshot_periods":3,"observation_rows":count//2*3*9,
                           "import_seconds":elapsed,"repeat_import_seconds":repeated,
                           "comparison_seconds":report_time,"filtered_report_seconds":filtered_time,
                           "python_traced_peak_mib":round(peak/1024**2,2)},indent=2))

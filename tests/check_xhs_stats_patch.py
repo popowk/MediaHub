@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import tempfile
 
-from mediahub.xhs_stats_patch import PATCHES, all_edits, transform, repair_xhs_stats
+from mediahub.xhs_stats_patch import PATCHES, transform, repair_xhs_stats
 
 def main(root):
     root=Path(root)
