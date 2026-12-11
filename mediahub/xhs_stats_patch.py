@@ -344,8 +344,38 @@ TRAFFIC_EDITS = {
 }
 
 
+# Shared account-work compatibility fixes, pinned to the same CreatorHub revision.
+PATCHES["app/browser/ks_fetcher.py"] = ("4bad89629c9cd3682d51d46af6f6864db1718908", ())
+KS_EDITS = {
+  "app/browser/ks_fetcher.py": [
+    [
+      "                photo = it.get(\"photo\") if isinstance(it, dict) else None\n                if not isinstance(photo, dict):\n                    continue\n                pid = str(_rf(photo, \"id\", \"photoId\", \"photo_id\", default=\"\"))",
+      "                if not isinstance(it, dict):\n                    continue\n                from mediahub.xhs_stats_patch import normalize_ks_feed\n                it = normalize_ks_feed(it)\n                photo = it.get(\"photo\") or {}\n                pid = str(_rf(photo, \"id\", \"photoId\", \"photo_id\", default=\"\"))"
+    ],
+    [
+      "        for feed in _dig_feeds(data):\n            photo = (feed.get(\"photo\") or {}) if isinstance(feed, dict) else {}\n            pid = str(photo.get(\"id\") or feed.get(\"id\") or \"\")",
+      "        for feed in _dig_feeds(data):\n            if not isinstance(feed, dict):\n                continue\n            from mediahub.xhs_stats_patch import normalize_ks_feed\n            feed = normalize_ks_feed(feed)\n            pid = _feed_id(feed)"
+    ],
+    [
+      "                if collected and scroll_index + 1 >= min_scrolls and stagnant >= stagnant_limit:\n                    break",
+      "                if scroll_index + 1 >= min_scrolls and stagnant >= stagnant_limit:\n                    break"
+    ],
+    [
+      "                error = \"未拦截到作品数据(可能未登录/被风控/该用户无公开作品)\"",
+      "                error = \"empty_feed:快手主页未返回可识别的作品数据\""
+    ]
+  ],
+  "app/browser/hub_works.py": [
+    [
+      "    photo = (feed.get(\"photo\") or {}) if isinstance(feed, dict) else {}\n    pid = str(_first(photo, \"id\", default=\"\") or feed.get(\"id\") or \"\")",
+      "    from mediahub.xhs_stats_patch import normalize_ks_feed\n    feed = normalize_ks_feed(feed)\n    photo = feed.get(\"photo\") or {}\n    pid = str(_first(photo, \"id\", \"photoId\", \"photo_id\", default=\"\") or \"\")"
+    ]
+  ]
+}
+
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ()))
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ()))
 
 
 
@@ -692,3 +722,23 @@ def is_creator_note_response(url):
         return False
     path=parts.path.lower().rstrip("/")
     return path.startswith("/api/galaxy/creator/note/") and path.rsplit("/",1)[-1] in {"posted","list","notes","page","records"}
+
+
+def normalize_ks_feed(feed):
+    """Normalize a known Kuaishou profile-feed item, not arbitrary metadata."""
+    if not isinstance(feed,dict):
+        return {}
+    nested=feed.get("photo")
+    photo=nested if isinstance(nested,dict) else feed
+    ident=next((photo[k] for k in ("id","photoId","photo_id") if isinstance(photo.get(k),(str,int)) and not isinstance(photo.get(k),bool) and str(photo[k]).strip()),None)
+    if ident is None:
+        return {}
+    if not isinstance(nested,dict):
+        # Flat entries must include at least one actual work field to exclude user cards.
+        if not any(k in photo for k in ("caption","timestamp","createTime","create_time","coverUrl","cover_url","viewCount","playCount","likeCount","realLikeCount","imgUrls")):
+            return {}
+    photo=dict(photo)
+    photo["id"]=str(ident).strip()
+    if "timestamp" not in photo:
+        photo["timestamp"]=photo.get("createTime",photo.get("create_time",0))
+    return {**feed,"photo":photo}
