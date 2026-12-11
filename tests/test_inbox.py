@@ -247,7 +247,7 @@ class InboxTest(unittest.TestCase):
                 (3,"douyin",1,"older","已知客户","uid","sec","",1,0),
                 (4,"douyin",1,"conflict","错误名称","uid","different-sec","",99,0),
                 (5,"xhs",2,"other","其他账号","uid","sec","",100,0)])
-            db.execute("UPDATE dmmessage SET text='联系 138 0013 8000' WHERE id=35")
+            db.execute("UPDATE dmmessage SET text='联系 138 0013 8000' WHERE id IN (35,36)")
         with patch("mediahub.contact_details.phone_region",return_value="北京"):
             rows=inbox.aggregate_conversations(self.source,search="已知客户")
             self.assertTrue(any(r["conv_id"]=="c:1" and r["peer_nickname"]=="已知客户" for r in rows))
@@ -255,3 +255,16 @@ class InboxTest(unittest.TestCase):
             self.assertEqual(result["peer_nickname"],"已知客户")
             self.assertEqual(result["messages"][-1]["phones"],[{"number":"13800138000","region":"北京"}])
             self.assertNotIn("错误名称",str(result))
+
+    def test_existing_follow_profile_recovers_unknown_customer(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmconversation SET peer_nickname='未知客户' WHERE id=1")
+            db.execute("CREATE TABLE followedge(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,uid TEXT,sec_uid TEXT,nickname TEXT)")
+            db.executemany("INSERT INTO followedge VALUES(?,?,?,?,?,?)",[
+                (1,"douyin",1,"uid","sec","已有粉丝昵称"),
+                (2,"douyin",1,"uid","other","错误标识"),
+                (3,"douyin",2,"uid","sec","其他账号"),
+            ])
+        self.assertEqual(inbox.messages(self.source,1,"c:1",10)["peer_nickname"],"已有粉丝昵称")
+        rows=inbox.aggregate_conversations(self.source,search="已有粉丝昵称")
+        self.assertEqual([r["conv_id"] for r in rows],["c:1"])
