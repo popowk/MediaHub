@@ -228,9 +228,10 @@ def main():
                 # reconnecting HTTP mock. Feed a native event via onmessage.
                 page.evaluate("""()=>{for(const stream of inboxNativeStreams.values())stream.close();inboxNativeStreams.clear();
                   window.EventSource=class {constructor(url){this.url=url;this.events={};this.readyState=1;} addEventListener(name,cb){this.events[name]=cb;} close(){this.readyState=2;} };}""")
+                xhs_unread={"count":0}
                 page.route("**/api/inbox/accounts",lambda route: route.fulfill(json=[
                     {"id":1,"platform":"douyin","name":"运营账号 A","status":"active","supported":True,"unread":3},
-                    {"id":2,"platform":"xhs","name":"运营账号 B","status":"active","supported":True,"unread":0},
+                    {"id":2,"platform":"xhs","name":"运营账号 B","status":"active","supported":True,"unread":xhs_unread["count"]},
                     {"id":3,"platform":"kuaishou","name":"快手账号","status":"active","supported":False,"experimental":True},
                     {"id":4,"platform":"shipinhao","name":"视频号账号","status":"active","supported":False,"experimental":True}]))
                 realtime={"enabled":False,"limit":4,"accounts":[]}
@@ -310,9 +311,14 @@ def main():
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 A").locator(".inbox-conversation-badge")).to_have_text("1")
                 assert page.evaluate("""()=>inboxNativeStreams.get(2)?.url.endsWith("account_id=2")""")
                 conversations[1]["unread_count"]=2
+                xhs_unread["count"]=2
+                page.evaluate("()=>{inboxBusy=true;}")
                 page.evaluate("""()=>inboxNativeStreams.get(2).onmessage({data:JSON.stringify({type:"unread",account_id:2,conv_id:"c:1",unread_count:2})})""")
+                expect(page.locator("#inbox-nav-unread")).to_have_text("5",timeout=2500)
+                page.evaluate("()=>{inboxBusy=false;}")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 B").locator(".inbox-conversation-badge")).to_have_text("2",timeout=2500)
                 conversations[1]["unread_count"]=0
+                xhs_unread["count"]=0
                 page.evaluate("""()=>inboxNativeStreams.get(2).onmessage({data:JSON.stringify({type:"unread",account_id:2,conv_id:"c:1",unread_count:0})})""")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 B").locator(".inbox-conversation-badge")).to_have_count(0,timeout=2500)
                 # A superseded stream must not stay in the active map or reconnect
