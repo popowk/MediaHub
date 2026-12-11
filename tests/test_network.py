@@ -238,3 +238,17 @@ class NetworkTest(unittest.TestCase):
                 for h in list(service.logger.handlers):
                     service.logger.removeHandler(h)
                     h.close()
+
+    def test_interface_discovery_filters_nonlocal_and_public_addresses(self):
+        from mediahub.network import local_interfaces
+        result=Mock(stdout="en0: flags=1\n    inet 172.16.37.253 netmask 0xffffff00\nen1: flags=1\n    inet 192.168.1.7 netmask 0xffffff00\nlo0: flags=1\n    inet 127.0.0.1 netmask 0xff000000\nen2: flags=1\n    inet 8.8.8.8 netmask 0xffffff00\n")
+        def verify(host):
+            if host=="192.168.1.7":
+                raise ValueError("not bindable")
+        with patch("mediahub.network.sys.platform","darwin"),patch("mediahub.network.subprocess.run",return_value=result),patch("mediahub.network.detect_host",return_value="172.16.37.253"),patch("mediahub.network.verify_local_host",side_effect=verify):
+            self.assertEqual(local_interfaces(),[{"host":"172.16.37.253","interface":"en0","default":True}])
+
+    def test_interface_discovery_fallback(self):
+        from mediahub.network import local_interfaces
+        with patch("mediahub.network.subprocess.run",side_effect=OSError("unavailable")),patch("mediahub.network.detect_host",return_value="192.168.1.5"),patch("mediahub.network.verify_local_host"):
+            self.assertEqual(local_interfaces(),[{"host":"192.168.1.5","interface":"默认路由","default":True}])
