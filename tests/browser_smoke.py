@@ -520,6 +520,18 @@ def main():
                 expect(page.locator("#log-status")).to_contain_text("1 条")
                 page.locator("#log-level").select_option("")
                 expect(page.locator("#log-view")).to_have_text("2026 INFO 示例记录")
+                page.evaluate("""async()=>{const node=document.querySelector("#log-view").firstChild;
+                    await logLoad();
+                    if(node!==document.querySelector("#log-view").firstChild)throw Error("unchanged log content rebuilt");}""")
+                page.evaluate("""async()=>{const original=request,queries=[];
+                    request=async (url,options)=>{if(!url.startsWith("/api/logs?"))return original(url,options);
+                      return new Promise((resolve,reject)=>{queries.push({resolve,signal:options.signal});
+                        options.signal.addEventListener("abort",()=>reject(new DOMException("Aborted","AbortError")),{once:true});});};
+                    try{const first=logLoad();const second=logLoad();
+                      if(queries.length!==2||!queries[0].signal.aborted)throw Error("obsolete log read not cancelled");
+                      queries[1].resolve(["2026 INFO 最新日志"]);await Promise.all([first,second]);
+                      if(document.querySelector("#log-view").textContent!=="2026 INFO 最新日志")throw Error("latest log read lost");
+                    }finally{request=original;}}""")
                 page.unroute("**/api/logs?*")
                 page.locator('.nav-button[data-tab="settings-view"]').click()
                 expect(page.locator("#settings-model")).to_be_visible()
@@ -603,6 +615,10 @@ def main():
                 page.locator("#dm-history summary").click()
                 expect(page.locator("#dm-history-count")).to_have_text("0 条")
                 expect(page.locator("#dm-history thead th")).to_have_count(5)
+                page.wait_for_function("()=>!activePolls.has('dmLog')")
+                page.evaluate("""async()=>{const row=document.querySelector("#dm-log tr");
+                    await dmLog();
+                    if(row!==document.querySelector("#dm-log tr"))throw Error("unchanged push history rebuilt");}""")
                 page.locator("#dm-history summary").click()
                 page.locator("#notify-tab-alert").click()
                 expect(page.locator("#notify-alert")).to_be_visible()
