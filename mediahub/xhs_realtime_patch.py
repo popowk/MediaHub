@@ -280,6 +280,70 @@ def transform_consistent_unread(raw, original_sha, edits, relative):
     return candidate,"applied"
 
 
+RECONNECT_EDITS = [
+  [
+    "    def postpone(self, account_id: int, *, now: float | None = None) -> None:\n        connected = bool((self._realtime_status.get(account_id) or {}).get(\"connected\"))",
+    "    def postpone(self, account_id: int, *, now: float | None = None) -> None:\n        if self._logged_out_suspended(account_id):\n            return\n        connected = bool((self._realtime_status.get(account_id) or {}).get(\"connected\"))"
+  ],
+  [
+    "            if enabled and previous is not page:\n                old_callback = self._observer_callbacks.get(account_id)",
+    "            if enabled and previous is not page:\n                self._active_sockets.pop(account_id, None)\n                old_callback = self._observer_callbacks.get(account_id)"
+  ],
+  [
+    "                    if self._observer_pages.get(account_id) is not page or not isinstance(body, dict) or body.get(\"success\") is False",
+    "                    if self._observer_pages.get(account_id) is not page or not bool(self.cfg.engine.xhs_dm_realtime_enabled) or not isinstance(body, dict) or body.get(\"success\") is False"
+  ],
+  [
+    "                    def on_close(*_args: Any) -> None:\n                        if self._active_sockets.get(account_id) != socket_id:\n                            return\n                        status[\"connected\"] = False",
+    "                    def on_close(*_args: Any) -> None:\n                        if self._observer_pages.get(account_id) is not page or self._active_sockets.get(account_id) != socket_id:\n                            return\n                        self._active_sockets.pop(account_id, None)\n                        status[\"connected\"] = False"
+  ],
+  [
+    "            current_url = str(getattr(page, \"url\", \"\") or \"\")\n            if \"xiaohongshu.com/chat\" not in current_url:\n                await page.goto(CHAT_URL, wait_until=\"domcontentloaded\", timeout=30000)\n                await self.browser.xhs_interaction.pause(0.25, 0.5)\n            elif attached:\n                # The socket may have been created before this process attached\n                # to a restored tab. One controlled reload establishes an\n                # observable connection; later polls are navigation-free.\n                await page.reload(wait_until=\"domcontentloaded\", timeout=30000)",
+    "            from mediahub.xhs_realtime_patch import reconnect_reload_due\n            cache = _page_cache(page)\n            current_url = str(getattr(page, \"url\", \"\") or \"\")\n            if \"xiaohongshu.com/chat\" not in current_url:\n                cache[\"realtime_navigation_at\"] = time.monotonic()\n                await page.goto(CHAT_URL, wait_until=\"domcontentloaded\", timeout=30000)\n                await self.browser.xhs_interaction.pause(0.25, 0.5)\n            elif attached or reconnect_reload_due(enabled, self._realtime_status.get(account_id), cache.get(\"realtime_navigation_at\"), time.monotonic()):\n                # This is inside the original guarded poll and account page lease.\n                # Allow native reconnection first; throttle recovery navigations.\n                cache[\"realtime_navigation_at\"] = time.monotonic()\n                self._active_sockets.pop(account_id, None)\n                self._realtime_status.setdefault(account_id, {}).update(connected=False, state=\"connecting\")\n                await page.reload(wait_until=\"domcontentloaded\", timeout=30000)"
+  ],
+  [
+    "        if not isinstance(frame, dict) or int(frame.get(\"t\") or 0) == 0:\n            return False",
+    "        if not isinstance(frame, dict):\n            return False\n        try:\n            if int(frame.get(\"t\") or 0) == 0:\n                return False\n        except (TypeError, ValueError, OverflowError):\n            return False"
+  ]
+]
+
+
+def reconnect_reload_due(enabled, status, last_navigation, now):
+    """Only recover an explicitly disconnected resident page, at most every 120s."""
+    if not enabled or not isinstance(status, dict) or status.get("connected"):
+        return False
+    if status.get("state") not in ("connecting", "reconnecting"):
+        return False
+    return isinstance(last_navigation, (int, float)) and now - last_navigation >= 120
+
+
+def transform_reconnect(raw, original_sha, edits, relative):
+    if relative != "app/engine/dm_automation.py":
+        return transform_consistent_unread(raw, original_sha, edits, relative)
+    pairs=[(a.encode(),b.encode()) for a,b in RECONNECT_EDITS]
+    lf=raw.replace(b"\r\n",b"\n")
+    previous=lf
+    for old,new in reversed(pairs):
+        if previous.count(new)!=1:
+            break
+        previous=previous.replace(new,old,1)
+    else:
+        if transform_consistent_unread(previous,original_sha,edits,relative)==(None,"already_fixed"):
+            return None,"already_fixed"
+    changed,status=transform_consistent_unread(raw,original_sha,edits,relative)
+    if status not in ("applied","already_fixed"):
+        return changed,status
+    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
+    for old,new in pairs:
+        if candidate.count(old)!=1:
+            return None,"skipped_unrecognized_source"
+        candidate=candidate.replace(old,new,1)
+    if b"\r\n" in raw:
+        candidate=candidate.replace(b"\n",b"\r\n")
+    compile(candidate,"<xhs-guarded-reconnect>","exec")
+    return candidate,"applied"
+
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -288,7 +352,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_consistent_unread(raw, original_sha, edits, relative)
+        changed, status = transform_reconnect(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:

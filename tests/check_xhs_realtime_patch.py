@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native, transform_identity, transform_consistent_unread
+from mediahub.xhs_realtime_patch import PATCHES, transform, transform_unread, transform_native, transform_identity, transform_consistent_unread, transform_reconnect, reconnect_reload_due
 
 
 async def test_coalescing(changed):
@@ -80,6 +80,27 @@ def main(root):
             assert b'not item.get("unread_observed", True)' in final
         else:
             assert b"conversation_unread(item, unread_map, peer_uid, conv_id)" in final
+        recovered,state=transform_reconnect(final,sha,edits,relative)
+        if relative.endswith("dm_automation.py"):
+            assert state=="applied",(relative,state)
+            assert transform_reconnect(raw,sha,edits,relative)==(recovered,"applied")
+            assert transform_reconnect(recovered,sha,edits,relative)==(None,"already_fixed")
+            assert transform_reconnect(recovered+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+            cls=next(n for n in ast.parse(recovered).body if isinstance(n,ast.ClassDef) and n.name=="XhsDmAutomation")
+            method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="postpone")
+            ns={}
+            exec(compile(ast.Module(body=[method],type_ignores=[]),"<postpone>","exec"),ns)
+            obj=SimpleNamespace(_logged_out_suspended=lambda _:True,_next_poll={1:99999})
+            ns["postpone"](obj,1,now=10)
+            assert obj._next_poll=={1:99999}
+            assert b'self._active_sockets.pop(account_id, None)' in recovered
+        else:
+            assert recovered is None and state=="already_fixed"
+        assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)
+        assert reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,220)
+        assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)
+        assert not reconnect_reload_due(True,{"state":"logged_out","connected":False},100,1000)
+        assert not reconnect_reload_due(False,{"state":"reconnecting","connected":False},100,1000)
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
