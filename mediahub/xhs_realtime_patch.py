@@ -4,7 +4,7 @@ Only observes first-party responses on the existing logged-in page. Does not
 generate platform requests, alter rate limits, or change auto-reply settings.
 """
 from pathlib import Path
-from .source_patch import blob_sha, source_file, replace_source
+from .source_patch import source_file, replace_source, transform_staged
 
 PATCHES = [
   [
@@ -87,25 +87,7 @@ PATCHES = [
 
 
 def transform(raw, original_sha, edits):
-    lf = raw.replace(b"\r\n", b"\n")
-    pairs = [(old.encode(), new.encode()) for old, new in edits]
-    if blob_sha(lf) == original_sha:
-        changed = lf
-        for old, new in pairs:
-            if changed.count(old) != 1:
-                return None, "skipped_unrecognized_source"
-            changed = changed.replace(old, new, 1)
-        if b"\r\n" in raw:
-            changed = changed.replace(b"\n", b"\r\n")
-        compile(changed, "<xhs-realtime>", "exec")
-        return changed, "applied"
-    canonical = lf
-    for old, new in reversed(pairs):
-        if canonical.count(new) != 1:
-            return None, "skipped_unrecognized_source"
-        canonical = canonical.replace(new, old, 1)
-    return None, "already_fixed" if blob_sha(canonical) == original_sha else "skipped_unrecognized_source"
-
+    return transform_staged(raw, original_sha, (edits,), "<xhs-realtime>")
 
 
 # Incremental repair on top of the previous released patch, preserving upgrades.
@@ -116,48 +98,11 @@ NICKNAME_EDITS = [["                    for field in (\n                        
 
 
 def transform_unread(raw, original_sha, edits, relative):
-    if relative != "app/engine/dm_automation.py":
-        return transform(raw, original_sha, edits)
-    lf=raw.replace(b"\r\n",b"\n")
-    old,new=(v.encode() for v in UNREAD_EDITS[0])
-    if lf.count(new)==1:
-        previous=lf.replace(new,old,1)
-        if transform(previous,original_sha,edits)==(None,"already_fixed"):
-            return None,"already_fixed"
-        return None,"skipped_unrecognized_source"
-    changed,status=transform(raw,original_sha,edits)
-    if status not in ("applied","already_fixed"):
-        return changed,status
-    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
-    if candidate.count(old)!=1:
-        return None,"skipped_unrecognized_source"
-    candidate=candidate.replace(old,new,1)
-    if b"\r\n" in raw:
-        candidate=candidate.replace(b"\n",b"\r\n")
-    compile(candidate,"<xhs-native-unread>","exec")
-    return candidate,"applied"
+    return _transform_version(raw, original_sha, edits, relative, 2)
+
 
 def transform_native(raw, original_sha, edits, relative):
-    if relative != "app/engine/dm_automation.py":
-        return transform_unread(raw, original_sha, edits, relative)
-    lf=raw.replace(b"\r\n",b"\n")
-    old,new=(v.encode() for v in NICKNAME_EDITS[0])
-    if lf.count(new)==1:
-        previous=lf.replace(new,old,1)
-        if transform_unread(previous,original_sha,edits,relative)==(None,"already_fixed"):
-            return None,"already_fixed"
-        return None,"skipped_unrecognized_source"
-    changed,status=transform_unread(raw,original_sha,edits,relative)
-    if status not in ("applied","already_fixed"):
-        return changed,status
-    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
-    if candidate.count(old)!=1:
-        return None,"skipped_unrecognized_source"
-    candidate=candidate.replace(old,new,1)
-    if b"\r\n" in raw:
-        candidate=candidate.replace(b"\n",b"\r\n")
-    compile(candidate,"<xhs-nickname>","exec")
-    return candidate,"applied"
+    return _transform_version(raw, original_sha, edits, relative, 3)
 
 
 IDENTITY_EDITS = {
@@ -200,28 +145,7 @@ IDENTITY_EDITS = {
 }
 
 def transform_identity(raw, original_sha, edits, relative):
-    pairs=[(a.encode(),b.encode()) for a,b in IDENTITY_EDITS.get(relative,())]
-    lf=raw.replace(b"\r\n",b"\n")
-    previous=lf
-    for old,new in reversed(pairs):
-        if previous.count(new)!=1:
-            break
-        previous=previous.replace(new,old,1)
-    else:
-        if transform_native(previous,original_sha,edits,relative)==(None,"already_fixed"):
-            return None,"already_fixed"
-    changed,status=transform_native(raw,original_sha,edits,relative)
-    if status not in ("applied","already_fixed"):
-        return changed,status
-    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
-    for old,new in pairs:
-        if candidate.count(old)!=1:
-            return None,"skipped_unrecognized_source"
-        candidate=candidate.replace(old,new,1)
-    if b"\r\n" in raw:
-        candidate=candidate.replace(b"\n",b"\r\n")
-    compile(candidate,"<xhs-peer-identity>","exec")
-    return candidate,"applied"
+    return _transform_version(raw, original_sha, edits, relative, 4)
 
 
 UNREAD_CONSISTENCY_EDITS = {
@@ -256,28 +180,7 @@ UNREAD_CONSISTENCY_EDITS = {
 }
 
 def transform_consistent_unread(raw, original_sha, edits, relative):
-    pairs=[(a.encode(),b.encode()) for a,b in UNREAD_CONSISTENCY_EDITS.get(relative,())]
-    lf=raw.replace(b"\r\n",b"\n")
-    previous=lf
-    for old,new in reversed(pairs):
-        if previous.count(new)!=1:
-            break
-        previous=previous.replace(new,old,1)
-    else:
-        if transform_identity(previous,original_sha,edits,relative)==(None,"already_fixed"):
-            return None,"already_fixed"
-    changed,status=transform_identity(raw,original_sha,edits,relative)
-    if status not in ("applied","already_fixed"):
-        return changed,status
-    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
-    for old,new in pairs:
-        if candidate.count(old)!=1:
-            return None,"skipped_unrecognized_source"
-        candidate=candidate.replace(old,new,1)
-    if b"\r\n" in raw:
-        candidate=candidate.replace(b"\n",b"\r\n")
-    compile(candidate,"<xhs-unread-consistency>","exec")
-    return candidate,"applied"
+    return _transform_version(raw, original_sha, edits, relative, 5)
 
 
 RECONNECT_EDITS = [
@@ -317,31 +220,16 @@ def reconnect_reload_due(enabled, status, last_navigation, now):
     return isinstance(last_navigation, (int, float)) and now - last_navigation >= 120
 
 
+def _transform_version(raw, original_sha, edits, relative, version):
+    engine=relative=="app/engine/dm_automation.py"
+    stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
+            IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
+            RECONNECT_EDITS if engine else ())
+    return transform_staged(raw, original_sha, stages[:version], relative)
+
+
 def transform_reconnect(raw, original_sha, edits, relative):
-    if relative != "app/engine/dm_automation.py":
-        return transform_consistent_unread(raw, original_sha, edits, relative)
-    pairs=[(a.encode(),b.encode()) for a,b in RECONNECT_EDITS]
-    lf=raw.replace(b"\r\n",b"\n")
-    previous=lf
-    for old,new in reversed(pairs):
-        if previous.count(new)!=1:
-            break
-        previous=previous.replace(new,old,1)
-    else:
-        if transform_consistent_unread(previous,original_sha,edits,relative)==(None,"already_fixed"):
-            return None,"already_fixed"
-    changed,status=transform_consistent_unread(raw,original_sha,edits,relative)
-    if status not in ("applied","already_fixed"):
-        return changed,status
-    candidate=(changed if changed is not None else raw).replace(b"\r\n",b"\n")
-    for old,new in pairs:
-        if candidate.count(old)!=1:
-            return None,"skipped_unrecognized_source"
-        candidate=candidate.replace(old,new,1)
-    if b"\r\n" in raw:
-        candidate=candidate.replace(b"\n",b"\r\n")
-    compile(candidate,"<xhs-guarded-reconnect>","exec")
-    return candidate,"applied"
+    return _transform_version(raw, original_sha, edits, relative, 6)
 
 
 def repair_xhs_realtime(source):

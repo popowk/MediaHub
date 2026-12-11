@@ -199,8 +199,13 @@ def main():
                 page.locator("#accounts-search").fill("")
                 expect(page.locator("#catalog-accounts tr")).to_have_count(2)
                 expect(page.locator("#account-sync-runs")).not_to_be_visible()
+                expect(page.locator("#account-sync-runs tr")).to_have_count(0)
                 page.locator("#account-sync-history summary").click()
                 expect(page.locator("#account-sync-runs")).to_be_visible()
+                expect(page.locator("#account-sync-runs tr").first).to_be_visible()
+                page.evaluate("""()=>{const row=document.querySelector("#account-sync-runs tr");
+                  renderAccountSyncRuns(accountSyncData.runs);
+                  if(row!==document.querySelector("#account-sync-runs tr"))throw Error("unchanged sync history rendered again");}""")
                 page.locator('.nav-button[data-tab="work-list"]').click()
                 expect(page.locator("#catalog-works tr")).to_have_count(2)
                 expect(page.locator("#catalog-works tr").first.locator("td")).to_have_count(10)

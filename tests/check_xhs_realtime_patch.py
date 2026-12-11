@@ -96,6 +96,19 @@ def main(root):
             assert b'self._active_sockets.pop(account_id, None)' in recovered
         else:
             assert recovered is None and state=="already_fixed"
+        latest=recovered if recovered is not None else final
+        # All previously released complete patch stages must upgrade directly
+        # to identical current bytes, including Windows line endings.
+        historical=[raw,changed,current,final]
+        if relative.endswith("dm_automation.py"):
+            historical.extend([old_release,upgraded])
+        for earlier in historical:
+            for newline in (b"\n",b"\r\n"):
+                variant=earlier.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                expected=latest.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                result=transform_reconnect(variant,sha,edits,relative)
+                assert result==((None,"already_fixed") if variant==expected else (expected,"applied")),(relative,result[1])
+                assert transform_reconnect(variant+b"# user change"+newline,sha,edits,relative)==(None,"skipped_unrecognized_source")
         assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)
         assert reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,220)
         assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)
