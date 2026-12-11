@@ -200,6 +200,50 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(queue.scan(source,n),0)
 
 
+    def test_reconciliation_and_idle_drain_do_not_write_unchanged_queue(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                for name in ("a","b"):
+                    n.add(name,"https://open.feishu.cn/open-apis/bot/v2/hook/"+name+"abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,'xhs',1,'c',?,?,'in','body')",
+                               ((i,str(i),now-10) for i in range(1,503)))
+            from mediahub.dm_queue import message_identity
+            with patch("mediahub.dm_queue.message_identity",wraps=message_identity) as identity:
+                self.assertEqual(queue.scan(source,n),1004)
+                self.assertEqual(identity.call_count,502)
+            queries=[]
+            original=queue.connect
+            def traced():
+                db=original()
+                db.set_trace_callback(queries.append)
+                return db
+            with patch.object(queue,"connect",side_effect=traced):
+                self.assertEqual(queue.scan(source,n),0)
+            self.assertFalse(any(q.lstrip().upper().startswith(("INSERT","UPDATE","DELETE","BEGIN")) for q in queries))
+            with closing(queue.connect()) as db,db:
+                db.execute("UPDATE dm_delivery SET status='sent'")
+            # Simulate an available credential vault and an obsolete route.
+            routes=n.routes()
+            notifications=Mock(secure_storage=True)
+            notifications.routes.return_value=routes
+            queries.clear()
+            with patch.object(queue,"connect",side_effect=traced):
+                self.assertEqual(queue.drain(notifications),0)
+                self.assertFalse(any(q.lstrip().upper().startswith(("UPDATE","BEGIN")) for q in queries))
+                with closing(queue.connect()) as db,db:
+                    db.execute("INSERT INTO dm_delivery (route_id,event_id,target,platform,account,event_time) VALUES ('obsolete','event','old','xhs','1',?)",(now,))
+                self.assertEqual(queue.drain(notifications),0)
+            with closing(queue.connect()) as db:
+                self.assertEqual(db.execute("SELECT status FROM dm_delivery WHERE route_id='obsolete'").fetchone()[0],"cancelled")
+            notifications.route_target.assert_not_called()
+
     def test_local_preparation_failure_is_retryable_without_sending(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue=DMQueue(Path(tmp)/"queue.db")
