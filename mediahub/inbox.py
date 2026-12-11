@@ -186,6 +186,33 @@ def messages(source,ident,conv_id,limit=30):
             "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
             "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
 
+def contact_history(source,ident,conv_id):
+    """Explicit, bounded lookup of stored verified inbound phone messages."""
+    a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
+    if a["platform"]=="kuaishou":
+        return {"phones":[],"truncated":False}
+    rows=catalog.rows(source,"""SELECT text,create_time FROM dmmessage
+        WHERE account_id=? AND platform=? AND conv_id=? AND direction='in'
+        AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%'
+        AND mediahub_matches_phone(text,'')=1
+        ORDER BY create_time DESC,id DESC LIMIT 501""",
+        (ident,a["platform"],c["conv_id"]),
+        functions=(("mediahub_matches_phone",2,matches_phone),))
+    cache={}
+    contacts={}
+    truncated=len(rows)>500
+    for row in rows[:500]:
+        for phone in phone_details(row["text"],cache=cache):
+            number=phone["number"]
+            if number in contacts:
+                continue
+            if len(contacts)>=100:
+                truncated=True
+                continue
+            stamp=row["create_time"]
+            contacts[number]={**phone,"last_seen":stamp if type(stamp) is int and stamp>0 else None}
+    return {"phones":list(contacts.values()),"truncated":truncated}
+
 REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
 def reply_status(source,ident,conv_id):
