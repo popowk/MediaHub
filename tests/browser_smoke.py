@@ -351,6 +351,27 @@ def main():
                 expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(4)
                 for control,status in (("inbox-auto","inbox-poll-status"),("inbox-realtime","inbox-realtime-status"),("inbox-xhs-realtime","inbox-xhs-realtime-status")):
                     assert page.locator("#"+control).evaluate("(node,id)=>node.closest('.inbox-setting-row').contains(document.getElementById(id))",status)
+                # An XHS read for the old selection must not overwrite the
+                # new account or suppress its queued refresh.
+                page.evaluate("""async()=>{await inboxXhsRealtimeStatus();
+                    const original=request, select=document.querySelector("#inbox-account"), old=select.value;
+                    let rejectOld, calls=[];
+                    try{
+                      request=(url,options)=>{if(!url.startsWith("/api/inbox-xhs-realtime"))return original(url,options);
+                        calls.push(url);
+                        if(calls.length===1)return new Promise((_,reject)=>{rejectOld=reject;});
+                        return Promise.resolve({enabled:true,auto_reply_enabled:false});};
+                      select.value="2";
+                      const first=inboxXhsRealtimeStatus();
+                      select.value="1";
+                      const second=inboxXhsRealtimeStatus();
+                      rejectOld(Error("old account error"));
+                      await Promise.all([first,second]);
+                      if(calls.length!==2||!calls[0].endsWith("account=2")||calls[1]!=="/api/inbox-xhs-realtime")throw Error("new account status refresh dropped");
+                      const label=document.querySelector("#inbox-xhs-realtime-status");
+                      if(label.textContent.includes("old account error")||!label.textContent.includes("已启用"))throw Error("old account overwrote status");
+                    }finally{request=original;select.value=old;await inboxXhsRealtimeStatus();}
+                }""")
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
