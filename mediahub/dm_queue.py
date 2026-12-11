@@ -60,7 +60,8 @@ def dm_message(source, queued):
                             if peer and isinstance(peer["peer_nickname"],str):
                                 customer=clean_nickname(peer["peer_nickname"]) or customer
                             if customer=="未知客户":
-                                peer=db.execute(f"""SELECT {nickname_sql()} AS peer_nickname FROM dmconversation c
+                                has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
+                                peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
                                     WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
                                     ORDER BY c.id DESC LIMIT 1""",
                                     (item["platform"],item["account_id"],item["conv_id"])).fetchone()
