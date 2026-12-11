@@ -19,3 +19,11 @@ class ContactDetailsTest(unittest.TestCase):
             self.skipTest("optional offline phone metadata unavailable")
         region=phone_region("13800138000")
         self.assertTrue(region and "北京" in region,region)
+
+    def test_explicit_non_phone_labels_and_request_cache(self):
+        with patch("mediahub.contact_details.phone_region",return_value="北京") as lookup:
+            cache={}
+            rows=phone_details("订单号：13800138000；运单号13900000000；+1 13800138000；手机号：＋８６　１３８　００１３　８０００",cache=cache)
+            self.assertEqual(rows,[{"number":"13800138000","region":"北京"}])
+            self.assertEqual(phone_details("电话138\u00a00013\u202f8000",cache=cache),rows)
+            lookup.assert_called_once_with("13800138000")
