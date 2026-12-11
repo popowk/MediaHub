@@ -2,8 +2,10 @@
 import re
 
 # Mainland China mobiles, including +86 and common 3-4-4 formatting.
-_MOBILE=re.compile(r"(?<![0-9])(?:\+86[ -]?)?(1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4})(?![0-9])")
-_DIGITS=str.maketrans("０１２３４５６７８９＋－","0123456789+-")
+_MOBILE=re.compile(r"(?<![\d+])(?:\+86[ -]?)?(1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4})(?!\d)")
+_NON_PHONE_LABEL=re.compile(r"(?:订单号|订单编号|快递单号|运单号|物流单号|商品编号|设备编号|序列号|身份证号|验证码|order\s*(?:id|no\.?))\s*[:：#=]?\s*$",re.I)
+_FOREIGN_PREFIX=re.compile(r"\+[0-9]{1,3}[ -]+$")
+_DIGITS=str.maketrans("０１２３４５６７８９＋－　\u00a0\u202f","0123456789+-   ")
 _UNKNOWN_NAMES=("未知客户","未知联系人","未知用户","未命名用户")
 
 def phone_region(number):
@@ -22,17 +24,25 @@ def phone_region(number):
     except (ImportError,ValueError,OSError):
         return None
 
-def phone_details(text):
+def phone_details(text, *, cache=None):
     if not isinstance(text,str):
         return []
+    # The cache belongs only to one request, not a persistent contact store.
+    cache={} if cache is None else cache
     seen=set()
     result=[]
-    for match in _MOBILE.finditer(text[:32768].translate(_DIGITS)):
+    normalized=text[:32768].translate(_DIGITS)
+    for match in _MOBILE.finditer(normalized):
+        context=normalized[max(0,match.start()-40):match.start()]
+        if _NON_PHONE_LABEL.search(context) or _FOREIGN_PREFIX.search(context):
+            continue
         number=re.sub(r"[^0-9]","",match.group(1))
         if number in seen:
             continue
         seen.add(number)
-        result.append({"number":number,"region":phone_region(number)})
+        if number not in cache:
+            cache[number]=phone_region(number)
+        result.append({"number":number,"region":cache[number]})
         if len(result)>=10:
             break
     return result
