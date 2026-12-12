@@ -93,6 +93,9 @@ def public_status(database, active, *, now=None):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
+        nontext=data.get("last_nontext_count")
+        if type(nontext) is int and 0<=nontext<=dm.MAX_ROWS:
+            result["last_nontext_count"]=nontext
         reason=data.get("reason")
         if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation"):
             result["reason"]=reason
@@ -178,6 +181,7 @@ class Observer:
         self.last_native_activity=self.started_at
         self.last_response=None
         self.last_message=None
+        self.last_nontext_count=0
         self.reason=None
         self.last_status_write=0.0
         self.collecting=False
@@ -192,7 +196,7 @@ class Observer:
         write_status(os.environ.get("MEDIAHUB_NOTIFICATION_DB"),{
             "state":state,"account_id":self.identity.account_id,
             "heartbeat":int(time.time()),"last_response":self.last_response,
-            "last_message":self.last_message,"reason":self.reason})
+            "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,"reason":self.reason})
 
     def on_response(self,response):
         if self.stop.is_set() or self.page.is_closed() or self.collecting:
@@ -281,6 +285,10 @@ class Observer:
                 self.last_response=int(time.time())
                 self.last_native_activity=time.monotonic()
                 threads=verified_threads(data,self.self_uid,self.profiles)
+                nontext=sum(1 for thread in threads for message in thread["messages"]
+                            if message["msg_type"]=="nontext" or not message["text"].strip())
+                first=first or nontext!=self.last_nontext_count
+                self.last_nontext_count=nontext
                 if threads:
                     result=dm.persist(self.identity.account_id,threads)
                     if isinstance(result,dict) and type(result.get("added")) is int and result["added"]>0:
