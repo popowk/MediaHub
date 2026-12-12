@@ -110,6 +110,24 @@ def main_ci_state(runs):
             return conclusion or "failure"
     return ordered[0].get("conclusion")
 
+def recoverable_main_run(runs, main_sha):
+    """Recover only an interrupted first attempt for the exact current main."""
+    relevant=[r for r in runs if r.get("head_branch")=="main"
+              and r.get("head_sha")==main_sha
+              and r.get("event") in ("push","workflow_dispatch")]
+    run=max(relevant,key=lambda r:(r.get("run_number",0),r.get("run_attempt",0)),default=None)
+    if not run or run.get("status")!="completed" or run.get("run_attempt")!=1:
+        return None
+    run_id=run.get("id")
+    if type(run_id) is not int or run_id<=0:
+        return None
+    if run.get("conclusion") not in INTERRUPTED|{"failure"}:
+        return None
+    if not interrupted_jobs(run_jobs(run_id,1)):
+        return None
+    return run_id
+
+
 def dispatch():
     subprocess.run(["gh","workflow","run","ci.yml","--repo",REPO,"--ref","main"],check=True)
 
@@ -118,11 +136,21 @@ def main():
         raise RuntimeError("restricted repository")
     root=f"repos/{REPO}"
     main_sha=api(root+"/git/ref/heads/main")["object"]["sha"]
-    state=main_ci_state(ci_runs(main_sha))
-    if state in ("missing","cancelled","timed_out","stale"):
+    main_runs=ci_runs(main_sha)
+    state=main_ci_state(main_runs)
+    if state=="missing":
         dispatch()
-        print("Dispatched recovery main CI; merge deferred:",state)
+        print("Dispatched missing main CI; merge deferred")
         return
+    if state in INTERRUPTED|{"failure"}:
+        # GitHub can mark an entire matrix run as failure when a runner was
+        # merely cancelled. Recover once, never retry an actual failed test.
+        retry_id=recoverable_main_run(main_runs,main_sha)
+        if retry_id is not None and api(root+"/git/ref/heads/main")["object"]["sha"]==main_sha:
+            if recoverable_main_run(ci_runs(main_sha),main_sha)==retry_id:
+                subprocess.run(["gh","run","rerun",str(retry_id),"--failed","--repo",REPO],check=True)
+                print("Retried interrupted main CI; merge deferred:",retry_id)
+                return
     if state!="success":
         print("Main CI not green; automatic merge paused:",state)
         return
