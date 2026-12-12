@@ -504,13 +504,13 @@ class QueueTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
         from mediahub.web import Workbench
-        wb=SimpleNamespace(worker=Mock(),report_worker=Mock(),
+        wb=SimpleNamespace(worker=Mock(),inbox_worker=Mock(),report_worker=Mock(),
             notify_scan_worker=Mock(),notify_worker=Mock(),stop_event=Mock(),
             notify_wake=Mock(),notify_scan_wake=Mock(),inbox_realtime=Mock())
         Workbench.start_workers(wb)
         Workbench.stop_workers(wb)
         Workbench.join_workers(wb)
-        for worker in (wb.worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker):
+        for worker in (wb.worker,wb.inbox_worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker):
             worker.start.assert_called_once_with()
             worker.join.assert_called_once_with(timeout=3)
         for event in (wb.stop_event,wb.notify_wake,wb.notify_scan_wake):
@@ -569,3 +569,52 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(queue.drain(n,source=source),1)
                 self.assertIn("real body",send.call_args.args[1])
                 send.assert_called_once()
+
+    def test_inbox_scheduler_is_independent_of_general_maintenance(self):
+        import ast
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from mediahub.web import Workbench
+        wb=SimpleNamespace(inbox_sync=Mock(),inbox_realtime=Mock(),
+            stop_event=Mock(),logger=Mock())
+        wb.stop_event.is_set.side_effect=[False,True]
+        wb.inbox_sync.tick.side_effect=RuntimeError("synthetic scheduler failure")
+        with patch("mediahub.web.log_error") as logged:
+            Workbench.inbox_loop(wb)
+        wb.inbox_realtime.tick.assert_called_once_with(wb)
+        wb.inbox_sync.tick.assert_called_once_with(wb)
+        wb.stop_event.wait.assert_called_once_with(5)
+        logged.assert_called_once()
+        # Structural regression: the maintenance loop no longer owns either
+        # inbox tick, and the common launch helper includes the new worker.
+        root=Path(__file__).resolve().parents[1]
+        tree=ast.parse((root/"mediahub/web.py").read_text(encoding="utf-8"))
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="Workbench")
+        loop=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="loop")
+        self.assertFalse(any(isinstance(n,ast.Attribute) and n.attr in ("inbox_sync","inbox_realtime") for n in ast.walk(loop)))
+        # Real thread: a blocked maintenance task must not prevent inbox ticks.
+        release=threading.Event()
+        busy=threading.Event()
+        received=threading.Event()
+        def maintenance():
+            busy.set()
+            release.wait(3)
+        wb.stop_event=threading.Event()
+        wb.inbox_sync.tick.side_effect=None
+        wb.inbox_realtime.tick.side_effect=lambda _:received.set()
+        other=threading.Thread(target=maintenance)
+        worker=threading.Thread(target=Workbench.inbox_loop,args=(wb,))
+        other.start()
+        try:
+            self.assertTrue(busy.wait(2))
+            worker.start()
+            self.assertTrue(received.wait(2))
+            self.assertTrue(other.is_alive())
+        finally:
+            wb.stop_event.set()
+            release.set()
+            other.join(4)
+            if worker.ident is not None:
+                worker.join(4)
+        self.assertFalse(worker.is_alive())

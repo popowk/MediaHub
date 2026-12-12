@@ -278,7 +278,7 @@ async function dmLog(){
   try{
    const h=await request("/api/notifications/health"),scanner=h.scanner||{};
    const scanLabel=!h.scanner_alive?"扫描线程未运行":scanner.error?"扫描异常":!h.source_available?"等待上游数据库":!scanner.last_ok?"等待首次扫描":Date.now()/1000-scanner.last_ok>60?"扫描超过60秒未完成":"扫描正常";
-   $("dm-health").textContent=[scanLabel,h.sender_alive?"发送线程运行中":"发送线程未运行","待发送 "+h.pending+" 条（可发送 "+h.ready+" / 等待重试 "+h.retry_waiting+"）","发送中 "+h.sending+" 条",Number.isInteger(h.oldest_ready_seconds)?"最久等待 "+duration(h.oldest_ready_seconds):""].filter(Boolean).join(" · ");
+   $("dm-health").textContent=[h.scheduler_alive?"接收调度运行中":"接收调度未运行",scanLabel,h.sender_alive?"发送线程运行中":"发送线程未运行","待发送 "+h.pending+" 条（可发送 "+h.ready+" / 等待重试 "+h.retry_waiting+"）","发送中 "+h.sending+" 条",Number.isInteger(h.oldest_ready_seconds)?"最久等待 "+duration(h.oldest_ready_seconds):""].filter(Boolean).join(" · ");
   }catch(e){$("dm-health").textContent="通知队列状态读取失败："+e.message;}
  }catch(e){$("dm-log-status").textContent="刷新失败："+e.message;}
  finally{activePolls.delete("dmLog");$("dm-reload").disabled=false;}
