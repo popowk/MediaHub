@@ -1389,6 +1389,7 @@ def main():
             finally:
                 workbench.stop_event.set()
                 workbench.notify_wake.set()
+                workbench.inbox_realtime.shutdown()
 
 
 if __name__ == "__main__":
