@@ -297,3 +297,32 @@ class InboxRealtimeTest(unittest.TestCase):
             task.tick(self.wb)
         self.assertEqual(task.next_due,{})
         self.assertEqual(task.public()["accounts"],[])
+
+    def test_native_receiver_stopped_is_not_a_message_and_releases_stream(self):
+        wake=Mock()
+        task=InboxRealtime(self.path,on_message=wake)
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            response.readline.side_effect=[b'data: {"type":"receiver_stopped","account_id":1}\n',b"\n"]
+            task.run(self.wb,1,threading.Event())
+            wake.assert_not_called()
+            self.assertNotIn("last_event",task.public()["accounts"][0])
+            self.assertEqual(task.public()["accounts"][0]["state"],"fallback")
+            self.assertGreater(task.next_due[1],__import__("time").monotonic()+250)
+            response.close.assert_called_once()
+            connection.return_value.close.assert_called_once()
+
+    def test_verified_empty_incoming_rejects_ambiguous_and_control_frames(self):
+        from mediahub.douyin_realtime_patch import verified_empty_incoming
+        msg={"msg_type":99,"is_self":False,"sender_uid":"123456","peer_uid":"123456",
+             "conv_id":"0:1:123456:654321","server_msg_id":"123","create_time":12345}
+        self.assertTrue(verified_empty_incoming(msg))
+        for changes in ({"msg_type":50001},{"msg_type":0},{"is_self":True},
+                        {"is_self":None},{"sender_uid":""},{"peer_uid":"654321"},
+                        {"server_msg_id":""},{"server_msg_id":"last:c"},
+                        {"server_msg_id":"ws:123"},{"conv_id":"unverified"},
+                        {"create_time":0}):
+            with self.subTest(changes=changes):
+                self.assertFalse(verified_empty_incoming({**msg,**changes}))
