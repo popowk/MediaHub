@@ -449,3 +449,64 @@ class VideoChannelAdapterTest(unittest.TestCase):
              "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
         self.assertEqual(verified_threads({"msg":[row]},"self",{"t":{"username":"other"}}),[])
         self.assertEqual(verified_threads({"msg":[row]},"self",{})[0]["messages"][0]["direction"],"in")
+
+    def test_guarded_collection_reuses_same_resident_page_without_navigation(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        now=int(time.time())-5
+        row={"sessionId":"t","svrMsgId":"m1","ts":now,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao",profile_dir="profile")
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,goto=AsyncMock(),close=AsyncMock(),
+                evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":data})}
+                    for data in [{"finderUsername":"self"},{"msg":[row],"isContinue":False},
+                                 {"sessionInfo":[{"sessionId":"t","username":"peer"}]}]]))
+            manager=SimpleNamespace(new_page=AsyncMock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True):
+                activity=observer.last_native_activity
+                threads,err=await dm.collect(manager,identity)
+                self.assertEqual(err,"")
+                self.assertEqual(threads[0]["messages"][0]["msg_id"],"m1")
+                manager.new_page.assert_not_awaited()
+                manager.finish_page.assert_not_awaited()
+                page.goto.assert_not_awaited()
+                self.assertFalse(observer.collecting)
+                self.assertFalse(observer.stop.is_set())
+                self.assertEqual(observer.last_native_activity,activity)
+                self.assertIsNone(observer.last_response)
+                self.assertEqual(observer.profiles["t"]["username"],"peer")
+                self.assertIsNone(live.borrow(manager,SimpleNamespace(account_id=2,platform="shipinhao",profile_dir="profile")))
+        asyncio.run(exercise())
+
+    def test_borrowed_page_identity_change_stops_without_using_history(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao",profile_dir="profile")
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,goto=AsyncMock(),
+                evaluate=AsyncMock(return_value={"status":200,"body":'{"data":{"finderUsername":"other"}}'}))
+            manager=SimpleNamespace(new_page=AsyncMock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True):
+                threads,err=await dm.collect(manager,identity)
+                self.assertEqual(threads,[])
+                self.assertIn("身份已变化",err)
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"identity_changed")
+                self.assertFalse(observer.collecting)
+                page.evaluate.assert_awaited_once()
+                manager.finish_page.assert_not_awaited()
+        asyncio.run(exercise())
+
+    def test_guarded_read_responses_do_not_fake_passive_receive_status(self):
+        from mediahub import shipinhao_live as live
+        identity=SimpleNamespace(account_id=1,platform="shipinhao")
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,identity,page,"self",{})
+        observer.collecting=True
+        observer.on_response(object())
+        self.assertIsNone(observer.pending)
+        self.assertFalse(observer.responses)
+        self.assertIsNone(observer.last_response)
