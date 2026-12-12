@@ -225,7 +225,10 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertEqual(persist.call_args.args[0],1)
                 self.assertEqual(persist.call_args.args[1][0]["messages"][0]["text"],"hello")
                 response.status=429
-                observer.on_response(response)
+                with patch.object(live,"record_platform_failure") as failure:
+                    observer.on_response(response)
+                    observer.on_response(response)
+                    failure.assert_called_once_with(identity,status=429)
                 self.assertTrue(observer.stop.is_set())
                 self.assertEqual(response.body.await_count,1)
         asyncio.run(exercise())
@@ -342,4 +345,74 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 manager.finish_page.assert_awaited_once_with(identity,page)
                 page.close.assert_not_awaited()
                 self.assertEqual(status.call_args.args[1]["state"],"stopped")
+        asyncio.run(exercise())
+
+    def test_native_failure_uses_pinned_risk_controller_without_raw_payload(self):
+        import sys
+        from unittest.mock import Mock,patch
+        from mediahub import shipinhao_live as live
+        risk=Mock()
+        kind=object()
+        modules={"app":SimpleNamespace(runtime=SimpleNamespace(engine=SimpleNamespace(risk=risk))),
+                 "app.risk":SimpleNamespace(OperationKind=SimpleNamespace(READ_LIGHT=kind))}
+        identity=SimpleNamespace(account_id=7)
+        with patch.dict(sys.modules,modules):
+            live.record_platform_failure(identity,status=429)
+            risk.record_failure.assert_called_once_with(7,kind,"视频号原生私信响应异常",status_code=429)
+            risk.reset_mock()
+            live.record_platform_failure(identity,error="logged_out")
+            risk.record_failure.assert_called_once_with(7,kind,"logged_out",status_code=None)
+
+    def test_native_response_rechecks_configuration_and_scope_after_body_read(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            for changed,reason in (("disabled","disabled"),("navigation","navigation"),("guard","guard")):
+                identity=SimpleNamespace(account_id=1,platform="shipinhao")
+                page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+                observer=live.Observer(None,identity,page,"self",{})
+                allowed=True
+                configured=True
+                async def body():
+                    nonlocal allowed,configured
+                    if changed=="disabled":
+                        configured=False
+                    elif changed=="navigation":
+                        page.url=dm.ORIGIN+"/platform"
+                    else:
+                        allowed=False
+                    return json.dumps({"data":{"msg":[{
+                        "sessionId":"t","svrMsgId":"m1","ts":int(time.time())-1,
+                        "fromUsername":"peer","toUsername":"self",
+                        "textMsg":{"content":"hello"}}]}}).encode()
+                response=SimpleNamespace(body=body)
+                with patch.object(live,"enabled",side_effect=lambda:configured),patch.object(
+                        live,"account_allowed",side_effect=lambda _:allowed),patch.object(dm,"persist") as persist:
+                    await observer.consume("get-new-msg",response)
+                    persist.assert_not_called()
+                    self.assertTrue(observer.stop.is_set())
+                    self.assertEqual(observer.reason,reason)
+        asyncio.run(exercise())
+
+    def test_business_auth_error_records_only_confirmed_category(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            for payload,expected in (({"errCode":123,"message":"login expired"}, "logged_out"),
+                                     ({"errCode":456,"message":"forbidden"}, "verification_required"),
+                                     ({"errCode":789,"message":"private detail"},None)):
+                observer=live.Observer(None,identity,page,"self",{})
+                response=SimpleNamespace(body=AsyncMock(return_value=json.dumps(payload).encode()))
+                with patch.object(live,"enabled",return_value=True),patch.object(
+                        live,"account_allowed",return_value=True),patch.object(
+                        live,"record_platform_failure") as failure,patch.object(dm,"persist") as persist:
+                    await observer.consume("get-new-msg",response)
+                    persist.assert_not_called()
+                    self.assertTrue(observer.stop.is_set())
+                    if expected:
+                        failure.assert_called_once_with(identity,error=expected)
+                    else:
+                        failure.assert_not_called()
         asyncio.run(exercise())
