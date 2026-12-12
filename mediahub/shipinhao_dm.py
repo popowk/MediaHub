@@ -298,8 +298,9 @@ async def collect(mgr,identity):
                 return [],"not_captured:视频号常驻监听已停止; stage=normalize"
             success=invalid==0 and (not limited or bool(result))
             if success and observer is None:
-                from .shipinhao_live import retain
-                retained=retain(mgr,identity,page,self_uid,profiles)
+                from .shipinhao_live import retain,rotation_ready
+                if await rotation_ready(mgr,identity):
+                    retained=retain(mgr,identity,page,self_uid,profiles)
             # Keep opaque cursor only in memory on the same resident page.
             # No checkpoint for incomplete, ambiguous or unknown-direction
             # results; historical reconciliation remains the safe fallback.
