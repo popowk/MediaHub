@@ -310,6 +310,7 @@ def main() -> int:
         env.pop("DY_CONFIG_PATH", None)
         # The pinned local patch imports our adapter from the MediaHub package.
         env["PYTHONPATH"]=str(ROOT)
+        env["MEDIAHUB_NOTIFICATION_DB"]=str((DEFAULT_STORE.parent/"notifications.sqlite").resolve())
         with instance_lock(DEFAULT_STORE.parent):
             # Dynamic internal loopback listener; only the workbench port is fixed.
             with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as reserved:

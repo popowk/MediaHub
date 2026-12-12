@@ -185,3 +185,234 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertTrue(err.startswith(expected),err)
                 page.evaluate.assert_awaited_once()
                 manager.finish_page.assert_awaited_once()
+
+    def test_native_live_response_requires_real_sender_receiver_and_id(self):
+        from mediahub.shipinhao_live import endpoint,verified_threads
+        self.assertEqual(endpoint(dm.ORIGIN+dm.PREFIX+"get-new-msg"),"get-new-msg")
+        for url in ("https://evil.example"+dm.PREFIX+"get-new-msg",
+                    dm.ORIGIN+dm.PREFIX+"send-msg",dm.ORIGIN+dm.PREFIX+"get-history-msg"):
+            self.assertIsNone(endpoint(url))
+        now=int(time.time())-2
+        row={"sessionId":"thread","svrMsgId":9007199254740993,"ts":now,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"new"}}
+        data={"msg":[row,{**row,"svrMsgId":"out","fromUsername":"self","toUsername":"peer"},
+             {**row,"svrMsgId":"wrong","toUsername":"other"},
+             {**row,"svrMsgId":"","seq":2},{**row,"svrMsgId":"unknown","fromUsername":""}]}
+        threads=verified_threads(data,"self",{"thread":{"username":"peer","nickname":"Customer"}})
+        self.assertEqual(len(threads),1)
+        self.assertEqual(len(threads[0]["messages"]),1)
+        self.assertEqual(threads[0]["messages"][0]["msg_id"],"9007199254740993")
+        self.assertEqual(threads[0]["messages"][0]["direction"],"in")
+        self.assertEqual(threads[0]["peer_nickname"],"Customer")
+
+    def test_native_observer_persists_only_verified_response_and_stops_on_hold(self):
+        from unittest.mock import patch,Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,main_frame=object(),url=dm.PAGE)
+            observer=live.Observer(None,identity,page,"self",{})
+            response=SimpleNamespace(url=dm.ORIGIN+dm.PREFIX+"get-new-msg",status=201,
+                request=SimpleNamespace(method="POST",frame=page.main_frame),
+                body=AsyncMock(return_value=json.dumps({"data":{"msg":[{
+                    "sessionId":"t","svrMsgId":"m1","ts":int(time.time())-1,
+                    "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}]}}).encode()))
+            with patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(dm,"persist") as persist:
+                observer.on_response(response)
+                await observer.pending
+                persist.assert_called_once()
+                self.assertEqual(persist.call_args.args[0],1)
+                self.assertEqual(persist.call_args.args[1][0]["messages"][0]["text"],"hello")
+                response.status=429
+                with patch.object(live,"record_platform_failure") as failure:
+                    observer.on_response(response)
+                    observer.on_response(response)
+                    failure.assert_called_once_with(identity,status=429)
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(response.body.await_count,1)
+        asyncio.run(exercise())
+
+    def test_live_retention_requires_opt_in_and_one_resident_slot(self):
+        from unittest.mock import patch,Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(on=Mock(),remove_listener=Mock(),is_closed=lambda:True,url=dm.PAGE)
+            with patch.object(live,"enabled",return_value=False):
+                self.assertFalse(live.retain(None,identity,page,"self",{}))
+            with patch.object(live,"enabled",return_value=True):
+                self.assertTrue(live.retain(None,identity,page,"self",{}))
+                observer=live._live
+                self.assertFalse(live.retain(None,identity,page,"self",{}))
+                await observer.task
+                self.assertIsNone(live._live)
+                page.on.assert_called_once()
+                page.remove_listener.assert_called_once()
+        asyncio.run(exercise())
+
+    def test_live_status_redacts_and_expires_heartbeat(self):
+        import tempfile
+        from pathlib import Path
+        from mediahub.shipinhao_live import public_status,write_status,status_path
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            write_status(path,{"state":"observing","account_id":7,"heartbeat":100,
+                "last_response":95,"last_message":90,"private":"never expose"})
+            self.assertEqual(public_status(path,True,now=110),{"state":"observing","limit":1,
+                "account_id":7,"heartbeat":100,"last_response":95,"last_message":90})
+            self.assertEqual(public_status(path,True,now=146)["state"],"stale")
+            self.assertEqual(public_status(path,False,now=110),{"state":"disabled","limit":1})
+            write_status(path,{"state":"stopped","account_id":7,"heartbeat":110,"reason":"platform_error"})
+            self.assertEqual(public_status(path,True,now=111)["reason"],"platform_error")
+            status_path(path).write_text("invalid",encoding="utf-8")
+            self.assertEqual(public_status(path,True,now=111)["state"],"waiting")
+
+    def test_overlapping_native_responses_are_processed_in_order(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,main_frame=object(),url=dm.PAGE)
+            observer=live.Observer(None,identity,page,"self",{})
+            entered=asyncio.Event()
+            release=asyncio.Event()
+            def response(name,body):
+                return SimpleNamespace(url=dm.ORIGIN+dm.PREFIX+name,status=200,
+                    request=SimpleNamespace(method="POST",frame=page.main_frame),
+                    body=AsyncMock(return_value=json.dumps({"data":body}).encode()))
+            profile=response("get-session-info",{"sessionInfo":[
+                {"sessionId":"t","username":"peer","nickname":"Customer"}]})
+            async def delayed_profile():
+                entered.set()
+                await release.wait()
+                return json.dumps({"data":{"sessionInfo":[
+                    {"sessionId":"t","username":"peer","nickname":"Customer"}]}}).encode()
+            profile.body.side_effect=delayed_profile
+            def msg(mid):
+                return response("get-new-msg",{"msg":[{"sessionId":"t","svrMsgId":mid,
+                    "ts":int(time.time())-1,"fromUsername":"peer","toUsername":"self",
+                    "textMsg":{"content":mid}}]})
+            with patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(dm,"persist") as persist:
+                observer.on_response(profile)
+                await asyncio.wait_for(entered.wait(),2)
+                observer.on_response(msg("first"))
+                observer.on_response(msg("second"))
+                release.set()
+                await asyncio.wait_for(observer.pending,2)
+                self.assertEqual([call.args[1][0]["messages"][0]["msg_id"]
+                    for call in persist.call_args_list],["first","second"])
+                self.assertTrue(all(call.args[1][0]["peer_nickname"]=="Customer"
+                    for call in persist.call_args_list))
+                self.assertFalse(observer.responses)
+        asyncio.run(exercise())
+
+    def test_live_response_overflow_is_bounded_and_stops(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,main_frame=object(),url=dm.PAGE)
+            observer=live.Observer(None,identity,page,"self",{})
+            response=SimpleNamespace(url=dm.ORIGIN+dm.PREFIX+"get-new-msg",status=200,
+                request=SimpleNamespace(method="POST",frame=page.main_frame),
+                body=AsyncMock())
+            for _ in range(live.MAX_PENDING_RESPONSES+1):
+                observer.on_response(response)
+            await observer.pending
+            self.assertTrue(observer.stop.is_set())
+            self.assertEqual(observer.reason,"response_overflow")
+            self.assertEqual(len(observer.responses),live.MAX_PENDING_RESPONSES)
+            response.body.assert_not_awaited()
+        asyncio.run(exercise())
+
+    def test_silent_observer_releases_owned_page_for_guarded_recovery(self):
+        from unittest.mock import patch,Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE,
+                remove_listener=Mock(),close=AsyncMock())
+            manager=SimpleNamespace(lock_for=lambda _:asyncio.Lock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            observer.last_native_activity-=live.IDLE_RESPONSE_SECONDS+1
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(live,"write_status") as status:
+                await asyncio.wait_for(observer.run(),2)
+                self.assertIsNone(live._live)
+                self.assertEqual(observer.reason,"response_idle")
+                manager.finish_page.assert_awaited_once_with(identity,page)
+                page.close.assert_not_awaited()
+                self.assertEqual(status.call_args.args[1]["state"],"stopped")
+        asyncio.run(exercise())
+
+    def test_native_failure_uses_pinned_risk_controller_without_raw_payload(self):
+        import sys
+        from unittest.mock import Mock,patch
+        from mediahub import shipinhao_live as live
+        risk=Mock()
+        kind=object()
+        modules={"app":SimpleNamespace(runtime=SimpleNamespace(engine=SimpleNamespace(risk=risk))),
+                 "app.risk":SimpleNamespace(OperationKind=SimpleNamespace(READ_LIGHT=kind))}
+        identity=SimpleNamespace(account_id=7)
+        with patch.dict(sys.modules,modules):
+            live.record_platform_failure(identity,status=429)
+            risk.record_failure.assert_called_once_with(7,kind,"视频号原生私信响应异常",status_code=429)
+            risk.reset_mock()
+            live.record_platform_failure(identity,error="logged_out")
+            risk.record_failure.assert_called_once_with(7,kind,"logged_out",status_code=None)
+
+    def test_native_response_rechecks_configuration_and_scope_after_body_read(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            for changed,reason in (("disabled","disabled"),("navigation","navigation"),("guard","guard")):
+                identity=SimpleNamespace(account_id=1,platform="shipinhao")
+                page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+                observer=live.Observer(None,identity,page,"self",{})
+                allowed=True
+                configured=True
+                async def body():
+                    nonlocal allowed,configured
+                    if changed=="disabled":
+                        configured=False
+                    elif changed=="navigation":
+                        page.url=dm.ORIGIN+"/platform"
+                    else:
+                        allowed=False
+                    return json.dumps({"data":{"msg":[{
+                        "sessionId":"t","svrMsgId":"m1","ts":int(time.time())-1,
+                        "fromUsername":"peer","toUsername":"self",
+                        "textMsg":{"content":"hello"}}]}}).encode()
+                response=SimpleNamespace(body=body)
+                with patch.object(live,"enabled",side_effect=lambda:configured),patch.object(
+                        live,"account_allowed",side_effect=lambda _:allowed),patch.object(dm,"persist") as persist:
+                    await observer.consume("get-new-msg",response)
+                    persist.assert_not_called()
+                    self.assertTrue(observer.stop.is_set())
+                    self.assertEqual(observer.reason,reason)
+        asyncio.run(exercise())
+
+    def test_business_auth_error_records_only_confirmed_category(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            for payload,expected in (({"errCode":123,"message":"login expired"}, "logged_out"),
+                                     ({"errCode":456,"message":"forbidden"}, "verification_required"),
+                                     ({"errCode":789,"message":"private detail"},None)):
+                observer=live.Observer(None,identity,page,"self",{})
+                response=SimpleNamespace(body=AsyncMock(return_value=json.dumps(payload).encode()))
+                with patch.object(live,"enabled",return_value=True),patch.object(
+                        live,"account_allowed",return_value=True),patch.object(
+                        live,"record_platform_failure") as failure,patch.object(dm,"persist") as persist:
+                    await observer.consume("get-new-msg",response)
+                    persist.assert_not_called()
+                    self.assertTrue(observer.stop.is_set())
+                    if expected:
+                        failure.assert_called_once_with(identity,error=expected)
+                    else:
+                        failure.assert_not_called()
+        asyncio.run(exercise())
