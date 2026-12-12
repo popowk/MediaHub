@@ -397,6 +397,55 @@ def main():
                       field.value="  ";inboxRememberDraft();
                       if(inboxDrafts.has(inboxContext()))throw Error("empty draft retained");
                     }finally{[select.value,inboxConv,inboxSelectedAccount,field.value]=old;}}""")
+                # Force a background GET to overlap a write. Neither a stale
+                # success nor a stale failure may override the user's intent
+                # or prevent an authoritative post-write status read.
+                page.evaluate("""async()=>{
+                    const original=request;
+                    const cases=[
+                      {state:inboxPollRead,read:inboxPollStatus,write:inboxPollConfigure,
+                       url:"/api/inbox-sync",post:"/api/inbox-sync/configure",control:"inbox-auto",label:"inbox-poll-status",
+                       old:{enabled:false,minutes:15,channels_enabled:false},fresh:{enabled:true,minutes:15,channels_enabled:false}},
+                      {state:inboxDouyinRead,read:inboxDouyinRealtimeStatus,write:()=>$("inbox-realtime").onchange(),
+                       url:"/api/inbox-realtime",post:"/api/inbox-realtime",control:"inbox-realtime",label:"inbox-realtime-status",
+                       old:{enabled:false,limit:2},fresh:{enabled:true,limit:2}}
+                    ];
+                    try{
+                      for(const c of cases){
+                        await c.read();
+                        for(const staleFailure of [false,true]){
+                          let resolveOld,rejectOld,resolveWrite,reads=0,writes=0;
+                          const field=$(c.control);
+                          request=(url,options)=>{
+                            if(url===c.post&&options?.method==="POST"){
+                              writes++;if(JSON.parse(options.body).enabled!==true)throw Error("incorrect write payload");
+                              return new Promise(resolve=>{resolveWrite=resolve;});
+                            }
+                            if(url!==c.url||options?.method==="POST")return original(url,options);
+                            reads++;
+                            if(reads===1)return new Promise((resolve,reject)=>{resolveOld=resolve;rejectOld=reject;});
+                            return Promise.resolve(c.fresh);
+                          };
+                          const first=c.read(),overlap=c.read();
+                          field.checked=true;
+                          const save=c.write();
+                          if(!field.disabled||writes!==1)throw Error("write not locked: "+c.control);
+                          if(staleFailure){
+                            rejectOld(Error("stale error"));await first;
+                            if(!field.disabled||!field.checked||$(c.label).textContent.includes("stale error"))throw Error("stale error applied: "+c.control);
+                            resolveWrite({});
+                          }else{
+                            resolveWrite({});await Promise.resolve();await Promise.resolve();
+                            if(!field.disabled||reads!==1)throw Error("post-write read did not await stale read");
+                            resolveOld(c.old);
+                          }
+                          await Promise.all([first,overlap,save]);
+                          if(reads!==2||field.disabled||!field.checked||$(c.label).textContent.includes("stale error"))throw Error("fresh status dropped: "+c.control);
+                        }
+                        request=original;await c.read();
+                      }
+                    }finally{request=original;await Promise.all(cases.map(c=>c.read()));}
+                }""")
                 expect(page.locator("#inbox-realtime")).not_to_be_checked()
                 expect(page.locator("#inbox-realtime")).to_be_enabled()
                 page.locator("#inbox-account").select_option("1")
