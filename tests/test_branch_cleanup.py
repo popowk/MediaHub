@@ -65,3 +65,12 @@ class BranchCleanupTest(unittest.TestCase):
                     git.assert_called_once_with("push","--force-with-lease=refs/heads/"+name+":"+sha,"origin",":refs/heads/"+name)
                 else:
                     git.assert_not_called()
+
+    def test_superseded_allowlist_contains_full_commit_hashes(self):
+        for number,(name,sha) in cleanup.SUPERSEDED.items():
+            with self.subTest(pr=number):
+                self.assertTrue(name.startswith(cleanup.PREFIXES))
+                self.assertRegex(sha,r"^[0-9a-f]{40}$")
+        self.assertEqual(cleanup.SUPERSEDED[37],
+                         ("fix/resume-interrupted-update-download",
+                          "168f3be0bbd6cbb31cf9433c41fc25a323a21082"))

@@ -15,7 +15,7 @@ SUPERSEDED={
     33:("fix/skip-unchanged-managed-update-files","24396367f7d4601b9da292860674d51deee16ac8"),
     35:("fix/realtime-stream-resource-release","9854b83f408c882dca96c709849e81da620b76a1"),
     36:("fix/cleanup-recheck-protected-branches","97c27a7aa831d05f114f487e4e3ed501eb1f80fd"),
-    37:("fix/resume-interrupted-update-download","168f3be0bbd6cbb31cf9433c41fc25a21082"),
+    37:("fix/resume-interrupted-update-download","168f3be0bbd6cbb31cf9433c41fc25a323a21082"),
 }
 
 def integrated(root):
