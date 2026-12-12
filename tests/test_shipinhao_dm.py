@@ -247,8 +247,8 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertFalse(live.retain(None,identity,page,"self",{}))
                 await observer.task
                 self.assertIsNone(live._live)
-                page.on.assert_called_once()
-                page.remove_listener.assert_called_once()
+                self.assertEqual([c.args[0] for c in page.on.call_args_list],["response","requestfailed","crash"])
+                self.assertEqual(page.remove_listener.call_args_list,page.on.call_args_list)
         asyncio.run(exercise())
 
     def test_live_status_redacts_and_expires_heartbeat(self):
@@ -695,3 +695,58 @@ class VideoChannelAdapterTest(unittest.TestCase):
         self.assertEqual([len(q.filters[3][2]) for q in queries],[200,50])
         self.assertEqual(dm.existing_messages(session,model,lambda _:Query(),7,"thread",[]),{})
         self.assertEqual(session.exec.call_count,2)
+
+    def test_native_network_failure_requires_confirmed_scoped_consecutive_failures(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=7,platform="shipinhao")
+            page=SimpleNamespace(url=dm.PAGE,main_frame=object(),is_closed=lambda:False)
+            observer=live.Observer(None,identity,page,"self",{})
+            request=SimpleNamespace(url=dm.ORIGIN+dm.PREFIX+"get-new-msg",
+                method="POST",frame=page.main_frame,failure="net::ERR_INTERNET_DISCONNECTED")
+            with patch.object(live,"record_platform_failure") as failure:
+                observer.on_request_failed(SimpleNamespace(**{**vars(request),"failure":"net::ERR_ABORTED"}))
+                observer.on_request_failed(SimpleNamespace(**{**vars(request),"frame":object()}))
+                observer.on_request_failed(SimpleNamespace(**{**vars(request),"url":dm.ORIGIN+"/other"}))
+                self.assertEqual(observer.network_failures,0)
+                observer.on_request_failed(request)
+                self.assertFalse(observer.stop.is_set())
+                with patch.object(live,"enabled",return_value=True),patch.object(
+                        live,"account_allowed",return_value=True),patch.object(live,"write_status"):
+                    await observer.consume("get-new-msg",SimpleNamespace(body=AsyncMock(
+                        return_value=b'{"data":{"msg":[]}}')))
+                self.assertEqual(observer.network_failures,0)
+                observer.on_request_failed(request)
+                observer.on_request_failed(request)
+                observer.on_request_failed(request)
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"network_error")
+                failure.assert_called_once_with(identity,error="network_error:视频号原生私信网络异常")
+        asyncio.run(exercise())
+
+    def test_crash_and_local_response_failure_stop_without_false_platform_penalty(self):
+        from unittest.mock import patch,Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,on=Mock(),remove_listener=Mock())
+            observer=live.Observer(None,identity,page,"self",{})
+            observer.attach()
+            observer.on_crash(page)
+            self.assertTrue(observer.stop.is_set())
+            self.assertEqual(observer.reason,"page_crashed")
+            observer.detach()
+            self.assertEqual(page.on.call_args_list,page.remove_listener.call_args_list)
+            observer=live.Observer(None,identity,page,"self",{})
+            observer.cursor="old"
+            observer.last_full_at=100
+            with patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(live,"record_platform_failure") as failure:
+                await observer.consume("get-new-msg",SimpleNamespace(body=AsyncMock(return_value=b"not json")))
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"local_read_error")
+                self.assertIsNone(observer.cursor)
+                self.assertIsNone(observer.last_full_at)
+                failure.assert_not_called()
+        asyncio.run(exercise())
