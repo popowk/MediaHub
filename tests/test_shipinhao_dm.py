@@ -659,3 +659,39 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertEqual(status.call_args.args[1]["last_nontext_count"],1)
                 self.assertNotIn("private",str(status.call_args))
         asyncio.run(exercise())
+
+    def test_existing_message_lookup_is_batched_scoped_and_deterministic(self):
+        from unittest.mock import Mock
+        class Column:
+            def __init__(self,name): self.name=name
+            def __eq__(self,value): return (self.name,"eq",value)
+            def in_(self,values): return (self.name,"in",values)
+        model=SimpleNamespace(**{key:Column(key) for key in
+            ("account_id","platform","conv_id","msg_id","id")})
+        queries=[]
+        class Query:
+            def where(self,*filters):
+                self.filters=filters
+                return self
+            def order_by(self,column):
+                self.order=column.name
+                return self
+        first=SimpleNamespace(msg_id="m0",id=1)
+        duplicate=SimpleNamespace(msg_id="m0",id=2)
+        later=SimpleNamespace(msg_id="m201",id=3)
+        def execute(query):
+            queries.append(query)
+            return SimpleNamespace(all=lambda: [first,duplicate] if len(queries)==1 else [later])
+        session=SimpleNamespace(exec=Mock(side_effect=execute))
+        rows=[{"msg_id":"m"+str(i)} for i in range(250)]+[{"msg_id":"m0"}]
+        result=dm.existing_messages(session,model,lambda _:Query(),7,"thread",rows)
+        self.assertEqual(session.exec.call_count,2)
+        self.assertIs(result["m0"],first)
+        self.assertIs(result["m201"],later)
+        for query in queries:
+            self.assertEqual(query.filters[:3],(("account_id","eq",7),
+                ("platform","eq","shipinhao"),("conv_id","eq","thread")))
+            self.assertEqual(query.order,"id")
+        self.assertEqual([len(q.filters[3][2]) for q in queries],[200,50])
+        self.assertEqual(dm.existing_messages(session,model,lambda _:Query(),7,"thread",[]),{})
+        self.assertEqual(session.exec.call_count,2)
