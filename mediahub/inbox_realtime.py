@@ -21,7 +21,7 @@ MAX_LINE=65536
 class InboxRealtime:
     def __init__(self,path):
         self.path=path
-        self.lock=threading.Lock()
+        self.lock=threading.RLock()
         self.workers={}
         self.closed=False
         self.stream_sockets={}
@@ -44,9 +44,10 @@ class InboxRealtime:
         if type(enabled) is not bool:
             raise ValueError("无效实时接收设置")
         with self.lock:
-            with closing(self.connect()) as db,db:
-                db.execute("UPDATE inbox_realtime SET enabled=? WHERE id=1",(int(enabled),))
-            self.enabled=enabled
+            if enabled!=self.enabled:
+                with closing(self.connect()) as db,db:
+                    db.execute("UPDATE inbox_realtime SET enabled=? WHERE id=1",(int(enabled),))
+                self.enabled=enabled
             if not enabled:
                 for ident,(stop,_) in self.workers.items():
                     self._stop_worker(ident,stop)
@@ -65,6 +66,9 @@ class InboxRealtime:
         if stop.is_set():
             return
         stop.set()
+        # Local cancellation is not an upstream failure. Once the worker
+        # exits it may be scheduled again when enabled and ready.
+        self.next_due.pop(ident,None)
         current=self.stream_sockets.get(ident)
         if current and current[0] is stop:
             try:
@@ -177,9 +181,14 @@ class InboxRealtime:
                     if conn is not None:
                         conn.close()
                 finally:
-                    self.set_state(ident,"fallback")
                     with self.lock:
-                        self.next_due[ident]=time.monotonic()+delay
+                        cancelled=stop.is_set() or self.closed or wb.stop_event.is_set()
+                        if cancelled:
+                            self.next_due.pop(ident,None)
+                            self.states.pop(ident,None)
+                        else:
+                            self.next_due[ident]=time.monotonic()+delay
+                            self.set_state(ident,"fallback")
 
 def _utc_stamp(value):
     # Upstream stores naive UTC timestamps. Return only a bounded numeric
