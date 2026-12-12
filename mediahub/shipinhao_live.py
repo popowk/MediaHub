@@ -147,6 +147,18 @@ def account_allowed(identity):
         return False
 
 
+def record_platform_failure(identity, *, status=None, error=None):
+    """Report confirmed native auth/risk failures via the existing controller."""
+    try:
+        from app import runtime
+        from app.risk import OperationKind
+        if runtime.engine is not None:
+            runtime.engine.risk.record_failure(identity.account_id, OperationKind.READ_LIGHT,
+                error or "视频号原生私信响应异常", status_code=status)
+    except Exception:
+        LOG.warning("video-channel native risk reporting failed")
+
+
 class Observer:
     def __init__(self,mgr,identity,page,self_uid,profiles):
         self.mgr=mgr
@@ -188,9 +200,10 @@ class Observer:
         # A native auth/rate-limit failure closes the resident page, leaving
         # the existing guarded scheduled fallback to decide when to retry.
         if response.status not in (200,201):
-            if response.status in (401,403,429):
+            if response.status in (401,403,429,461,471):
                 self.reason="platform_error"
                 self.stop.set()
+                record_platform_failure(self.identity,status=response.status)
             return
         # Native identity, profile and message responses can overlap while a
         # response body is still arriving. Consume in order instead of losing
@@ -223,7 +236,19 @@ class Observer:
             if len(raw)>dm.MAX_BYTES:
                 return
             data=dm.unwrap(json.loads(raw))
-            if self.stop.is_set() or not enabled() or self.page.is_closed():
+            if self.stop.is_set() or self.page.is_closed():
+                return
+            if not enabled():
+                self.reason="disabled"
+                self.stop.set()
+                return
+            if self.page.url.split("?",1)[0].rstrip("/")!=dm.PAGE:
+                self.reason="navigation"
+                self.stop.set()
+                return
+            if not account_allowed(self.identity):
+                self.reason="guard"
+                self.stop.set()
                 return
             if name=="get-finder-username":
                 observed=dm.identifier(data.get("finderUsername") or data.get("username") or data.get("finder_username") or data.get("finderUserName"))
@@ -255,9 +280,14 @@ class Observer:
                         first=True
                     LOG.info("video-channel native DM response persisted")
                 self.publish_status("observing",force=first)
-        except dm.ReadError:
+        except dm.ReadError as exc:
             self.reason="platform_error"
             self.stop.set()
+            # Only report explicit auth/verification/rate-limit evidence,
+            # never infer a challenge from malformed or unknown schemas.
+            category=str(exc).split(":",1)[0]
+            if category in ("logged_out","verification_required","rate_limited"):
+                record_platform_failure(self.identity,error=category)
         except (ValueError,TypeError,TimeoutError):
             pass
         except Exception:
