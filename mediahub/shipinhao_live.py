@@ -25,6 +25,10 @@ ENDPOINTS={"get-new-msg","get-session-info","get-finder-username"}
 MAX_PENDING_RESPONSES=16
 IDLE_RESPONSE_SECONDS=600
 MIN_ROTATION_SECONDS=900
+NETWORK_FAILURE_LIMIT=2
+NETWORK_MARKERS=("ERR_INTERNET_DISCONNECTED","ERR_NETWORK_CHANGED","ERR_CONNECTION_RESET",
+                 "ERR_CONNECTION_CLOSED","ERR_CONNECTION_TIMED_OUT","ERR_TIMED_OUT",
+                 "ERR_NAME_NOT_RESOLVED","ERR_CONNECTION_REFUSED")
 
 
 def enabled():
@@ -97,7 +101,7 @@ def public_status(database, active, *, now=None):
         if type(nontext) is int and 0<=nontext<=dm.MAX_ROWS:
             result["last_nontext_count"]=nontext
         reason=data.get("reason")
-        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation"):
+        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation","network_error","page_crashed","local_read_error"):
             result["reason"]=reason
         return result
     except (OSError,ValueError,TypeError,RecursionError):
@@ -182,7 +186,9 @@ class Observer:
         self.last_response=None
         self.last_message=None
         self.last_nontext_count=0
+        self.network_failures=0
         self.reason=None
+        self.listeners=[]
         self.last_status_write=0.0
         self.collecting=False
         self.cursor=None
@@ -197,6 +203,46 @@ class Observer:
             "state":state,"account_id":self.identity.account_id,
             "heartbeat":int(time.time()),"last_response":self.last_response,
             "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,"reason":self.reason})
+
+    def attach(self):
+        for event,callback in (("response",self.on_response),
+                               ("requestfailed",self.on_request_failed),
+                               ("crash",self.on_crash)):
+            self.page.on(event,callback)
+            self.listeners.append((event,callback))
+
+    def detach(self):
+        for event,callback in self.listeners:
+            try:
+                self.page.remove_listener(event,callback)
+            except Exception:
+                pass
+        self.listeners.clear()
+
+    def on_crash(self,*_):
+        if not self.stop.is_set():
+            self.reason="page_crashed"
+            self.stop.set()
+
+    def on_request_failed(self,request):
+        if self.stop.is_set() or self.collecting:
+            return
+        try:
+            if (endpoint(request.url)!="get-new-msg" or request.method!="POST"
+                    or request.frame!=self.page.main_frame):
+                return
+            failure=request.failure
+            if not isinstance(failure,str) or not any(marker in failure for marker in NETWORK_MARKERS):
+                return
+        except Exception:
+            return
+        # Ignore cancelled navigations and unrelated resources. Two confirmed
+        # failures without a valid native response trigger the original guard.
+        self.network_failures+=1
+        if self.network_failures>=NETWORK_FAILURE_LIMIT:
+            self.reason="network_error"
+            self.stop.set()
+            record_platform_failure(self.identity,error="network_error:视频号原生私信网络异常")
 
     def on_response(self,response):
         if self.stop.is_set() or self.page.is_closed() or self.collecting:
@@ -284,6 +330,7 @@ class Observer:
                 first=self.last_response is None
                 self.last_response=int(time.time())
                 self.last_native_activity=time.monotonic()
+                self.network_failures=0
                 threads=verified_threads(data,self.self_uid,self.profiles)
                 nontext=sum(1 for thread in threads for message in thread["messages"]
                             if message["msg_type"]=="nontext" or not message["text"].strip())
@@ -305,8 +352,17 @@ class Observer:
             if category in ("logged_out","verification_required","rate_limited"):
                 record_platform_failure(self.identity,error=category)
         except (ValueError,TypeError,TimeoutError):
-            pass
+            # The response could contain messages we failed to decode.
+            # Discard the checkpoint so the guarded fallback reconciles history.
+            self.cursor=None
+            self.last_full_at=None
+            self.reason="local_read_error"
+            self.stop.set()
         except Exception:
+            self.cursor=None
+            self.last_full_at=None
+            self.reason="local_read_error"
+            self.stop.set()
             LOG.warning("video-channel native DM observer read failed")
 
     async def run(self):
@@ -338,10 +394,7 @@ class Observer:
                 self.reason="closed" if self.page.is_closed() else "shutdown"
             self.stop.set()
             self.publish_status("stopped",force=True)
-            try:
-                self.page.remove_listener("response",self.on_response)
-            except Exception:
-                pass
+            self.detach()
             self.responses.clear()
             try:
                 if self.pending is not None:
@@ -446,13 +499,10 @@ def retain(mgr,identity,page,self_uid,profiles):
         return False
     observer=Observer(mgr,identity,page,self_uid,profiles)
     try:
-        page.on("response",observer.on_response)
+        observer.attach()
         observer.task=asyncio.create_task(observer.run())
     except Exception:
-        try:
-            page.remove_listener("response",observer.on_response)
-        except Exception:
-            pass
+        observer.detach()
         return False
     _live=observer
     observer.publish_status("observing",force=True)
