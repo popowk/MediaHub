@@ -356,3 +356,45 @@ class QueueTest(unittest.TestCase):
             self.assertIsNotNone(queue._last_scan_signature)
             with closing(queue.connect()) as db:
                 self.assertEqual(db.execute("SELECT last_id FROM dm_cursor").fetchone()[0],2001)
+
+    def test_local_notification_worker_observes_both_platforms_without_browser(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from mediahub.web import Workbench
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.commit()
+                wb=SimpleNamespace(source=source,dm_queue=queue,notifications=n,
+                    stop_event=Mock(),notify_scan_wake=Mock(),notify_wake=Mock(),logger=Mock())
+                wb.stop_event.is_set.side_effect=[False,False,False,True]
+                wb.stop_event.wait.return_value=False
+                rounds=[]
+                def wait(timeout):
+                    self.assertEqual(timeout,0.75)
+                    rounds.append(len(rounds)+1)
+                    if len(rounds)==1:
+                        db.execute("INSERT INTO dmmessage VALUES(1,'douyin',1,'c','d1',?,'in','douyin message')",(now-10,))
+                    elif len(rounds)==2:
+                        db.execute("INSERT INTO dmmessage VALUES(2,'xhs',1,'c','x1',?,'in','xhs message')",(now-9,))
+                    db.commit()
+                wb.notify_scan_wake.wait.side_effect=wait
+                Workbench.notification_scan_loop(wb)
+                self.assertEqual(rounds,[1,2,3])
+                self.assertEqual(wb.notify_scan_wake.clear.call_count,3)
+                self.assertEqual(wb.notify_wake.set.call_count,2)
+                self.assertEqual([c.args for c in wb.stop_event.wait.call_args_list],[(0.25,)]*3)
+                self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
+                with patch("mediahub.dm_queue.deliver") as deliver:
+                    self.assertEqual(queue.drain(n,source=source),2)
+                    self.assertEqual(queue.drain(n,source=source),0)
+                    bodies=[c.args[1] for c in deliver.call_args_list]
+                    self.assertTrue(any("douyin message" in b for b in bodies))
+                    self.assertTrue(any("xhs message" in b for b in bodies))
