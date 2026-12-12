@@ -25,7 +25,7 @@ async def test_coalescing(changed):
             await release.wait()
 
     obj=SimpleNamespace(_wake_callback=callback,_pending_wakes={},_wake_tasks={},
-        _realtime_status={},cfg=SimpleNamespace(engine=SimpleNamespace(xhs_dm_realtime_enabled=True)))
+        _realtime_status={},_wake_signals={},cfg=SimpleNamespace(engine=SimpleNamespace(xhs_dm_realtime_enabled=True)))
     wake=namespace["_schedule_wake"]
     wake(obj,1,"push",delay=0.1)
     await asyncio.wait_for(entered.wait(),2)
@@ -38,6 +38,32 @@ async def test_coalescing(changed):
     await asyncio.wait_for(task,2)
     assert calls==[(1,"push"),(1,"push")],calls
     assert not obj._wake_tasks and not obj._pending_wakes
+
+
+async def test_push_interrupts_idle_reconnect(changed):
+    cls=next(n for n in ast.parse(changed).body if isinstance(n,ast.ClassDef) and n.name=="XhsDmAutomation")
+    method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="_schedule_wake")
+    ns={"asyncio":asyncio}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),"<wake-priority>","exec"),ns)
+    calls=[]
+    async def callback(account,reason):
+        calls.append((account,reason))
+    obj=SimpleNamespace(_wake_callback=callback,_pending_wakes={},_wake_tasks={},
+        _wake_signals={},_realtime_status={},cfg=SimpleNamespace(engine=SimpleNamespace(xhs_dm_realtime_enabled=True)))
+    wake=ns["_schedule_wake"]
+    wake(obj,1,"reconnect",delay=30)
+    await asyncio.sleep(0)
+    task=obj._wake_tasks[1]
+    wake(obj,1,"push",delay=0.1)
+    assert obj._wake_tasks[1] is task
+    await asyncio.wait_for(task,2)
+    assert calls==[(1,"push")],calls
+    assert not obj._wake_tasks and not obj._pending_wakes and not obj._wake_signals
+    # A reconnect without a push still follows the original delay.
+    wake(obj,2,"reconnect",delay=0.1)
+    await asyncio.wait_for(obj._wake_tasks[2],2)
+    assert calls[-1]==(2,"reconnect")
+    assert not obj._wake_signals
 
 
 def main(root):
@@ -127,6 +153,22 @@ def main(root):
                 variant=earlier.replace(b"\r\n",b"\n").replace(b"\n",newline)
                 expected=final_partial.replace(b"\r\n",b"\n").replace(b"\n",newline)
                 assert transform_partial_history(variant,sha,edits,relative)==((None,"already_fixed") if variant==expected else (expected,"applied"))
+        from mediahub.xhs_realtime_patch import transform_wake_priority
+        priority,state=transform_wake_priority(final_partial,sha,edits,relative)
+        if relative.endswith("dm_automation.py"):
+            assert state=="applied",(relative,state)
+            assert transform_wake_priority(raw,sha,edits,relative)==(priority,"applied")
+            assert transform_wake_priority(priority,sha,edits,relative)==(None,"already_fixed")
+            assert transform_wake_priority(priority+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+            for earlier in historical+[latest,final_partial]:
+                for newline in (b"\n",b"\r\n"):
+                    variant=earlier.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                    expected=priority.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                    assert transform_wake_priority(variant,sha,edits,relative)==(expected,"applied")
+            asyncio.run(test_push_interrupts_idle_reconnect(priority))
+            asyncio.run(test_coalescing(priority))
+        else:
+            assert priority is None and state=="already_fixed"
         assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)
         assert reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,220)
         assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)

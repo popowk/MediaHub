@@ -260,11 +260,40 @@ def verified_partial_history(messages, old_max, new_max, peer_uid, self_uid):
     return result
 
 
+# Allow native push to interrupt only an idle reconnect delay.
+WAKE_PRIORITY_EDITS = [
+  [
+    "        self._pending_wakes: dict[int, tuple[str, float]] = {}\n",
+    "        self._pending_wakes: dict[int, tuple[str, float]] = {}\n        self._wake_signals: dict[int, asyncio.Event] = {}\n"
+  ],
+  [
+    "        previous = self._wake_tasks.get(account_id)\n        if previous is not None and not previous.done():\n            return\n\n        async def run() -> None:",
+    "        previous = self._wake_tasks.get(account_id)\n        if previous is not None and not previous.done():\n            if reason == \"push\" and account_id in self._wake_signals:\n                self._wake_signals[account_id].set()\n            return\n        signal = asyncio.Event()\n        self._wake_signals[account_id] = signal\n\n        async def run() -> None:"
+  ],
+  [
+    "                    await asyncio.sleep(max(0.1, wait))\n                    if not bool(self.cfg.engine.xhs_dm_realtime_enabled):",
+    "                    if why == \"reconnect\":\n                        # A real push supersedes a sleeping reconnect, but never\n                        # cancel an active guarded callback or database write.\n                        signal.clear()\n                        try:\n                            await asyncio.wait_for(signal.wait(), timeout=max(0.1, wait))\n                        except asyncio.TimeoutError:\n                            pass\n                        if self._pending_wakes.get(account_id, (None, 0))[0] == \"push\":\n                            continue\n                    else:\n                        await asyncio.sleep(max(0.1, wait))\n                    if not bool(self.cfg.engine.xhs_dm_realtime_enabled):"
+  ],
+  [
+    "                    self._wake_tasks.pop(account_id, None)\n                    self._pending_wakes.pop(account_id, None)\n",
+    "                    self._wake_tasks.pop(account_id, None)\n                    self._pending_wakes.pop(account_id, None)\n                    self._wake_signals.pop(account_id, None)\n"
+  ],
+  [
+    "        self._pending_wakes.pop(account_id, None)\n        task = self._wake_tasks.pop(account_id, None)\n",
+    "        self._pending_wakes.pop(account_id, None)\n        self._wake_signals.pop(account_id, None)\n        task = self._wake_tasks.pop(account_id, None)\n"
+  ],
+  [
+    "        self._wake_tasks.clear()\n        self._pending_wakes.clear()\n",
+    "        self._wake_tasks.clear()\n        self._pending_wakes.clear()\n        self._wake_signals.clear()\n"
+  ]
+]
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else ())
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
@@ -274,6 +303,10 @@ def transform_reconnect(raw, original_sha, edits, relative):
 
 def transform_partial_history(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 7)
+
+
+def transform_wake_priority(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 8)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -315,7 +348,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_partial_history(raw, original_sha, edits, relative)
+        changed, status = transform_wake_priority(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:
