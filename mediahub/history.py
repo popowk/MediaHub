@@ -29,6 +29,12 @@ class History:
               imported INTEGER NOT NULL DEFAULT 0
             )""")
 
+            # Ascending indexes can be scanned backwards, including SQLite's
+            # implicit rowid tie-breaker, matching the existing DESC ordering.
+            db.execute("CREATE INDEX IF NOT EXISTS reports_created ON reports(created_at)")
+            db.execute("""CREATE INDEX IF NOT EXISTS manual_reports_unimported_created
+                          ON manual_reports(created_at) WHERE imported=0""")
+
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
