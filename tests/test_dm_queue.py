@@ -618,3 +618,42 @@ class QueueTest(unittest.TestCase):
             if worker.ident is not None:
                 worker.join(4)
         self.assertFalse(worker.is_alive())
+
+    def test_rewritten_message_beyond_first_200(self):
+        from mediahub.dm_queue import dm_message, message_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            now=int(time.time())
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",
+                    [(i,"douyin",1,"other",str(i),now,"in","unrelated body")
+                     for i in range(1,251)]+[
+                    (251,"douyin",2,"c","m",now,"in","wrong account"),
+                    (252,"xhs",1,"c","m",now,"in","wrong platform"),
+                    (253,"douyin",1,"c","m",now,"out","wrong direction"),
+                    (254,"douyin",1,"c","m",now,"in","correct rewritten body")])
+            queued={"platform":"douyin","account":"1","source_id":1,"event_time":now,
+                    "event_id":message_identity(dict(platform="douyin",account_id=1,conv_id="c",msg_id="m"))}
+            result=dm_message(source,queued)
+            self.assertIn("correct rewritten body",result)
+            for value in ("unrelated body","wrong account","wrong platform","wrong direction"):
+                self.assertNotIn(value,result)
+            queued["source_id"]=None
+            self.assertIn("correct rewritten body",dm_message(source,queued))
+
+    def test_verified_primary_key_avoids_scoped_fallback(self):
+        from mediahub.dm_queue import source_candidates, message_identity
+        with closing(sqlite3.connect(":memory:")) as db,db:
+            db.row_factory=sqlite3.Row
+            db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+            db.execute("INSERT INTO dmmessage VALUES(1,'xhs',2,'c','m',123,'in','known')")
+            statements=[]
+            db.set_trace_callback(statements.append)
+            queued={"platform":"xhs","account":"2","source_id":1,"event_time":123}
+            with closing(source_candidates(db,queued)) as rows:
+                row=next(rows)
+                self.assertEqual(row["text"],"known")
+                self.assertEqual(message_identity(row),message_identity(dict(platform="xhs",account_id=2,conv_id="c",msg_id="m")))
+            self.assertEqual(len(statements),1)
+            self.assertIn("WHERE id=1",statements[0])
