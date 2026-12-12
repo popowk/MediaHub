@@ -83,7 +83,9 @@ class Workbench:
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
-        self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite")
+        self.notify_scan_wake = threading.Event()
+        self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite",
+                                            on_message=self.notify_scan_wake.set)
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
@@ -181,7 +183,10 @@ class Workbench:
     def notification_scan_loop(self):
         # Keep scanning local committed messages even if a webhook is slow.
         # No browser or platform polling is performed by this worker.
+        # Native XHS writes are detected by the existing DB/WAL signature;
+        # Douyin SSE also wakes us early. Idle scans skip SQL.
         while not self.stop_event.is_set():
+            self.notify_scan_wake.clear()
             try:
                 added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True)
                 if added:
@@ -189,7 +194,12 @@ class Workbench:
                     self.notify_wake.set()
             except Exception as exc:
                 log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
-            self.stop_event.wait(5)
+            # Bound bursts to four scans/second. An event arriving during a
+            # scan is retained until the next pass. Otherwise check local
+            # file changes every second, including with the browser closed.
+            if self.stop_event.wait(0.25):
+                break
+            self.notify_scan_wake.wait(0.75)
 
     def notification_loop(self):
         # Serialize external sends, but never block the local scanner.
@@ -1389,6 +1399,7 @@ def main():
             finally:
                 workbench.stop_event.set()
                 workbench.notify_wake.set()
+                workbench.notify_scan_wake.set()
                 workbench.inbox_realtime.shutdown()
 
 
