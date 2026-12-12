@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -250,8 +251,33 @@ class DMQueue:
             if not ids:
                 return 0
             marks = ",".join("?" for _ in ids)
-            rows = db.execute(f"SELECT * FROM dm_delivery WHERE status='pending' AND due_at<=? "
-                              f"AND route_id IN ({marks}) ORDER BY event_time LIMIT ?", (now,*ids,limit)).fetchall()
+            # Give each active route one eligible message before taking a
+            # second from a busy route, so backlog cannot monopolize a batch.
+            rows = db.execute(f"""WITH ranked AS (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY route_id ORDER BY event_time,rowid) AS route_rank
+                FROM dm_delivery WHERE status='pending' AND due_at<=?
+                AND route_id IN ({marks}))
+                SELECT * FROM ranked ORDER BY route_rank,event_time,route_id LIMIT ?""",
+                (now,*ids,limit)).fetchall()
+        if not rows:
+            return 0
+        # Group by the actual validated endpoint, not a user-visible alias.
+        # Multiple rules targeting the same robot must stay serial. Never
+        # persist or log the endpoint key; configuration is rechecked per send.
+        endpoints={r["route_id"]:r["url"] for r in routes.values()}
+        batches={}
+        for row in rows:
+            batches.setdefault(endpoints[row["route_id"]],[]).append(row)
+        for batch in batches.values():
+            batch.sort(key=lambda row:row["event_time"])
+        if len(batches)==1:
+            return self._drain_endpoint(notifications,next(iter(batches.values())),source)
+        with ThreadPoolExecutor(max_workers=min(4,len(batches)),thread_name_prefix="dm-webhook") as pool:
+            tasks=[pool.submit(self._drain_endpoint,notifications,batch,source)
+                   for batch in batches.values()]
+            return sum(task.result() for task in tasks)
+
+    def _drain_endpoint(self, notifications, rows, source):
         count = 0
         for r in rows:
             key = (r["route_id"],r["event_id"])
