@@ -6,6 +6,7 @@ handled here. CreatorHub owns the connection, risk controls and database writes.
 from contextlib import closing
 from datetime import datetime, timezone
 import http.client
+import json
 import socket
 import sqlite3
 import threading
@@ -153,6 +154,7 @@ class InboxRealtime:
             self.set_state(ident,"subscribed")
             event=""
             has_data=False
+            receiver_stopped=False
             while not stop.is_set() and not wb.stop_event.is_set() and time.monotonic()-started<RENEW_SECONDS:
                 line=response.readline(MAX_LINE+1)
                 if stop.is_set() or wb.stop_event.is_set() or not line or len(line)>MAX_LINE:
@@ -162,7 +164,23 @@ class InboxRealtime:
                     event=line[6:].strip().decode("ascii","replace")[:32]
                 elif line.startswith(b"data:"):
                     has_data=True
+                    # Only inspect the small local lifecycle signal, never
+                    # retain message bodies or log transport payloads.
+                    payload=line[5:].strip()
+                    if len(payload)<=256 and b"receiver_stopped" in payload:
+                        try:
+                            control=json.loads(payload)
+                            receiver_stopped=(isinstance(control,dict)
+                                and control.get("type")=="receiver_stopped"
+                                and type(control.get("account_id")) is int
+                                and control["account_id"]==ident)
+                        except (ValueError,RecursionError):
+                            pass
                 elif not line:
+                    if receiver_stopped:
+                        # Keep the existing genuine failure cooldown, including
+                        # native guard deferrals; do not immediately reconnect.
+                        break
                     if event=="superseded":
                         # Upstream owns its stream cap. Do not reconnect in a
                         # tight loop or evict another native client.
@@ -175,7 +193,8 @@ class InboxRealtime:
                             self.on_message()
                     event=""
                     has_data=False
-            if time.monotonic()-started>=RENEW_SECONDS:
+                    receiver_stopped=False
+            if not receiver_stopped and time.monotonic()-started>=RENEW_SECONDS:
                 delay=60
         except (OSError,http.client.HTTPException,ValueError):
             pass
