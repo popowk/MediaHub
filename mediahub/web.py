@@ -108,6 +108,22 @@ class Workbench:
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
         self.notify_scan_worker = threading.Thread(target=self.notification_scan_loop, daemon=True)
 
+    def start_workers(self):
+        """Start every background service for both desktop and standalone entrypoints."""
+        for worker in (self.worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
+            worker.start()
+
+    def stop_workers(self):
+        """Signal all workers and release realtime connections before upstream exits."""
+        self.stop_event.set()
+        self.notify_wake.set()
+        self.notify_scan_wake.set()
+        self.inbox_realtime.shutdown()
+
+    def join_workers(self):
+        for worker in (self.worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
+            worker.join(timeout=3)
+
     def refresh(self):
         if not self.lock.acquire(blocking=False):
             return {"status": "busy"}
@@ -1387,20 +1403,15 @@ def main():
     with instance_lock(args.destination.parent):
         workbench = Workbench(args.source, args.destination, args.upstream_port)
         with network_servers(workbench,args.port) as server:
-            workbench.worker.start()
-            workbench.report_worker.start()
-            workbench.notify_scan_worker.start()
-            workbench.notify_worker.start()
+            workbench.start_workers()
             print("MediaHub: http://127.0.0.1:" + str(server.server_address[1]), flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
             finally:
-                workbench.stop_event.set()
-                workbench.notify_wake.set()
-                workbench.notify_scan_wake.set()
-                workbench.inbox_realtime.shutdown()
+                workbench.stop_workers()
+                workbench.join_workers()
 
 
 if __name__ == "__main__":
