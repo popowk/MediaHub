@@ -106,13 +106,14 @@ class Workbench:
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             self.logger.addHandler(handler)
         self.worker = threading.Thread(target=self.loop, daemon=True)
+        self.inbox_worker = threading.Thread(target=self.inbox_loop, daemon=True)
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
         self.notify_scan_worker = threading.Thread(target=self.notification_scan_loop, daemon=True)
 
     def start_workers(self):
         """Start every background service for both desktop and standalone entrypoints."""
-        for worker in (self.worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
             worker.start()
 
     def stop_workers(self):
@@ -123,7 +124,7 @@ class Workbench:
         self.inbox_realtime.shutdown()
 
     def join_workers(self):
-        for worker in (self.worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker):
             worker.join(timeout=3)
 
     def refresh(self):
@@ -153,19 +154,27 @@ class Workbench:
                 log_error(self.logger, exc, "自动运营报告", "计划任务调度")
             self.stop_event.wait(30)
 
+    def inbox_loop(self):
+        # Local scheduling must not wait behind backup, work snapshots or
+        # shared-model synchronization. InboxSync still owns its 30-second
+        # admission tick and persistent platform cooldowns; InboxRealtime
+        # retains its native connection cap and renewal/backoff policy.
+        while not self.stop_event.is_set():
+            try:
+                self.inbox_realtime.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","私信实时监听")
+            try:
+                self.inbox_sync.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","定时私信同步")
+            self.stop_event.wait(5)
+
     def loop(self):
         next_sync = 0.0
         next_prune = 0.0
         next_backup_check = 0.0
         while not self.stop_event.is_set():
-            try:
-                self.inbox_sync.tick(self)
-            except Exception as exc:
-                log_error(self.logger,exc,"CreatorHub","定时私信同步")
-            try:
-                self.inbox_realtime.tick(self)
-            except Exception as exc:
-                log_error(self.logger,exc,"CreatorHub","私信实时监听")
             try:
                 self.shared_ai.tick()
             except Exception as exc:
@@ -587,6 +596,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response(workbench.dm_queue.list())
                 elif parts.path == "/api/notifications/health":
                     self.response({**workbench.dm_queue.health(),
+                        "scheduler_alive":workbench.inbox_worker.is_alive(),
                         "scanner_alive":workbench.notify_scan_worker.is_alive(),
                         "sender_alive":workbench.notify_worker.is_alive(),
                         "scanner":dict(workbench.notify_scan_status),
