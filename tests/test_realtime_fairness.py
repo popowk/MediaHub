@@ -56,8 +56,10 @@ class RealtimeFairnessTests(unittest.TestCase):
             self.assertNotIn(4,self.task.workers)
             self.assertNotIn(4,self.task.wait_since)
             self.assertEqual(self.task.next_due[4],5000)
+            self.assertIn(3,self.task.wait_since)
             self.wb.upstream_status.status.return_value={"ready":False}
             self.task.tick(self.wb)
+            self.assertEqual(self.task.wait_since,{})
             # Inventory loss must not create a new priority override.
             # The real failure deadline remains unchanged.
             self.assertEqual(self.task.next_due[4],5000)

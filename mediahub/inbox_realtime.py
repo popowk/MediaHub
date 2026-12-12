@@ -133,6 +133,7 @@ class InboxRealtime:
                 self.states.pop(ident,None)
                 self.next_due.pop(ident,None)
             if not ready or not self.enabled or self.closed or wb.stop_event.is_set():
+                self.wait_since.clear()
                 return
             # Only count eligible, due time waiting for a local slot. Never
             # allow age to override the native or local failure cooldown.
