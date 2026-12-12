@@ -178,6 +178,7 @@ class Observer:
         self.last_message=None
         self.reason=None
         self.last_status_write=0.0
+        self.collecting=False
 
     def publish_status(self,state,*,force=False):
         now=time.monotonic()
@@ -190,7 +191,7 @@ class Observer:
             "last_message":self.last_message,"reason":self.reason})
 
     def on_response(self,response):
-        if self.stop.is_set() or self.page.is_closed():
+        if self.stop.is_set() or self.page.is_closed() or self.collecting:
             return
         name=endpoint(response.url)
         if name is None:
@@ -312,7 +313,7 @@ class Observer:
                 # A retained page is not proof of a working native receive
                 # channel. Release a silent page; the existing guarded five-
                 # minute fallback may establish a fresh one on a later run.
-                if time.monotonic()-self.last_native_activity>=IDLE_RESPONSE_SECONDS:
+                if not self.collecting and time.monotonic()-self.last_native_activity>=IDLE_RESPONSE_SECONDS:
                     self.reason="response_idle"
                     break
                 self.publish_status("observing")
@@ -351,6 +352,42 @@ class Observer:
                 if _live is self:
                     _live=None
             LOG.info("video-channel native DM observer stopped")
+
+
+def borrow(mgr,identity):
+    """Borrow only the observer's own live page inside the original read guard.
+
+    Never navigate an arbitrary user tab or transfer a page to another account.
+    A busy response consumer finishes normally; the next collection can reuse.
+    """
+    observer=_live
+    if (observer is None or observer.mgr is not mgr or observer.stop.is_set()
+            or observer.collecting or not enabled()
+            or getattr(identity,"account_id",None)!=observer.identity.account_id
+            or getattr(identity,"platform",None)!="shipinhao"
+            or getattr(identity,"profile_dir",None)!=getattr(observer.identity,"profile_dir",None)
+            or observer.page.is_closed()
+            or observer.page.url.split("?",1)[0].rstrip("/")!=dm.PAGE
+            or (observer.pending is not None and not observer.pending.done())
+            or time.monotonic()-observer.last_native_activity>=IDLE_RESPONSE_SECONDS):
+        return None
+    observer.collecting=True
+    return observer
+
+
+def release_borrow(observer, *, success, self_uid=None, profiles=None):
+    # The original observer owns cleanup, including on failure.
+    # A guarded reconciliation is not a native response; do not update
+    # last_response or the passive idle deadline from this read.
+    if not success or observer.self_uid!=self_uid:
+        if observer.reason is None:
+            observer.reason="identity_changed" if self_uid and observer.self_uid!=self_uid else "platform_error"
+        observer.stop.set()
+    elif not observer.stop.is_set():
+        observer.profiles.update(profiles or {})
+        while len(observer.profiles)>100:
+            observer.profiles.pop(next(iter(observer.profiles)))
+    observer.collecting=False
 
 
 def retain(mgr,identity,page,self_uid,profiles):
