@@ -97,6 +97,18 @@ def main(root):
         else:
             assert recovered is None and state=="already_fixed"
         latest=recovered if recovered is not None else final
+        from mediahub.xhs_realtime_patch import transform_partial_history
+        partial,state=transform_partial_history(latest,sha,edits,relative)
+        if relative.endswith("dm_automation.py"):
+            assert state=="applied",(relative,state)
+            assert transform_partial_history(raw,sha,edits,relative)==(partial,"applied")
+            assert transform_partial_history(partial,sha,edits,relative)==(None,"already_fixed")
+            assert b"if stored_conv and frontier_complete:" in partial
+            assert b"for msg_id in incoming_ids if frontier_complete else ():" in partial
+            assert b"if bool(self.cfg.engine.xhs_dm_auto_reply_enabled):" in partial
+            assert transform_partial_history(partial+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+        else:
+            assert partial is None and state=="already_fixed"
         # All previously released complete patch stages must upgrade directly
         # to identical current bytes, including Windows line endings.
         historical=[raw,changed,current,final]
@@ -109,6 +121,12 @@ def main(root):
                 result=transform_reconnect(variant,sha,edits,relative)
                 assert result==((None,"already_fixed") if variant==expected else (expected,"applied")),(relative,result[1])
                 assert transform_reconnect(variant+b"# user change"+newline,sha,edits,relative)==(None,"skipped_unrecognized_source")
+        final_partial=partial if partial is not None else latest
+        for earlier in historical+[latest]:
+            for newline in (b"\n",b"\r\n"):
+                variant=earlier.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                expected=final_partial.replace(b"\r\n",b"\n").replace(b"\n",newline)
+                assert transform_partial_history(variant,sha,edits,relative)==((None,"already_fixed") if variant==expected else (expected,"applied"))
         assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)
         assert reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,220)
         assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)

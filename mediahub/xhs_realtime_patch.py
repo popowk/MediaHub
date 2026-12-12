@@ -220,16 +220,60 @@ def reconnect_reload_due(enabled, status, last_navigation, now):
     return isinstance(last_navigation, (int, float)) and now - last_navigation >= 120
 
 
+# Preserve verified new messages from incomplete history without marking it complete.
+PARTIAL_HISTORY_EDITS = [
+  [
+    "                # A stale history response must never advance the frontier past\n                # a message not actually returned by the platform.\n                if max((int(msg.get(\"store_id\") or 0) for msg in parsed.get(\"messages\", [])), default=0) < new_max:\n                    continue\n                incoming_ids: list[str] = []",
+    "                # A partial response may contain genuine new incoming DMs.\n                # Keep the frontier unchanged until the advertised maximum\n                # is observed; preserve native auto-reply behavior.\n                from mediahub.xhs_realtime_patch import verified_partial_history\n                frontier_complete = max((int(msg.get(\"store_id\") or 0) for msg in parsed.get(\"messages\", [])), default=0) >= new_max\n                if not frontier_complete:\n                    if bool(self.cfg.engine.xhs_dm_auto_reply_enabled):\n                        continue\n                    verified = verified_partial_history(parsed.get(\"messages\", []),\n                        old_max, new_max, str(item.get(\"peer_uid\") or item[\"conv_id\"]),\n                        str(meta.get(\"self_uid\") or account.uid or \"\"))\n                    if not verified:\n                        continue\n                    parsed = {**parsed, \"messages\": verified}\n                incoming_ids: list[str] = []"
+  ],
+  [
+    "                for msg_id in incoming_ids:\n                    outcome = self._evaluate_message(",
+    "                for msg_id in incoming_ids if frontier_complete else ():\n                    outcome = self._evaluate_message("
+  ],
+  [
+    "                    if stored_conv:\n                        stored_conv.raw_json = str(item.get(\"raw_json\") or \"\")",
+    "                    if stored_conv and frontier_complete:\n                        stored_conv.raw_json = str(item.get(\"raw_json\") or \"\")"
+  ]
+]
+
+
+def verified_partial_history(messages, old_max, new_max, peer_uid, self_uid):
+    """Accept only scoped, real, newer single-chat incoming records."""
+    if not peer_uid or not self_uid or peer_uid == self_uid:
+        return []
+    result=[]
+    for msg in messages:
+        if not isinstance(msg,dict):
+            continue
+        store=msg.get("store_id")
+        mid=msg.get("server_msg_id")
+        stamp=msg.get("create_time")
+        if (type(store) is int and old_max<store<new_max
+                and isinstance(mid,str) and bool(mid.strip())
+                and not mid.startswith(("last:","ws:"))
+                and type(stamp) is int and stamp>0
+                and msg.get("direction")=="in"
+                and msg.get("sender_uid")==peer_uid
+                and msg.get("receiver_uid")==self_uid
+                and not msg.get("group_chat")):
+            result.append(msg)
+    return result
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else ())
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
 def transform_reconnect(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 6)
+
+
+def transform_partial_history(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 7)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -271,7 +315,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_reconnect(raw, original_sha, edits, relative)
+        changed, status = transform_partial_history(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:

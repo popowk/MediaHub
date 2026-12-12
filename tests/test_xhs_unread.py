@@ -49,3 +49,18 @@ class NativeUnreadTest(unittest.TestCase):
         self.assertIsNone(conversation_unread({},{},"peer","conv"))
         self.assertIsNone(conversation_unread({"unread_count":2},{"peer":3,"conv":0},"peer","conv"))
         self.assertEqual(conversation_unread({"unread_count":"4"},{},"peer","conv"),4)
+
+
+class PartialHistoryTest(__import__("unittest").TestCase):
+    def test_verified_partial_history(self):
+        from mediahub.xhs_realtime_patch import verified_partial_history
+        valid={"store_id":102,"server_msg_id":"m102","create_time":1700000000,
+               "sender_uid":"peer","receiver_uid":"self","direction":"in","group_chat":False}
+        variants=[valid]+[{**valid,**change} for change in (
+            {"store_id":100},{"store_id":105},{"store_id":True},
+            {"server_msg_id":""},{"server_msg_id":"last:c"},{"server_msg_id":"ws:fake"},
+            {"direction":"unknown"},{"direction":"out"},{"sender_uid":"other"},
+            {"receiver_uid":"other"},{"group_chat":True},{"create_time":0})]
+        assert verified_partial_history(variants,100,105,"peer","self")==[valid]
+        assert verified_partial_history(variants,100,105,"peer","")==[]
+        assert verified_partial_history(variants,100,105,"peer","peer")==[]
