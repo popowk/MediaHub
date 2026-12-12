@@ -138,6 +138,30 @@ def main(root):
     asyncio.run(independent())
     assert b"await self._process_xhs_dm_automation()" in monitor
     assert monitor.count(b"await self._process_xhs_dm_automation()")==1
+    from mediahub.douyin_realtime_patch import PATH as DOUYIN_PATH,transform as transform_douyin
+    raw=(root/DOUYIN_PATH).read_bytes()
+    repaired,state=transform_douyin(raw)
+    assert state=="applied"
+    assert transform_douyin(repaired)==(None,"already_fixed")
+    assert transform_douyin(raw+b"\n# local edit\n")== (None,"skipped_unrecognized_source")
+    assert transform_douyin(raw.replace(b"\n",b"\r\n"))==(repaired.replace(b"\n",b"\r\n"),"applied")
+    cls=next(n for n in ast.parse(repaired).body if isinstance(n,ast.ClassDef) and n.name=="ImReceiverManager")
+    method=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="_run")
+    ns={"asyncio":asyncio}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),"<receiver>","exec"),ns)
+    async def stopped():
+        signals=[]
+        async def run(account):
+            return None
+        obj=SimpleNamespace(_run_douyin=run,_accts={1:{"task":asyncio.current_task(),"queues":{object()}}},
+            publish=lambda account,event:signals.append((account,event)))
+        await ns["_run"](obj,1)
+        assert signals==[(1,{"type":"receiver_stopped","account_id":1})]
+        obj._accts[1]["queues"].clear()
+        await ns["_run"](obj,1)
+        assert len(signals)==1
+    asyncio.run(stopped())
+    assert b"verified_empty_incoming(m)" in repaired
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"

@@ -354,6 +354,9 @@ def main() -> int:
                                 from mediahub.xhs_realtime_patch import repair_xhs_realtime
                                 xhs_result=repair_xhs_realtime(source)
                                 workbench.logger.info("CreatorHub XHS native push repair: %s",xhs_result)
+                                from mediahub.douyin_realtime_patch import repair_douyin_realtime
+                                douyin_result=repair_douyin_realtime(source)
+                                workbench.logger.info("CreatorHub Douyin realtime repair: %s",douyin_result)
                                 from mediahub.xhs_stats_patch import repair_xhs_stats
                                 xhs_stats_result=repair_xhs_stats(source)
                                 workbench.logger.info("CreatorHub XHS/KS account statistics repair: %s",xhs_stats_result)
