@@ -170,3 +170,38 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertEqual(response.readline.call_count,2)
             self.assertNotIn("last_event",task.public()["accounts"][0])
             connection.return_value.close.assert_called_once()
+
+    def test_shutdown_interrupts_transport_without_disabling_saved_setting(self):
+        import socket
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        stop=threading.Event()
+        task.workers[1]=(stop,Mock())
+        transport,peer=socket.socketpair()
+        with transport,peer:
+            peer.settimeout(1)
+            task.stream_sockets[1]=(stop,transport)
+            task.shutdown()
+            task.shutdown()
+            self.assertTrue(stop.is_set())
+            self.assertEqual(peer.recv(1),b"")
+        self.assertTrue(InboxRealtime(self.path).public()["enabled"])
+        self.assertTrue(task.public()["enabled"])
+        with patch("mediahub.inbox_realtime.catalog.accounts") as directory,patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            directory.assert_not_called()
+            worker.assert_not_called()
+
+    def test_shutdown_during_account_lookup_cannot_start_new_streams(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        def accounts(*args):
+            task.shutdown()
+            return [{"id":1,"status":"active"}]
+        with patch("mediahub.inbox_realtime.catalog.accounts",side_effect=accounts),patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            worker.assert_not_called()
+        self.assertFalse(task.workers)
+        self.assertTrue(InboxRealtime(self.path).public()["enabled"])
