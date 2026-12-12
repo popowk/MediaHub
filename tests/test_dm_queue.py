@@ -420,3 +420,81 @@ class QueueTest(unittest.TestCase):
             last=queue.list()[0]
             self.assertEqual((last["queued_at"],last["sent_at"]),(2000,2005))
             self.assertEqual(DMQueue(queue.path).list()[0]["sent_at"],2005)
+
+    def test_distinct_robots_deliver_without_waiting_for_slow_robot(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            slow="https://open.feishu.cn/open-apis/bot/v2/hook/slowabcdefgh"
+            fast="https://oapi.dingtalk.com/robot/send?access_token=fastabcdefgh"
+            n.add("slow",slow,dm_enabled=True)
+            n.add("fast",fast,dm_enabled=True,provider="dingtalk")
+            now=int(time.time())
+            routes=n.routes()
+            with closing(queue.connect()) as db,db:
+                db.executemany("INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time) VALUES(?,?,?,?,?,?)",
+                    [(routes[name]["route_id"],name,name,"douyin","1",now) for name in routes])
+            entered=threading.Event()
+            fast_sent=threading.Event()
+            release=threading.Event()
+            results=[]
+            def send(target,message):
+                if target["url"]==slow:
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("test release timeout")
+                else:
+                    fast_sent.set()
+            with patch("mediahub.dm_queue.deliver",side_effect=send):
+                worker=threading.Thread(target=lambda:results.append(queue.drain(n)))
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.assertTrue(fast_sent.wait(3))
+                finally:
+                    release.set()
+                    worker.join(6)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(results,[2])
+                self.assertEqual(queue.drain(n),0)
+            self.assertEqual({row["status"] for row in queue.list()},{"sent"})
+
+    def test_same_robot_aliases_remain_serial_and_oldest_first(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            url="https://open.feishu.cn/open-apis/bot/v2/hook/sharedabcdefgh"
+            n.add("a",url,dm_enabled=True)
+            n.add("b",url,dm_enabled=True)
+            routes=n.routes()
+            now=int(time.time())
+            with closing(queue.connect()) as db,db:
+                db.executemany("INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time) VALUES(?,?,?,?,?,?)",
+                    [(routes[name]["route_id"],name,name,"xhs","1",now+offset)
+                     for name,offset in (("a",0),("b",1))])
+            calls=[]
+            def send(target,message):
+                calls.append((threading.get_ident(),message))
+            with patch("mediahub.dm_queue.dm_message",side_effect=lambda source,row:row["event_id"]),patch(
+                    "mediahub.dm_queue.deliver",side_effect=send):
+                self.assertEqual(queue.drain(n),2)
+            self.assertEqual(calls,[(threading.get_ident(),"a"),(threading.get_ident(),"b")])
+
+    def test_fair_batch_leaves_room_for_newer_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            for name in ("backlog","new"):
+                n.add(name,"https://open.feishu.cn/open-apis/bot/v2/hook/"+name+"abcdefgh",dm_enabled=True)
+            routes=n.routes()
+            now=int(time.time())
+            with closing(queue.connect()) as db,db:
+                db.executemany("INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time) VALUES(?,?,?,?,?,?)",
+                    [(routes["backlog"]["route_id"],str(i),"backlog","douyin","1",now-100+i) for i in range(12)]
+                    +[(routes["new"]["route_id"],"new","new","xhs","2",now)])
+            with patch("mediahub.dm_queue.deliver"):
+                self.assertEqual(queue.drain(n,limit=2),2)
+            sent=[row["target"] for row in queue.list() if row["status"]=="sent"]
+            self.assertEqual(sorted(sent),["backlog","new"])
