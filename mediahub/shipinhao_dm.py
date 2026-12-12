@@ -187,18 +187,30 @@ async def read_pages(page,name,cursor,max_pages,max_rows):
 
 
 async def collect(mgr,identity):
+    from .shipinhao_live import borrow,release_borrow
     page=None
     retained=False
+    observer=None
+    success=False
+    self_uid=None
+    profiles={}
     try:
         async with asyncio.timeout(COLLECTION_TIMEOUT):
-            page=await mgr.new_page(identity,block_media=False)
-            await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
+            observer=borrow(mgr,identity)
+            if observer is not None:
+                page=observer.page
+                retained=True
+            else:
+                page=await mgr.new_page(identity,block_media=False)
+                await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
             if not page.url.startswith(ORIGIN+"/platform/private_msg"):
                 return [],"logged_out:视频号私信页面未就绪; stage=navigate"
             own=await read(page,"get-finder-username",{})
             self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
             if not self_uid:
                 return [],"invalid_response:无法确认视频号登录账号字段; stage=get-finder-username"
+            if observer is not None and (observer.stop.is_set() or self_uid!=observer.self_uid):
+                return [],"invalid_response:视频号常驻页面身份已变化; stage=get-finder-username"
             rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
             # Use the terminal history cursor for the new-message read. Never
             # advance past a truncated history window or an ambiguous cursor.
@@ -243,7 +255,10 @@ async def collect(mgr,identity):
             # permanently prevent passive observation of new native responses.
             # No cursor is advanced and scheduled reconciliation is unchanged.
             # Malformed rows, in contrast, are not evidence of a valid baseline.
-            if invalid==0 and (not limited or result):
+            if observer is not None and observer.stop.is_set():
+                return [],"not_captured:视频号常驻监听已停止; stage=normalize"
+            success=invalid==0 and (not limited or bool(result))
+            if success and observer is None:
                 from .shipinhao_live import retain
                 retained=retain(mgr,identity,page,self_uid,profiles)
             return result,""
@@ -254,6 +269,8 @@ async def collect(mgr,identity):
     except Exception:
         return [],"not_captured:视频号私信页面读取失败"
     finally:
+        if observer is not None:
+            release_borrow(observer,success=success,self_uid=self_uid,profiles=profiles)
         if page is not None and not retained:
             try:
                 await asyncio.wait_for(mgr.finish_page(identity,page),timeout=8)
