@@ -235,7 +235,9 @@ class Workbench:
         next_alert=0.0
         while not self.stop_event.is_set():
             self.notify_wake.clear()
-            if self.notify_lock.acquire(blocking=False):
+            sent=0
+            locked=self.notify_lock.acquire(blocking=False)
+            if locked:
                 try:
                     try:
                         sent=self.dm_queue.drain(self.notifications,source=self.source)
@@ -251,7 +253,17 @@ class Workbench:
                             log_error(self.logger,exc,"数据异常提醒","计划任务调度")
                 finally:
                     self.notify_lock.release()
-            self.notify_wake.wait(5)
+            # A successful batch may have left more ready deliveries. Keep
+            # draining at a bounded cadence rather than adding five seconds
+            # per ten rows. Empty/error batches stay on the idle cadence;
+            # pending retries keep their existing due_at and attempt limits.
+            # A manual send holding the lock is checked again after one second.
+            if self.stop_event.is_set():
+                break
+            if sent or not locked:
+                self.stop_event.wait(1)
+            else:
+                self.notify_wake.wait(5)
 
     def report(self, query):
         def get(name, default=""):
