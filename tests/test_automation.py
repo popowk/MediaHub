@@ -85,12 +85,25 @@ class AutomationTest(unittest.TestCase):
 
 
     def test_cancelled_main_ci_is_recovered_without_bypassing_failed_tests(self):
-        from unittest.mock import Mock
-        run={"head_branch":"main","event":"push","status":"completed","conclusion":"cancelled"}
+        run={"id":123,"head_sha":"main","head_branch":"main","event":"push",
+             "status":"completed","conclusion":"cancelled","run_attempt":1}
+        jobs=[{"name":"test (macos-15)","status":"completed","conclusion":"cancelled"},
+              {"name":"test (windows-latest)","status":"completed","conclusion":"success"},
+              {"name":"browser","status":"completed","conclusion":"success"}]
         for conclusion in ("cancelled","timed_out","stale","failure"):
-            with self.subTest(conclusion=conclusion), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"dispatch") as dispatch:
-                a.main()
-                self.assertEqual(dispatch.call_count,int(conclusion!="failure"))
+            for genuine_failure in (False,True):
+                with self.subTest(conclusion=conclusion,genuine_failure=genuine_failure), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"run_jobs",return_value=jobs+([{"status":"completed","conclusion":"failure"}] if genuine_failure else [])), patch.object(a,"dispatch") as dispatch, patch.object(a.subprocess,"run") as rerun:
+                    a.main()
+                    dispatch.assert_not_called()
+                    if genuine_failure:
+                        rerun.assert_not_called()
+                    else:
+                        rerun.assert_called_once_with(["gh","run","rerun","123","--failed","--repo",a.REPO],check=True)
+        with patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"run_attempt":2}]), patch.object(a,"run_jobs") as inspect, patch.object(a,"dispatch") as dispatch, patch.object(a.subprocess,"run") as rerun:
+            a.main()
+            inspect.assert_not_called()
+            dispatch.assert_not_called()
+            rerun.assert_not_called()
 
 
     def test_cancelled_duplicate_does_not_hide_success_or_failure(self):
