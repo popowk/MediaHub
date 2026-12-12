@@ -298,8 +298,9 @@ async def collect(mgr,identity):
                 return [],"not_captured:视频号常驻监听已停止; stage=normalize"
             success=invalid==0 and (not limited or bool(result))
             if success and observer is None:
-                from .shipinhao_live import retain
-                retained=retain(mgr,identity,page,self_uid,profiles)
+                from .shipinhao_live import retain,rotation_ready
+                if await rotation_ready(mgr,identity):
+                    retained=retain(mgr,identity,page,self_uid,profiles)
             # Keep opaque cursor only in memory on the same resident page.
             # No checkpoint for incomplete, ambiguous or unknown-direction
             # results; historical reconciliation remains the safe fallback.
@@ -327,6 +328,40 @@ async def collect(mgr,identity):
                     pass
 
 
+def merge_message(msg,row):
+    """Merge a stable message without degrading a previously known body."""
+    changed=False
+    def assign(key,value):
+        nonlocal changed
+        if getattr(msg,key,None)!=value:
+            setattr(msg,key,value)
+            changed=True
+    if row["direction"]!="unknown" or msg.direction not in ("in","out") or msg.id is None:
+        assign("direction",row["direction"])
+    # History and native responses can have different levels of detail.
+    # An empty/nontext copy must not erase previously captured text.
+    if row["text"].strip() or not (msg.text or "").strip():
+        assign("text",row["text"])
+        assign("msg_type",row["msg_type"])
+    assign("create_time",row["create_time"])
+    return changed
+
+
+def existing_messages(session,model,select,account_id,conv,rows):
+    """Read only the current batch's message IDs, scoped to its conversation."""
+    ids=list(dict.fromkeys(row["msg_id"] for row in rows))
+    existing={}
+    # Stay well below SQLite's traditional 999 bound-parameter limit even
+    # when a future caller supplies a larger batch than normalize() does.
+    for start in range(0,len(ids),200):
+        matches=session.exec(select(model).where(model.account_id==account_id,
+            model.platform=="shipinhao",model.conv_id==conv,
+            model.msg_id.in_(ids[start:start+200])).order_by(model.id)).all()
+        for msg in matches:
+            existing.setdefault(msg.msg_id,msg)
+    return existing
+
+
 def persist(account_id,threads):
     # Run inside the pinned CreatorHub process; use its existing transaction.
     from app.db import get_session
@@ -346,23 +381,24 @@ def persist(account_id,threads):
                 c=DmConversation(account_id=account_id,platform="shipinhao",conv_id=conv)
             c.peer_uid=thread["peer_uid"] or c.peer_uid
             c.peer_nickname=thread["peer_nickname"] or c.peer_nickname
-            if thread["last_time"]>=c.last_time:
+            if thread["last_time"]>c.last_time:
                 c.last_time=thread["last_time"]
+                c.last_text=thread["last_text"]
+            elif thread["last_time"]==c.last_time and (thread["last_text"].strip() or not (c.last_text or "").strip()):
                 c.last_text=thread["last_text"]
             c.fetched_at=datetime.utcnow()
             s.add(c)
+            existing=existing_messages(s,DmMessage,select,account_id,conv,thread["messages"])
             for row in thread["messages"]:
-                msg=s.exec(select(DmMessage).where(DmMessage.account_id==account_id,
-                    DmMessage.platform=="shipinhao",DmMessage.conv_id==conv,DmMessage.msg_id==row["msg_id"])).first()
-                if msg is None:
+                msg=existing.get(row["msg_id"])
+                new=msg is None
+                if new:
                     msg=DmMessage(account_id=account_id,platform="shipinhao",conv_id=conv,msg_id=row["msg_id"])
+                    existing[row["msg_id"]]=msg
                     added+=1
-                if row["direction"]!="unknown" or msg.direction not in ("in","out") or msg.id is None:
-                    msg.direction=row["direction"]
-                msg.text=row["text"]
-                msg.msg_type=row["msg_type"]
-                msg.create_time=row["create_time"]
-                s.add(msg)
+                changed=merge_message(msg,row)
+                if new or changed:
+                    s.add(msg)
                 count+=1
         s.commit()
     # Advance only after the source transaction successfully committed.
