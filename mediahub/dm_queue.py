@@ -121,8 +121,10 @@ class DMQueue:
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
             """)
-            if "source_id" not in {r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}:
-                db.execute("ALTER TABLE dm_delivery ADD COLUMN source_id INTEGER")
+            columns={r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}
+            for column in ("source_id","queued_at","sent_at"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE dm_delivery ADD COLUMN {column} INTEGER")
             # An interrupted send might have reached the robot: do not repeat blindly.
             db.execute("UPDATE dm_delivery SET status='uncertain', reason='InterruptedSend' WHERE status='sending'")
 
@@ -134,7 +136,7 @@ class DMQueue:
     def list(self, limit=100):
         with closing(self.connect()) as db:
             return [dict(r) for r in db.execute(
-                "SELECT target,platform,account,event_time,status,attempts,reason FROM dm_delivery "
+                "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
 
     def scan(self, source: Path, notifications, *, skip_unchanged=False):
@@ -207,7 +209,7 @@ class DMQueue:
                         event_id=identities[identity]
                         # Preserve the first source reference for each stable ID.
                         pending.setdefault(event_id,(route_id,event_id,name,r["platform"],
-                                                      str(r["account_id"]),r["create_time"],r["id"]))
+                                                      str(r["account_id"]),r["create_time"],r["id"],now))
                     # Reconciliation often sees the same recent messages. Read
                     # existing IDs in bounded batches before attempting writes.
                     # Keep INSERT OR IGNORE for concurrent scans.
@@ -222,7 +224,7 @@ class DMQueue:
                         if new:
                             added+=db.executemany(
                                 "INSERT OR IGNORE INTO dm_delivery "
-                                "(route_id,event_id,target,platform,account,event_time,source_id) VALUES (?,?,?,?,?,?,?)",
+                                "(route_id,event_id,target,platform,account,event_time,source_id,queued_at) VALUES (?,?,?,?,?,?,?,?)",
                                 new).rowcount
                     if cursor is None or last_id!=previous_id:
                         db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
@@ -282,8 +284,13 @@ class DMQueue:
                                (status,reason,due,*key))
                 continue
             status, reason, due = "sent","",0
+            sent_at=None
             try:
+                if r["queued_at"] is not None:
+                    message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
+                    message+="\n本次发送时间："+beijing_time(int(time.time()))
                 deliver(target,message)
+                sent_at=int(time.time())
                 count += 1
             except HTTPError as exc:
                 reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
@@ -294,6 +301,6 @@ class DMQueue:
             except Exception as exc:
                 status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
-                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE route_id=? AND event_id=?",
-                           (status,reason,due,*key))
+                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=? WHERE route_id=? AND event_id=?",
+                           (status,reason,due,sent_at,*key))
         return count

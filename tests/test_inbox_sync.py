@@ -467,3 +467,23 @@ class InboxSyncTest(unittest.TestCase):
                 result=task.sync_one(wb,account,automatic=True)
                 self.assertEqual(result["state"],"deferred")
                 self.assertEqual(result["next_due"],11200)
+
+    def test_shorter_interval_reschedules_success_only_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            for ident,platform,state,extra in (
+                (1,"douyin","collected",{}),(2,"xhs","empty",{}),
+                (3,"xhs","deferred",{}),(4,"douyin","rate_limited",{}),
+                (5,"shipinhao","collected",{}),(6,"xhs","collected",{"history_deferred":1}),
+                (7,"douyin","uncertain",{}),(8,"xhs","collected",{"history_failed":1})):
+                task.save(ident,platform,{"state":state,"finished":10000,"next_due":10900,**extra},10900)
+            task.configure(True,5)
+            self.assertEqual(task.next_due[1],10300)
+            self.assertEqual(task.next_due[2],10300)
+            self.assertTrue(all(task.next_due[i]==10900 for i in range(3,9)))
+            restored=InboxSync(path)
+            self.assertEqual(restored.next_due[1],10300)
+            self.assertEqual(restored.next_due[2],10300)
+            self.assertEqual(restored.results[1]["next_due"],10300)
+            self.assertEqual(restored.next_due[3],10900)

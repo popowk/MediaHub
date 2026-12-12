@@ -232,6 +232,37 @@ def transform_reconnect(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 6)
 
 
+# Separate native maintenance from the long-running general monitor loop.
+MONITOR_PATH = "app/engine/monitor.py"
+MONITOR_SHA = "b91b608ddd1a715a522991e303e6a1225ee72cea"
+MONITOR_EDITS = [
+  [
+    "        self._task: Optional[asyncio.Task] = None\n",
+    "        self._task: Optional[asyncio.Task] = None\n        self._xhs_dm_task: Optional[asyncio.Task] = None\n"
+  ],
+  [
+    "            self._task = asyncio.create_task(self._loop())\n",
+    "            self._task = asyncio.create_task(self._loop())\n            self._xhs_dm_task = asyncio.create_task(self._xhs_dm_loop())\n"
+  ],
+  [
+    "        if self._publish_worker_task:\n            pub_task = self._publish_worker_task\n",
+    "        if self._xhs_dm_task:\n            dm_task = self._xhs_dm_task\n            dm_task.cancel()\n            if dm_task is not asyncio.current_task():\n                await asyncio.gather(dm_task, return_exceptions=True)\n            self._xhs_dm_task = None\n        if self._publish_worker_task:\n            pub_task = self._publish_worker_task\n"
+  ],
+  [
+    "                    await self._process_xhs_dm_automation()\n",
+    "                    # XHS inbox maintenance runs independently below.\n"
+  ],
+  [
+    "    async def poll_xhs_dm_now(self, account_id: int, *, trigger: str = \"manual\") -> dict:\n",
+    "    async def _xhs_dm_loop(self):\n        # Preserve native due checks, account locks and risk admission.\n        # Slow work collection/publishing cannot starve DM maintenance.\n        while self._running:\n            try:\n                await self._process_xhs_dm_automation()\n            except Exception:\n                log.exception(\"XHS DM maintenance failed\")\n            await asyncio.sleep(15)\n\n    async def poll_xhs_dm_now(self, account_id: int, *, trigger: str = \"manual\") -> dict:\n"
+  ]
+]
+
+
+def transform_monitor(raw):
+    return transform_staged(raw, MONITOR_SHA, (MONITOR_EDITS,), MONITOR_PATH)
+
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -245,6 +276,15 @@ def repair_xhs_realtime(source):
             return status
         if changed is not None:
             prepared.append((target, raw, changed))
+    target = source_file(source,MONITOR_PATH)
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw = target.read_bytes()
+    changed,status = transform_monitor(raw)
+    if status not in ("applied","already_fixed"):
+        return status
+    if changed is not None:
+        prepared.append((target,raw,changed))
     if not prepared:
         return "already_fixed"
     for target, raw, changed in prepared:

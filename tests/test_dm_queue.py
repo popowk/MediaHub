@@ -398,3 +398,25 @@ class QueueTest(unittest.TestCase):
                     bodies=[c.args[1] for c in deliver.call_args_list]
                     self.assertTrue(any("douyin message" in b for b in bodies))
                     self.assertTrue(any("xhs message" in b for b in bodies))
+
+    def test_notification_timing_separates_discovery_from_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            with patch("mediahub.notifications.time.time",return_value=1000):
+                n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.execute("INSERT INTO dmmessage VALUES(1,'douyin',1,'c','m1',1100,'in','hello')")
+            with patch("mediahub.dm_queue.time.time",return_value=2000):
+                self.assertEqual(queue.scan(source,n),1)
+            first=queue.list()[0]
+            self.assertEqual((first["event_time"],first["queued_at"],first["sent_at"]),(1100,2000,None))
+            with patch("mediahub.dm_queue.time.time",return_value=2005),patch("mediahub.dm_queue.deliver") as send:
+                self.assertEqual(queue.drain(n,source=source),1)
+                self.assertIn("本地入队时间：",send.call_args.args[1])
+                self.assertIn("本次发送时间：",send.call_args.args[1])
+            last=queue.list()[0]
+            self.assertEqual((last["queued_at"],last["sent_at"]),(2000,2005))
+            self.assertEqual(DMQueue(queue.path).list()[0]["sent_at"],2005)

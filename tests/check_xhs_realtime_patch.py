@@ -114,6 +114,30 @@ def main(root):
         assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)
         assert not reconnect_reload_due(True,{"state":"logged_out","connected":False},100,1000)
         assert not reconnect_reload_due(False,{"state":"reconnecting","connected":False},100,1000)
+    from mediahub.xhs_realtime_patch import MONITOR_PATH, transform_monitor
+    raw=(root/MONITOR_PATH).read_bytes()
+    monitor,state=transform_monitor(raw)
+    assert state=="applied"
+    assert transform_monitor(monitor)==(None,"already_fixed")
+    assert transform_monitor(raw+b"\n# changed\n")== (None,"skipped_unrecognized_source")
+    assert transform_monitor(raw.replace(b"\n",b"\r\n"))==(monitor.replace(b"\n",b"\r\n"),"applied")
+    cls=next(n for n in ast.parse(monitor).body if isinstance(n,ast.ClassDef) and n.name=="MonitorEngine")
+    method=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="_xhs_dm_loop")
+    ns={"asyncio":asyncio}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),"<dm-loop>","exec"),ns)
+    async def independent():
+        entered=asyncio.Event()
+        async def process():
+            entered.set()
+        obj=SimpleNamespace(_running=True,_process_xhs_dm_automation=process)
+        task=asyncio.create_task(ns["_xhs_dm_loop"](obj))
+        await asyncio.wait_for(entered.wait(),2)
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+        assert task.cancelled()
+    asyncio.run(independent())
+    assert b"await self._process_xhs_dm_automation()" in monitor
+    assert monitor.count(b"await self._process_xhs_dm_automation()")==1
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
