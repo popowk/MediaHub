@@ -18,6 +18,7 @@ MAX_STREAMS=2
 RENEW_SECONDS=600
 MAX_PRIORITY_WAIT_SECONDS=1800
 MAX_LINE=65536
+LOCAL_REFUSED_RETRY_SECONDS=30
 
 
 class InboxRealtime:
@@ -178,6 +179,14 @@ class InboxRealtime:
             if stop.is_set() or wb.stop_event.is_set():
                 return
             conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=40)
+            # Only a refused loopback TCP connection proves the native
+            # receiver was never reached. Recover that local failure sooner;
+            # retain the full cooldown for all ambiguous/native failures.
+            try:
+                conn.connect()
+            except ConnectionRefusedError:
+                delay=LOCAL_REFUSED_RETRY_SECONDS
+                return
             conn.request("GET",f"/api/dm/stream?account_id={ident}",
                          headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
             # Capture the transport before getresponse: http.client can
