@@ -328,6 +328,25 @@ async def collect(mgr,identity):
                     pass
 
 
+def merge_message(msg,row):
+    """Merge a stable message without degrading a previously known body."""
+    changed=False
+    def assign(key,value):
+        nonlocal changed
+        if getattr(msg,key,None)!=value:
+            setattr(msg,key,value)
+            changed=True
+    if row["direction"]!="unknown" or msg.direction not in ("in","out") or msg.id is None:
+        assign("direction",row["direction"])
+    # History and native responses can have different levels of detail.
+    # An empty/nontext copy must not erase previously captured text.
+    if row["text"].strip() or not (msg.text or "").strip():
+        assign("text",row["text"])
+        assign("msg_type",row["msg_type"])
+    assign("create_time",row["create_time"])
+    return changed
+
+
 def persist(account_id,threads):
     # Run inside the pinned CreatorHub process; use its existing transaction.
     from app.db import get_session
@@ -347,23 +366,23 @@ def persist(account_id,threads):
                 c=DmConversation(account_id=account_id,platform="shipinhao",conv_id=conv)
             c.peer_uid=thread["peer_uid"] or c.peer_uid
             c.peer_nickname=thread["peer_nickname"] or c.peer_nickname
-            if thread["last_time"]>=c.last_time:
+            if thread["last_time"]>c.last_time:
                 c.last_time=thread["last_time"]
+                c.last_text=thread["last_text"]
+            elif thread["last_time"]==c.last_time and (thread["last_text"].strip() or not (c.last_text or "").strip()):
                 c.last_text=thread["last_text"]
             c.fetched_at=datetime.utcnow()
             s.add(c)
             for row in thread["messages"]:
                 msg=s.exec(select(DmMessage).where(DmMessage.account_id==account_id,
                     DmMessage.platform=="shipinhao",DmMessage.conv_id==conv,DmMessage.msg_id==row["msg_id"])).first()
-                if msg is None:
+                new=msg is None
+                if new:
                     msg=DmMessage(account_id=account_id,platform="shipinhao",conv_id=conv,msg_id=row["msg_id"])
                     added+=1
-                if row["direction"]!="unknown" or msg.direction not in ("in","out") or msg.id is None:
-                    msg.direction=row["direction"]
-                msg.text=row["text"]
-                msg.msg_type=row["msg_type"]
-                msg.create_time=row["create_time"]
-                s.add(msg)
+                changed=merge_message(msg,row)
+                if new or changed:
+                    s.add(msg)
                 count+=1
         s.commit()
     # Advance only after the source transaction successfully committed.
