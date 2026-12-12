@@ -95,9 +95,15 @@ class InboxRealtime:
                 elif ident not in ids or not self.enabled:
                     self._stop_worker(ident,stop)
             for ident in list(self.states):
-                if ident not in ids and ident not in self.workers:
-                    self.states.pop(ident,None)
-                    self.next_due.pop(ident,None)
+                if ident in ids or ident in self.workers:
+                    continue
+                # No account inventory is available while upstream is down
+                # or receive is disabled. Retain genuine unexpired cooldowns
+                # instead of treating every account as removed.
+                if not ready and self.next_due.get(ident,0)>now:
+                    continue
+                self.states.pop(ident,None)
+                self.next_due.pop(ident,None)
             if not ready or not self.enabled or self.closed or wb.stop_event.is_set():
                 return
             # Prefer accounts that have not recently occupied a slot.
