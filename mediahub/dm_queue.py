@@ -142,7 +142,7 @@ class DMQueue:
                 );
             """)
             columns={r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}
-            for column in ("source_id","queued_at","sent_at"):
+            for column in ("source_id","queued_at","sent_at","send_started_at","send_elapsed_ms"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE dm_delivery ADD COLUMN {column} INTEGER")
             # An interrupted send might have reached the robot: do not repeat blindly.
@@ -156,7 +156,7 @@ class DMQueue:
     def list(self, limit=100):
         with closing(self.connect()) as db:
             return [dict(r) for r in db.execute(
-                "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at FROM dm_delivery "
+                "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at,send_started_at,send_elapsed_ms FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
 
     def health(self):
@@ -329,7 +329,7 @@ class DMQueue:
                                "WHERE route_id=? AND event_id=? AND status='pending'",key)
                 continue
             with closing(self.connect()) as db, db:
-                claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1 "
+                claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
                                      "WHERE route_id=? AND event_id=? AND status='pending'",key).rowcount
             if not claimed:
                 continue
@@ -348,11 +348,19 @@ class DMQueue:
                 continue
             status, reason, due = "sent","",0
             sent_at=None
+            send_started_at=None
+            send_elapsed_ms=None
+            started=None
             try:
                 if r["queued_at"] is not None:
                     message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
                     message+="\n本次发送时间："+beijing_time(int(time.time()))
-                deliver(target,message)
+                send_started_at=int(time.time())
+                started=time.monotonic()
+                try:
+                    deliver(target,message)
+                finally:
+                    send_elapsed_ms=max(0,round((time.monotonic()-started)*1000))
                 sent_at=int(time.time())
                 count += 1
             except HTTPError as exc:
@@ -364,6 +372,6 @@ class DMQueue:
             except Exception as exc:
                 status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
-                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=? WHERE route_id=? AND event_id=?",
-                           (status,reason,due,sent_at,*key))
+                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE route_id=? AND event_id=?",
+                           (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
         return count

@@ -265,7 +265,12 @@ async function dmLog(){
  try{
   const data=await request("/api/notifications/log"),labels={pending:"等待",sent:"成功",sending:"发送中",failed:"失败",uncertain:"结果待确认",cancelled:"取消"};
   const duration=n=>n<0?"时钟待核对":n<60?n+"秒":Math.floor(n/60)+"分"+n%60+"秒";
-  const timing=r=>[Number.isInteger(r.queued_at)?"发现 "+duration(r.queued_at-r.event_time):"",Number.isInteger(r.queued_at)&&Number.isInteger(r.sent_at)?"投递 "+duration(r.sent_at-r.queued_at):"",r.reason||""].filter(Boolean).join(" · ")||"—";
+  const elapsed=ms=>ms<1000?ms+"毫秒":(ms/1000).toFixed(1)+"秒";
+  const timing=r=>[Number.isInteger(r.queued_at)?"采集/入队 "+duration(r.queued_at-r.event_time):"",
+   Number.isInteger(r.queued_at)&&Number.isInteger(r.send_started_at)?"发送前 "+duration(r.send_started_at-r.queued_at):"",
+   Number.isInteger(r.send_elapsed_ms)?"Webhook "+elapsed(r.send_elapsed_ms):"",
+   !Number.isInteger(r.send_started_at)&&Number.isInteger(r.queued_at)&&Number.isInteger(r.sent_at)?"投递合计 "+duration(r.sent_at-r.queued_at):"",
+   Number.isInteger(r.sent_at)?"总耗时 "+duration(r.sent_at-r.event_time):"",r.reason||""].filter(Boolean).join(" · ")||"—";
   const rows=data.map(r=>[r.target,(platforms[r.platform]||r.platform)+" · "+accountName(r.account),new Date(r.event_time*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}),(labels[r.status]||r.status)+" · "+r.attempts+" 次",timing(r)]);
   const fingerprint=JSON.stringify(rows);
   if(fingerprint!==dmLogFingerprint){
