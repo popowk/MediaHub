@@ -238,9 +238,12 @@ async def collect(mgr,identity):
             limited=limited or invalid>0 or accepted<len(identities)
             for thread in result:
                 thread["collection_limited"]=limited
-            # Only a successful complete guarded collection can leave one
-            # native private-message page resident for passive responses.
-            if not limited:
+            # Bounded history is not a failed authentication. A busy account
+            # may always exceed the history/thread limits; that must not
+            # permanently prevent passive observation of new native responses.
+            # No cursor is advanced and scheduled reconciliation is unchanged.
+            # Malformed rows, in contrast, are not evidence of a valid baseline.
+            if invalid==0 and (not limited or result):
                 from .shipinhao_live import retain
                 retained=retain(mgr,identity,page,self_uid,profiles)
             return result,""
