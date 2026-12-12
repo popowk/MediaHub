@@ -2,7 +2,7 @@ import sys
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from mediahub.xhs_unread import unread_counts,apply_native_unread
 
 
@@ -14,11 +14,11 @@ class NativeUnreadTest(unittest.TestCase):
         self.assertEqual(unread_counts({"data":{"a":{"unread_count":"0"},"b":"100001","c":"1.5","d":1.5,"e":"+1","f":"１２"}}),{"a":0})
 
     def test_count_change_publishes_without_synthetic_message(self):
-        row=SimpleNamespace(conv_id="conversation",peer_uid="peer",unread_count=0)
+        row=SimpleNamespace(id=1,conv_id="conversation",peer_uid="peer",unread_count=0)
         db=Mock()
         db.exec.return_value.all.return_value=[row]
-        col=Mock()
-        model=SimpleNamespace(account_id=col,platform=col)
+        col=MagicMock()
+        model=SimpleNamespace(account_id=col,platform=col,peer_uid=col,conv_id=col)
         receiver=Mock()
         query=Mock()
         query.where.return_value=query
@@ -49,6 +49,60 @@ class NativeUnreadTest(unittest.TestCase):
         self.assertIsNone(conversation_unread({},{},"peer","conv"))
         self.assertIsNone(conversation_unread({"unread_count":2},{"peer":3,"conv":0},"peer","conv"))
         self.assertEqual(conversation_unread({"unread_count":"4"},{},"peer","conv"),4)
+
+
+    def test_native_unread_queries_are_scoped_batched_and_alias_safe(self):
+        # Use an explicit fake SQL expression to verify both IN predicates,
+        # full-map conflict handling, and single transaction across batches.
+        class Column:
+            def __init__(self,name):
+                self.name=name
+            def __eq__(self,value):
+                return (self.name,"eq",value)
+            def in_(self,values):
+                return Predicate(self.name,tuple(values))
+        class Predicate:
+            def __init__(self,name,values):
+                self.name=name
+                self.values=values
+            def __or__(self,other):
+                return (self,other)
+        model=SimpleNamespace(**{k:Column(k) for k in ("account_id","platform","peer_uid","conv_id")})
+        row=SimpleNamespace(id=1,conv_id="alias",peer_uid="peer",unread_count=0)
+        conflict=SimpleNamespace(id=2,conv_id="conflict_alias",peer_uid="conflict_peer",unread_count=9)
+        unrelated=SimpleNamespace(id=3,conv_id="unrelated",peer_uid="unrelated_peer",unread_count=7)
+        counts={"peer":3,"conflict_peer":2,**{f"k{i}":0 for i in range(198)},"alias":3,"conflict_alias":0}
+        queries=[]
+        class Query:
+            def where(self,*conditions):
+                self.conditions=conditions
+                return self
+        def execute(query):
+            queries.append(query.conditions)
+            left,right=query.conditions[2]
+            return SimpleNamespace(all=lambda:[r for r in (row,conflict,unrelated)
+                if r.peer_uid in left.values or r.conv_id in right.values])
+        db=Mock()
+        db.exec.side_effect=execute
+        receiver=Mock()
+        modules={"app":SimpleNamespace(runtime=SimpleNamespace(im_receiver=receiver)),
+                 "app.db":SimpleNamespace(get_session=lambda:nullcontext(db)),
+                 "app.models":SimpleNamespace(DmConversation=model),
+                 "sqlmodel":SimpleNamespace(select=lambda _:Query())}
+        with patch.dict(sys.modules,modules):
+            self.assertTrue(apply_native_unread(7,counts,{}))
+            self.assertFalse(apply_native_unread(7,{},counts))
+        self.assertEqual(len(queries),2)
+        for query in queries:
+            self.assertEqual(query[:2],(("account_id","eq",7),("platform","eq","xhs")))
+            self.assertEqual(query[2][0].name,"peer_uid")
+            self.assertEqual(query[2][1].name,"conv_id")
+            self.assertEqual(query[2][0].values,query[2][1].values)
+        self.assertEqual([len(q[2][0].values) for q in queries],[200,2])
+        self.assertEqual((row.unread_count,conflict.unread_count,unrelated.unread_count),(3,9,7))
+        db.add.assert_called_once_with(row)
+        db.commit.assert_called_once_with()
+        receiver.publish.assert_called_once_with(7,{"type":"unread","account_id":7,"conv_id":"alias","unread_count":3})
 
 
 class PartialHistoryTest(__import__("unittest").TestCase):
