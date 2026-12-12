@@ -247,3 +247,20 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 page.on.assert_called_once()
                 page.remove_listener.assert_called_once()
         asyncio.run(exercise())
+
+    def test_live_status_redacts_and_expires_heartbeat(self):
+        import tempfile
+        from pathlib import Path
+        from mediahub.shipinhao_live import public_status,write_status,status_path
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            write_status(path,{"state":"observing","account_id":7,"heartbeat":100,
+                "last_response":95,"last_message":90,"private":"never expose"})
+            self.assertEqual(public_status(path,True,now=110),{"state":"observing","limit":1,
+                "account_id":7,"heartbeat":100,"last_response":95,"last_message":90})
+            self.assertEqual(public_status(path,True,now=146)["state"],"stale")
+            self.assertEqual(public_status(path,False,now=110),{"state":"disabled","limit":1})
+            write_status(path,{"state":"stopped","account_id":7,"heartbeat":110,"reason":"platform_error"})
+            self.assertEqual(public_status(path,True,now=111)["reason"],"platform_error")
+            status_path(path).write_text("invalid",encoding="utf-8")
+            self.assertEqual(public_status(path,True,now=111)["state"],"waiting")
