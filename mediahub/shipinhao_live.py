@@ -24,6 +24,7 @@ _live=None
 ENDPOINTS={"get-new-msg","get-session-info","get-finder-username"}
 MAX_PENDING_RESPONSES=16
 IDLE_RESPONSE_SECONDS=600
+MIN_ROTATION_SECONDS=900
 
 
 def enabled():
@@ -93,7 +94,7 @@ def public_status(database, active, *, now=None):
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
         reason=data.get("reason")
-        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle"):
+        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation"):
             result["reason"]=reason
         return result
     except (OSError,ValueError,TypeError,RecursionError):
@@ -173,7 +174,8 @@ class Observer:
         self.pending=None
         self.responses=deque()
         self.task=None
-        self.last_native_activity=time.monotonic()
+        self.started_at=time.monotonic()
+        self.last_native_activity=self.started_at
         self.last_response=None
         self.last_message=None
         self.reason=None
@@ -401,11 +403,35 @@ def release_borrow(observer, *, success, self_uid=None, profiles=None):
     observer.collecting=False
 
 
+async def rotation_ready(mgr,identity):
+    """One resident slot; retire the old idle observer only after a normal
+    guarded collection for another account has already succeeded."""
+    old=_live
+    if old is None:
+        return True
+    ident=getattr(identity,"account_id",None)
+    if (type(ident) is not int or ident<=0
+            or getattr(identity,"platform",None)!="shipinhao"
+            or old.mgr is not mgr or ident==old.identity.account_id
+            or not enabled() or old.stop.is_set() or old.collecting
+            or old.responses or (old.pending is not None and not old.pending.done())
+            or old.task is None or old.task.done()
+            or time.monotonic()-old.started_at<MIN_ROTATION_SECONDS):
+        return False
+    old.reason="rotation"
+    old.stop.set()
+    try:
+        await asyncio.wait_for(asyncio.shield(old.task),timeout=12)
+    except (TimeoutError,RuntimeError):
+        return False
+    return _live is None and old.page.is_closed() and enabled()
+
+
 def retain(mgr,identity,page,self_uid,profiles):
     global _live
     # Called only after a successful authenticated, guarded collection
     # (history coverage may be bounded). One resident page per process;
-    # do not replace or evict a live account to gain another slot.
+    # any rotation must finish the old observer's cleanup first.
     if (_live is not None or not enabled() or not self_uid
             or type(getattr(identity,"account_id",None)) is not int
             or getattr(identity,"platform","")!="shipinhao"):
