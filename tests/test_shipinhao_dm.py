@@ -572,3 +572,59 @@ class VideoChannelAdapterTest(unittest.TestCase):
             db.commit.side_effect=None
             dm.persist(1,batch)
             commit.assert_called_once_with(1)
+
+    def test_rotation_only_after_minimum_lease_and_idle_observer(self):
+        from unittest.mock import patch,Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            candidate=SimpleNamespace(account_id=2,platform="shipinhao")
+            closed=False
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:closed,remove_listener=Mock(),close=AsyncMock())
+            async def finish(*args):
+                nonlocal closed
+                closed=True
+            manager=SimpleNamespace(lock_for=lambda _:asyncio.Lock(),finish_page=AsyncMock(side_effect=finish))
+            old=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",old),patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(live,"write_status"):
+                old.task=asyncio.create_task(old.run())
+                try:
+                    self.assertFalse(await live.rotation_ready(manager,candidate))
+                    old.started_at-=live.MIN_ROTATION_SECONDS+1
+                    self.assertFalse(await live.rotation_ready(manager,identity))
+                    self.assertFalse(await live.rotation_ready(object(),candidate))
+                    old.collecting=True
+                    self.assertFalse(await live.rotation_ready(manager,candidate))
+                    old.collecting=False
+                    old.responses.append(("get-new-msg",object()))
+                    self.assertFalse(await live.rotation_ready(manager,candidate))
+                    old.responses.clear()
+                    self.assertFalse(old.stop.is_set())
+                    self.assertTrue(await live.rotation_ready(manager,candidate))
+                    self.assertTrue(closed)
+                    self.assertEqual(old.reason,"rotation")
+                    self.assertIsNone(live._live)
+                    manager.finish_page.assert_awaited_once_with(identity,page)
+                finally:
+                    old.stop.set()
+                    await asyncio.gather(old.task,return_exceptions=True)
+        asyncio.run(exercise())
+
+    def test_rotation_refuses_second_observer_before_old_cleanup(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            candidate=SimpleNamespace(account_id=2,platform="shipinhao")
+            manager=object()
+            page=SimpleNamespace(is_closed=lambda:False)
+            old=live.Observer(manager,identity,page,"self",{})
+            old.started_at-=live.MIN_ROTATION_SECONDS+1
+            old.task=asyncio.create_task(old.stop.wait())
+            with patch.object(live,"_live",old),patch.object(live,"enabled",return_value=True):
+                self.assertFalse(await live.rotation_ready(manager,candidate))
+                self.assertIs(live._live,old)
+                self.assertFalse(live.retain(manager,candidate,object(),"other",{}))
+                await old.task
+        asyncio.run(exercise())
