@@ -16,6 +16,7 @@ from . import catalog
 
 MAX_STREAMS=2
 RENEW_SECONDS=600
+MAX_PRIORITY_WAIT_SECONDS=1800
 MAX_LINE=65536
 
 
@@ -32,6 +33,7 @@ class InboxRealtime:
         self.stream_sockets={}
         self.states={}
         self.next_due={}
+        self.wait_since={}
         with closing(self.connect()) as db,db:
             db.execute("CREATE TABLE IF NOT EXISTS inbox_realtime(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO inbox_realtime VALUES(1,0)")
@@ -131,11 +133,25 @@ class InboxRealtime:
                 self.states.pop(ident,None)
                 self.next_due.pop(ident,None)
             if not ready or not self.enabled or self.closed or wb.stop_event.is_set():
+                self.wait_since.clear()
                 return
-            # Prefer accounts covered by an enabled DM webhook. Within each
-            # priority class, rotate by oldest deadline. Never evict a live
-            # stream or override a failure cooldown to claim a priority slot.
-            due=sorted(ids,key=lambda ident:(ident not in priority,self.next_due.get(ident,0)))
+            # Only count eligible, due time waiting for a local slot. Never
+            # allow age to override the native or local failure cooldown.
+            for ident in list(self.wait_since):
+                if ident not in ids or ident in self.workers or now<self.next_due.get(ident,0):
+                    self.wait_since.pop(ident,None)
+            for ident in ids:
+                if ident not in self.workers and now>=self.next_due.get(ident,0):
+                    self.wait_since.setdefault(ident,now)
+            # Prefer webhook-covered accounts, but let any account waiting
+            # at least 30 minutes for a free slot age ahead of priority.
+            # Never evict a live stream or override a failure cooldown.
+            def order(ident):
+                since=self.wait_since.get(ident,now)
+                aged=now-since>=MAX_PRIORITY_WAIT_SECONDS
+                return (0 if aged else 1 if ident in priority else 2,
+                        since if aged else self.next_due.get(ident,0))
+            due=sorted(ids,key=order)
             for ident in due:
                 if len(self.workers)>=MAX_STREAMS:
                     break
@@ -144,6 +160,7 @@ class InboxRealtime:
                 stop=threading.Event()
                 worker=threading.Thread(target=self.run,args=(wb,ident,stop),daemon=True)
                 self.workers[ident]=(stop,worker)
+                self.wait_since.pop(ident,None)
                 try:
                     worker.start()
                 except (RuntimeError,OSError):
@@ -181,6 +198,7 @@ class InboxRealtime:
             event=""
             has_data=False
             receiver_stopped=False
+            superseded=False
             while not stop.is_set() and not wb.stop_event.is_set() and time.monotonic()-started<RENEW_SECONDS:
                 line=response.readline(MAX_LINE+1)
                 if stop.is_set() or wb.stop_event.is_set() or not line or len(line)>MAX_LINE:
@@ -196,7 +214,7 @@ class InboxRealtime:
                     if len(payload)<=256 and b"receiver_stopped" in payload:
                         try:
                             control=json.loads(payload)
-                            receiver_stopped=(isinstance(control,dict)
+                            receiver_stopped=receiver_stopped or (isinstance(control,dict)
                                 and control.get("type")=="receiver_stopped"
                                 and type(control.get("account_id")) is int
                                 and control["account_id"]==ident)
@@ -208,6 +226,7 @@ class InboxRealtime:
                         # native guard deferrals; do not immediately reconnect.
                         break
                     if event=="superseded":
+                        superseded=True
                         # Upstream owns its stream cap. Do not reconnect in a
                         # tight loop or evict another native client.
                         break
@@ -220,7 +239,7 @@ class InboxRealtime:
                     event=""
                     has_data=False
                     receiver_stopped=False
-            if not receiver_stopped and time.monotonic()-started>=RENEW_SECONDS:
+            if not receiver_stopped and not superseded and time.monotonic()-started>=RENEW_SECONDS:
                 delay=60
         except (OSError,http.client.HTTPException,ValueError):
             pass
