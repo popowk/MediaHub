@@ -179,6 +179,8 @@ class Observer:
         self.reason=None
         self.last_status_write=0.0
         self.collecting=False
+        self.cursor=None
+        self.last_full_at=None
 
     def publish_status(self,state,*,force=False):
         now=time.monotonic()
@@ -373,6 +375,15 @@ def borrow(mgr,identity):
         return None
     observer.collecting=True
     return observer
+
+
+def checkpoint_owner(mgr,identity,page,self_uid):
+    observer=_live
+    if (observer is not None and observer.mgr is mgr and observer.page is page
+            and observer.identity.account_id==getattr(identity,"account_id",None)
+            and observer.self_uid==self_uid and not observer.stop.is_set()):
+        return observer
+    return None
 
 
 def release_borrow(observer, *, success, self_uid=None, profiles=None):
