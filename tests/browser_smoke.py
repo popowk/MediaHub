@@ -718,6 +718,7 @@ def main():
                 assert not any("/api/notifications/log" in u for u in initial_requests)
                 page.locator("#dm-history summary").click()
                 expect(page.locator("#dm-history-count")).to_have_text("0 条")
+                expect(page.locator("#dm-health")).to_contain_text("待发送 0 条")
                 expect(page.locator("#dm-history thead th")).to_have_count(5)
                 page.wait_for_function("()=>!activePolls.has('dmLog')")
                 page.evaluate("""async()=>{const row=document.querySelector("#dm-log tr");
