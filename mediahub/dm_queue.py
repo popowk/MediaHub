@@ -23,6 +23,24 @@ def message_identity(row):
         ensure_ascii=False).encode()).hexdigest()
 
 
+def source_candidates(db, queued):
+    """Try the original primary key first; stream scoped fallback on rewrites."""
+    columns="platform,account_id,conv_id,msg_id,create_time,direction,text"
+    source_id=queued["source_id"]
+    if source_id is not None:
+        item=db.execute(f"SELECT {columns} FROM dmmessage WHERE id=?",
+                        (source_id,)).fetchone()
+        if item is not None:
+            yield item
+    # The caller verifies the full stable identity before using any content.
+    # No arbitrary 200-row cutoff: a burst of same-second messages must not
+    # hide the correct rewritten row. Stream rather than materialize results.
+    yield from db.execute(f"""SELECT {columns} FROM dmmessage
+        WHERE platform=? AND CAST(account_id AS TEXT)=? AND create_time=?
+        AND direction='in' AND (? IS NULL OR id<>?) ORDER BY id""",
+        (queued["platform"],queued["account"],queued["event_time"],source_id,source_id))
+
+
 def dm_message(source, queued):
     platform,account=queued["platform"],queued["account"]
     name=account_display(source,platform,account) if source else "未知账号"
@@ -36,10 +54,7 @@ def dm_message(source, queued):
                 # CreatorHub rewrites some conversation histories, so an
                 # original row pointer may disappear or be reused. Match the
                 # stable platform message identity before displaying any text.
-                candidates=db.execute("""SELECT platform,account_id,conv_id,msg_id,create_time,direction,text
-                    FROM dmmessage WHERE platform=? AND CAST(account_id AS TEXT)=? AND create_time=?
-                    ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,id LIMIT 200""",
-                    (platform,account,queued["event_time"],queued["source_id"]))
+                candidates=source_candidates(db,queued)
                 for item in candidates:
                     if (item["direction"]=="in" and item["platform"]==platform
                             and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
