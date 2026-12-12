@@ -102,8 +102,10 @@ class InboxSync:
         return finished if type(finished) in (int,float) and finished>0 else None
 
     def public(self):
+        from .shipinhao_live import public_status
         with self.lock:
-            return {"state":self.state,"running":self.running,"enabled":bool(self.enabled),
+            return {"channels_live":public_status(self.path,bool(self.enabled and self.channels_enabled)),
+                    "state":self.state,"running":self.running,"enabled":bool(self.enabled),
                     "minutes":self.minutes,"channels_enabled":self.channels_enabled,"channels_minimum_minutes":CHANNELS_AUTO_INTERVAL//60,
                     "channels_manual_minimum_minutes":CHANNELS_MANUAL_INTERVAL//60,
                     "accounts":[{**r,"manual_next_due":self.manual_due(r["platform"],r,self.next_due.get(ident,0))} for ident,r in self.results.items()],
