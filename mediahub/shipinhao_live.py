@@ -123,7 +123,10 @@ def verified_threads(data,self_uid,profiles):
             continue
         sender=dm.identifier(row.get("fromUsername") or row.get("fromUserName"))
         receiver=dm.identifier(row.get("toUsername") or row.get("toUserName"))
+        conv=dm.identifier(row.get("sessionId"))
+        peer=dm.identifier(profiles.get(conv,{}).get("username"))
         if (sender and sender!=self_uid and receiver==self_uid
+                and (not peer or peer==sender)
                 and dm.identifier(row.get("svrMsgId") or row.get("msgId"))):
             accepted.append(row)
     return dm.normalize(accepted,profiles,self_uid)
@@ -352,8 +355,9 @@ class Observer:
 
 def retain(mgr,identity,page,self_uid,profiles):
     global _live
-    # Called only after a successful, guarded collection. One resident page
-    # per process; do not replace or evict a live account to gain another slot.
+    # Called only after a successful authenticated, guarded collection
+    # (history coverage may be bounded). One resident page per process;
+    # do not replace or evict a live account to gain another slot.
     if (_live is not None or not enabled() or not self_uid
             or type(getattr(identity,"account_id",None)) is not int
             or getattr(identity,"platform","")!="shipinhao"):

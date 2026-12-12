@@ -416,3 +416,36 @@ class VideoChannelAdapterTest(unittest.TestCase):
                     else:
                         failure.assert_not_called()
         asyncio.run(exercise())
+
+    def test_bounded_valid_history_can_start_passive_observer_without_advancing_cursor(self):
+        from unittest.mock import patch
+        now=int(time.time())-5
+        row={"sessionId":"t","svrMsgId":"m1","ts":now,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        identity=SimpleNamespace(account_id=1,platform="shipinhao")
+        for extra,retain_expected in (([],True),([{"sessionId":"invalid"}],False)):
+            page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock(),
+                evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":data})}
+                    for data in [{"finderUsername":"self"},
+                        {"msg":[row]+extra,"cookie":"A","isContinue":True},
+                        {"msg":[row],"cookie":"A","isContinue":True},
+                        {"sessionInfo":[{"sessionId":"t","username":"peer"}]}]]))
+            manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+            with patch("mediahub.shipinhao_live.retain",return_value=True) as retain:
+                threads,err=asyncio.run(dm.collect(manager,identity))
+                self.assertEqual(err,"")
+                self.assertTrue(threads[0]["collection_limited"])
+                self.assertFalse(any(c.args[1]["url"].endswith("get-new-msg") for c in page.evaluate.call_args_list))
+                if retain_expected:
+                    retain.assert_called_once()
+                    manager.finish_page.assert_not_awaited()
+                else:
+                    retain.assert_not_called()
+                    manager.finish_page.assert_awaited_once()
+
+    def test_native_incoming_rejects_conflicting_known_session_peer(self):
+        from mediahub.shipinhao_live import verified_threads
+        row={"sessionId":"t","svrMsgId":"m1","ts":int(time.time())-1,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        self.assertEqual(verified_threads({"msg":[row]},"self",{"t":{"username":"other"}}),[])
+        self.assertEqual(verified_threads({"msg":[row]},"self",{})[0]["messages"][0]["direction"],"in")
