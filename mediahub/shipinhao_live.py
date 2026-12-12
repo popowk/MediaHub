@@ -12,6 +12,8 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
+import time
 from urllib.parse import urlsplit
 
 from . import shipinhao_dm as dm
@@ -32,6 +34,67 @@ def enabled():
             return row==(1,1)
     except (OSError,ValueError,sqlite3.Error):
         return False
+
+
+def status_path(database):
+    return Path(database).with_name("channels-live-status.json")
+
+
+def write_status(database, snapshot):
+    if not database:
+        return
+    target=status_path(database)
+    temp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=target.parent,
+                prefix=".channels-live-",delete=False) as out:
+            temp=Path(out.name)
+            json.dump(snapshot,out,ensure_ascii=False)
+        os.replace(temp,target)
+    except OSError:
+        pass
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def public_status(database, active, *, now=None):
+    """Only local health metadata; never expose identities from platform payloads."""
+    result={"state":"disabled" if not active else "waiting","limit":1}
+    if not active or database is None:
+        return result
+    now=int(time.time()) if now is None else now
+    try:
+        with status_path(database).open("rb") as f:
+            raw=f.read(4097)
+        if len(raw)>4096:
+            return result
+        data=json.loads(raw)
+        if not isinstance(data,dict):
+            return result
+        stamp=data.get("heartbeat")
+        ident=data.get("account_id")
+        if type(stamp) is not int or type(ident) is not int or ident<=0 or stamp>now+5:
+            return result
+        if now-stamp>45:
+            return {**result,"state":"stale"}
+        state=data.get("state")
+        if state not in ("observing","stopped"):
+            return result
+        result.update(state=state,account_id=ident,heartbeat=stamp)
+        for key in ("last_response","last_message"):
+            value=data.get(key)
+            if type(value) is int and 0<value<=now+5:
+                result[key]=value
+        reason=data.get("reason")
+        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown"):
+            result["reason"]=reason
+        return result
+    except (OSError,ValueError,TypeError,RecursionError):
+        return result
 
 
 def endpoint(url):
@@ -91,6 +154,20 @@ class Observer:
         self.stop=asyncio.Event()
         self.pending=None
         self.task=None
+        self.last_response=None
+        self.last_message=None
+        self.reason=None
+        self.last_status_write=0.0
+
+    def publish_status(self,state,*,force=False):
+        now=time.monotonic()
+        if not force and now-self.last_status_write<15:
+            return
+        self.last_status_write=now
+        write_status(os.environ.get("MEDIAHUB_NOTIFICATION_DB"),{
+            "state":state,"account_id":self.identity.account_id,
+            "heartbeat":int(time.time()),"last_response":self.last_response,
+            "last_message":self.last_message,"reason":self.reason})
 
     def on_response(self,response):
         if self.stop.is_set() or self.page.is_closed():
@@ -107,6 +184,7 @@ class Observer:
         # the existing guarded scheduled fallback to decide when to retry.
         if response.status not in (200,201):
             if response.status in (401,403,429):
+                self.reason="platform_error"
                 self.stop.set()
             return
         if self.pending is None or self.pending.done():
@@ -114,7 +192,10 @@ class Observer:
 
     async def consume(self,name,response):
         try:
-            if self.stop.is_set() or not enabled() or not account_allowed(self.identity):
+            if self.stop.is_set():
+                return
+            if not enabled() or not account_allowed(self.identity):
+                self.reason="disabled" if not enabled() else "guard"
                 self.stop.set()
                 return
             raw=await asyncio.wait_for(response.body(),timeout=5)
@@ -126,6 +207,7 @@ class Observer:
             if name=="get-finder-username":
                 observed=dm.identifier(data.get("finderUsername") or data.get("username") or data.get("finder_username") or data.get("finderUserName"))
                 if observed!=self.self_uid:
+                    self.reason="identity_changed"
                     self.stop.set()
             elif name=="get-session-info":
                 values=data.get("sessionInfo")
@@ -139,11 +221,20 @@ class Observer:
                     while len(self.profiles)>100:
                         self.profiles.pop(next(iter(self.profiles)))
             elif name=="get-new-msg":
+                if not isinstance(data.get("msg"),list):
+                    return
+                first=self.last_response is None
+                self.last_response=int(time.time())
                 threads=verified_threads(data,self.self_uid,self.profiles)
                 if threads:
-                    dm.persist(self.identity.account_id,threads)
+                    result=dm.persist(self.identity.account_id,threads)
+                    if isinstance(result,dict) and type(result.get("added")) is int and result["added"]>0:
+                        self.last_message=int(time.time())
+                        first=True
                     LOG.info("video-channel native DM response persisted")
+                self.publish_status("observing",force=first)
         except dm.ReadError:
+            self.reason="platform_error"
             self.stop.set()
         except (ValueError,TypeError,TimeoutError):
             pass
@@ -154,15 +245,25 @@ class Observer:
         global _live
         try:
             while not self.stop.is_set() and not self.page.is_closed():
-                if (self.page.url.split("?",1)[0].rstrip("/")!=dm.PAGE
-                        or not enabled() or not account_allowed(self.identity)):
+                if self.page.url.split("?",1)[0].rstrip("/")!=dm.PAGE:
+                    self.reason="navigation"
                     break
+                if not enabled():
+                    self.reason="disabled"
+                    break
+                if not account_allowed(self.identity):
+                    self.reason="guard"
+                    break
+                self.publish_status("observing")
                 try:
                     await asyncio.wait_for(self.stop.wait(),timeout=5)
                 except TimeoutError:
                     pass
         finally:
+            if self.reason is None:
+                self.reason="closed" if self.page.is_closed() else "shutdown"
             self.stop.set()
+            self.publish_status("stopped",force=True)
             try:
                 self.page.remove_listener("response",self.on_response)
             except Exception:
@@ -205,5 +306,6 @@ def retain(mgr,identity,page,self_uid,profiles):
             pass
         return False
     _live=observer
+    observer.publish_status("observing",force=True)
     LOG.info("video-channel native DM observer started")
     return True
