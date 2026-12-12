@@ -19,8 +19,9 @@ MAX_LINE=65536
 
 
 class InboxRealtime:
-    def __init__(self,path):
+    def __init__(self,path,*,on_message=None):
         self.path=path
+        self.on_message=on_message
         self.lock=threading.RLock()
         self.workers={}
         self.closed=False
@@ -168,6 +169,10 @@ class InboxRealtime:
                         break
                     if has_data and event in ("","message"):
                         self.set_state(ident,"receiving",last_event=int(time.time()))
+                        # Signal only; notifications still require committed
+                        # incoming rows with real IDs in the local database.
+                        if self.on_message is not None:
+                            self.on_message()
                     event=""
                     has_data=False
             if time.monotonic()-started>=RENEW_SECONDS:

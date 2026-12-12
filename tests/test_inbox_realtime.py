@@ -35,7 +35,8 @@ class InboxRealtimeTest(unittest.TestCase):
             task.configure("true")
 
     def test_ready_is_not_message_and_body_never_retained(self):
-        task=InboxRealtime(self.path)
+        wake=Mock()
+        task=InboxRealtime(self.path,on_message=wake)
         with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
             response=connection.return_value.getresponse.return_value
             response.status=200
@@ -46,6 +47,7 @@ class InboxRealtimeTest(unittest.TestCase):
                 task.run(self.wb,1,threading.Event())
                 self.assertEqual([c.args[1] for c in states.call_args_list],
                                  ["connecting","subscribed","receiving","fallback"])
+            wake.assert_called_once_with()
             self.assertNotIn("private-message",str(task.public()))
             self.assertIn("last_event",task.public()["accounts"][0])
             connection.return_value.close.assert_called_once()
@@ -134,7 +136,8 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertNotIn("private",str(status))
 
     def test_superseded_stream_does_not_count_as_message(self):
-        task=InboxRealtime(self.path)
+        wake=Mock()
+        task=InboxRealtime(self.path,on_message=wake)
         with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
             response=connection.return_value.getresponse.return_value
             response.status=200
@@ -144,6 +147,7 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertEqual(task.public()["accounts"][0]["state"],"fallback")
             self.assertNotIn("last_event",task.public()["accounts"][0])
             self.assertEqual(response.readline.call_count,3)
+            wake.assert_not_called()
 
 
     def test_cancelled_worker_does_not_subscribe_or_process_last_event(self):
