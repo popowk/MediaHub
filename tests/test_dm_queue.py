@@ -498,3 +498,30 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(queue.drain(n,limit=2),2)
             sent=[row["target"] for row in queue.list() if row["status"]=="sent"]
             self.assertEqual(sorted(sent),["backlog","new"])
+
+    def test_both_entrypoints_share_complete_notification_worker_lifecycle(self):
+        import ast
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from mediahub.web import Workbench
+        wb=SimpleNamespace(worker=Mock(),report_worker=Mock(),
+            notify_scan_worker=Mock(),notify_worker=Mock(),stop_event=Mock(),
+            notify_wake=Mock(),notify_scan_wake=Mock(),inbox_realtime=Mock())
+        Workbench.start_workers(wb)
+        Workbench.stop_workers(wb)
+        Workbench.join_workers(wb)
+        for worker in (wb.worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker):
+            worker.start.assert_called_once_with()
+            worker.join.assert_called_once_with(timeout=3)
+        for event in (wb.stop_event,wb.notify_wake,wb.notify_scan_wake):
+            event.set.assert_called_once_with()
+        wb.inbox_realtime.shutdown.assert_called_once_with()
+        root=Path(__file__).resolve().parents[1]
+        for relative in ("bootstrap.py","mediahub/web.py"):
+            tree=ast.parse((root/relative).read_text(encoding="utf-8"))
+            main=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=="main")
+            calls=[node.func.attr for node in ast.walk(main) if isinstance(node,ast.Call)
+                   and isinstance(node.func,ast.Attribute) and isinstance(node.func.value,ast.Name)
+                   and node.func.value.id=="workbench"]
+            for method in ("start_workers","stop_workers","join_workers"):
+                self.assertEqual(calls.count(method),1,(relative,method))

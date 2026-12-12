@@ -322,9 +322,7 @@ def main() -> int:
             with network_servers(workbench,args.analytics_port) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
-                workbench.worker.start()
-                workbench.report_worker.start()
-                workbench.notify_worker.start()
+                workbench.start_workers()
                 url = f"http://127.0.0.1:{server.server_address[1]}"
                 if workbench.network.active["enabled"]:
                     print("LAN: "+workbench.network.active["url"],flush=True)
@@ -415,7 +413,7 @@ def main() -> int:
                                 workbench.logger.error("Public HTTP listener stopped while waiting for upstream; exiting for supervisor recovery")
                                 return 1
                 finally:
-                    workbench.stop_event.set()
+                    workbench.stop_workers()
                     if proc is not None and proc.poll() is None:
                         proc.terminate()
                         try:
@@ -425,9 +423,7 @@ def main() -> int:
                             proc.wait(timeout=5)
                     server.shutdown()
                     worker.join(timeout=5)
-                    workbench.worker.join(timeout=3)
-                    workbench.report_worker.join(timeout=3)
-                    workbench.notify_worker.join(timeout=3)
+                    workbench.join_workers()
                 return 0
     except KeyboardInterrupt:
         return 130
