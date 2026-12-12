@@ -347,6 +347,21 @@ def merge_message(msg,row):
     return changed
 
 
+def existing_messages(session,model,select,account_id,conv,rows):
+    """Read only the current batch's message IDs, scoped to its conversation."""
+    ids=list(dict.fromkeys(row["msg_id"] for row in rows))
+    existing={}
+    # Stay well below SQLite's traditional 999 bound-parameter limit even
+    # when a future caller supplies a larger batch than normalize() does.
+    for start in range(0,len(ids),200):
+        matches=session.exec(select(model).where(model.account_id==account_id,
+            model.platform=="shipinhao",model.conv_id==conv,
+            model.msg_id.in_(ids[start:start+200])).order_by(model.id)).all()
+        for msg in matches:
+            existing.setdefault(msg.msg_id,msg)
+    return existing
+
+
 def persist(account_id,threads):
     # Run inside the pinned CreatorHub process; use its existing transaction.
     from app.db import get_session
@@ -373,12 +388,13 @@ def persist(account_id,threads):
                 c.last_text=thread["last_text"]
             c.fetched_at=datetime.utcnow()
             s.add(c)
+            existing=existing_messages(s,DmMessage,select,account_id,conv,thread["messages"])
             for row in thread["messages"]:
-                msg=s.exec(select(DmMessage).where(DmMessage.account_id==account_id,
-                    DmMessage.platform=="shipinhao",DmMessage.conv_id==conv,DmMessage.msg_id==row["msg_id"])).first()
+                msg=existing.get(row["msg_id"])
                 new=msg is None
                 if new:
                     msg=DmMessage(account_id=account_id,platform="shipinhao",conv_id=conv,msg_id=row["msg_id"])
+                    existing[row["msg_id"]]=msg
                     added+=1
                 changed=merge_message(msg,row)
                 if new or changed:
