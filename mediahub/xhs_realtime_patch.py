@@ -289,11 +289,28 @@ WAKE_PRIORITY_EDITS = [
 ]
 
 
+# Recheck native logout suspension before any queued background wake.
+LOGOUT_WAKE_EDITS = [
+  [
+    "        if self._wake_callback is None or not bool(self.cfg.engine.xhs_dm_realtime_enabled):\n            return\n        # A newer frame",
+    "        if (self._wake_callback is None or not bool(self.cfg.engine.xhs_dm_realtime_enabled)\n                or (self._realtime_status.get(account_id) or {}).get(\"state\") == \"logged_out\"):\n            return\n        # A newer frame"
+  ],
+  [
+    "                    if not bool(self.cfg.engine.xhs_dm_realtime_enabled):\n                        break\n                    if why == \"reconnect\"",
+    "                    if (not bool(self.cfg.engine.xhs_dm_realtime_enabled)\n                            or (self._realtime_status.get(account_id) or {}).get(\"state\") == \"logged_out\"):\n                        break\n                    if why == \"reconnect\""
+  ],
+  [
+    "                        self._active_sockets.pop(account_id, None)\n                        status[\"connected\"] = False\n                        status[\"state\"] = \"reconnecting\"",
+    "                        self._active_sockets.pop(account_id, None)\n                        status[\"connected\"] = False\n                        if not bool(self.cfg.engine.xhs_dm_realtime_enabled):\n                            return\n                        if (self._realtime_status.get(account_id) or {}).get(\"state\") == \"logged_out\":\n                            return\n                        status[\"state\"] = \"reconnecting\""
+  ]
+]
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else ())
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
@@ -307,6 +324,10 @@ def transform_partial_history(raw, original_sha, edits, relative):
 
 def transform_wake_priority(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 8)
+
+
+def transform_logout_wake(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 9)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -348,7 +369,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_wake_priority(raw, original_sha, edits, relative)
+        changed, status = transform_logout_wake(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:
