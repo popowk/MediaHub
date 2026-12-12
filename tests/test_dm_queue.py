@@ -525,3 +525,47 @@ class QueueTest(unittest.TestCase):
                    and node.func.value.id=="workbench"]
             for method in ("start_workers","stop_workers","join_workers"):
                 self.assertEqual(calls.count(method),1,(relative,method))
+
+    def test_health_counts_all_pending_not_only_recent_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            now=2000
+            with closing(queue.connect()) as db,db:
+                db.executemany("INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time,status,due_at,queued_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    [("r",str(i),"a","douyin","1",now-1000,"pending",0,now-900) for i in range(130)]
+                    +[("r","retry","a","xhs","1",now-60,"pending",now+60,now-55),
+                      ("r","sending","a","xhs","1",now-20,"sending",0,now-10),
+                      ("r","done","a","xhs","1",now-10,"sent",0,now-5)])
+            self.assertEqual(len(queue.list()),100)
+            with patch("mediahub.dm_queue.time.time",return_value=now):
+                self.assertEqual(queue.health(),{"pending":131,"sending":1,"ready":130,
+                    "retry_waiting":1,"oldest_ready_seconds":900,"next_retry":2060})
+
+    def test_temporary_source_read_failure_retries_before_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.execute("INSERT INTO dmmessage VALUES(1,'xhs',1,'c','m',?,'in','real body')",(now-10,))
+            self.assertEqual(queue.scan(source,n),1)
+            connect=sqlite3.connect
+            def temporarily_locked(path,*args,**kwargs):
+                if "source.db" in str(path):
+                    raise sqlite3.OperationalError("database is locked")
+                return connect(path,*args,**kwargs)
+            with patch("mediahub.dm_queue.account_display",return_value="账号"),patch(
+                    "mediahub.dm_queue.sqlite3.connect",side_effect=temporarily_locked),patch(
+                    "mediahub.dm_queue.deliver") as send,patch("mediahub.dm_queue.time.time",return_value=now):
+                self.assertEqual(queue.drain(n,source=source),0)
+                send.assert_not_called()
+                self.assertEqual(queue.list()[0]["status"],"pending")
+            with patch("mediahub.dm_queue.time.time",return_value=now+61),patch(
+                    "mediahub.dm_queue.deliver") as send:
+                self.assertEqual(queue.drain(n,source=source),1)
+                self.assertIn("real body",send.call_args.args[1])
+                send.assert_called_once()
