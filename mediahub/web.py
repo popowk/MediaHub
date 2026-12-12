@@ -240,7 +240,7 @@ class Workbench:
             if locked:
                 try:
                     try:
-                        sent=self.dm_queue.drain(self.notifications,source=self.source)
+                        sent=self.dm_queue.drain_live(self.notifications,source=self.source,stop_event=self.stop_event)
                         if sent:
                             self.logger.info("dm sent=%d",sent)
                     except Exception as exc:

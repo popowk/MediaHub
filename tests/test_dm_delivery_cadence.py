@@ -20,11 +20,11 @@ class DeliveryCadenceTests(unittest.TestCase):
 
     def test_successful_batches_continue_at_bounded_cadence(self):
         wb=self.workbench()
-        wb.dm_queue.drain.side_effect=[10,2,0]
+        wb.dm_queue.drain_live.side_effect=[10,2,0]
         self.stop_after_idle(wb)
         with patch("mediahub.web.time.monotonic",return_value=100):
             Workbench.notification_loop(wb)
-        self.assertEqual(wb.dm_queue.drain.call_count,3)
+        self.assertEqual(wb.dm_queue.drain_live.call_count,3)
         self.assertEqual([call.args for call in wb.stop_event.wait.call_args_list],[(1,),(1,)])
         wb.notify_wake.wait.assert_called_once_with(5)
         self.assertEqual(wb.notify_lock.release.call_count,3)
@@ -32,7 +32,7 @@ class DeliveryCadenceTests(unittest.TestCase):
 
     def test_failed_batch_does_not_spin_or_skip_lock_release(self):
         wb=self.workbench()
-        wb.dm_queue.drain.side_effect=RuntimeError("local test")
+        wb.dm_queue.drain_live.side_effect=RuntimeError("local test")
         self.stop_after_idle(wb)
         with patch("mediahub.web.log_error") as logged:
             Workbench.notification_loop(wb)
@@ -44,11 +44,11 @@ class DeliveryCadenceTests(unittest.TestCase):
     def test_manual_send_lock_is_rechecked_without_external_send(self):
         wb=self.workbench()
         wb.notify_lock.acquire.side_effect=[False,True]
-        wb.dm_queue.drain.return_value=0
+        wb.dm_queue.drain_live.return_value=0
         self.stop_after_idle(wb)
         Workbench.notification_loop(wb)
         wb.stop_event.wait.assert_called_once_with(1)
-        wb.dm_queue.drain.assert_called_once_with(wb.notifications,source=wb.source)
+        wb.dm_queue.drain_live.assert_called_once_with(wb.notifications,source=wb.source,stop_event=wb.stop_event)
         wb.notify_lock.release.assert_called_once()
 
     def test_shutdown_during_batch_does_not_wait_or_run_alert(self):
@@ -56,7 +56,7 @@ class DeliveryCadenceTests(unittest.TestCase):
         def drain(*args,**kwargs):
             wb.stop_event.is_set.return_value=True
             return 2
-        wb.dm_queue.drain.side_effect=drain
+        wb.dm_queue.drain_live.side_effect=drain
         Workbench.notification_loop(wb)
         wb.notify_wake.wait.assert_not_called()
         wb.stop_event.wait.assert_not_called()
