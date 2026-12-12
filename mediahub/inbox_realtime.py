@@ -20,9 +20,12 @@ MAX_LINE=65536
 
 
 class InboxRealtime:
-    def __init__(self,path,*,on_message=None):
+    def __init__(self,path,*,on_message=None,notification_routes=None):
         self.path=path
         self.on_message=on_message
+        self.notification_routes=notification_routes
+        self.eligible_ids=()
+        self.priority_ids=set()
         self.lock=threading.RLock()
         self.workers={}
         self.closed=False
@@ -39,8 +42,19 @@ class InboxRealtime:
 
     def public(self):
         with self.lock:
+            accounts={ident:dict(state) for ident,state in self.states.items()}
+            allocated=0
+            if self.enabled and not self.closed:
+                for ident in self.eligible_ids:
+                    state=accounts.setdefault(ident,{"account_id":ident,"state":"waiting"})
+                    worker=self.workers.get(ident)
+                    active=bool(worker and not worker[0].is_set())
+                    allocated+=int(active)
+                    state.update(allocated=active,notification_priority=ident in self.priority_ids)
             return {"enabled":self.enabled,"limit":MAX_STREAMS,
-                    "accounts":list(self.states.values())}
+                    "eligible_count":len(self.eligible_ids) if self.enabled and not self.closed else 0,
+                    "allocated_count":allocated,
+                    "accounts":list(accounts.values())}
 
     def configure(self,enabled):
         if type(enabled) is not bool:
@@ -90,7 +104,17 @@ class InboxRealtime:
         accounts=catalog.accounts(wb.source,"douyin") if ready else []
         ids=[a["id"] for a in accounts if a["status"]=="active" and type(a["id"]) is int and a["id"]>0]
         now=time.monotonic()
+        # Read local notification configuration outside the receiver lock.
+        # A platform-wide or all-account route matches every relevant account.
+        priority=set()
+        if ready and self.notification_routes is not None:
+            routes=self.notification_routes().values()
+            targets={route.get("account","") for route in routes
+                     if route.get("platform","") in ("","douyin")}
+            priority={ident for ident in ids if "" in targets or str(ident) in targets}
         with self.lock:
+            self.eligible_ids=tuple(ids) if ready and self.enabled and not self.closed else ()
+            self.priority_ids=priority.intersection(self.eligible_ids)
             for ident,(stop,worker) in list(self.workers.items()):
                 if not worker.is_alive():
                     del self.workers[ident]
@@ -108,8 +132,10 @@ class InboxRealtime:
                 self.next_due.pop(ident,None)
             if not ready or not self.enabled or self.closed or wb.stop_event.is_set():
                 return
-            # Prefer accounts that have not recently occupied a slot.
-            due=sorted(ids,key=lambda ident:self.next_due.get(ident,0))
+            # Prefer accounts covered by an enabled DM webhook. Within each
+            # priority class, rotate by oldest deadline. Never evict a live
+            # stream or override a failure cooldown to claim a priority slot.
+            due=sorted(ids,key=lambda ident:(ident not in priority,self.next_due.get(ident,0)))
             for ident in due:
                 if len(self.workers)>=MAX_STREAMS:
                     break
