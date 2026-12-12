@@ -74,3 +74,14 @@ class BranchCleanupTest(unittest.TestCase):
         self.assertEqual(cleanup.SUPERSEDED[37],
                          ("fix/resume-interrupted-update-download",
                           "168f3be0bbd6cbb31cf9433c41fc25a323a21082"))
+
+    def test_followup_integration_allowlist_is_exact(self):
+        self.assertEqual(cleanup.INTEGRATION_SHA,
+                         "d1dae1457958557a409c48a8bf2e1ab3313d7baa")
+        self.assertEqual(cleanup.SUPERSEDED[39],
+                         ("fix/xhs-status-request-scope",
+                          "567076dea068ce9828178676952d9a512d09027d"))
+        self.assertEqual(cleanup.SUPERSEDED[41],
+                         ("chore/final-unused-import-cleanup",
+                          "b8dd60f84317f980662936552c81b60c1e80e828"))
+        self.assertTrue({9,19,26,32}.isdisjoint(cleanup.SUPERSEDED))

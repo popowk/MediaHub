@@ -4,10 +4,11 @@ import os
 from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
-# These exact branch heads were verified file-by-file after #38 was squash
-# merged. #32 is deliberately excluded because its implementation changed.
-# Keep this narrow migration list until the old branches are removed.
-INTEGRATION_SHA="f6458c69676ccf2f5489f6df0a0603802cc1b47b"
+# These exact branch heads were verified file-by-file at the integration
+# commits for #38, #40 and #42. #19, #26 and #32 remain excluded because
+# their branch tips or implementations differ from the integrated versions.
+# The newest covering commit must remain in main's history.
+INTEGRATION_SHA="d1dae1457958557a409c48a8bf2e1ab3313d7baa"
 SUPERSEDED={
     28:("fix/recover-interrupted-pr-ci","fab9e4c3a5613a2851681e2980348d88df8d8ce6"),
     29:("fix/gateway-stream-error-attribution","94dea409a140ac17cb97a7cd2de53aa7a2ed1318"),
@@ -16,6 +17,8 @@ SUPERSEDED={
     35:("fix/realtime-stream-resource-release","9854b83f408c882dca96c709849e81da620b76a1"),
     36:("fix/cleanup-recheck-protected-branches","97c27a7aa831d05f114f487e4e3ed501eb1f80fd"),
     37:("fix/resume-interrupted-update-download","168f3be0bbd6cbb31cf9433c41fc25a323a21082"),
+    39:("fix/xhs-status-request-scope","567076dea068ce9828178676952d9a512d09027d"),
+    41:("chore/final-unused-import-cleanup","b8dd60f84317f980662936552c81b60c1e80e828"),
 }
 
 def integrated(root):
