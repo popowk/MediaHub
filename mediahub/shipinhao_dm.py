@@ -24,6 +24,24 @@ MAX_NEW_PAGES=2
 MAX_ROWS=1000
 MAX_THREADS=30
 COLLECTION_TIMEOUT=100
+FULL_RECONCILE_SECONDS=900
+
+
+class CollectionBatch(list):
+    """Private in-process checkpoint, never included in HTTP response/logs."""
+    def __init__(self, rows, observer, cursor, full_at):
+        super().__init__(rows)
+        self.observer=observer
+        self.cursor=cursor
+        self.full_at=full_at
+
+    def committed(self,account_id):
+        from .shipinhao_live import checkpoint_owner
+        observer=self.observer
+        if (observer.identity.account_id==account_id and checkpoint_owner(
+                observer.mgr,observer.identity,observer.page,observer.self_uid) is observer):
+            observer.cursor=self.cursor
+            observer.last_full_at=self.full_at
 
 
 class ReadError(ValueError):
@@ -187,28 +205,61 @@ async def read_pages(page,name,cursor,max_pages,max_rows):
 
 
 async def collect(mgr,identity):
+    from .shipinhao_live import borrow,release_borrow,checkpoint_owner
     page=None
     retained=False
+    observer=None
+    success=False
+    self_uid=None
+    profiles={}
     try:
         async with asyncio.timeout(COLLECTION_TIMEOUT):
-            page=await mgr.new_page(identity,block_media=False)
-            await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
+            observer=borrow(mgr,identity)
+            if observer is not None:
+                page=observer.page
+                retained=True
+            else:
+                page=await mgr.new_page(identity,block_media=False)
+                await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
             if not page.url.startswith(ORIGIN+"/platform/private_msg"):
                 return [],"logged_out:视频号私信页面未就绪; stage=navigate"
             own=await read(page,"get-finder-username",{})
             self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
             if not self_uid:
                 return [],"invalid_response:无法确认视频号登录账号字段; stage=get-finder-username"
-            rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
-            # Use the terminal history cursor for the new-message read. Never
-            # advance past a truncated history window or an ambiguous cursor.
-            limited=not complete
-            if complete and cursor and len(rows)<MAX_ROWS:
-                fresh,_,fresh_complete=await read_pages(page,"get-new-msg",cursor,MAX_NEW_PAGES,MAX_ROWS-len(rows))
-                rows.extend(fresh)
-                limited=not fresh_complete
-            elif complete and len(rows)>=MAX_ROWS:
-                limited=True
+            if observer is not None and (observer.stop.is_set() or self_uid!=observer.self_uid):
+                return [],"invalid_response:视频号常驻页面身份已变化; stage=get-finder-username"
+            now=time.monotonic()
+            checkpoint=None
+            full_at=now
+            prior=observer.cursor if observer is not None else None
+            prior_full=observer.last_full_at if observer is not None else None
+            incremental=bool(prior and prior_full is not None
+                             and 0<=now-prior_full<FULL_RECONCILE_SECONDS)
+            # Invalidate the old checkpoint before any read. Only a committed
+            # batch can establish the next one, including an empty batch.
+            if observer is not None:
+                observer.cursor=None
+                observer.last_full_at=None
+            if incremental:
+                rows,end,complete=await read_pages(page,"get-new-msg",prior,MAX_NEW_PAGES,MAX_ROWS)
+                limited=not complete
+                full_at=prior_full
+                if complete and end and end!=prior:
+                    checkpoint=end
+            else:
+                rows,cursor,complete=await read_pages(page,"get-history-msg","",MAX_PAGES,MAX_ROWS)
+                # Use the terminal history cursor for the new-message read.
+                # Never advance past a truncated window or ambiguous cursor.
+                limited=not complete
+                if complete and cursor and len(rows)<MAX_ROWS:
+                    fresh,end,fresh_complete=await read_pages(page,"get-new-msg",cursor,MAX_NEW_PAGES,MAX_ROWS-len(rows))
+                    rows.extend(fresh)
+                    limited=not fresh_complete
+                    if fresh_complete and end and end!=cursor:
+                        checkpoint=end
+                elif complete and len(rows)>=MAX_ROWS:
+                    limited=True
             # Bound session lookups to the most recent observed conversations.
             candidates=normalize(rows,{},self_uid)
             profiles={}
@@ -243,9 +294,19 @@ async def collect(mgr,identity):
             # permanently prevent passive observation of new native responses.
             # No cursor is advanced and scheduled reconciliation is unchanged.
             # Malformed rows, in contrast, are not evidence of a valid baseline.
-            if invalid==0 and (not limited or result):
+            if observer is not None and observer.stop.is_set():
+                return [],"not_captured:视频号常驻监听已停止; stage=normalize"
+            success=invalid==0 and (not limited or bool(result))
+            if success and observer is None:
                 from .shipinhao_live import retain
                 retained=retain(mgr,identity,page,self_uid,profiles)
+            # Keep opaque cursor only in memory on the same resident page.
+            # No checkpoint for incomplete, ambiguous or unknown-direction
+            # results; historical reconciliation remains the safe fallback.
+            owner=checkpoint_owner(mgr,identity,page,self_uid)
+            if (owner is not None and success and not limited and checkpoint
+                    and all(m["direction"] in ("in","out") for c in result for m in c["messages"])):
+                return CollectionBatch(result,owner,checkpoint,full_at),""
             return result,""
     except ReadError as exc:
         return [],str(exc)
@@ -254,6 +315,8 @@ async def collect(mgr,identity):
     except Exception:
         return [],"not_captured:视频号私信页面读取失败"
     finally:
+        if observer is not None:
+            release_borrow(observer,success=success,self_uid=self_uid,profiles=profiles)
         if page is not None and not retained:
             try:
                 await asyncio.wait_for(mgr.finish_page(identity,page),timeout=8)
@@ -302,6 +365,10 @@ def persist(account_id,threads):
                 s.add(msg)
                 count+=1
         s.commit()
+    # Advance only after the source transaction successfully committed.
+    # A failed write or process restart must fall back to history.
+    if isinstance(threads,CollectionBatch):
+        threads.committed(account_id)
     return {"ok":True,"fetched":len(threads),"added":added,"messages":count,"source":"browser",
             "partial":any(t.get("collection_limited",False) for t in threads),
             "under_ten":sum(len(t["messages"])<10 for t in threads)}

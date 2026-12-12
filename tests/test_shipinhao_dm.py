@@ -449,3 +449,126 @@ class VideoChannelAdapterTest(unittest.TestCase):
              "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
         self.assertEqual(verified_threads({"msg":[row]},"self",{"t":{"username":"other"}}),[])
         self.assertEqual(verified_threads({"msg":[row]},"self",{})[0]["messages"][0]["direction"],"in")
+
+    def test_guarded_collection_reuses_same_resident_page_without_navigation(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        now=int(time.time())-5
+        row={"sessionId":"t","svrMsgId":"m1","ts":now,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao",profile_dir="profile")
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,goto=AsyncMock(),close=AsyncMock(),
+                evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":data})}
+                    for data in [{"finderUsername":"self"},{"msg":[row],"isContinue":False},
+                                 {"sessionInfo":[{"sessionId":"t","username":"peer"}]}]]))
+            manager=SimpleNamespace(new_page=AsyncMock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True):
+                activity=observer.last_native_activity
+                threads,err=await dm.collect(manager,identity)
+                self.assertEqual(err,"")
+                self.assertEqual(threads[0]["messages"][0]["msg_id"],"m1")
+                manager.new_page.assert_not_awaited()
+                manager.finish_page.assert_not_awaited()
+                page.goto.assert_not_awaited()
+                self.assertFalse(observer.collecting)
+                self.assertFalse(observer.stop.is_set())
+                self.assertEqual(observer.last_native_activity,activity)
+                self.assertIsNone(observer.last_response)
+                self.assertEqual(observer.profiles["t"]["username"],"peer")
+                self.assertIsNone(live.borrow(manager,SimpleNamespace(account_id=2,platform="shipinhao",profile_dir="profile")))
+        asyncio.run(exercise())
+
+    def test_borrowed_page_identity_change_stops_without_using_history(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao",profile_dir="profile")
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,goto=AsyncMock(),
+                evaluate=AsyncMock(return_value={"status":200,"body":'{"data":{"finderUsername":"other"}}'}))
+            manager=SimpleNamespace(new_page=AsyncMock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True):
+                threads,err=await dm.collect(manager,identity)
+                self.assertEqual(threads,[])
+                self.assertIn("身份已变化",err)
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"identity_changed")
+                self.assertFalse(observer.collecting)
+                page.evaluate.assert_awaited_once()
+                manager.finish_page.assert_not_awaited()
+        asyncio.run(exercise())
+
+    def test_guarded_read_responses_do_not_fake_passive_receive_status(self):
+        from mediahub import shipinhao_live as live
+        identity=SimpleNamespace(account_id=1,platform="shipinhao")
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,identity,page,"self",{})
+        observer.collecting=True
+        observer.on_response(object())
+        self.assertIsNone(observer.pending)
+        self.assertFalse(observer.responses)
+        self.assertIsNone(observer.last_response)
+
+    def test_incremental_checkpoint_advances_only_after_committed_batch(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao",profile_dir="profile")
+            row={"sessionId":"t","svrMsgId":"m1","ts":int(time.time())-5,
+                 "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+            page=SimpleNamespace(url=dm.PAGE,is_closed=lambda:False,goto=AsyncMock(),
+                evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":data})}
+                    for data in [{"finderUsername":"self"},{"msg":[row],"cookie":"H","isContinue":False},
+                        {"msg":[],"cookie":"N","isContinue":False},
+                        {"sessionInfo":[{"sessionId":"t","username":"peer"}]},
+                        {"finderUsername":"self"},{"msg":[],"cookie":"N2","isContinue":False},
+                        {"finderUsername":"self"},{"msg":[],"cookie":"H2","isContinue":False},
+                        {"msg":[],"cookie":"N3","isContinue":False}]]))
+            manager=SimpleNamespace(new_page=AsyncMock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            with patch.object(live,"_live",observer),patch.object(live,"enabled",return_value=True):
+                batch,err=await dm.collect(manager,identity)
+                self.assertEqual(err,"")
+                self.assertIsInstance(batch,dm.CollectionBatch)
+                self.assertIsNone(observer.cursor)
+                batch.committed(2)
+                self.assertIsNone(observer.cursor)
+                batch.committed(1)
+                self.assertEqual(observer.cursor,"N")
+                batch,err=await dm.collect(manager,identity)
+                self.assertEqual(err,"")
+                self.assertEqual(batch,[])
+                self.assertIsInstance(batch,dm.CollectionBatch)
+                self.assertEqual(page.evaluate.call_args_list[5].args[1]["payload"],{"cookie":"N"})
+                self.assertIsNone(observer.cursor)
+                # Simulate failure before commit; next read must use history.
+                batch2,err=await dm.collect(manager,identity)
+                self.assertEqual(err,"")
+                self.assertEqual(page.evaluate.call_args_list[7].args[1]["payload"],{"cookie":""})
+                self.assertTrue(page.evaluate.call_args_list[7].args[1]["url"].endswith("get-history-msg"))
+                self.assertIsNone(observer.cursor)
+                batch2.committed(1)
+                self.assertEqual(observer.cursor,"N3")
+        asyncio.run(exercise())
+
+    def test_persist_does_not_advance_cursor_when_transaction_fails(self):
+        import sys
+        from contextlib import nullcontext
+        from unittest.mock import Mock,patch
+        observer=Mock()
+        batch=dm.CollectionBatch([],observer,"opaque",1)
+        db=Mock()
+        db.get.return_value=SimpleNamespace(platform="shipinhao",status="active")
+        modules={"app.db":SimpleNamespace(get_session=lambda:nullcontext(db)),
+                 "app.models":SimpleNamespace(DouyinAccount=object(),DmConversation=object(),DmMessage=object()),
+                 "sqlmodel":SimpleNamespace(select=Mock())}
+        with patch.dict(sys.modules,modules),patch.object(batch,"committed") as commit:
+            db.commit.side_effect=RuntimeError("synthetic write failure")
+            with self.assertRaises(RuntimeError):
+                dm.persist(1,batch)
+            commit.assert_not_called()
+            db.commit.side_effect=None
+            dm.persist(1,batch)
+            commit.assert_called_once_with(1)
