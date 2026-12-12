@@ -73,7 +73,11 @@ def dm_message(source, queued):
                             # deliver the verified message without a nickname.
                             pass
                         break
-        except (OSError,sqlite3.Error,ValueError,TypeError):
+        except (OSError,sqlite3.OperationalError):
+            # Source unavailable or temporarily locked is not an empty message.
+            # The caller can safely retry preparation before any remote send.
+            raise
+        except (sqlite3.Error,ValueError,TypeError):
             pass
     return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
             +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(queued["event_time"])
@@ -139,6 +143,24 @@ class DMQueue:
             return [dict(r) for r in db.execute(
                 "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
+
+    def health(self):
+        """Aggregate every outstanding delivery, not only recent log rows."""
+        now=int(time.time())
+        with closing(self.connect()) as db:
+            row=db.execute("""SELECT
+                COUNT(CASE WHEN status='pending' THEN 1 END) AS pending,
+                COUNT(CASE WHEN status='sending' THEN 1 END) AS sending,
+                COUNT(CASE WHEN status='pending' AND due_at<=? THEN 1 END) AS ready,
+                MIN(CASE WHEN status='pending' AND due_at<=? THEN queued_at END) AS oldest_ready,
+                MIN(CASE WHEN status='pending' AND due_at>? THEN due_at END) AS next_retry
+                FROM dm_delivery WHERE status IN ('pending','sending')""",
+                (now,now,now)).fetchone()
+        oldest=row["oldest_ready"]
+        return {"pending":row["pending"],"sending":row["sending"],"ready":row["ready"],
+                "retry_waiting":row["pending"]-row["ready"],
+                "oldest_ready_seconds":max(0,now-oldest) if oldest is not None else None,
+                "next_retry":row["next_retry"]}
 
     def scan(self, source: Path, notifications, *, skip_unchanged=False):
         routes = notifications.routes()
