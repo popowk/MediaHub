@@ -188,6 +188,7 @@ async def read_pages(page,name,cursor,max_pages,max_rows):
 
 async def collect(mgr,identity):
     page=None
+    retained=False
     try:
         async with asyncio.timeout(COLLECTION_TIMEOUT):
             page=await mgr.new_page(identity,block_media=False)
@@ -237,6 +238,11 @@ async def collect(mgr,identity):
             limited=limited or invalid>0 or accepted<len(identities)
             for thread in result:
                 thread["collection_limited"]=limited
+            # Only a successful complete guarded collection can leave one
+            # native private-message page resident for passive responses.
+            if not limited:
+                from .shipinhao_live import retain
+                retained=retain(mgr,identity,page,self_uid,profiles)
             return result,""
     except ReadError as exc:
         return [],str(exc)
@@ -245,7 +251,7 @@ async def collect(mgr,identity):
     except Exception:
         return [],"not_captured:视频号私信页面读取失败"
     finally:
-        if page is not None:
+        if page is not None and not retained:
             try:
                 await asyncio.wait_for(mgr.finish_page(identity,page),timeout=8)
             except Exception:
