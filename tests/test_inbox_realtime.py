@@ -168,7 +168,8 @@ class InboxRealtimeTest(unittest.TestCase):
             response.readline.side_effect=read
             task.run(self.wb,1,stop)
             self.assertEqual(response.readline.call_count,2)
-            self.assertNotIn("last_event",task.public()["accounts"][0])
+            self.assertEqual(task.public()["accounts"],[])
+            self.assertNotIn(1,task.next_due)
             connection.return_value.close.assert_called_once()
 
     def test_shutdown_interrupts_transport_without_disabling_saved_setting(self):
@@ -205,3 +206,46 @@ class InboxRealtimeTest(unittest.TestCase):
             worker.assert_not_called()
         self.assertFalse(task.workers)
         self.assertTrue(InboxRealtime(self.path).public()["enabled"])
+
+    def test_local_cancellation_does_not_create_failure_backoff(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        stop=threading.Event()
+        worker=Mock()
+        worker.is_alive.return_value=False
+        task.workers[1]=(stop,worker)
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            def cancel(*args):
+                task.configure(False)
+                task.configure(True)
+                return b""
+            response.readline.side_effect=cancel
+            task.run(self.wb,1,stop)
+        self.assertNotIn(1,task.next_due)
+        self.assertNotIn(1,task.states)
+        accounts=[{"id":1,"status":"active"}]
+        with patch("mediahub.inbox_realtime.catalog.accounts",return_value=accounts),patch(
+                "mediahub.inbox_realtime.threading.Thread") as replacement:
+            task.tick(self.wb)
+            replacement.assert_called_once()
+            self.assertFalse(task.workers[1][0].is_set())
+
+    def test_upstream_failure_keeps_backoff_even_after_repeated_enable(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            connection.return_value.request.side_effect=OSError("unavailable")
+            task.run(self.wb,1,threading.Event())
+        import time
+        self.assertGreater(task.next_due[1],time.monotonic()+250)
+        deadline=task.next_due[1]
+        with patch.object(task,"connect",side_effect=AssertionError("redundant DB write")):
+            task.configure(True)
+        self.assertEqual(task.next_due[1],deadline)
+        with patch("mediahub.inbox_realtime.catalog.accounts",return_value=[{"id":1,"status":"active"}]),patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            worker.assert_not_called()
