@@ -628,3 +628,34 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertFalse(live.retain(manager,candidate,object(),"other",{}))
                 await old.task
         asyncio.run(exercise())
+
+    def test_repeated_empty_message_does_not_erase_known_text(self):
+        msg=SimpleNamespace(id=1,direction="in",text="original",msg_type="text",create_time=123)
+        row={"direction":"unknown","text":"","msg_type":"nontext","create_time":123}
+        self.assertFalse(dm.merge_message(msg,row))
+        self.assertEqual((msg.text,msg.msg_type,msg.direction),("original","text","in"))
+        self.assertTrue(dm.merge_message(msg,{**row,"text":"recovered","msg_type":"text"}))
+        self.assertEqual(msg.text,"recovered")
+        self.assertFalse(dm.merge_message(msg,{**row,"text":"recovered","msg_type":"text"}))
+
+    def test_nontext_message_still_has_real_identity_and_is_counted(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            observer=live.Observer(None,identity,page,"self",{})
+            row={"sessionId":"t","svrMsgId":"opaque","ts":int(time.time())-1,
+                "fromUsername":"peer","toUsername":"self","unrecognizedMsg":{"data":"private"}}
+            response=SimpleNamespace(body=AsyncMock(return_value=json.dumps({"data":{"msg":[row]}}).encode()))
+            with patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",return_value={"added":1}) as persist,patch.object(live,"write_status") as status:
+                await observer.consume("get-new-msg",response)
+                self.assertEqual(observer.last_nontext_count,1)
+                item=persist.call_args.args[1][0]["messages"][0]
+                self.assertEqual((item["msg_id"],item["direction"],item["msg_type"],item["text"]),
+                                 ("opaque","in","nontext",""))
+                self.assertEqual(status.call_args.args[1]["last_nontext_count"],1)
+                self.assertNotIn("private",str(status.call_args))
+        asyncio.run(exercise())
