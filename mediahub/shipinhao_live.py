@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from collections import deque
 import json
 import logging
 import os
@@ -21,6 +22,8 @@ from . import shipinhao_dm as dm
 LOG=logging.getLogger("mediahub.channels.live")
 _live=None
 ENDPOINTS={"get-new-msg","get-session-info","get-finder-username"}
+MAX_PENDING_RESPONSES=16
+IDLE_RESPONSE_SECONDS=600
 
 
 def enabled():
@@ -90,7 +93,7 @@ def public_status(database, active, *, now=None):
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
         reason=data.get("reason")
-        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown"):
+        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle"):
             result["reason"]=reason
         return result
     except (OSError,ValueError,TypeError,RecursionError):
@@ -153,7 +156,9 @@ class Observer:
         self.profiles=dict(profiles)
         self.stop=asyncio.Event()
         self.pending=None
+        self.responses=deque()
         self.task=None
+        self.last_native_activity=time.monotonic()
         self.last_response=None
         self.last_message=None
         self.reason=None
@@ -187,8 +192,24 @@ class Observer:
                 self.reason="platform_error"
                 self.stop.set()
             return
+        # Native identity, profile and message responses can overlap while a
+        # response body is still arriving. Consume in order instead of losing
+        # every response that happens to arrive during the previous read.
+        if len(self.responses)>=MAX_PENDING_RESPONSES:
+            # Fail closed rather than silently dropping an identity change or
+            # claiming complete realtime coverage. Scheduled guarded reads
+            # remain responsible for recovering the missed messages.
+            self.reason="response_overflow"
+            self.stop.set()
+            return
+        self.responses.append((name,response))
         if self.pending is None or self.pending.done():
-            self.pending=asyncio.create_task(self.consume(name,response))
+            self.pending=asyncio.create_task(self.consume_pending())
+
+    async def consume_pending(self):
+        while self.responses and not self.stop.is_set():
+            name,response=self.responses.popleft()
+            await self.consume(name,response)
 
     async def consume(self,name,response):
         try:
@@ -225,6 +246,7 @@ class Observer:
                     return
                 first=self.last_response is None
                 self.last_response=int(time.time())
+                self.last_native_activity=time.monotonic()
                 threads=verified_threads(data,self.self_uid,self.profiles)
                 if threads:
                     result=dm.persist(self.identity.account_id,threads)
@@ -254,6 +276,12 @@ class Observer:
                 if not account_allowed(self.identity):
                     self.reason="guard"
                     break
+                # A retained page is not proof of a working native receive
+                # channel. Release a silent page; the existing guarded five-
+                # minute fallback may establish a fresh one on a later run.
+                if time.monotonic()-self.last_native_activity>=IDLE_RESPONSE_SECONDS:
+                    self.reason="response_idle"
+                    break
                 self.publish_status("observing")
                 try:
                     await asyncio.wait_for(self.stop.wait(),timeout=5)
@@ -268,22 +296,27 @@ class Observer:
                 self.page.remove_listener("response",self.on_response)
             except Exception:
                 pass
-            if self.pending is not None:
-                self.pending.cancel()
-                await asyncio.gather(self.pending,return_exceptions=True)
+            self.responses.clear()
             try:
-                # Only release the page created by the existing guarded read;
-                # never close a user-opened tab or arbitrary account context.
-                if not self.page.is_closed():
+                if self.pending is not None:
+                    self.pending.cancel()
+                    await asyncio.gather(self.pending,return_exceptions=True)
+                # Bound lock acquisition as well as page cleanup, so a busy
+                # unrelated task cannot keep this slot reserved indefinitely.
+                async def release_page():
                     async with self.mgr.lock_for(self.identity.account_id):
-                        await asyncio.wait_for(self.mgr.finish_page(self.identity,self.page),timeout=8)
+                        await self.mgr.finish_page(self.identity,self.page)
+                if not self.page.is_closed():
+                    await asyncio.wait_for(release_page(),timeout=8)
             except Exception:
                 try:
+                    # This is the observer's own page, never a user tab.
                     await asyncio.wait_for(self.page.close(),timeout=3)
                 except Exception:
                     pass
-            if _live is self:
-                _live=None
+            finally:
+                if _live is self:
+                    _live=None
             LOG.info("video-channel native DM observer stopped")
 
 
