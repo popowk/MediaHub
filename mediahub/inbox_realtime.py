@@ -23,6 +23,7 @@ class InboxRealtime:
         self.path=path
         self.lock=threading.Lock()
         self.workers={}
+        self.closed=False
         self.stream_sockets={}
         self.states={}
         self.next_due={}
@@ -51,9 +52,18 @@ class InboxRealtime:
                     self._stop_worker(ident,stop)
         return self.public()
 
+    def shutdown(self):
+        """Stop local subscriptions without changing persisted settings."""
+        with self.lock:
+            self.closed=True
+            for ident,(stop,_) in self.workers.items():
+                self._stop_worker(ident,stop)
+
     def _stop_worker(self,ident,stop):
         # Caller holds self.lock. Shutdown wakes the reader without closing a
         # buffered HTTPResponse from a different thread.
+        if stop.is_set():
+            return
         stop.set()
         current=self.stream_sockets.get(ident)
         if current and current[0] is stop:
@@ -69,7 +79,7 @@ class InboxRealtime:
 
     def tick(self,wb):
         with self.lock:
-            enabled=self.enabled
+            enabled=self.enabled and not self.closed
         ready=enabled and not wb.stop_event.is_set() and wb.upstream_status.status(max_age=2)["ready"]
         accounts=catalog.accounts(wb.source,"douyin") if ready else []
         ids=[a["id"] for a in accounts if a["status"]=="active" and type(a["id"]) is int and a["id"]>0]
@@ -84,7 +94,7 @@ class InboxRealtime:
                 if ident not in ids and ident not in self.workers:
                     self.states.pop(ident,None)
                     self.next_due.pop(ident,None)
-            if not ready or not self.enabled:
+            if not ready or not self.enabled or self.closed or wb.stop_event.is_set():
                 return
             # Prefer accounts that have not recently occupied a slot.
             due=sorted(ids,key=lambda ident:self.next_due.get(ident,0))
