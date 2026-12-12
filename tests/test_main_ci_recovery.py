@@ -38,3 +38,17 @@ class MainRecoveryTests(unittest.TestCase):
             self.assertIsNone(merge.recoverable_main_run([self.run_info(),
                 self.run_info(run_number=4,status="queued")],"current"))
             jobs.assert_not_called()
+
+    def test_recovery_is_woken_by_interrupted_workflow(self):
+        workflow=(Path(__file__).resolve().parents[1]/".github"/"workflows"/"auto-merge.yml").read_text(encoding="utf-8")
+        self.assertIn('["success","failure","cancelled","timed_out","stale"]',workflow)
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository",workflow)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'",workflow)
+        self.assertIn("ref: main",workflow)
+        self.assertIn("python packaging/auto_merge.py",workflow)
+
+    def test_all_matrix_jobs_cancelled_can_recover_once(self):
+        jobs=[{**job,"conclusion":"cancelled"} for job in self.jobs()]
+        with patch.object(merge,"run_jobs",return_value=jobs):
+            self.assertEqual(merge.recoverable_main_run([self.run_info(conclusion="cancelled")],"current"),41)
+            self.assertIsNone(merge.recoverable_main_run([self.run_info(conclusion="cancelled",run_attempt=2)],"current"))
