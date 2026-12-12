@@ -85,7 +85,8 @@ class Workbench:
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite",
-                                            on_message=self.notify_scan_wake.set)
+                                            on_message=self.notify_scan_wake.set,
+                                            notification_routes=self.notifications.routes)
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
         self.alerts = Alerts(destination.parent / "notifications.sqlite")

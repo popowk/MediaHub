@@ -326,3 +326,40 @@ class InboxRealtimeTest(unittest.TestCase):
                         {"create_time":0}):
             with self.subTest(changes=changes):
                 self.assertFalse(verified_empty_incoming({**msg,**changes}))
+
+    def test_notification_routes_prioritize_covered_accounts_without_eviction(self):
+        routes={"a":{"platform":"douyin","account":"4"},
+                "b":{"platform":"","account":"3"},
+                "xhs":{"platform":"xhs","account":""}}
+        task=InboxRealtime(self.path,notification_routes=lambda:routes)
+        task.configure(True)
+        accounts=[{"id":i,"status":"active"} for i in range(1,6)]
+        with patch("mediahub.inbox_realtime.catalog.accounts",return_value=accounts),patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            worker.return_value.is_alive.return_value=True
+            task.tick(self.wb)
+            self.assertEqual(set(task.workers),{3,4})
+            status=task.public()
+            self.assertEqual((status["eligible_count"],status["allocated_count"]),(5,2))
+            self.assertEqual({a["account_id"] for a in status["accounts"] if a["notification_priority"]},{3,4})
+            self.assertEqual({a["account_id"] for a in status["accounts"] if not a["allocated"]},{1,2,5})
+            routes.clear()
+            routes["new"]={"platform":"douyin","account":"1"}
+            task.tick(self.wb)
+            self.assertEqual(set(task.workers),{3,4})
+            self.assertFalse(any(stop.is_set() for stop,_ in task.workers.values()))
+            worker.assert_called()
+
+    def test_global_routes_rotate_due_accounts_without_bypassing_cooldown(self):
+        task=InboxRealtime(self.path,notification_routes=lambda:{"all":{"platform":"","account":""}})
+        task.configure(True)
+        accounts=[{"id":i,"status":"active"} for i in range(1,5)]
+        task.next_due.update({1:120,2:90,3:0,4:10})
+        with patch("mediahub.inbox_realtime.catalog.accounts",return_value=accounts),patch(
+                "mediahub.inbox_realtime.time.monotonic",return_value=100),patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            self.assertEqual(set(task.workers),{3,4})
+            self.assertEqual(worker.call_count,MAX_STREAMS)
+            self.assertEqual(task.next_due[1],120)
+            self.assertTrue(all(a["notification_priority"] for a in task.public()["accounts"]))
