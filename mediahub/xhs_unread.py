@@ -50,19 +50,33 @@ def apply_native_unread(account_id, counts, previous):
     from app import runtime
     from sqlmodel import select
     changes=[]
+    # Only explicit native identifiers can affect local badges. Keep each
+    # query below SQLite's conservative parameter ceiling (two IN clauses),
+    # and use the complete map to detect conflicting peer/conversation aliases.
+    keys=list(counts)
+    if not keys:
+        return False
+    seen=set()
     with get_session() as db:
-        rows=db.exec(select(DmConversation).where(
-            DmConversation.account_id==account_id,DmConversation.platform=="xhs")).all()
-        for row in rows:
-            count=conversation_unread({},counts,row.peer_uid,row.conv_id)
-            if count is None:
-                continue
-            # A periodic stale snapshot may have overwritten the DB after the
-            # previous native frame. Compare with the actual stored count.
-            if row.unread_count!=count:
-                row.unread_count=count
-                db.add(row)
-                changes.append((row.conv_id,count))
+        for start in range(0,len(keys),200):
+            batch=keys[start:start+200]
+            rows=db.exec(select(DmConversation).where(
+                DmConversation.account_id==account_id,DmConversation.platform=="xhs",
+                DmConversation.peer_uid.in_(batch) | DmConversation.conv_id.in_(batch))).all()
+            for row in rows:
+                # A row can match both aliases in different chunks. Its
+                # persistent primary key, not the peer name, identifies it.
+                if row.id in seen:
+                    continue
+                seen.add(row.id)
+                count=conversation_unread({},counts,row.peer_uid,row.conv_id)
+                if count is None:
+                    continue
+                # Repair stale snapshots even if the native count did not change.
+                if row.unread_count!=count:
+                    row.unread_count=count
+                    db.add(row)
+                    changes.append((row.conv_id,count))
         if changes:
             db.commit()
     if runtime.im_receiver is not None:
