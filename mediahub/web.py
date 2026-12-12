@@ -84,6 +84,7 @@ class Workbench:
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
+        self.notify_scan_status = {"last_ok":None,"error":False}
         self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite",
                                             on_message=self.notify_scan_wake.set,
                                             notification_routes=self.notifications.routes)
@@ -206,10 +207,12 @@ class Workbench:
             self.notify_scan_wake.clear()
             try:
                 added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True)
+                self.notify_scan_status={"last_ok":int(time.time()),"error":False}
                 if added:
                     self.logger.info("dm queued=%d",added)
                     self.notify_wake.set()
             except Exception as exc:
+                self.notify_scan_status={**self.notify_scan_status,"error":True}
                 log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
             # Bound bursts to four scans/second. An event arriving during a
             # scan is retained until the next pass. Otherwise check local
@@ -582,6 +585,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({**workbench.settings.public(),"shared_ai":workbench.shared_ai.public()})
                 elif parts.path == "/api/notifications/log":
                     self.response(workbench.dm_queue.list())
+                elif parts.path == "/api/notifications/health":
+                    self.response({**workbench.dm_queue.health(),
+                        "scanner_alive":workbench.notify_scan_worker.is_alive(),
+                        "sender_alive":workbench.notify_worker.is_alive(),
+                        "scanner":dict(workbench.notify_scan_status),
+                        "source_available":workbench.source.is_file()})
                 elif parts.path == "/api/notifications":
                     self.response(workbench.notifications.public())
                 elif parts.path == "/api/history":
