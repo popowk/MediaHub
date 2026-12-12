@@ -115,11 +115,31 @@ class InboxSync:
         if channels_enabled is not None and type(channels_enabled) is not bool:
             raise ValueError("无效视频号自动收取设置")
         with self.lock:
+            # Apply a shorter user-selected interval to completed successful
+            # reads immediately, including the persisted per-account schedule.
+            # Never shorten upstream deferrals, failure or history cooldowns.
+            revised={}
+            if minutes<self.minutes:
+                for ident,entry in self.results.items():
+                    finished=entry.get("finished")
+                    if (entry.get("platform") in SUPPORTED
+                            and entry.get("state") in ("collected","empty")
+                            and not entry.get("history_deferred") and not entry.get("history_failed")
+                            and type(finished) in (int,float) and finished>0):
+                        due=min(self.next_due.get(ident,0),finished+minutes*60)
+                        if due<self.next_due.get(ident,0):
+                            revised[ident]=(due,{**entry,"next_due":due})
             if self.path is not None:
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE inbox_poll_config SET enabled=?,minutes=? WHERE id=1",(int(enabled),minutes))
                     if channels_enabled is not None:
                         db.execute("UPDATE inbox_channels_config SET enabled=? WHERE id=1",(int(channels_enabled),))
+                    for ident,(due,entry) in revised.items():
+                        db.execute("UPDATE inbox_poll_account SET due=?,result=? WHERE account_id=? AND platform=?",
+                                   (due,json.dumps(entry,ensure_ascii=False),ident,entry["platform"]))
+            for ident,(due,entry) in revised.items():
+                self.next_due[ident]=due
+                self.results[ident]=entry
             if channels_enabled is not None:
                 self.channels_enabled=channels_enabled
             self.enabled,self.minutes=enabled,minutes
