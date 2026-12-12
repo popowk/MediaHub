@@ -249,3 +249,47 @@ class InboxRealtimeTest(unittest.TestCase):
                 "mediahub.inbox_realtime.threading.Thread") as worker:
             task.tick(self.wb)
             worker.assert_not_called()
+
+    def test_unavailable_inventory_preserves_real_failure_cooldown(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        task.set_state(1,"fallback")
+        task.next_due[1]=400
+        task.set_state(2,"fallback")
+        task.next_due[2]=90
+        self.wb.upstream_status.status.return_value={"ready":False}
+        with patch("mediahub.inbox_realtime.time.monotonic",return_value=100),patch(
+                "mediahub.inbox_realtime.catalog.accounts") as directory,patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            directory.assert_not_called()
+            worker.assert_not_called()
+            self.assertEqual(task.next_due,{1:400})
+            self.assertNotIn(2,task.states)
+            self.wb.upstream_status.status.return_value={"ready":True}
+            directory.return_value=[{"id":1,"status":"active"}]
+            task.tick(self.wb)
+            worker.assert_not_called()
+            self.assertEqual(task.next_due[1],400)
+            task.configure(False)
+            task.tick(self.wb)
+            task.configure(True)
+            task.tick(self.wb)
+            worker.assert_not_called()
+            self.assertEqual(task.next_due[1],400)
+        with patch("mediahub.inbox_realtime.time.monotonic",return_value=401),patch(
+                "mediahub.inbox_realtime.catalog.accounts",return_value=[{"id":1,"status":"active"}]),patch(
+                "mediahub.inbox_realtime.threading.Thread") as worker:
+            task.tick(self.wb)
+            worker.assert_called_once()
+
+    def test_confirmed_removed_account_drops_cooldown(self):
+        task=InboxRealtime(self.path)
+        task.configure(True)
+        task.set_state(1,"fallback")
+        task.next_due[1]=400
+        with patch("mediahub.inbox_realtime.time.monotonic",return_value=100),patch(
+                "mediahub.inbox_realtime.catalog.accounts",return_value=[]):
+            task.tick(self.wb)
+        self.assertEqual(task.next_due,{})
+        self.assertEqual(task.public()["accounts"],[])
