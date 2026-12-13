@@ -61,3 +61,16 @@ class UpstreamStatusTest(unittest.TestCase):
             s.exited=True
             self.assertFalse(s.status(max_age=2)["ready"])
             self.assertEqual(health.call_count,4)
+
+    def test_restart_invalidates_inflight_success_and_does_not_cache_it(self):
+        s=UpstreamStatus(8000)
+        def old_health(port):
+            s.set("starting","重新启动")
+            return True
+        with patch("mediahub.upstream_status.probe",side_effect=old_health):
+            result=s.status(max_age=2)
+            self.assertFalse(result["ready"])
+            self.assertEqual(result["phase"],"starting")
+        with patch("mediahub.upstream_status.probe",return_value=True) as check:
+            self.assertTrue(s.status(max_age=2)["ready"])
+            check.assert_called_once_with(8000)
