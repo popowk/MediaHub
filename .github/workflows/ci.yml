@@ -135,6 +135,7 @@ jobs:
           name: workbench-preview
           path: browser-preview/
           if-no-files-found: warn
+          retention-days: 7
 
   publish-dispatch:
     needs: [test, browser]

@@ -6,11 +6,13 @@ on:
       - '.github/workflows/release-cleanup.yml'
       - 'packaging/prune_releases.py'
       - 'packaging/prune_branches.py'
+      - 'packaging/prune_artifacts.py'
   workflow_dispatch:
   schedule:
     - cron: '35 3 * * *'
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: mediahub-desktop-kits
   cancel-in-progress: false
@@ -33,3 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python packaging/prune_branches.py
+      - name: Clean obsolete build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python packaging/prune_artifacts.py
