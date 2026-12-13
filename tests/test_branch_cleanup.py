@@ -77,7 +77,7 @@ class BranchCleanupTest(unittest.TestCase):
 
     def test_followup_integration_allowlist_is_exact(self):
         self.assertEqual(cleanup.INTEGRATION_SHA,
-                         "d1dae1457958557a409c48a8bf2e1ab3313d7baa")
+                         "7d1fe15d09a217a238fdbc6a9d93994cc3d8381c")
         self.assertEqual(cleanup.SUPERSEDED[39],
                          ("fix/xhs-status-request-scope",
                           "567076dea068ce9828178676952d9a512d09027d"))
@@ -85,3 +85,5 @@ class BranchCleanupTest(unittest.TestCase):
                          ("chore/final-unused-import-cleanup",
                           "b8dd60f84317f980662936552c81b60c1e80e828"))
         self.assertTrue({9,19,26,32}.isdisjoint(cleanup.SUPERSEDED))
+        self.assertEqual(cleanup.SUPERSEDED[70],("fix/dm-independent-endpoint-refill","d7671f41920871642b72261c21c4cb59e0917cdc"))
+        self.assertTrue({68,69,70,71,72}.issubset(cleanup.SUPERSEDED))

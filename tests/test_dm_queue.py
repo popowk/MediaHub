@@ -657,3 +657,28 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(message_identity(row),message_identity(dict(platform="xhs",account_id=2,conv_id="c",msg_id="m")))
             self.assertEqual(len(statements),1)
             self.assertIn("WHERE id=1",statements[0])
+
+    def test_verified_duplicate_recovers_empty_original_body_only(self):
+        from mediahub.dm_queue import dm_message, message_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"xhs",1,"c","m",123,"in",""),
+                    (2,"xhs",2,"c","m",123,"in","wrong account"),
+                    (3,"xhs",1,"other","m",123,"in","wrong thread"),
+                    (4,"xhs",1,"c","m",123,"out","wrong direction"),
+                    (5,"xhs",1,"c","m",123,"in","recovered body"),
+                    (6,"xhs",1,"c","m",123,"in","later duplicate")])
+            queued={"platform":"xhs","account":"1","source_id":1,"event_time":123,
+                    "event_id":message_identity(dict(platform="xhs",account_id=1,conv_id="c",msg_id="m"))}
+            result=dm_message(source,queued)
+            self.assertIn("recovered body",result)
+            self.assertNotIn("wrong",result)
+            self.assertNotIn("later duplicate",result)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("UPDATE dmmessage SET text='original body' WHERE id=1")
+            result=dm_message(source,queued)
+            self.assertIn("original body",result)
+            self.assertNotIn("recovered body",result)

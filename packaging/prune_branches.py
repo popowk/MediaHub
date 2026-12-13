@@ -5,10 +5,10 @@ from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
 # These exact branch heads were verified file-by-file at the integration
-# commits for #38, #40 and #42. #19, #26 and #32 remain excluded because
+# commits for #38, #40, #42 and #74. #19, #26 and #32 remain excluded because
 # their branch tips or implementations differ from the integrated versions.
 # The newest covering commit must remain in main's history.
-INTEGRATION_SHA="d1dae1457958557a409c48a8bf2e1ab3313d7baa"
+INTEGRATION_SHA="7d1fe15d09a217a238fdbc6a9d93994cc3d8381c"
 SUPERSEDED={
     28:("fix/recover-interrupted-pr-ci","fab9e4c3a5613a2851681e2980348d88df8d8ce6"),
     29:("fix/gateway-stream-error-attribution","94dea409a140ac17cb97a7cd2de53aa7a2ed1318"),
@@ -19,6 +19,11 @@ SUPERSEDED={
     37:("fix/resume-interrupted-update-download","168f3be0bbd6cbb31cf9433c41fc25a323a21082"),
     39:("fix/xhs-status-request-scope","567076dea068ce9828178676952d9a512d09027d"),
     41:("chore/final-unused-import-cleanup","b8dd60f84317f980662936552c81b60c1e80e828"),
+    68:("fix/xhs-logout-wake-guard","932303185e3b7923cddb3a2d10dcf0a50dd5d92f"),
+    69:("fix/douyin-local-transport-recovery","c24fe248c841c47c7b776bed53571ce527f3eb14"),
+    70:("fix/dm-independent-endpoint-refill","d7671f41920871642b72261c21c4cb59e0917cdc"),
+    71:("fix/dm-delivery-stage-timing","04a26d53f8ceac94d32a756e1ee865433ec6f0e8"),
+    72:("fix/channels-batch-message-dedup","37c6dd659d5360e0c86b507008b09a1c5beb2319"),
 }
 
 def integrated(root):
