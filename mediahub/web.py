@@ -40,6 +40,7 @@ from .settings import ModelSettings
 from .shared_ai import SharedAI,bridge_request
 from .native_gateway import native_request, safe_route
 from .transport_diagnostics import TransportDiagnostics
+from .workbench_page import render_page
 from .schedules import Schedules
 from .account_sync import AccountSync
 from .alerts import Alerts
@@ -477,7 +478,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.send_header("Cache-Control","no-store")
                     self.end_headers()
                 elif parts.path == "/":
-                    self.response(PAGE.read_bytes(), content_type="text/html; charset=utf-8")
+                    self.response(render_page(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/runtime":
