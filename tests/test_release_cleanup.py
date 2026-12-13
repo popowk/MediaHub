@@ -94,3 +94,31 @@ class ReleaseCleanupTest(unittest.TestCase):
             prune.main()
             self.assertFalse(any("DELETE" in c.args for c in api.call_args_list))
             cleanup.assert_called_once_with(f"repos/{prune.REPO}/releases",[new],{})
+
+    def test_only_exact_obsolete_draft_is_eligible(self):
+        ident,(tag,sha,updated)=next(iter(prune.OBSOLETE_DRAFTS.items()))
+        old={**item(ident,tag,None,draft=True),"target_commitish":sha,"updated_at":updated}
+        self.assertTrue(prune.obsolete_draft(old))
+        for altered in ({"id":1},{"tag_name":"v0.1.509-dev"},{"target_commitish":"b"*40},
+                        {"updated_at":"later"},{"draft":False},{"published_at":"published"}):
+            self.assertFalse(prune.obsolete_draft({**old,**altered}))
+
+    def test_obsolete_draft_cleanup_requires_verified_newer_release(self):
+        from unittest.mock import patch
+        ident,(tag,sha,updated)=next(iter(prune.OBSOLETE_DRAFTS.items()))
+        old={**item(ident,tag,None,draft=True),"target_commitish":sha,"updated_at":updated}
+        new={**item(2,"v0.1.589-dev","2026-12-13"),"target_commitish":"a"*40}
+        tags={new["tag_name"]:"a"*40}
+        path=f"repos/{prune.REPO}/releases"
+        def git(*args):
+            ref=args[-1]
+            return tags[new["tag_name"]]+"\t"+ref if ref.endswith(new["tag_name"]) else ""
+        for candidate,current,ancestry,expected in [
+                (old,new,True,True),(old,new,False,False),
+                ({**old,"updated_at":"later"},new,True,False),
+                (old,{**new,"assets":[]},True,False)]:
+            with self.subTest(expected=expected),patch.object(prune,"api",side_effect=[candidate,current,None]) as api,patch.object(
+                    prune,"git",side_effect=git),patch.object(prune,"ancestor",return_value=ancestry):
+                self.assertEqual(prune.prune_obsolete_draft(path,old,new,tags,"a"*40),expected)
+                deletes=[c for c in api.call_args_list if "DELETE" in c.args]
+                self.assertEqual(len(deletes),int(expected))

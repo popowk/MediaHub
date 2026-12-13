@@ -1,5 +1,5 @@
 """Retain the newest complete MediaHub release per update channel.
-Delete old release tags and orphaned generated dev tags; preserve drafts, unknown tags and newer builds.
+Delete old release tags and orphaned generated dev tags; preserve unknown drafts, unknown tags and newer builds.
 Run with GH_TOKEN and GITHUB_REPOSITORY in trusted repository CI.
 """
 from __future__ import annotations
@@ -13,6 +13,10 @@ REQUIRED = {"mediahub-source.zip", "SHA256SUMS.txt",
             "MediaHub-macOS.dmg", "MediaHub-Windows-Setup.exe"}
 TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-dev(?:\.[0-9a-f]{12})?)?")
 REPO = "popowk/MediaHub"
+
+# Explicitly reviewed abandoned draft, never a blanket draft-deletion policy.
+OBSOLETE_DRAFTS = {476581961: ("v0.1.508-dev", "57545ac78d289208755adec9921692f2bb481af3",
+                               "2026-12-10T11:41:00Z")}
 
 
 def channel(item):
@@ -140,6 +144,47 @@ def prune_tags(path,keep,deleted):
             if known or orphan_dev:
                 delete_tag(old,sha)
 
+
+def obsolete_draft(item):
+    expected=OBSOLETE_DRAFTS.get(item.get("id"))
+    return (expected is not None and item.get("draft") is True
+            and not item.get("published_at")
+            and (item.get("tag_name"),item.get("target_commitish"),item.get("updated_at"))==expected)
+
+
+def prune_obsolete_draft(path, old, retained, tags, verified_sha):
+    # The publishing and cleanup workflows share a concurrency group.
+    # Re-read the exact draft and newer complete release before deleting.
+    candidate=api(path+"/"+str(old["id"]))
+    current=api(path+"/"+str(retained["id"]))
+    if (not obsolete_draft(candidate) or channel(current)!="dev"
+            or current.get("tag_name")!=retained["tag_name"]
+            or current.get("target_commitish")!=verified_sha
+            or not complete(current)):
+        return False
+    old_name=candidate["tag_name"]
+    new_name=current["tag_name"]
+    if tuple(map(int,TAG.fullmatch(old_name).groups()))>=tuple(map(int,TAG.fullmatch(new_name).groups())):
+        return False
+    ref="refs/tags/"+new_name
+    if git("ls-remote","--refs","origin",ref)!=tags[new_name]+"\t"+ref:
+        return False
+    old_sha=candidate["target_commitish"]
+    old_ref="refs/tags/"+old_name
+    remote=git("ls-remote","--refs","origin",old_ref)
+    if old_name in tags:
+        if (remote!=tags[old_name]+"\t"+old_ref or git("rev-parse",old_ref)!=tags[old_name]
+                or tag_commit(old_name)!=old_sha):
+            return False
+    elif remote:
+        return False
+    if not ancestor(old_sha,verified_sha):
+        return False
+    api(path+"/"+str(candidate["id"]),"-X","DELETE")
+    print("Deleted verified obsolete draft and assets:",old_name,flush=True)
+    return True
+
+
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise RuntimeError("release cleanup is restricted to MediaHub")
@@ -184,6 +229,11 @@ def main():
         api(path+"/"+str(old["id"]), "-X", "DELETE")
         print("Deleted old release and assets:", old["tag_name"], flush=True)
         deleted[old["tag_name"]]=channel(old)
+    latest_dev=next((r for r in keep if channel(r)=="dev"),None)
+    if latest_dev:
+        for old in releases:
+            if obsolete_draft(old) and prune_obsolete_draft(path,old,latest_dev,tags,verified[latest_dev["id"]]):
+                deleted[old["tag_name"]]="dev"
     if keep:
         prune_tags(path,keep,deleted)
 
