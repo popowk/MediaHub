@@ -634,6 +634,13 @@ def main():
                       queries[1].resolve(["2026 INFO 最新日志"]);await Promise.all([first,second]);
                       if(document.querySelector("#log-view").textContent!=="2026 INFO 最新日志")throw Error("latest log read lost");
                     }finally{request=original;}}""")
+                page.evaluate("""async()=>{const original=request;let signal;
+                    request=async (url,options)=>{if(!url.startsWith("/api/logs?"))return original(url,options);
+                        signal=options.signal;return new Promise((resolve,reject)=>signal.addEventListener("abort",()=>reject(new DOMException("Aborted","AbortError")),{once:true}));};
+                    try{const pending=logLoad();if(document.querySelector("#log-view").getAttribute("aria-busy")!=="true")throw Error("busy state missing");
+                        cancelLogRead();await pending;
+                        if(!signal.aborted||document.querySelector("#log-view").getAttribute("aria-busy")!=="false")throw Error("log cancellation did not release read");
+                    }finally{request=original;}}""")
                 page.unroute("**/api/logs?*")
                 page.locator('.nav-button[data-tab="settings-view"]').click()
                 expect(page.locator("#settings-model")).to_be_visible()
