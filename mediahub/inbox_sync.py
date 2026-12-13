@@ -209,9 +209,12 @@ class InboxSync:
         # Compare the latest known real message with the conversation summary.
         # A placeholder is not a history record. Prefer changed conversations,
         # then recent threads whose history has never been filled.
+        # The caller only distinguishes fewer than ten from at least ten.
+        # Stop counting at ten; keep the exact latest timestamp separately.
         return catalog.rows(wb.source,"""SELECT c.conv_id,c.last_time,
-            (SELECT COUNT(*) FROM dmmessage m WHERE m.account_id=c.account_id
-             AND m.platform=c.platform AND m.conv_id=c.conv_id AND m.msg_id NOT LIKE 'last:%') AS known,
+            (SELECT COUNT(*) FROM (SELECT 1 FROM dmmessage m WHERE m.account_id=c.account_id
+             AND m.platform=c.platform AND m.conv_id=c.conv_id AND m.msg_id NOT LIKE 'last:%'
+             LIMIT 10)) AS known,
             (SELECT MAX(m.create_time) FROM dmmessage m WHERE m.account_id=c.account_id
              AND m.platform=c.platform AND m.conv_id=c.conv_id AND m.msg_id NOT LIKE 'last:%') AS newest
             FROM dmconversation c WHERE c.account_id=? AND c.platform=?
