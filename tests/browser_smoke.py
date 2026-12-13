@@ -689,12 +689,15 @@ def main():
                 expect(page.locator("#network-message")).to_contain_text("配置已保存")
                 assert page.evaluate("""()=>{const shell=document.querySelector(".shell"),main=shell.querySelector("main");return Math.abs(main.getBoundingClientRect().top-shell.getBoundingClientRect().top)<=1;}"""), "short desktop page is vertically centered"
                 page.screenshot(path=str(out/"settings-network.png"),full_page=True)
+                # Poll only the visible settings pane; no request while another page is active.
+                assert page.evaluate("""async()=>{const original=request;let n=0;request=async (...args)=>{if(args[0]==="/api/network"){n++;return {enabled:false,port:8001};}return original(...args);};try{await networkStatusTick();return n;}finally{request=original;}}""")==1
                 # No external sends: only mock the safe local target listing.
                 page.route("**/api/notifications",lambda route: route.fulfill(json=[
                     {"name":"测试 A","signed":False,"dm_enabled":True,"platform":"douyin","account":"1"},
                     {"name":"测试 B","provider":"dingtalk","signed":False,"dm_enabled":False,"platform":"","account":""}]))
                 page.locator('.nav-button[data-tab="notify-view"]').click()
                 expect(page.locator("#notify-feishu")).to_be_visible()
+                assert page.evaluate("""async()=>{const original=request;let n=0;request=async (...args)=>{if(args[0]==="/api/network"){n++;return {enabled:false,port:8001};}return original(...args);};try{await networkStatusTick();return n;}finally{request=original;}}""")==0
                 expect(page.locator("#targets input")).to_have_count(2)
                 expect(page.locator("#notify-test")).to_be_disabled()
                 expect(page.locator("#targets")).to_contain_text("运营账号 A")

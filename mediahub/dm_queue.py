@@ -54,40 +54,49 @@ def dm_message(source, queued):
                 # CreatorHub rewrites some conversation histories, so an
                 # original row pointer may disappear or be reused. Match the
                 # stable platform message identity before displaying any text.
+                selected=None
+                text=None
                 with closing(source_candidates(db,queued)) as candidates:
                     for item in candidates:
                         if (item["direction"]=="in" and item["platform"]==platform
                                 and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
                                 and message_identity(item)==queued["event_id"]):
-                            text=display_message(platform,item["text"])
-                            if isinstance(text,str) and text.strip():
-                                phones=phone_details(text)
-                                body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
-                            else:
-                                body="非文本消息或平台未返回正文，请前往账号后台查看"
-                            # Resolve the nickname only after verifying the message
-                            # identity, and scope the conversation to the same
-                            # platform and account. Never guess from other accounts.
-                            try:
-                                peer=db.execute("""SELECT peer_nickname FROM dmconversation
-                                    WHERE platform=? AND account_id=? AND conv_id=?
-                                    ORDER BY id DESC LIMIT 1""",
-                                    (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                                if peer and isinstance(peer["peer_nickname"],str):
-                                    customer=clean_nickname(peer["peer_nickname"]) or customer
-                                if customer=="未知客户":
-                                    has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
-                                    peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
-                                        WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
-                                        ORDER BY c.id DESC LIMIT 1""",
-                                        (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                                    if peer:
-                                        customer=clean_nickname(peer["peer_nickname"]) or customer
-                            except sqlite3.Error:
-                                # Older or incomplete source databases can still
-                                # deliver the verified message without a nickname.
-                                pass
-                            break
+                            candidate=display_message(platform,item["text"])
+                            if selected is None:
+                                selected=item
+                            if isinstance(candidate,str) and candidate.strip():
+                                selected=item
+                                text=candidate
+                                break
+                if selected is not None:
+                    item=selected
+                    if text is not None:
+                        phones=phone_details(text)
+                        body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
+                    else:
+                        body="非文本消息或平台未返回正文，请前往账号后台查看"
+                    # Resolve the nickname only after verifying the message
+                    # identity, and scope the conversation to the same
+                    # platform and account. Never guess from other accounts.
+                    try:
+                        peer=db.execute("""SELECT peer_nickname FROM dmconversation
+                            WHERE platform=? AND account_id=? AND conv_id=?
+                            ORDER BY id DESC LIMIT 1""",
+                            (item["platform"],item["account_id"],item["conv_id"])).fetchone()
+                        if peer and isinstance(peer["peer_nickname"],str):
+                            customer=clean_nickname(peer["peer_nickname"]) or customer
+                        if customer=="未知客户":
+                            has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
+                            peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
+                                WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
+                                ORDER BY c.id DESC LIMIT 1""",
+                                (item["platform"],item["account_id"],item["conv_id"])).fetchone()
+                            if peer:
+                                customer=clean_nickname(peer["peer_nickname"]) or customer
+                    except sqlite3.Error:
+                        # Older or incomplete source databases can still
+                        # deliver the verified message without a nickname.
+                        pass
         except (OSError,sqlite3.OperationalError):
             # Source unavailable or temporarily locked is not an empty message.
             # The caller can safely retry preparation before any remote send.
@@ -414,7 +423,6 @@ class DMQueue:
             sent_at=None
             send_started_at=None
             send_elapsed_ms=None
-            started=None
             try:
                 if r["queued_at"] is not None:
                     message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
