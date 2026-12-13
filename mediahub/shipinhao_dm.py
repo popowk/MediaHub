@@ -106,6 +106,7 @@ def direction(row,self_uid,peer_uid):
 
 def normalize(rows,profiles,self_uid):
     groups=defaultdict(dict)
+    conflicts=set()
     for row in rows:
         if not isinstance(row,dict):
             continue
@@ -123,10 +124,31 @@ def normalize(rows,profiles,self_uid):
         kind="text" if isinstance(body,str) else "nontext"
         if not isinstance(body,str):
             body=""
-        groups[conv][mid]={"msg_id":mid,"direction":direction(row,self_uid,peer),
-                           "text":body[:16000],"msg_type":kind,"create_time":stamp}
+        candidate={"msg_id":mid,"direction":direction(row,self_uid,peer),
+                   "text":body[:16000],"msg_type":kind,"create_time":stamp}
+        key=(conv,mid)
+        if key in conflicts:
+            continue
+        existing=groups[conv].get(mid)
+        if existing is not None:
+            # History and incremental reads may overlap. Retain verified
+            # direction and known content rather than accepting a sparse copy.
+            # Contradictory timestamps/directions are not safe to notify.
+            known={existing["direction"],candidate["direction"]}-{"unknown"}
+            if existing["create_time"]!=stamp or len(known)>1:
+                conflicts.add(key)
+                groups[conv].pop(mid,None)
+                continue
+            if known:
+                candidate["direction"]=next(iter(known))
+            if not candidate["text"].strip() and existing["text"].strip():
+                candidate["text"]=existing["text"]
+                candidate["msg_type"]=existing["msg_type"]
+        groups[conv][mid]=candidate
     output=[]
     for conv,by_id in groups.items():
+        if not by_id:
+            continue
         messages=sorted(by_id.values(),key=lambda m:(m["create_time"],m["msg_id"]))[-100:]
         latest=messages[-1]
         info=profiles.get(conv,{})
