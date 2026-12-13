@@ -14,6 +14,9 @@ def pr(n=1,head="fix/a",sha="a",**kw):
 class AutomationTest(unittest.TestCase):
     def test_trusted_and_held(self):
         self.assertTrue(a.eligible(pr()))
+        self.assertTrue(a.eligible(pr(head="refactor/tested")))
+        self.assertFalse(a.eligible(pr(head="refactor/tested",draft=True)))
+        self.assertFalse(a.eligible(pr(head="unknown/tested")))
         self.assertFalse(a.eligible(pr(labels=[{"name":"hold"}])))
         self.assertFalse(a.eligible(pr(user={"login":"other"})))
         self.assertFalse(a.eligible(pr(draft=True)))

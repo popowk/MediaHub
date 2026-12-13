@@ -827,6 +827,13 @@ def main():
                 page.set_viewport_size({"width":390,"height":844})
                 page.screenshot(path=str(out/"overview-mobile.png"),full_page=True)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "mobile page overflows"
+                # Each MediaHub top-level page must remain navigable at phone width.
+                for tab in ("account-list","work-list","inbox-view","notify-view","logs-view","settings-view"):
+                    page.locator(f'.nav-button[data-tab="{tab}"]').click()
+                    expect(page.locator(f"#view-{tab}")).to_be_visible()
+                    expect(page.locator(f'.nav-button[data-tab="{tab}"]')).to_have_attribute("aria-current","page")
+                    page.screenshot(path=str(out/f"{tab}-mobile.png"),full_page=True)
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), f"{tab} mobile page overflows"
                 assert not errors, errors
                 browser.close()
         finally:

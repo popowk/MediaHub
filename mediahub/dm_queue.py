@@ -145,7 +145,8 @@ class DMQueue:
                     PRIMARY KEY(route_id,event_id)
                 );
                 CREATE INDEX IF NOT EXISTS dm_due ON dm_delivery(status,due_at);
-                CREATE INDEX IF NOT EXISTS dm_event_time ON dm_delivery(event_time DESC);
+                CREATE INDEX IF NOT EXISTS dm_event_fifo ON dm_delivery(event_time);
+                DROP INDEX IF EXISTS dm_event_time;
                 CREATE INDEX IF NOT EXISTS dm_pending_route_order ON dm_delivery(route_id,event_time) WHERE status='pending';
                 CREATE TABLE IF NOT EXISTS dm_cursor (
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
