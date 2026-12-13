@@ -55,3 +55,29 @@ class LocalTransportRecoveryTests(unittest.TestCase):
             self.task.run(self.wb,1,threading.Event())
             factory.return_value.request.assert_not_called()
             self.assertEqual(self.task.next_due[1],400)
+
+    def test_shutdown_during_connect_does_not_submit_subscription(self):
+        stop=threading.Event()
+        self.task.workers[1]=(stop,Mock())
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as factory:
+            conn=factory.return_value
+            conn.connect.side_effect=self.task.shutdown
+            self.task.run(self.wb,1,stop)
+            conn.request.assert_not_called()
+            conn.getresponse.assert_not_called()
+            conn.close.assert_called_once()
+        self.assertFalse(self.task.stream_sockets)
+        self.assertNotIn(1,self.task.next_due)
+
+    def test_cancel_during_request_interrupts_registered_transport(self):
+        stop=threading.Event()
+        self.task.workers[1]=(stop,Mock())
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as factory:
+            conn=factory.return_value
+            conn.request.side_effect=lambda *args,**kwargs:self.task.configure(False)
+            self.task.run(self.wb,1,stop)
+            conn.sock.shutdown.assert_called_once()
+            conn.getresponse.assert_not_called()
+            conn.close.assert_called_once()
+        self.assertFalse(self.task.stream_sockets)
+        self.assertNotIn(1,self.task.next_due)

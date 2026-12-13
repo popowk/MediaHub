@@ -28,11 +28,13 @@ class UpstreamStatus:
         self._probe_lock=threading.Lock()
         self._probe_at=float("-inf")
         self._probe_ready=False
+        self._generation=0
 
     def set(self,phase,message,exit_code=None):
         with self.lock:
             self.phase,self.message,self.exit_code=phase,message,exit_code
             self._probe_at=float("-inf")
+            self._generation+=1
 
     def output(self,line):
         # Recognize fixed startup milestones, never publish raw upstream output.
@@ -65,14 +67,20 @@ class UpstreamStatus:
                 exited=self.managed and self.exited
                 cached=max_age>0 and time.monotonic()-self._probe_at<max_age
                 ready=self._probe_ready
+                generation=self._generation
             if exited:
                 ready=False
             elif not cached:
                 ready=probe(self.port)
                 with self.lock:
-                    self._probe_ready=ready
-                    self._probe_at=time.monotonic()
+                    if generation==self._generation:
+                        self._probe_ready=ready
+                        self._probe_at=time.monotonic()
         with self.lock:
+            # A startup milestone or restart may invalidate a probe while
+            # the network call is in flight. Do not publish its stale result.
+            if generation!=self._generation:
+                ready=False
             if ready and not (self.managed and self.exited):
                 phase,message="ready","CreatorHub 后台已就绪"
                 self.phase,self.message=phase,message

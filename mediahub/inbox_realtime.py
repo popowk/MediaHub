@@ -187,15 +187,21 @@ class InboxRealtime:
             except ConnectionRefusedError:
                 delay=LOCAL_REFUSED_RETRY_SECONDS
                 return
-            conn.request("GET",f"/api/dm/stream?account_id={ident}",
-                         headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
-            # Capture the transport before getresponse: http.client can
-            # detach it for Connection: close while the response owns it.
+            # Register the connected socket before submitting the request.
+            # Cancellation during TCP connect must not start a subscription;
+            # cancellation during the send can now interrupt its transport.
+            # Do not hold the receiver lock across network I/O.
             with self.lock:
-                if stop.is_set() or wb.stop_event.is_set():
+                if stop.is_set() or self.closed or wb.stop_event.is_set():
                     return
                 if conn.sock is not None:
                     self.stream_sockets[ident]=(stop,conn.sock)
+            if stop.is_set() or wb.stop_event.is_set():
+                return
+            conn.request("GET",f"/api/dm/stream?account_id={ident}",
+                         headers={"Accept":"text/event-stream","Connection":"close","User-Agent":"MediaHub-Background-DM/1"})
+            if stop.is_set() or wb.stop_event.is_set():
+                return
             response=conn.getresponse()
             if stop.is_set() or wb.stop_event.is_set():
                 return
