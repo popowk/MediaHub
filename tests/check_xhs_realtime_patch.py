@@ -66,6 +66,33 @@ async def test_push_interrupts_idle_reconnect(changed):
     assert not obj._wake_signals
 
 
+async def test_logout_suspends_pending_wake(changed):
+    cls=next(n for n in ast.parse(changed).body if isinstance(n,ast.ClassDef) and n.name=="XhsDmAutomation")
+    method=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="_schedule_wake")
+    ns={"asyncio":asyncio}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),"<logout-wake>","exec"),ns)
+    calls=[]
+    async def callback(account,reason):
+        calls.append((account,reason))
+    obj=SimpleNamespace(_wake_callback=callback,_pending_wakes={},_wake_tasks={},
+        _wake_signals={},_realtime_status={1:{"state":"logged_out"}},cfg=SimpleNamespace(engine=SimpleNamespace(xhs_dm_realtime_enabled=True)))
+    wake=ns["_schedule_wake"]
+    wake(obj,1,"push",delay=0.1)
+    wake(obj,1,"reconnect",delay=0.1)
+    assert not obj._wake_tasks
+    obj._realtime_status[1]={"state":"reconnecting"}
+    wake(obj,1,"push",delay=0.1)
+    await asyncio.sleep(0)
+    task=obj._wake_tasks[1]
+    obj._realtime_status[1]={"state":"logged_out"}
+    await asyncio.wait_for(task,2)
+    assert not calls and not obj._wake_tasks and not obj._pending_wakes and not obj._wake_signals
+    obj._realtime_status[1]={"state":"connected","connected":True}
+    wake(obj,1,"push",delay=0.1)
+    await asyncio.wait_for(obj._wake_tasks[1],2)
+    assert calls==[(1,"push")]
+
+
 def main(root):
     for relative,sha,edits in PATCHES:
         raw=(root/relative).read_bytes()
@@ -167,6 +194,16 @@ def main(root):
                     assert transform_wake_priority(variant,sha,edits,relative)==(expected,"applied")
             asyncio.run(test_push_interrupts_idle_reconnect(priority))
             asyncio.run(test_coalescing(priority))
+            from mediahub.xhs_realtime_patch import transform_logout_wake
+            guarded,state=transform_logout_wake(priority,sha,edits,relative)
+            assert state=="applied",(relative,state)
+            assert transform_logout_wake(raw,sha,edits,relative)==(guarded,"applied")
+            assert transform_logout_wake(guarded,sha,edits,relative)==(None,"already_fixed")
+            assert transform_logout_wake(guarded+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+            assert transform_logout_wake(priority.replace(b"\n",b"\r\n"),sha,edits,relative)==(guarded.replace(b"\n",b"\r\n"),"applied")
+            asyncio.run(test_logout_suspends_pending_wake(guarded))
+            asyncio.run(test_push_interrupts_idle_reconnect(guarded))
+            asyncio.run(test_coalescing(guarded))
         else:
             assert priority is None and state=="already_fixed"
         assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)

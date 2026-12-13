@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 from pathlib import Path
@@ -142,7 +142,7 @@ class DMQueue:
                 );
             """)
             columns={r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}
-            for column in ("source_id","queued_at","sent_at"):
+            for column in ("source_id","queued_at","sent_at","send_started_at","send_elapsed_ms"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE dm_delivery ADD COLUMN {column} INTEGER")
             # An interrupted send might have reached the robot: do not repeat blindly.
@@ -156,7 +156,7 @@ class DMQueue:
     def list(self, limit=100):
         with closing(self.connect()) as db:
             return [dict(r) for r in db.execute(
-                "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at FROM dm_delivery "
+                "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at,send_started_at,send_elapsed_ms FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
 
     def health(self):
@@ -272,10 +272,11 @@ class DMQueue:
             self._last_scan_at=scan_at
         return added
 
-    def drain(self, notifications, limit=10, source=None):
+    def _ready_batches(self, notifications, limit, excluded=()):
         now = int(time.time())
         routes = notifications.routes()
         ids = [r["route_id"] for r in routes.values()]
+        eligible = [r["route_id"] for r in routes.values() if r["url"] not in excluded]
         with closing(self.connect()) as db, db:
             if notifications.secure_storage:
                 # Avoid entering a SQLite write transaction on every idle
@@ -285,9 +286,9 @@ class DMQueue:
                     where+=" AND route_id NOT IN ("+",".join("?" for _ in ids)+")"
                 if db.execute(f"SELECT 1 FROM dm_delivery WHERE {where} LIMIT 1",ids).fetchone():
                     db.execute(f"UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' WHERE {where}",ids)
-            if not ids:
-                return 0
-            marks = ",".join("?" for _ in ids)
+            if not eligible:
+                return {}
+            marks = ",".join("?" for _ in eligible)
             # Give each active route one eligible message before taking a
             # second from a busy route, so backlog cannot monopolize a batch.
             rows = db.execute(f"""WITH ranked AS (
@@ -295,9 +296,9 @@ class DMQueue:
                 FROM dm_delivery WHERE status='pending' AND due_at<=?
                 AND route_id IN ({marks}))
                 SELECT * FROM ranked ORDER BY route_rank,event_time,route_id LIMIT ?""",
-                (now,*ids,limit)).fetchall()
+                (now,*eligible,limit)).fetchall()
         if not rows:
-            return 0
+            return {}
         # Group by the actual validated endpoint, not a user-visible alias.
         # Multiple rules targeting the same robot must stay serial. Never
         # persist or log the endpoint key; configuration is rechecked per send.
@@ -307,12 +308,66 @@ class DMQueue:
             batches.setdefault(endpoints[row["route_id"]],[]).append(row)
         for batch in batches.values():
             batch.sort(key=lambda row:row["event_time"])
+        return batches
+
+    def drain(self, notifications, limit=10, source=None):
+        batches=self._ready_batches(notifications,limit)
+        if not batches:
+            return 0
         if len(batches)==1:
             return self._drain_endpoint(notifications,next(iter(batches.values())),source)
         with ThreadPoolExecutor(max_workers=min(4,len(batches)),thread_name_prefix="dm-webhook") as pool:
             tasks=[pool.submit(self._drain_endpoint,notifications,batch,source)
                    for batch in batches.values()]
             return sum(task.result() for task in tasks)
+
+    def drain_live(self, notifications, limit=10, source=None, stop_event=None):
+        """Refill free endpoints while another is slow, within a bounded batch.
+
+        The workbench still owns the global notification lock for the whole
+        call. At most four endpoint workers and one message per endpoint are
+        in flight. No new work is admitted after shutdown or the batch budget.
+        """
+        if limit<=0 or (stop_event is not None and stop_event.is_set()):
+            return 0
+        batches=self._ready_batches(notifications,limit)
+        if not batches:
+            return 0
+        active={}
+        blocked=set()
+        admitted=0
+        sent=0
+        with ThreadPoolExecutor(max_workers=4,thread_name_prefix="dm-webhook") as pool:
+            while True:
+                if (admitted<limit and len(active)<4
+                        and not (stop_event is not None and stop_event.is_set())):
+                    for endpoint,rows in batches.items():
+                        if admitted>=limit or len(active)>=4:
+                            break
+                        if endpoint in active or endpoint in blocked:
+                            continue
+                        active[endpoint]=pool.submit(self._drain_endpoint,notifications,rows[:1],source)
+                        admitted+=1
+                if not active:
+                    break
+                completed,_=wait(tuple(active.values()),timeout=1,return_when=FIRST_COMPLETED)
+                for endpoint,future in list(active.items()):
+                    if future in completed:
+                        del active[endpoint]
+                        count=future.result()
+                        sent+=count
+                        # Don't repeatedly admit an unavailable or failed
+                        # endpoint in this batch; leave its normal retry policy.
+                        if not count:
+                            blocked.add(endpoint)
+                if (admitted<limit and len(active)<4
+                        and not (stop_event is not None and stop_event.is_set())):
+                    batches=self._ready_batches(notifications,limit-admitted,set(active)|blocked)
+                    if not active and not batches:
+                        break
+                else:
+                    batches={}
+        return sent
 
     def _drain_endpoint(self, notifications, rows, source):
         count = 0
@@ -329,7 +384,7 @@ class DMQueue:
                                "WHERE route_id=? AND event_id=? AND status='pending'",key)
                 continue
             with closing(self.connect()) as db, db:
-                claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1 "
+                claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
                                      "WHERE route_id=? AND event_id=? AND status='pending'",key).rowcount
             if not claimed:
                 continue
@@ -348,11 +403,19 @@ class DMQueue:
                 continue
             status, reason, due = "sent","",0
             sent_at=None
+            send_started_at=None
+            send_elapsed_ms=None
+            started=None
             try:
                 if r["queued_at"] is not None:
                     message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
                     message+="\n本次发送时间："+beijing_time(int(time.time()))
-                deliver(target,message)
+                send_started_at=int(time.time())
+                started=time.monotonic()
+                try:
+                    deliver(target,message)
+                finally:
+                    send_elapsed_ms=max(0,round((time.monotonic()-started)*1000))
                 sent_at=int(time.time())
                 count += 1
             except HTTPError as exc:
@@ -364,6 +427,6 @@ class DMQueue:
             except Exception as exc:
                 status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
-                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=? WHERE route_id=? AND event_id=?",
-                           (status,reason,due,sent_at,*key))
+                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE route_id=? AND event_id=?",
+                           (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
         return count
