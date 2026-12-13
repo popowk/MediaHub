@@ -137,6 +137,7 @@ class DMQueue:
                 );
                 CREATE INDEX IF NOT EXISTS dm_due ON dm_delivery(status,due_at);
                 CREATE INDEX IF NOT EXISTS dm_event_time ON dm_delivery(event_time DESC);
+                CREATE INDEX IF NOT EXISTS dm_pending_route_order ON dm_delivery(route_id,event_time) WHERE status='pending';
                 CREATE TABLE IF NOT EXISTS dm_cursor (
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
@@ -288,15 +289,22 @@ class DMQueue:
                     db.execute(f"UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' WHERE {where}",ids)
             if not eligible:
                 return {}
-            marks = ",".join("?" for _ in eligible)
-            # Give each active route one eligible message before taking a
-            # second from a busy route, so backlog cannot monopolize a batch.
-            rows = db.execute(f"""WITH ranked AS (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY route_id ORDER BY event_time,rowid) AS route_rank
-                FROM dm_delivery WHERE status='pending' AND due_at<=?
-                AND route_id IN ({marks}))
-                SELECT * FROM ranked ORDER BY route_rank,event_time,route_id LIMIT ?""",
-                (now,*eligible,limit)).fetchall()
+            if limit<=0:
+                return {}
+            # Every route can contribute at most limit rows to the final
+            # fair batch. Read bounded prefixes in the existing FIFO order
+            # on one snapshot; avoid ranking the entire pending backlog.
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            ranked=[]
+            for route_id in sorted(set(eligible)):
+                for rank,row in enumerate(db.execute("""SELECT * FROM dm_delivery
+                    WHERE status='pending' AND route_id=? AND due_at<=?
+                    ORDER BY event_time,rowid LIMIT ?""",
+                    (route_id,now,limit)),1):
+                    ranked.append((rank,row["event_time"],route_id,row))
+            ranked.sort(key=lambda entry:entry[:3])
+            rows=[entry[3] for entry in ranked[:limit]]
         if not rows:
             return {}
         # Group by the actual validated endpoint, not a user-visible alias.
