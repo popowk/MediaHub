@@ -97,3 +97,15 @@ body.native-mode #sync{display:none}
 @media(forced-colors:active){.shell main select{appearance:auto;background-image:none}}
 .inbox-nav-unread{margin-left:auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--accent);font-weight:650;white-space:nowrap}.inbox-nav-unread[hidden]{display:none}
 .inbox-conversation-name{position:relative;padding-right:34px}.inbox-conversation-badge{position:absolute;right:0;top:0;background:#d93045;color:white;border-radius:999px;min-width:18px;height:18px;line-height:18px;text-align:center;font-size:11px;padding:0 4px;box-sizing:border-box;vertical-align:middle}.inbox-receive-settings{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}.inbox-receive-settings>summary{display:flex;align-items:center;gap:12px;cursor:pointer;list-style:none;min-height:30px;font-weight:500}.inbox-receive-settings>summary::-webkit-details-marker{display:none}.inbox-receive-settings>summary::after{content:"▾";margin-left:auto;color:var(--muted)}.inbox-receive-settings[open]>summary::after{content:"▴"}.inbox-receive-settings>summary .small{font-weight:400;overflow-wrap:anywhere}.inbox-receive-body{display:grid;gap:0;margin-top:4px}.inbox-receive-body .notice{margin:8px 0 0}.inbox-setting-row{display:grid;grid-template-columns:minmax(160px,270px) minmax(0,1fr);align-items:center;gap:8px 16px;padding:8px 0;border-bottom:1px solid var(--line)}.inbox-setting-row:last-of-type{border-bottom:0}.inbox-setting-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}.inbox-setting-row>.small{overflow-wrap:anywhere;min-width:0}.inbox-setting-controls select{max-width:120px}.inbox-setting-row label{margin:0}@media(max-width:700px){.inbox-setting-row{grid-template-columns:1fr;gap:4px}.inbox-setting-row>.small{padding-left:2px}}
+/* Keep focus visible and actions reachable on narrow workbench pages. */
+.shell main :is(button,a.button,select,input,textarea,summary):focus-visible{outline-offset:2px}
+.table-wrap:focus-within,.inbox-list:focus-within{scroll-padding:4px}
+@media(max-width:560px){
+  .section-title{flex-wrap:wrap}
+  .section-title>*{min-width:0;max-width:100%}
+  .shell main .actions,.shell main .compact,.shell main .filters{min-width:0;max-width:100%}
+  .shell main .actions>*{max-width:100%}
+  .shell main .notice,.shell main [role=status]{overflow-wrap:anywhere}
+  .inbox-compose{flex-wrap:wrap}
+  .inbox-compose textarea{flex-basis:100%;width:100%}
+}

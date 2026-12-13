@@ -33,14 +33,16 @@ def setup(root, force=False):
     env_python = python_path(root)
     marker = root/".venv"/".mediahub-install.json"
     with instance_lock(root/"data"/"setup"):
-        if not env_python.exists():
+        created=not env_python.exists()
+        if created:
             print("Creating MediaHub virtual environment...",flush=True)
             venv.EnvBuilder(with_pip=True).create(root/".venv")
         signature = fingerprint(root)
         current = False
-        if marker.exists() and not force:
+        if not created and marker.exists() and not force:
             try:
-                current = json.loads(marker.read_text(encoding="utf-8")).get("fingerprint")==signature
+                saved=json.loads(marker.read_text(encoding="utf-8"))
+                current=isinstance(saved,dict) and saved.get("fingerprint")==signature
             except (OSError,ValueError):
                 pass
         repair_metadata=False

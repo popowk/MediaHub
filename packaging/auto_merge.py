@@ -6,7 +6,7 @@ import os
 import subprocess
 from prune_releases import REPO, api
 
-PREFIXES=("feat/","fix/","chore/")
+PREFIXES=("feat/","fix/","chore/","refactor/")
 HOLD={"hold","do-not-merge","wip"}
 
 def pages(path):
