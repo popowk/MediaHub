@@ -108,6 +108,7 @@ jobs:
           name: source-package
           path: out/*
           if-no-files-found: error
+          retention-days: 7
   build:
     needs: [resolve, source]
     if: needs.resolve.outputs.tag != ''
@@ -155,12 +156,14 @@ jobs:
           name: desktop-${{ runner.os }}
           path: out/*
           if-no-files-found: error
+          retention-days: 7
   publish:
     needs: [resolve, source, build]
     if: needs.resolve.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -234,3 +237,5 @@ jobs:
         run: python packaging/prune_releases.py
       - name: Clean merged development branches
         run: python packaging/prune_branches.py
+      - name: Clean obsolete build artifacts
+        run: python packaging/prune_artifacts.py
