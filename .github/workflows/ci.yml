@@ -1,6 +1,8 @@
 name: Core CI
 on:
+  # PRs already test each development revision; avoid a duplicate matrix on push.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:

@@ -46,7 +46,7 @@ class BranchCleanupTest(unittest.TestCase):
         self.assertEqual(cleanup.plan([branch],[pr],[pr],True),[])
         self.assertEqual(cleanup.plan([{**branch,"protected":True}],[pr],[],True),[])
         self.assertEqual(cleanup.plan([{**branch,"commit":{"sha":"a"*40}}],[pr],[],True),[])
-        self.assertEqual(cleanup.plan([branch],[{**pr,"number":32}],[],True),[])
+        self.assertEqual(cleanup.plan([branch],[{**pr,"number":9}],[],True),[])
         self.assertEqual(cleanup.plan([branch],[{**pr,"user":{"login":"other"}}],[],True),[])
 
     def test_superseded_branch_requires_live_integration_proof(self):
@@ -77,13 +77,26 @@ class BranchCleanupTest(unittest.TestCase):
 
     def test_followup_integration_allowlist_is_exact(self):
         self.assertEqual(cleanup.INTEGRATION_SHA,
-                         "7d1fe15d09a217a238fdbc6a9d93994cc3d8381c")
+                         "9d5536c4e82d2d9c4e09907ed4001e61da675525")
         self.assertEqual(cleanup.SUPERSEDED[39],
                          ("fix/xhs-status-request-scope",
                           "567076dea068ce9828178676952d9a512d09027d"))
         self.assertEqual(cleanup.SUPERSEDED[41],
                          ("chore/final-unused-import-cleanup",
                           "b8dd60f84317f980662936552c81b60c1e80e828"))
-        self.assertTrue({9,19,26,32}.isdisjoint(cleanup.SUPERSEDED))
+        self.assertTrue({9,19}.isdisjoint(cleanup.SUPERSEDED))
+        self.assertTrue({26,32}.issubset(cleanup.SUPERSEDED))
         self.assertEqual(cleanup.SUPERSEDED[70],("fix/dm-independent-endpoint-refill","d7671f41920871642b72261c21c4cb59e0917cdc"))
         self.assertTrue({68,69,70,71,72}.issubset(cleanup.SUPERSEDED))
+
+    def test_advanced_merged_branch_requires_exact_original_merge_and_reviewed_tip(self):
+        name,original,merge,tip=cleanup.ADVANCED_MERGED[19]
+        branch={"name":name,"commit":{"sha":tip},"protected":False}
+        pr={"number":19,"state":"closed","merged_at":"yes","merge_commit_sha":merge,
+            "user":{"login":"popowk"},"head":{"ref":name,"sha":original,"repo":{"full_name":cleanup.REPO}},
+            "base":{"ref":"main","repo":{"full_name":cleanup.REPO}}}
+        self.assertEqual(cleanup.plan([branch],[pr],[]),[])
+        self.assertEqual(cleanup.plan([branch],[pr],[],True),[(name,tip)])
+        self.assertEqual(cleanup.plan([branch],[{**pr,"merge_commit_sha":"a"*40}],[],True),[])
+        self.assertEqual(cleanup.plan([{**branch,"commit":{"sha":"b"*40}}],[pr],[],True),[])
+        self.assertEqual(cleanup.plan([branch],[pr],[pr],True),[])

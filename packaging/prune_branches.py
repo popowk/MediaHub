@@ -4,12 +4,20 @@ import os
 from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
-# These exact branch heads were verified file-by-file at the integration
-# commits for #38, #40, #42 and #74. #19, #26 and #32 remain excluded because
-# their branch tips or implementations differ from the integrated versions.
-# The newest covering commit must remain in main's history.
-INTEGRATION_SHA="7d1fe15d09a217a238fdbc6a9d93994cc3d8381c"
+# Reviewed exact historical heads, including #26 (reapplied in #27),
+# #32 (superseded by #38 and the indexed batch lookup in #75), and #19's
+# later commit (WAL change detection and both regressions now on main).
+# Require the reviewed main snapshot to remain an ancestor.
+INTEGRATION_SHA="9d5536c4e82d2d9c4e09907ed4001e61da675525"
+ADVANCED_MERGED={
+    19:("fix/realtime-inbox-notification-latency",
+        "020c525703480ecfde8d93860cadfcd6a77ae158",
+        "3943d72dde91b54d32adf1b7f528c016f6c065b8",
+        "40f35b02db81d66b642081b0f2553418686f9387"),
+}
 SUPERSEDED={
+    26:("chore/notification-log-render-efficiency","ad768f18cd4ce333f5f860673e678b05d8d0c1b7"),
+    32:("fix/batch-metric-observation-lookups","1dfc56049668d9aa93baac8e30bd5cbe9fa7c3b9"),
     28:("fix/recover-interrupted-pr-ci","fab9e4c3a5613a2851681e2980348d88df8d8ce6"),
     29:("fix/gateway-stream-error-attribution","94dea409a140ac17cb97a7cd2de53aa7a2ed1318"),
     31:("fix/account-scheduler-idle-query-efficiency","f424bfd38a4f6e57ddd8f6130f43bc58dbcbcb5f"),
@@ -34,14 +42,23 @@ def integrated(root):
             and comparison.get("status") in ("ahead","identical"))
 
 def verified_superseded(closed):
-    return {SUPERSEDED[p["number"]] for p in closed
-            if p.get("number") in SUPERSEDED and p.get("state")=="closed"
-            and not p.get("merged_at")
-            and (p.get("user") or {}).get("login")=="popowk"
-            and (p.get("head",{}).get("repo") or {}).get("full_name")==REPO
-            and (p.get("base",{}).get("repo") or {}).get("full_name")==REPO
-            and p["base"].get("ref")=="main"
-            and (p["head"].get("ref"),p["head"].get("sha"))==SUPERSEDED[p["number"]]}
+    verified=set()
+    for p in closed:
+        if (p.get("state")!="closed" or (p.get("user") or {}).get("login")!="popowk"
+                or (p.get("head",{}).get("repo") or {}).get("full_name")!=REPO
+                or (p.get("base",{}).get("repo") or {}).get("full_name")!=REPO
+                or p["base"].get("ref")!="main"):
+            continue
+        number=p.get("number")
+        head=(p["head"].get("ref"),p["head"].get("sha"))
+        if number in SUPERSEDED and not p.get("merged_at") and head==SUPERSEDED[number]:
+            verified.add(head)
+        elif number in ADVANCED_MERGED and p.get("merged_at"):
+            name,original,merge,tip=ADVANCED_MERGED[number]
+            if head==(name,original) and p.get("merge_commit_sha")==merge:
+                verified.add((name,tip))
+    return verified
+
 
 def plan(branches,closed,opened,allow_superseded=False):
     active={part.get("ref") for pr in opened for part in (pr.get("head") or {},pr.get("base") or {})
@@ -76,7 +93,7 @@ def main():
                 or current.get("commit",{}).get("sha")!=sha):
             print("Skipped changed or protected branch:",name,flush=True)
             continue
-        verified=(name,sha) in SUPERSEDED.values()
+        verified=(name,sha) in superseded
         if not plan([current],pages(root+"/pulls?state=closed&base=main"),pages(root+"/pulls?state=open"),
                     allow_superseded and verified and integrated(root)):
             continue
