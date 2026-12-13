@@ -37,7 +37,8 @@ class SharedAIRevisionTest(unittest.TestCase):
         wb.settings.get.return_value=SimpleNamespace(enabled=True,model="old")
         shared=SharedAI(wb)
         shared.configure(8001)
-        def health():
+        def health(**kwargs):
+            self.assertEqual(kwargs,{"max_age":2})
             shared.invalidate()
             return {"ready":True}
         wb.upstream_status.status.side_effect=health

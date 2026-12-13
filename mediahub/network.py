@@ -29,21 +29,28 @@ def username_value(value):
 
 def detect_host():
     # UDP connect only selects a local route; no packet is sent.
-    candidates=[]
+    def usable(host):
+        host=private_ipv4(host)
+        verify_local_host(host)
+        return host
+
     try:
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
             probe.connect(("1.1.1.1",53))
-            candidates.append(probe.getsockname()[0])
-    except OSError:
+            host=probe.getsockname()[0]
+        # Avoid hostname resolution on every recovery tick when the selected
+        # route already has a locally bindable private address.
+        return usable(host)
+    except (OSError,ValueError):
         pass
     try:
-        candidates.extend(x[4][0] for x in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET,socket.SOCK_STREAM))
+        candidates=[x[4][0] for x in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET,socket.SOCK_STREAM)]
     except OSError:
-        pass
+        candidates=[]
     for host in dict.fromkeys(candidates):
         try:
-            return private_ipv4(host)
-        except ValueError:
+            return usable(host)
+        except (OSError,ValueError):
             continue
     raise ValueError("no private LAN address")
 

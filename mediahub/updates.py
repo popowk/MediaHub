@@ -217,14 +217,25 @@ def stage(directory: Path, channel="stable", proxy=""):
                         raise ValueError("unexpected update HTTP status")
                     with temp.open("ab" if size else "wb") as f:
                         while True:
-                            chunk=response.read(256*1024)
+                            interrupted=None
+                            try:
+                                chunk=response.read(256*1024)
+                            except http.client.IncompleteRead as exc:
+                                # HTTPResponse may report bytes already received
+                                # in the exception rather than returning them.
+                                # Preserve them for the single bounded resume.
+                                chunk=exc.partial
+                                interrupted=exc
+                            if chunk:
+                                if size+len(chunk)>info["size"] or size+len(chunk)>MAX_SIZE:
+                                    raise ValueError("update size mismatch")
+                                f.write(chunk)
+                                digest.update(chunk)
+                                size+=len(chunk)
+                            if interrupted is not None:
+                                raise interrupted
                             if not chunk:
                                 break
-                            if size+len(chunk)>info["size"] or size+len(chunk)>MAX_SIZE:
-                                raise ValueError("update size mismatch")
-                            f.write(chunk)
-                            digest.update(chunk)
-                            size+=len(chunk)
             except HTTPError:
                 # Respect server limits and explicit HTTP failures.
                 raise

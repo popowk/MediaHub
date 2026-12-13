@@ -64,7 +64,7 @@ class SharedAI:
                     return
                 if not self.base_url or now<self.next_check:
                     return
-            if not self.wb.upstream_status.status()["ready"]:
+            if not self.wb.upstream_status.status(max_age=2)["ready"]:
                 return
             with self.state_lock:
                 if revision!=self.revision:
