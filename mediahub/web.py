@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict, deque
-import http.client
 import re
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +39,7 @@ from .exports import xlsx_bytes, docx_bytes, printable_html
 from .settings import ModelSettings
 from .shared_ai import SharedAI,bridge_request
 from .native_gateway import native_request, safe_route
+from .transport_diagnostics import TransportDiagnostics
 from .schedules import Schedules
 from .account_sync import AccountSync
 from .alerts import Alerts
@@ -1183,7 +1182,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
         do_POST=guarded(do_POST)
         do_PUT=do_PATCH=do_DELETE=do_HEAD=guarded(native_only)
 
-    class LocalServer(ThreadingHTTPServer):
+    class LocalServer(TransportDiagnostics,ThreadingHTTPServer):
         # Browser startup can issue dozens of parallel requests. Do not rely on
         # the small default socketserver backlog of older Python versions.
         request_queue_size=128
@@ -1199,116 +1198,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             self.native_stream_slots=threading.BoundedSemaphore(self.max_native_streams)
             self.stats_lock=threading.Lock()
             self.stats={"accepted":0,"active":0,"rejected":0,"thread_errors":0,"native_busy":0,"native_stream_busy":0,"dispatch_timeout":0,"access_denied":0}
-            self.trace_lock=threading.Lock()
-            self.traces=OrderedDict()
-            self.browser_history=deque(maxlen=40)
-            self.browser_count=0
-            self.probe_result={}
-            self.probe_running=False
-            self.next_probe=0.0
+            self.init_transport_diagnostics(workbench.logger,workbench.upstream_port)
             super().__init__(*args,**kwargs)
-
-        def save_trace(self,handler,done):
-            entry={"id":handler._trace_id,"route":handler.request_context(),
-                   "stage":handler._trace_stage,"status":handler._trace_status,
-                   "headers_started":handler._response_started,"finished":done,
-                   "elapsed_ms":round((time.monotonic()-handler._trace_started)*1000),
-                   "expected":handler._trace_expected,"upstream_bytes":handler._trace_upstream,
-                   "written_bytes":handler._trace_bytes,"error":handler._trace_error}
-            with self.trace_lock:
-                self.traces[handler._trace_id]=entry
-                self.traces.move_to_end(handler._trace_id)
-                while len(self.traces)>512:
-                    self.traces.popitem(last=False)
-            return entry
-
-        def finish_trace(self,handler):
-            entry=self.save_trace(handler,True)
-            if entry["stage"]=="stream_client_closed" and entry["status"]==200 and entry["headers_started"]:
-                workbench.logger.info("DM stream closed normally id=%s elapsed_ms=%d",entry["id"],entry["elapsed_ms"])
-            elif entry["error"] or not entry["headers_started"]:
-                workbench.logger.warning("HTTP trace %s",json.dumps(entry,ensure_ascii=False))
-
-        def transport_summary(self):
-            with self.trace_lock:
-                return {"browser_events":self.browser_count,"recent":list(self.browser_history)[-20:],
-                        "probe":dict(self.probe_result),"tracked":len(self.traces)}
-
-        def browser_events(self,payload):
-            failed=False
-            events=[]
-            with self.trace_lock:
-                for item in payload:
-                    if not isinstance(item,dict):
-                        continue
-                    ident=item.get("id","")
-                    kind=item.get("kind","")
-                    if not isinstance(ident,str) or not re.fullmatch(r"[a-f0-9]{24}",ident) or kind not in ("network_error","retry_ok","resource_error"):
-                        continue
-                    elapsed=item.get("elapsed_ms",0)
-                    if type(elapsed) not in (int,float) or not 0<=elapsed<=600000:
-                        elapsed=0
-                    route=item.get("route","")
-                    if not isinstance(route,str):
-                        continue
-                    route=safe_route(route.split("?",1)[0][:240])
-                    entry={"id":ident,"kind":kind,"route":route,"elapsed_ms":round(elapsed),
-                           "server":self.traces.get(ident)}
-                    if kind=="resource_error":
-                        # No exact correlation is possible for image elements.
-                        # Include only recent candidates, never claim a match.
-                        entry["candidates"]=[v for v in reversed(self.traces.values())
-                                             if v["route"]=="GET "+route][:3]
-                    self.browser_history.append(entry)
-                    self.browser_count+=1
-                    events.append(entry)
-                    failed=failed or kind!="retry_ok"
-            for entry in events:
-                workbench.logger.warning("Browser HTTP diagnostic %s",json.dumps(entry,ensure_ascii=False))
-            if failed:
-                self.schedule_probe()
-
-        def schedule_probe(self):
-            # Failure-triggered only, at most once a minute, no UI or data writes.
-            with self.trace_lock:
-                now=time.monotonic()
-                if self.probe_running or now<self.next_probe:
-                    return
-                self.probe_running=True
-                self.next_probe=now+60
-            try:
-                threading.Thread(target=self.probe_transport,daemon=True).start()
-            except (RuntimeError,OSError):
-                with self.trace_lock:
-                    self.probe_running=False
-
-        def probe_transport(self):
-            result={}
-            try:
-                for label,port,path in (
-                    ("gateway_health",self.server_address[1],"/health"),
-                    ("upstream_health",workbench.upstream_port,"/health"),
-                    ("gateway_proxies",self.server_address[1],"/creatorhub/api/proxies"),
-                    ("upstream_proxies",workbench.upstream_port,"/api/proxies")):
-                    start=time.monotonic()
-                    connection=http.client.HTTPConnection("127.0.0.1",port,timeout=3)
-                    try:
-                        connection.request("GET",path,headers={"Connection":"close"})
-                        response=connection.getresponse()
-                        expected=response.length
-                        body=response.read(262145)
-                        result[label]={"status":response.status,"expected":expected,"read":len(body),
-                                       "complete":expected is None or expected==len(body)}
-                    except (OSError,http.client.HTTPException,ValueError) as exc:
-                        result[label]={"error":type(exc).__name__}
-                    finally:
-                        connection.close()
-                    result[label]["elapsed_ms"]=round((time.monotonic()-start)*1000)
-            finally:
-                with self.trace_lock:
-                    self.probe_result=result
-                    self.probe_running=False
-                workbench.logger.warning("Automatic HTTP probe %s",json.dumps(result,ensure_ascii=False))
 
         def note(self,key,delta=1):
             with self.stats_lock:
@@ -1391,6 +1282,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 log_error(workbench.logger,exc,"Web","HTTP 连接处理",stage="统一网页监听")
 
         def server_close(self):
+            self.close_transport_diagnostics()
             if self.bridge_server:
                 self.bridge_server.shutdown()
                 self.bridge_server.server_close()
