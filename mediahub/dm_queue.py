@@ -54,40 +54,40 @@ def dm_message(source, queued):
                 # CreatorHub rewrites some conversation histories, so an
                 # original row pointer may disappear or be reused. Match the
                 # stable platform message identity before displaying any text.
-                candidates=source_candidates(db,queued)
-                for item in candidates:
-                    if (item["direction"]=="in" and item["platform"]==platform
-                            and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
-                            and message_identity(item)==queued["event_id"]):
-                        text=display_message(platform,item["text"])
-                        if isinstance(text,str) and text.strip():
-                            phones=phone_details(text)
-                            body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
-                        else:
-                            body="非文本消息或平台未返回正文，请前往账号后台查看"
-                        # Resolve the nickname only after verifying the message
-                        # identity, and scope the conversation to the same
-                        # platform and account. Never guess from other accounts.
-                        try:
-                            peer=db.execute("""SELECT peer_nickname FROM dmconversation
-                                WHERE platform=? AND account_id=? AND conv_id=?
-                                ORDER BY id DESC LIMIT 1""",
-                                (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                            if peer and isinstance(peer["peer_nickname"],str):
-                                customer=clean_nickname(peer["peer_nickname"]) or customer
-                            if customer=="未知客户":
-                                has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
-                                peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
-                                    WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
-                                    ORDER BY c.id DESC LIMIT 1""",
+                with closing(source_candidates(db,queued)) as candidates:
+                    for item in candidates:
+                        if (item["direction"]=="in" and item["platform"]==platform
+                                and str(item["account_id"])==account and item["create_time"]==queued["event_time"]
+                                and message_identity(item)==queued["event_id"]):
+                            text=display_message(platform,item["text"])
+                            if isinstance(text,str) and text.strip():
+                                phones=phone_details(text)
+                                body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
+                            else:
+                                body="非文本消息或平台未返回正文，请前往账号后台查看"
+                            # Resolve the nickname only after verifying the message
+                            # identity, and scope the conversation to the same
+                            # platform and account. Never guess from other accounts.
+                            try:
+                                peer=db.execute("""SELECT peer_nickname FROM dmconversation
+                                    WHERE platform=? AND account_id=? AND conv_id=?
+                                    ORDER BY id DESC LIMIT 1""",
                                     (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                                if peer:
+                                if peer and isinstance(peer["peer_nickname"],str):
                                     customer=clean_nickname(peer["peer_nickname"]) or customer
-                        except sqlite3.Error:
-                            # Older or incomplete source databases can still
-                            # deliver the verified message without a nickname.
-                            pass
-                        break
+                                if customer=="未知客户":
+                                    has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
+                                    peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
+                                        WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
+                                        ORDER BY c.id DESC LIMIT 1""",
+                                        (item["platform"],item["account_id"],item["conv_id"])).fetchone()
+                                    if peer:
+                                        customer=clean_nickname(peer["peer_nickname"]) or customer
+                            except sqlite3.Error:
+                                # Older or incomplete source databases can still
+                                # deliver the verified message without a nickname.
+                                pass
+                            break
         except (OSError,sqlite3.OperationalError):
             # Source unavailable or temporarily locked is not an empty message.
             # The caller can safely retry preparation before any remote send.
@@ -291,20 +291,21 @@ class DMQueue:
                 return {}
             if limit<=0:
                 return {}
-            # Every route can contribute at most limit rows to the final
-            # fair batch. Read bounded prefixes in the existing FIFO order
-            # on one snapshot; avoid ranking the entire pending backlog.
-            if not db.in_transaction:
-                db.execute("BEGIN")
-            ranked=[]
-            for route_id in sorted(set(eligible)):
-                for rank,row in enumerate(db.execute("""SELECT * FROM dm_delivery
-                    WHERE status='pending' AND route_id=? AND due_at<=?
-                    ORDER BY event_time,rowid LIMIT ?""",
-                    (route_id,now,limit)),1):
-                    ranked.append((rank,row["event_time"],route_id,row))
-            ranked.sort(key=lambda entry:entry[:3])
-            rows=[entry[3] for entry in ranked[:limit]]
+            # Each route contributes at most limit rows. A compound SELECT
+            # shares one read snapshot without an explicit idle transaction.
+            # Pin the partial FIFO index: without statistics SQLite may choose
+            # the due-date index and sort the entire eligible backlog.
+            prefix="""SELECT rowid AS delivery_rowid, * FROM dm_delivery
+                INDEXED BY dm_pending_route_order
+                WHERE status='pending' AND route_id=? AND due_at<=?
+                ORDER BY event_time,rowid LIMIT ?"""
+            parts=["SELECT * FROM ("+prefix+")" for _ in eligible]
+            rows=db.execute(f"""WITH candidates AS ({" UNION ALL ".join(parts)}),
+                ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY route_id
+                        ORDER BY event_time,delivery_rowid) AS route_rank FROM candidates)
+                SELECT * FROM ranked ORDER BY route_rank,event_time,route_id LIMIT ?""",
+                (*[value for route_id in eligible for value in (route_id,now,limit)],limit)).fetchall()
         if not rows:
             return {}
         # Group by the actual validated endpoint, not a user-visible alias.

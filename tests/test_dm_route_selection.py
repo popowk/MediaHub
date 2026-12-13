@@ -27,7 +27,7 @@ class BoundedRouteSelectionTests(unittest.TestCase):
                         [(routes[name]["route_id"],str(i),name,"xhs","1",1000+i//3,
                           "sent" if i%11==0 else "pending",3000 if i%7==0 else 0)
                          for i in range(n)])
-                plan=" ".join(r[3] for r in db.execute("""EXPLAIN QUERY PLAN SELECT * FROM dm_delivery
+                plan=" ".join(r[3] for r in db.execute("""EXPLAIN QUERY PLAN SELECT * FROM dm_delivery INDEXED BY dm_pending_route_order
                     WHERE status='pending' AND route_id=? AND due_at<=?
                     ORDER BY event_time,rowid LIMIT ?""",(routes["a"]["route_id"],now,10)))
                 self.assertIn("dm_pending_route_order",plan)
