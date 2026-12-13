@@ -482,6 +482,25 @@ def main():
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
                 page.locator("#inbox-leads-only").uncheck()
                 expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                page.evaluate("""async()=>{const original=request,reads=[];await inboxList();
+                    const rows=inboxConvs.slice(),box=document.querySelector("#inbox-conversations");
+                    box.querySelector("button").focus();
+                    request=async(url,options)=>{if(!url.startsWith("/api/inbox/aggregate?"))return original(url,options);
+                        return new Promise((resolve,reject)=>{reads.push({resolve,signal:options.signal});options.signal.addEventListener("abort",()=>reject(new DOMException("Aborted","AbortError")),{once:true});});};
+                    try{const first=inboxList(),second=inboxList();
+                        if(reads.length!==2||!reads[0].signal.aborted||box.getAttribute("aria-busy")!=="true")throw Error("obsolete conversation read not cancelled");
+                        const changed=rows.map((r,i)=>i===0?{...r,last_text:"refreshed fixture"}:r);
+                        reads[1].resolve(changed);await Promise.all([first,second]);
+                        if(box.getAttribute("aria-busy")!=="false"||document.activeElement!==box.querySelector("button"))throw Error("conversation refresh lost keyboard focus");
+                    }finally{request=original;await inboxList();}}""")
+                page.evaluate("""async()=>{const original=request;let resolve,reads=0;
+                    request=async(url,options)=>{if(url!=="/api/inbox/accounts")return original(url,options);
+                        reads++;return new Promise(r=>{resolve=r;});};
+                    try{if(inboxDirectoryRead)await inboxDirectoryRead;const first=readInboxAccounts(),second=readInboxAccounts();
+                        if(reads!==1||first!==second)throw Error("account directory not shared");
+                        resolve(inboxAccounts);await Promise.all([first,second]);
+                        if(inboxDirectoryRead!==null)throw Error("directory promise not released");
+                    }finally{request=original;}}""")
                 page.locator("#inbox-search").fill("13800138000")
                 expect(page.locator("#inbox-conversations button").filter(has_text="客户 A")).to_have_count(1)
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
