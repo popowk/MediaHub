@@ -76,8 +76,13 @@ class MetricsTest(unittest.TestCase):
             return db
         with patch.object(self.store,"connect",side_effect=traced):
             self.store.observe_batch(batch+batch[:10])
-        lookups=[q for q in queries if q.lstrip().startswith("SELECT metric,value,source FROM observation")]
-        self.assertEqual(len(lookups),401)
+        lookups=[q for q in queries if q.lstrip().startswith("WITH requested(")]
+        self.assertEqual(len(lookups),3)
+        with closing(self.store.connect()) as db:
+            for sql in lookups:
+                plan=" ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN "+sql))
+                self.assertIn("SEARCH o USING INDEX",plan)
+                self.assertNotIn("SCAN o",plan)
         self.assertFalse(any(q.lstrip().startswith("INSERT") for q in queries))
         new=[("douyin","a",f"new{i}",day(1),{"plays":i},"official") for i in range(160)]
         with self.assertRaises(ValueError):
@@ -86,6 +91,21 @@ class MetricsTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],802)
         with self.assertRaises(ValueError):
             self.store.observe_batch([new[0],("douyin","a","new0",day(1),{"plays":2},"official")])
+
+    def test_batched_lookup_scopes_identity_and_merges_missing_metrics(self):
+        from contextlib import closing
+        records=[("douyin","a","video",day(1),{"plays":1},"official"),
+                 ("douyin","b","video",day(1),{"plays":2},"official"),
+                 ("xhs","a","video",day(1),{"plays":3},"official"),
+                 ("douyin","a","video",day(2),{"plays":4},"official")]
+        self.store.observe_batch(records)
+        self.store.observe_batch([*records,("douyin","a","video",day(1),{"likes":5},"official")])
+        with self.assertRaises(ValueError):
+            self.store.observe_batch([("douyin","a","video",day(1),{"plays":1},"manual")])
+        with closing(self.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],5)
+        self.assertEqual(self.report()["plays"]["delta"],3)
+        self.assertEqual(self.report()["likes"]["start"]["value"],5)
 
     def test_naive_timestamp(self):
         with self.assertRaises(ValueError):
