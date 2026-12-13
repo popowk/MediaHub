@@ -216,7 +216,9 @@ class AccountSync:
         if wb.stop_event.is_set():
             return
         with self.lock:
-            if not wb.upstream_status.status()["ready"]:
+            # Background admission shares a short readiness hint with other
+            # schedulers. submit() still requires a fresh health check.
+            if not wb.upstream_status.status(max_age=2)["ready"]:
                 return
             accounts=catalog.accounts(wb.source)
             # The scheduler already holds the same lock as configure/submit.

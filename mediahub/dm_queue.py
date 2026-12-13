@@ -218,12 +218,17 @@ class DMQueue:
             cursor_rows={}
             identities={}
             with closing(self.connect()) as db, db:
+                # At most twenty configured destinations. Read their cursor
+                # identities together instead of issuing one query per route.
+                route_ids=list(dict.fromkeys(r["route_id"] for r in routes.values()))
+                marks=",".join("?" for _ in route_ids)
+                cursors=dict(db.execute(f"SELECT route_id,last_id FROM dm_cursor WHERE route_id IN ({marks})",route_ids))
                 for name, route in routes.items():
                     route_id = route["route_id"]
-                    cursor = db.execute("SELECT last_id FROM dm_cursor WHERE route_id=?", (route_id,)).fetchone()
+                    cursor = cursors.get(route_id)
                     # Start at zero to include messages synced after explicit activation,
                     # but only if their platform timestamp is newer than activation.
-                    last_id = cursor["last_id"] if cursor else 0
+                    last_id = cursor if cursor is not None else 0
                     if last_id not in cursor_rows:
                         cursor_rows[last_id]=src.execute(
                             f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
@@ -287,8 +292,14 @@ class DMQueue:
         routes = notifications.routes()
         ids = [r["route_id"] for r in routes.values()]
         eligible = [r["route_id"] for r in routes.values() if r["url"] not in excluded]
+        # Without a credential vault we cannot distinguish temporarily
+        # unavailable routes from deleted routes. With no eligible routes,
+        # there is no database work to do in this case.
+        secure=notifications.secure_storage
+        if not eligible and not secure:
+            return {}
         with closing(self.connect()) as db, db:
-            if notifications.secure_storage:
+            if secure:
                 # Avoid entering a SQLite write transaction on every idle
                 # delivery tick when no pending route needs cancellation.
                 where="status='pending'"
