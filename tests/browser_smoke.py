@@ -122,6 +122,12 @@ def main():
                 before_filters=page.locator("#filters").bounding_box()
                 page.locator("#report-account-summary").click()
                 expect(page.locator("#report-account-options")).to_be_visible()
+                page.evaluate("""()=>{const box=document.querySelector("#report-account-options"),node=box.querySelector("input"),group=document.querySelector("#report-group"),option=group.options[0];
+                    if(!node)throw Error("missing report account");node.checked=true;node.focus();renderReportAccountOptions();
+                    if(box.querySelector("input")!==node||!node.checked||document.activeElement!==node)throw Error("unchanged account controls rebuilt");
+                    renderReportAccountOptions(true);if(node.checked)throw Error("clear selection failed");
+                    const specs=[...group.options].map(o=>[o.text,o.value]);
+                    if(syncSelectOptions(group,specs)||group.options[0]!==option)throw Error("unchanged select rebuilt");}""")
                 after_filters=page.locator("#filters").bounding_box()
                 assert abs(before_filters["height"]-after_filters["height"])<=1,(before_filters,after_filters)
                 page.keyboard.press("Escape")
@@ -736,6 +742,10 @@ def main():
                 page.locator("#notify-provider").select_option("feishu")
                 page.locator("#dm-platform").select_option("douyin")
                 expect(page.locator("#dm-account option")).to_have_count(2)
+                page.evaluate("""()=>{const select=document.querySelector("#dm-account");select.value=select.options[1].value;
+                    const node=select.options[1],value=select.value;fillScopeAccounts("dm");
+                    if(select.options[1]!==node||select.value!==value)throw Error("unchanged scope select rebuilt");
+                    select.value="";}""")
                 page.locator("#notify-select-all").click()
                 expect(page.locator("#targets input:checked")).to_have_count(2)
                 page.locator("#targets input").last.uncheck()
