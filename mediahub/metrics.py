@@ -74,9 +74,8 @@ class Store:
                 raise ValueError("observation batch too large")
         if not rows:
             return
-        # Group metrics by the existing primary-key prefix. This avoids
-        # materializing a large VALUES join and repeating the identity for
-        # every returned metric. Validate input conflicts before the write lock.
+        # Group metrics by the existing primary-key prefix. Validate input
+        # conflicts before the write lock, then reconcile bounded key batches.
         groups={}
         for row in rows:
             metrics=groups.setdefault(row[:4],{})
@@ -87,16 +86,29 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             new=[]
-            for key,metrics in groups.items():
-                existing={m:(v,source) for m,v,source in db.execute(
-                    "SELECT metric,value,source FROM observation WHERE "
-                    "platform=? AND account_id=? AND item_id=? AND observed_at=?",key)}
-                for name,value in metrics.items():
-                    if name in existing:
-                        if existing[name]!=value:
-                            raise ValueError("conflicting duplicate observation")
-                    else:
-                        new.append((*key,name,*value))
+            keys=list(groups)
+            # Four parameters per observation identity, safely below SQLite's
+            # traditional 999-variable limit. Drive indexed lookups from the
+            # requested keys rather than scanning the historical table.
+            for offset in range(0,len(keys),200):
+                chunk=keys[offset:offset+200]
+                values=",".join("(?,?,?,?)" for _ in chunk)
+                existing={}
+                for row in db.execute(f"""WITH requested(platform,account_id,item_id,observed_at) AS (VALUES {values})
+                    SELECT o.platform,o.account_id,o.item_id,o.observed_at,o.metric,o.value,o.source
+                    FROM requested r CROSS JOIN observation o
+                    ON o.platform=r.platform AND o.account_id=r.account_id
+                    AND o.item_id=r.item_id AND o.observed_at=r.observed_at""",
+                    [part for key in chunk for part in key]):
+                    existing.setdefault(tuple(row[:4]),{})[row[4]]=tuple(row[5:])
+                for key in chunk:
+                    known=existing.get(key,{})
+                    for name,value in groups[key].items():
+                        if name in known:
+                            if known[name]!=value:
+                                raise ValueError("conflicting duplicate observation")
+                        else:
+                            new.append((*key,name,*value))
             if new:
                 db.executemany("INSERT INTO observation VALUES (?, ?, ?, ?, ?, ?, ?)",new)
 
