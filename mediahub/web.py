@@ -269,7 +269,14 @@ class Workbench:
             if sent or not locked:
                 self.stop_event.wait(1)
             else:
-                self.notify_wake.wait(5)
+                # A merge window or retry may become due before the usual
+                # idle interval. Never spin on already-ready failed rows.
+                delay=5
+                try:
+                    delay=self.dm_queue.next_delivery_wait()
+                except Exception as exc:
+                    log_error(self.logger,exc,"私信通知","读取通知到期时间",stage="后台任务")
+                self.notify_wake.wait(delay)
 
     def report(self, query):
         def get(name, default=""):
