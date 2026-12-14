@@ -50,7 +50,11 @@ def xhs_traffic_detail(value):
     suffix=""
     if all(type(v) is int and 0<=v<=100000 for v in counts):
         suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
+    plays=value.get("plays")
+    if type(plays) is int and 0<=plays<=100000:
+        suffix+=f"；播放量 {plays} 条笔记"
     messages={
+        "play_observed":"已取得明确播放量",
         "read_observed":"已取得阅读量",
         "exposure_only":"仅有曝光量，未取得阅读量",
         "no_read_fields":"笔记接口未返回可识别的阅读量字段",

@@ -132,6 +132,14 @@ def main():
                 assert abs(before_filters["height"]-after_filters["height"])<=1,(before_filters,after_filters)
                 page.keyboard.press("Escape")
                 expect(page.locator("#report-account-picker")).not_to_have_attribute("open","")
+                page.evaluate("""()=>{const saved=current,metric=document.querySelector("#platform-chart-metric"),old=metric.value;
+                    try{current={...saved,platforms:[{platform:"xhs",metrics:{plays:{end:null,delta:null},reads:{end:12345,delta:100}}}]};
+                      metric.value="plays";renderPlatformChart();
+                      const row=document.querySelector("#platform-chart .chart-row");
+                      if(!row.textContent.includes("阅读")||row.querySelector(".chart-fill").style.width!=="0%")throw Error("reading fallback mixed with playback");
+                      current.platforms[0].metrics.plays.end=500;current.platforms[0].metrics.plays.delta=50;renderPlatformChart();
+                      if(document.querySelector("#platform-chart .chart-value").textContent.includes("阅读"))throw Error("explicit playback hidden");
+                    }finally{current=saved;metric.value=old;renderPlatformChart();}}""")
                 page.screenshot(path=str(out/"overview-light.png"),full_page=True)
                 page.locator("#platform-chart-metric").select_option("likes")
                 expect(page.locator("#platform-chart .chart-value").first).to_have_text("10")
@@ -361,7 +369,8 @@ def main():
                 expect(page.locator("#inbox-receive-summary")).to_contain_text("自动收取")
                 page.locator("#inbox-receive-settings summary").click()
                 expect(page.locator("#inbox-receive-settings")).to_have_attribute("open","")
-                expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(4)
+                expect(page.locator("#inbox-receive-settings .inbox-setting-row")).to_have_count(5)
+                expect(page.locator("#inbox-receive-settings")).to_contain_text("视频号掉线提醒")
                 for control,status in (("inbox-auto","inbox-poll-status"),("inbox-realtime","inbox-realtime-status"),("inbox-xhs-realtime","inbox-xhs-realtime-status")):
                     assert page.locator("#"+control).evaluate("(node,id)=>node.closest('.inbox-setting-row').contains(document.getElementById(id))",status)
                 # An XHS read for the old selection must not overwrite the

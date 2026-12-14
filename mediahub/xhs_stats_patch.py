@@ -445,9 +445,11 @@ def _xhs_metric_count(value):
         return None
 
 
-READ_KEYS = ("readCount","read_count","viewCount","view_count","views","playCount","play_count",
-             "readNum","read_num","viewNum","view_num","playNum","play_num",
-             "watchCount","watch_count","watchNum","watch_num")
+# Explicit playback fields are independent of read/view and exposure.
+READ_KEYS = ("readCount","read_count","viewCount","view_count","views",
+             "readNum","read_num","viewNum","view_num","watchCount","watch_count","watchNum","watch_num")
+PLAY_KEYS = ("videoPlayCount","video_play_count","playCount","play_count",
+             "videoPlayNum","video_play_num","playNum","play_num")
 IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",
                    "exposureCount","exposure_count","exposureNum","exposure_num","impressionNum","impression_num")
 
@@ -523,7 +525,7 @@ def creator_work(note):
 
 def note_metrics(note):
     result = {}
-    for metric, keys in (("reads", READ_KEYS), ("impressions", IMPRESSION_KEYS)):
+    for metric, keys in (("reads", READ_KEYS), ("plays", PLAY_KEYS), ("impressions", IMPRESSION_KEYS)):
         for scope in note_scopes(note):
             if not isinstance(scope, dict):
                 continue
@@ -599,14 +601,18 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         if not note:
             continue
         values = note_metrics(note)
-        if "reads" in values:
+        if "plays" in values:
+            work["play_count"] = values["plays"]
+            diagnostics["plays"]=diagnostics.get("plays",0)+1
+        elif "reads" in values:
             work["play_count"] = values["reads"]  # Native CreatorHub legacy display field.
+        if "reads" in values:
             diagnostics["reads"]+=1
         if "impressions" in values:
             diagnostics["impressions"]+=1
         if values and observations is not None:
             observations[str(work["item_id"])] = (when, values)
-    diagnostics["reason"]="read_observed" if diagnostics["reads"] else "exposure_only" if diagnostics["impressions"] else "no_read_fields"
+    diagnostics["reason"]="play_observed" if diagnostics.get("plays") else "read_observed" if diagnostics["reads"] else "exposure_only" if diagnostics["impressions"] else "no_read_fields"
     log.info("XHS creator traffic: notes=%d reads=%d impressions=%d status=%s",diagnostics["notes"],diagnostics["reads"],diagnostics["impressions"],diagnostics["reason"])
     return items
 

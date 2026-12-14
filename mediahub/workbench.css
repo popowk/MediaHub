@@ -109,3 +109,6 @@ body.native-mode #sync{display:none}
   .inbox-compose{flex-wrap:wrap}
   .inbox-compose textarea{flex-basis:100%;width:100%}
 }
+
+/* Explicit reading fallback can include a label and a long number. */
+#platform-chart .chart-value{white-space:normal;overflow-wrap:anywhere;line-height:1.3}

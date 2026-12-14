@@ -10,7 +10,7 @@ class DeliveryCadenceTests(unittest.TestCase):
     def workbench(self):
         wb=SimpleNamespace(stop_event=Mock(),notify_wake=Mock(),
             notify_lock=Mock(),dm_queue=Mock(),notifications=Mock(),
-            source=Mock(),logger=Mock(),alerts=Mock())
+            source=Mock(),logger=Mock(),alerts=Mock(),channels_login_alerts=Mock())
         wb.notify_lock.acquire.return_value=True
         wb.stop_event.is_set.return_value=False
         return wb

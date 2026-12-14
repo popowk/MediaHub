@@ -160,6 +160,9 @@ def account_allowed(identity):
 
 def record_platform_failure(identity, *, status=None, error=None):
     """Report confirmed native auth/risk failures via the existing controller."""
+    if error and error.split(":",1)[0]=="logged_out":
+        from .channels_login_alerts import record_logout
+        record_logout(os.environ.get("MEDIAHUB_NOTIFICATION_DB"),identity.account_id)
     try:
         from app import runtime
         from app.risk import OperationKind

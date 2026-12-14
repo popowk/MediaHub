@@ -32,6 +32,7 @@ from .lan_session import Sessions
 from .logs import Logs
 from .vault import Vault
 from .dm_queue import DMQueue
+from .channels_login_alerts import ChannelLoginAlerts
 from .inbox_sync import InboxSync
 from .inbox_realtime import InboxRealtime, xhs_realtime_status, configure_xhs_realtime
 from .history import History, markdown_bytes
@@ -82,6 +83,7 @@ class Workbench:
         self.history = History(destination.parent / "reports.sqlite")
         self.notifications = Notifications(self.vault)
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
+        self.channels_login_alerts = ChannelLoginAlerts(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.notify_scan_status = {"last_ok":None,"error":False}
@@ -251,6 +253,10 @@ class Workbench:
                             self.alerts.tick(self)
                         except Exception as exc:
                             log_error(self.logger,exc,"数据异常提醒","计划任务调度")
+                        try:
+                            self.channels_login_alerts.tick(self)
+                        except Exception as exc:
+                            log_error(self.logger,exc,"视频号掉线提醒","本地状态检查")
                 finally:
                     self.notify_lock.release()
             # A successful batch may have left more ready deliveries. Keep
@@ -479,6 +485,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.end_headers()
                 elif parts.path == "/":
                     self.response(render_page(), content_type="text/html; charset=utf-8")
+                elif parts.path == "/favicon.ico":
+                    self.response(PAGE.with_name("app.ico").read_bytes(),content_type="image/x-icon")
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/runtime":
