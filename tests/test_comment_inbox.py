@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import threading
 import unittest
@@ -15,7 +16,7 @@ class CommentInboxTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.source=Path(tmp.name)/"upstream.sqlite"
         self.path=Path(tmp.name)/"local.sqlite"
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.executescript("""
                 CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,alias TEXT,nickname TEXT,status TEXT);
                 CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,comment_count INTEGER,create_time INTEGER);
@@ -47,7 +48,7 @@ class CommentInboxTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.inbox.sync(self.wb,4)
             self.assertEqual(call.call_count,1)
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=2 WHERE id=3")
         self.assertTrue(self.inbox.list(self.source,"shipinhao")["works"][0]["count_changed"])
 
@@ -72,7 +73,7 @@ class CommentInboxTests(unittest.TestCase):
     def test_account_filter_and_local_handled_status_survive_restart(self):
         import time
         stamp=int(time.time())+1
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(stamp,))
         scoped=self.inbox.list(self.source,account="1")
         self.assertEqual({w["work_id"] for w in scoped["works"]},{1})
@@ -96,7 +97,7 @@ class CommentInboxTests(unittest.TestCase):
         import time
         stamp=int(time.time())+1
         self.assertEqual(self.inbox.summary(self.source),{"pending":0,"available":True})
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET create_time=?",(stamp,))
         self.assertEqual(self.inbox.summary(self.source),{"pending":3,"available":True})
         self.inbox.mark(self.source,2,"m1",True)
@@ -122,7 +123,7 @@ class CommentInboxTests(unittest.TestCase):
             n.configure_comments("a",True)
             n.configure_comments("b",True)
             self.assertEqual(n.routes()["a"]["route_id"],old_dm)
-            with sqlite3.connect(self.source) as db:
+            with closing(sqlite3.connect(self.source)) as db,db:
                 db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(now-5,))
             with patch("mediahub.comment_notifications.time.time",return_value=now):
                 worker.tick(self.wb)
@@ -143,7 +144,7 @@ class CommentInboxTests(unittest.TestCase):
         self.wb.notifications=n
         with patch("mediahub.notifications.time.time",return_value=now-10):
             n.configure_comments("a",True)
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (4,5)",(now-5,))
         with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
                 "mediahub.comment_notifications.deliver",side_effect=TimeoutError) as send:
@@ -166,7 +167,7 @@ class CommentInboxTests(unittest.TestCase):
                 restored.draft(self.source,work,comment,content)
 
     def test_reply_target_rejects_conflicting_duplicate_rows(self):
-        with sqlite3.connect(self.source) as db:
+        with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
         with self.assertRaises(ValueError):
             self.inbox.draft(self.source,1,"m1","reply")
