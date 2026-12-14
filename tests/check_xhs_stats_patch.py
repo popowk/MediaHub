@@ -46,7 +46,7 @@ def main(root):
     assert b"work_health_stat_snapshots" in changed and b"AccountStatSnapshot" in changed
     works=(root/"app/api/account_works.py").read_bytes()
     changed=transform("app/api/account_works.py",works)[0]
-    assert b"enrich_xhs_work_metrics" in changed and b"fetch_creator_published" in changed
+    assert b"read_xhs_own_works" in changed and b"fetch_creator_published" in changed
     assert b"previously enriched count" in changed
     health=(root/"app/engine/health_probes.py").read_bytes()
     changed=transform("app/engine/health_probes.py",health)[0]
@@ -57,7 +57,7 @@ def main(root):
     hub=transform("app/browser/hub_works.py",(root/"app/browser/hub_works.py").read_bytes())[0]
     assert b"own_profile_metrics(_author, uid)" in hub
     fetcher=transform("app/browser/xhs_fetcher.py",(root/"app/browser/xhs_fetcher.py").read_bytes())[0]
-    assert b"await collect_creator_pages(page, responses, on_response, collected)" in fetcher
+    assert b"await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)" in fetcher
 
     ks=transform("app/browser/ks_fetcher.py",(root/"app/browser/ks_fetcher.py").read_bytes())[0]
     assert b"it = normalize_ks_feed(it)" in ks
