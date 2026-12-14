@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 SUPPORTED=("douyin","xhs")
-EXPERIMENTAL=("kuaishou","shipinhao")
+EXPERIMENTAL=("shipinhao",)
 READABLE=SUPPORTED+EXPERIMENTAL
 
 def account_directory(source,accounts):
@@ -29,6 +29,8 @@ def account_directory(source,accounts):
     lookup={(r["platform"],r["account_id"]):r for r in counts}
     result=[]
     for a in accounts:
+        if a["platform"]=="kuaishou":
+            continue
         supported=a["platform"] in SUPPORTED
         count=lookup.get((a["platform"],a["id"]),{})
         result.append({"id":a["id"],"platform":a["platform"],
@@ -70,7 +72,7 @@ def lead_filter(alias, enabled, number):
     return sql,(number,),{"functions":(("mediahub_matches_phone",2,matches_phone),)}
 
 def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False,leads=False):
-    """Experimental summaries only appear in an explicitly selected account."""
+    """Show local conversations across the supported and video-channel accounts."""
     selected=account(source,ident,experimental=True) if ident is not None else None
     experiment=bool(selected and selected["platform"] in EXPERIMENTAL)
     if type(unread) is not bool or not isinstance(search,str) or len(search)>100:
@@ -90,7 +92,7 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
         FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
-        WHERE (c.platform IN ('douyin','xhs') OR (?=1 AND c.platform IN ('kuaishou','shipinhao')))
+        WHERE c.platform IN ('douyin','xhs','shipinhao')
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
         AND (?='' OR instr(lower(__PEER_NAME__),lower(?))>0
@@ -98,7 +100,7 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)"""+clause+"""
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
-        (int(experiment),ident,ident,int(unread),search,search,search,search,search)+extra,**kwargs),"last_text")
+        (ident,ident,int(unread),search,search,search,search,search)+extra,**kwargs),"last_text")
 
 def archived_conversations(source,ident,search,*,leads=False,number=""):
     # Only real messages for existing supported accounts, never orphan summaries.
@@ -152,11 +154,6 @@ def messages(source,ident,conv_id,limit=30):
     a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
     if type(limit) is not int or not 10<=limit<=100:
         raise ValueError("消息数量必须为10至100")
-    if a["platform"]=="kuaishou":
-        # Generic upstream parsing does not establish direction or message ID.
-        # Expose only the conversation preview, never pretend it is history.
-        rows=catalog.rows(source,"SELECT last_text,last_time FROM dmconversation WHERE account_id=? AND platform=? AND conv_id=? LIMIT 1",(ident,a["platform"],c["conv_id"]))
-        return {"messages":[],"has_more":False,"limit":limit,"experimental":True,"preview":rows[0] if rows else None}
     # Real message IDs supersede exact matching last-message placeholders.
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
         CASE WHEN COALESCE(TRIM(msg_id),'')='' OR msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
@@ -190,8 +187,6 @@ REPLY_STATES=("draft","pending","doing","done","failed","uncertain","canceled")
 
 def reply_status(source,ident,conv_id):
     a,c=conversation(source,ident,conv_id,experimental=True)
-    if a["platform"]=="kuaishou":
-        raise ValueError("平台暂不支持回复")
     rows=catalog.rows(source,"""SELECT id,status,created_at,done_at,next_allowed_at
         FROM accountactiontask WHERE account_id=? AND platform=? AND conv_id=?
         AND action='send_dm' AND source_rule_id IS NULL
@@ -201,8 +196,6 @@ def reply_status(source,ident,conv_id):
 
 def reply_payload(source,ident,conv_id,content):
     a,c=conversation(source,ident,conv_id,experimental=True)
-    if a["platform"]=="kuaishou":
-        raise ValueError("平台暂不支持回复")
     if a["platform"]=="shipinhao" and not c["peer_uid"]:
         raise ValueError("视频号会话接收方未确认，请重新同步")
     if a["status"]!="active":

@@ -50,6 +50,8 @@ class InboxSync:
                 db.execute("INSERT OR IGNORE INTO inbox_poll_config VALUES(1,1,15)")
                 self.enabled,self.minutes=db.execute("SELECT enabled,minutes FROM inbox_poll_config WHERE id=1").fetchone()
                 for ident,platform,due,raw in db.execute("SELECT account_id,platform,due,result FROM inbox_poll_account"):
+                    if platform=="kuaishou":
+                        continue
                     result=json.loads(raw)
                     if result.get("state")=="syncing":
                         result["state"]="uncertain"
@@ -279,7 +281,7 @@ class InboxSync:
         ident,platform=account["id"],account["platform"]
         with self.lock:
             channels_auto=platform=="shipinhao" and automatic and self.channels_enabled
-        preview=(platform in ("kuaishou","shipinhao") and experimental and not automatic) or channels_auto
+        preview=(platform=="shipinhao" and experimental and not automatic) or channels_auto
         if (platform not in SUPPORTED and not preview) or account["status"]!="active":
             raise ValueError("账号未登录或平台暂不支持私信")
         # Manual, aggregate and scheduled reads share the same admission gate.
