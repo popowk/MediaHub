@@ -169,6 +169,18 @@ class InboxRealtime:
                     self.next_due[ident]=now+300
                     self.states[ident]={"account_id":ident,"state":"fallback"}
 
+    def rotation_needed(self,ident,started):
+        # The upstream SSE supports indefinite heartbeat-driven subscriptions.
+        # Keep healthy streams open when no due account needs their slot.
+        now=time.monotonic()
+        if now-started<RENEW_SECONDS:
+            return False
+        with self.lock:
+            return any(other!=ident and other not in self.workers
+                       and other in self.eligible_ids
+                       and now>=self.next_due.get(other,0)
+                       for other in self.wait_since)
+
     def run(self,wb,ident,stop):
         conn=None
         response=None
@@ -214,11 +226,19 @@ class InboxRealtime:
             has_data=False
             receiver_stopped=False
             superseded=False
-            while not stop.is_set() and not wb.stop_event.is_set() and time.monotonic()-started<RENEW_SECONDS:
+            rotated=False
+            while not stop.is_set() and not wb.stop_event.is_set():
+                if self.rotation_needed(ident,started):
+                    rotated=True
+                    break
                 line=response.readline(MAX_LINE+1)
                 if stop.is_set() or wb.stop_event.is_set() or not line or len(line)>MAX_LINE:
                     break
                 line=line.rstrip(b"\r\n")
+                if line.startswith(b":"):
+                    with self.lock:
+                        if ident in self.states:
+                            self.states[ident]["last_heartbeat"]=int(time.time())
                 if line.startswith(b"event:"):
                     event=line[6:].strip().decode("ascii","replace")[:32]
                 elif line.startswith(b"data:"):
@@ -254,7 +274,7 @@ class InboxRealtime:
                     event=""
                     has_data=False
                     receiver_stopped=False
-            if not receiver_stopped and not superseded and time.monotonic()-started>=RENEW_SECONDS:
+            if rotated and not receiver_stopped and not superseded:
                 delay=60
         except (OSError,http.client.HTTPException,ValueError):
             pass

@@ -363,3 +363,37 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertEqual(worker.call_count,MAX_STREAMS)
             self.assertEqual(task.next_due[1],120)
             self.assertTrue(all(a["notification_priority"] for a in task.public()["accounts"]))
+
+
+    def test_healthy_subscription_survives_old_renewal_deadline(self):
+        from mediahub.inbox_realtime import RENEW_SECONDS
+        task=InboxRealtime(self.path,on_message=Mock())
+        clock=[100.0]
+        with patch("mediahub.inbox_realtime.time.monotonic",side_effect=lambda:clock[0]),patch(
+                "mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            lines=iter([b": keepalive\n",b"data: message\n",b"\n",b""])
+            def read(*_):
+                clock[0]+=RENEW_SECONDS+1
+                return next(lines)
+            response.readline.side_effect=read
+            task.run(self.wb,1,threading.Event())
+            task.on_message.assert_called_once()
+            self.assertIn("last_heartbeat",task.public()["accounts"][0])
+            self.assertEqual(response.readline.call_count,4)
+
+    def test_rotation_only_for_due_waiting_account(self):
+        from mediahub.inbox_realtime import RENEW_SECONDS
+        task=InboxRealtime(self.path)
+        task.eligible_ids=(1,2,3)
+        task.workers={1:(threading.Event(),Mock()),2:(threading.Event(),Mock())}
+        task.wait_since={3:100}
+        with patch("mediahub.inbox_realtime.time.monotonic",return_value=100+RENEW_SECONDS):
+            self.assertTrue(task.rotation_needed(1,100))
+            task.next_due[3]=100+RENEW_SECONDS+60
+            self.assertFalse(task.rotation_needed(1,100))
+            task.next_due.clear()
+            task.wait_since.clear()
+            self.assertFalse(task.rotation_needed(1,100))
