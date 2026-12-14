@@ -133,6 +133,29 @@ class CommentInbox:
                 c["status"]="handled" if handled else "pending" if c["comment_time"]>=baseline else "history"
         return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled()}
 
+    def summary(self,source):
+        source=Path(source).resolve()
+        if not source.is_file():
+            return {"pending":0,"available":False}
+        # Read the two databases without copying comment bodies into the
+        # sidebar. Deduplicate by the same ownership key as the list.
+        with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
+            if len(tables)!=3:
+                return {"pending":0,"available":False}
+            db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+            row=db.execute("""SELECT COUNT(*) FROM (
+                SELECT DISTINCT w.platform,w.account_id,w.item_id,c.comment_id
+                FROM ("""+WORK_SQL+""") w JOIN commentrecord c
+                ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                WHERE c.comment_id<>'' AND c.create_time>0
+                AND c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1)
+                AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
+                    WHERE h.platform=w.platform AND h.account_id=w.account_id
+                    AND h.item_id=w.item_id AND h.comment_id=c.comment_id)
+                LIMIT 1000)""",("","")).fetchone()
+            return {"pending":row[0],"available":True}
+
     def mark(self,source,work_id,comment_id,handled):
         if (type(work_id) is not int or work_id<=0 or not isinstance(comment_id,str)
                 or not 1<=len(comment_id)<=256 or type(handled) is not bool):
