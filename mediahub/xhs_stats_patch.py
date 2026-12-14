@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 import json
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -651,6 +652,22 @@ def creator_detail_note(url, payload, expected_id=None):
         return None
 
 
+# Keep bounded, account-scoped attempt history separate from real metrics.
+# An empty or failed detail response must not monopolize the single read slot.
+_DETAIL_ATTEMPTS = OrderedDict()
+_MAX_DETAIL_ATTEMPTS = 4096
+
+
+def remember_detail_attempt(account_id, ident):
+    if account_id is None:
+        return
+    key=(str(account_id),ident)
+    _DETAIL_ATTEMPTS[key]=datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    _DETAIL_ATTEMPTS.move_to_end(key)
+    while len(_DETAIL_ATTEMPTS)>_MAX_DETAIL_ATTEMPTS:
+        _DETAIL_ATTEMPTS.popitem(last=False)
+
+
 def detail_candidates(collected,account_id=None,destination=None):
     """Prefer never-observed notes, then oldest observations for this account.
     No per-note network requests are made while selecting candidates.
@@ -670,8 +687,12 @@ def detail_candidates(collected,account_id=None,destination=None):
                 AND value IS NOT NULL GROUP BY item_id""",(str(account_id),)))
     except Exception:
         pass
-    return sorted(candidates,key=lambda key:(bool({"plays","reads"} & note_metrics(collected[key]).keys()),
-                                           key in last,last.get(key,""),key))
+    def priority(key):
+        observed=last.get(key,"")
+        attempted=_DETAIL_ATTEMPTS.get((str(account_id),key),"")
+        return (bool({"plays","reads"} & note_metrics(collected[key]).keys()),
+                max(observed,attempted),key)
+    return sorted(candidates,key=priority)
 
 
 async def probe_creator_note_detail(page, collected, *, account_id=None):
@@ -686,6 +707,7 @@ async def probe_creator_note_detail(page, collected, *, account_id=None):
         ident=next(iter(detail_candidates(collected,account_id)),None)
         if ident is None:
             return ""
+        remember_detail_attempt(account_id,ident)
         url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
         result=await page.evaluate("""async url => {
             const controller=new AbortController();
