@@ -31,7 +31,7 @@ from .network import NetworkSettings, network_servers, local_interfaces
 from .lan_session import Sessions
 from .logs import Logs
 from .vault import Vault
-from .dm_queue import DMQueue
+from .dm_queue import DMQueue, MERGE_SECONDS
 from .channels_login_alerts import ChannelLoginAlerts
 from .inbox_sync import InboxSync
 from .inbox_realtime import InboxRealtime, xhs_realtime_status, configure_xhs_realtime
@@ -217,7 +217,7 @@ class Workbench:
         while not self.stop_event.is_set():
             self.notify_scan_wake.clear()
             try:
-                added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True)
+                added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True,merge_window=MERGE_SECONDS)
                 self.notify_scan_status={"last_ok":int(time.time()),"error":False}
                 if added:
                     self.logger.info("dm queued=%d",added)
