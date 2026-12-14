@@ -102,3 +102,51 @@ class CommentInboxTests(unittest.TestCase):
         self.inbox.mark(self.source,2,"m1",True)
         self.assertEqual(CommentInbox(self.path).summary(self.source)["pending"],2)
         self.assertEqual(self.inbox.summary(self.source.with_name("missing.sqlite")),{"pending":0,"available":False})
+
+    def test_comment_webhooks_are_opt_in_scoped_recent_and_deduplicated(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        url="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+        n.add("a",url,dm_enabled=True,platform="douyin",account="1")
+        n.add("b",url,platform="xhs",account="2")
+        self.wb.notifications=n
+        worker=CommentNotifications(self.path)
+        with patch("mediahub.comment_notifications.deliver") as send,patch(
+                "mediahub.notifications.time.time",return_value=now-10):
+            worker.tick(self.wb)
+            send.assert_not_called()
+            old_dm=n.routes()["a"]["route_id"]
+            n.configure_comments("a",True)
+            n.configure_comments("b",True)
+            self.assertEqual(n.routes()["a"]["route_id"],old_dm)
+            with sqlite3.connect(self.source) as db:
+                db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(now-5,))
+            with patch("mediahub.comment_notifications.time.time",return_value=now):
+                worker.tick(self.wb)
+                self.assertEqual(send.call_count,2)
+                messages=[c.args[1] for c in send.call_args_list]
+                self.assertTrue(any("评论1" in m and "抖音号" in m for m in messages))
+                self.assertTrue(any("评论2" in m and "小红书号" in m for m in messages))
+                CommentNotifications(self.path).tick(self.wb)
+                self.assertEqual(send.call_count,2)
+
+    def test_uncertain_comment_delivery_not_replayed(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="shipinhao")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-10):
+            n.configure_comments("a",True)
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (4,5)",(now-5,))
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
+                "mediahub.comment_notifications.deliver",side_effect=TimeoutError) as send:
+            CommentNotifications(self.path).tick(self.wb)
+            CommentNotifications(self.path).tick(self.wb)
+            send.assert_called_once()
