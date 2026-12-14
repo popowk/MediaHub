@@ -473,9 +473,11 @@ def main():
                 page.locator("#inbox-channels-auto").check()
                 expect(page.locator("#inbox-channels-auto")).to_be_enabled()
                 assert poll_config["channels_enabled"] is True
+                expect(page.locator("#inbox-receive-summary")).to_contain_text("视频号自动")
                 page.locator("#inbox-channels-auto").uncheck()
                 expect(page.locator("#inbox-channels-auto")).to_be_enabled()
                 assert poll_config["channels_enabled"] is False
+                expect(page.locator("#inbox-receive-summary")).not_to_contain_text("视频号自动")
                 expect(page.locator("#inbox-interval")).to_have_value("15")
                 page.locator("#inbox-interval").select_option("5")
                 expect(page.locator("#inbox-interval")).to_have_value("5")
