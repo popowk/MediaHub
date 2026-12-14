@@ -150,3 +150,23 @@ class CommentInboxTests(unittest.TestCase):
             CommentNotifications(self.path).tick(self.wb)
             CommentNotifications(self.path).tick(self.wb)
             send.assert_called_once()
+
+    def test_reply_draft_is_scoped_persistent_and_never_marks_sent(self):
+        self.assertEqual(self.inbox.draft(self.source,1,"m1")["draft"],"")
+        saved=self.inbox.draft(self.source,1,"m1","您好，请问您需要哪种摄像头？")
+        self.assertEqual(saved["target"]["user_nickname"],"客户1")
+        restored=CommentInbox(self.path)
+        self.assertEqual(restored.draft(self.source,1,"m1")["draft"],saved["draft"])
+        self.assertEqual(restored.draft(self.source,2,"m1")["draft"],"")
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"history")
+        restored.draft(self.source,1,"m1","")
+        self.assertEqual(restored.draft(self.source,1,"m1")["draft"],"")
+        for work,comment,content in ((3,"m1","wrong"),(4,"m4","ambiguous"),(1,"m1","x"*2001)):
+            with self.assertRaises(ValueError):
+                restored.draft(self.source,work,comment,content)
+
+    def test_reply_target_rejects_conflicting_duplicate_rows(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
+        with self.assertRaises(ValueError):
+            self.inbox.draft(self.source,1,"m1","reply")
