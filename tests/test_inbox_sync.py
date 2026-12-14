@@ -534,3 +534,34 @@ class InboxSyncTest(unittest.TestCase):
                     result=task.sync_one(wb,account,automatic=True)
                     self.assertEqual((result["state"],result["next_due"]),("uncertain",13600))
                     connection.return_value.close.assert_called_once()
+
+    def test_backend_outage_rechecks_local_readiness_without_shortening_account_cooldowns(self):
+        task=InboxSync()
+        task.next_tick=130
+        task.save(3,"xhs",{"state":"rate_limited","finished":10000},13600)
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":False}
+        with patch("mediahub.inbox_sync.time.monotonic",return_value=100),patch(
+                "mediahub.inbox_sync.catalog.accounts") as accounts:
+            task.run(wb,automatic=True)
+            accounts.assert_not_called()
+        self.assertEqual(task.state,"unavailable")
+        self.assertEqual(task.next_tick,105)
+        self.assertEqual(task.next_due[3],13600)
+
+    def test_backend_outage_mid_sweep_preserves_unprocessed_accounts(self):
+        task=InboxSync()
+        task.next_tick=130
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        accounts=[{"id":i,"platform":"xhs","status":"active"} for i in (1,2)]
+        with patch("mediahub.inbox_sync.time.monotonic",return_value=100),patch(
+                "mediahub.inbox_sync.catalog.accounts",return_value=accounts),patch.object(
+                task,"sync_one",return_value={"state":"unavailable"}) as sync:
+            task.run(wb,automatic=True)
+            sync.assert_called_once_with(wb,accounts[0],automatic=True)
+        self.assertEqual(task.state,"unavailable")
+        self.assertEqual(task.next_tick,105)
+        self.assertNotIn(2,task.next_due)
