@@ -658,14 +658,43 @@ _DETAIL_ATTEMPTS = OrderedDict()
 _MAX_DETAIL_ATTEMPTS = 4096
 
 
-def remember_detail_attempt(account_id, ident):
+def persist_detail_attempt(account_id, ident, stamp, destination=None):
+    """Local scheduling metadata only; never store an attempted read as a metric."""
+    from contextlib import closing
+    try:
+        from .metrics import Store
+        from .upstream import DEFAULT_STORE
+        store=Store(destination or DEFAULT_STORE)
+        with closing(store.connect()) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS xhs_detail_attempt(
+                account_id TEXT NOT NULL,item_id TEXT NOT NULL,attempted_at TEXT NOT NULL,
+                PRIMARY KEY(account_id,item_id))""")
+            db.execute("""CREATE INDEX IF NOT EXISTS xhs_detail_attempt_order
+                ON xhs_detail_attempt(attempted_at DESC)""")
+            db.execute("""INSERT INTO xhs_detail_attempt VALUES (?,?,?)
+                ON CONFLICT(account_id,item_id) DO UPDATE SET
+                attempted_at=max(attempted_at,excluded.attempted_at)""",
+                (str(account_id),ident,stamp))
+            db.execute("""DELETE FROM xhs_detail_attempt WHERE rowid IN (
+                SELECT rowid FROM xhs_detail_attempt
+                ORDER BY attempted_at DESC,rowid DESC LIMIT -1 OFFSET ?)""",
+                (_MAX_DETAIL_ATTEMPTS,))
+    except Exception:
+        # The bounded in-memory rotation remains usable if the store is unavailable.
+        pass
+
+
+def remember_detail_attempt(account_id, ident, *, persist=False, destination=None):
     if account_id is None:
         return
     key=(str(account_id),ident)
-    _DETAIL_ATTEMPTS[key]=datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    stamp=datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    _DETAIL_ATTEMPTS[key]=stamp
     _DETAIL_ATTEMPTS.move_to_end(key)
     while len(_DETAIL_ATTEMPTS)>_MAX_DETAIL_ATTEMPTS:
         _DETAIL_ATTEMPTS.popitem(last=False)
+    if persist:
+        persist_detail_attempt(account_id,ident,stamp,destination)
 
 
 def detail_candidates(collected,account_id=None,destination=None):
@@ -677,6 +706,7 @@ def detail_candidates(collected,account_id=None,destination=None):
     if account_id is None:
         return [key for key in candidates if not ({"plays","reads"} & note_metrics(collected[key]).keys())]
     last={}
+    attempts={}
     try:
         from .metrics import Store
         from .upstream import DEFAULT_STORE
@@ -685,13 +715,16 @@ def detail_candidates(collected,account_id=None,destination=None):
             last=dict(db.execute("""SELECT item_id,MAX(observed_at) FROM observation
                 WHERE platform='xhs' AND account_id=? AND metric IN ('reads','plays')
                 AND value IS NOT NULL GROUP BY item_id""",(str(account_id),)))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='xhs_detail_attempt'").fetchone():
+                attempts=dict(db.execute("""SELECT item_id,attempted_at FROM xhs_detail_attempt
+                    WHERE account_id=?""",(str(account_id),)))
     except Exception:
         pass
     def priority(key):
         observed=last.get(key,"")
         attempted=_DETAIL_ATTEMPTS.get((str(account_id),key),"")
         return (bool({"plays","reads"} & note_metrics(collected[key]).keys()),
-                max(observed,attempted),key)
+                max(observed,attempted,attempts.get(key,"")),key)
     return sorted(candidates,key=priority)
 
 
@@ -707,7 +740,7 @@ async def probe_creator_note_detail(page, collected, *, account_id=None):
         ident=next(iter(detail_candidates(collected,account_id)),None)
         if ident is None:
             return ""
-        remember_detail_attempt(account_id,ident)
+        remember_detail_attempt(account_id,ident,persist=True)
         url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
         result=await page.evaluate("""async url => {
             const controller=new AbortController();
