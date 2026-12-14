@@ -325,7 +325,8 @@ class Observer:
             sender=dm.identifier(row.get("fromUsername") or row.get("fromUserName"))
             receiver=dm.identifier(row.get("toUsername") or row.get("toUserName"))
             conv=dm.identifier(row.get("sessionId"))
-            mid=dm.identifier(row.get("svrMsgId") or row.get("msgId") or row.get("seq"))
+            # A sequence number alone is not a verified native message ID.
+            mid=dm.identifier(row.get("svrMsgId") or row.get("msgId"))
             stamp=dm.timestamp(row.get("ts"))
             if not sender or sender==self.self_uid or receiver or not conv or not mid or not stamp:
                 continue
@@ -636,9 +637,21 @@ class Observer:
                 if not self.collecting and time.monotonic()-self.last_native_activity>=IDLE_RESPONSE_SECONDS:
                     self.reason="response_idle"
                     break
-                # Expire unverified rows even while the native page is idle;
-                # the status panel must not show stale pending counts.
+                # A guarded reconciliation can supply verified session profiles
+                # through release_borrow without a native session-info response.
+                # Drain those rows on the next local tick, never issue a request.
                 self.prune_pending_identity()
+                if self.pending_identity_rows and not self.collecting:
+                    try:
+                        self.flush_pending_identity()
+                    except Exception:
+                        # A failed write must force historical reconciliation.
+                        self.cursor=None
+                        self.last_full_at=None
+                        self.reason="local_read_error"
+                        self.stop.set()
+                        LOG.warning("video-channel pending identity reconciliation failed")
+                        break
                 self.publish_status("observing")
                 try:
                     await asyncio.wait_for(self.stop.wait(),timeout=5)
