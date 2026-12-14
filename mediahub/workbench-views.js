@@ -30,7 +30,7 @@ async function commentsLoad(){
   const rows=(data.comments||[]).filter(c=>!filter||c.status===filter);
   for(const c of rows){
    const row=tr(box,[commentTime(c.comment_time),(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),c.user_nickname||"未知评论人",c.text||"非文本评论",commentHandling[c.status]||"历史",""]);
-   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");row.lastElementChild.append(commentLink(c),mark);
+   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button","回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
   }
   if(!rows.length)tr(box,["暂无匹配评论","—","—","—","—","—","—"]);
   for(const w of data.works||[]){
@@ -42,6 +42,40 @@ async function commentsLoad(){
  }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
 }
+let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
+function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-done"])$(id).disabled=busy;}
+async function openCommentDraft(c){
+ if(commentDraftBusy)return;
+ if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("当前草稿有未保存修改，切换评论？"))return;
+ const seq=++commentDraftSeq;commentDraftControls(true);
+ try{
+  const result=await postJSON("/api/comment-inbox/draft",{work_id:c.work_id,comment_id:c.comment_id});
+  if(seq!==commentDraftSeq)return;
+  const t=result.target;commentDraftTarget={...t,saved:result.draft};$("comment-reply-panel").hidden=false;
+  $("comment-draft-target").textContent=(platforms[t.platform]||t.platform)+" · "+t.account_name+" · "+(t.title||t.item_id)+" · "+(t.user_nickname||"未知评论人")+"："+(t.text||"非文本评论");
+  $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
+  $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
+  $("comment-reply-panel").scrollIntoView({block:"nearest"});
+ }catch(e){$("comment-status").textContent="打开回复失败："+e.message;}
+ finally{commentDraftControls(false);}
+}
+async function saveCommentDraft(){
+ if(!commentDraftTarget||commentDraftBusy)return false;
+ const t=commentDraftTarget,content=$("comment-draft-content").value;commentDraftControls(true);
+ try{const result=await postJSON("/api/comment-inbox/draft",{work_id:t.work_id,comment_id:t.comment_id,content});t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";return true;}
+ catch(e){$("comment-draft-status").textContent="保存失败："+e.message;return false;}
+ finally{commentDraftControls(false);}
+}
+$("comment-draft-close").onclick=()=>{if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("关闭未保存的草稿？"))return;commentDraftTarget=null;$("comment-reply-panel").hidden=true;};
+$("comment-draft-save").onclick=saveCommentDraft;
+$("comment-draft-copy").onclick=async()=>{const content=$("comment-draft-content").value;if(!content.trim())return;try{await navigator.clipboard.writeText(content);$("comment-draft-status").textContent="已复制，请到平台粘贴回复。";}catch(_){$("comment-draft-content").focus();$("comment-draft-content").select();$("comment-draft-status").textContent="请使用系统复制快捷键。";}};
+$("comment-draft-done").onclick=async()=>{
+ if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
+ const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);
+ try{await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";await commentsLoad();commentSummaryRefresh();}
+ catch(e){$("comment-draft-status").textContent="更新状态失败："+e.message;}
+ finally{commentDraftControls(false);}
+};
 async function commentMark(c,handled){
  if(commentsBusy)return;commentsBusy=true;let error="";
  try{await postJSON("/api/comment-inbox/mark",{work_id:c.work_id,comment_id:c.comment_id,handled});}
