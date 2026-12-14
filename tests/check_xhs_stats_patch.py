@@ -58,6 +58,7 @@ def main(root):
     assert b"own_profile_metrics(_author, uid)" in hub
     fetcher=transform("app/browser/xhs_fetcher.py",(root/"app/browser/xhs_fetcher.py").read_bytes())[0]
     assert b"await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)" in fetcher
+    assert b"await probe_creator_note_detail(page, collected)" in fetcher
 
     ks=transform("app/browser/ks_fetcher.py",(root/"app/browser/ks_fetcher.py").read_bytes())[0]
     assert b"it = normalize_ks_feed(it)" in ks
