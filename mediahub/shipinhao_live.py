@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from collections import deque
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -140,6 +141,23 @@ def verified_threads(data,self_uid,profiles):
     return dm.normalize(accepted,profiles,self_uid)
 
 
+def passive_decision(risk, account_id, kind):
+    """Distinguish the cadence for starting a read from receiving native events.
+
+    The observer only consumes replies the already-open first-party page
+    receives. It never uses this decision to issue a request, navigate or
+    admit a scheduled collection. Check the ordinary guard first, including
+    quiet hours, then use the upstream adjacent-read check ONLY for the two
+    local cadence signals; this also exposes a session rest hidden behind
+    an earlier kind_gap. Use the same UTC instant for both checks.
+    """
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    decision=risk.preflight(account_id,kind,now=now)
+    if decision.allowed or decision.signal not in ("kind_gap","operation_pacing"):
+        return decision
+    return risk.preflight(account_id,kind,now=now,interactive_read=True)
+
+
 def account_allowed(identity):
     # All platform admission remains in CreatorHub; do not hold a resident
     # page across a hard risk denial or an invalid/deleted account.
@@ -152,8 +170,19 @@ def account_allowed(identity):
             account=db.get(DouyinAccount,identity.account_id)
             if account is None or account.platform!="shipinhao" or account.status!="active":
                 return False
-        return runtime.engine is not None and runtime.engine.risk.preflight(
-            identity.account_id,OperationKind.READ_LIGHT).allowed
+        if runtime.engine is None:
+            return False
+        decision=passive_decision(runtime.engine.risk,identity.account_id,OperationKind.READ_LIGHT)
+        if not decision.allowed:
+            # Fixed classifications only; no private platform response or reason.
+            signal=decision.signal
+            if signal not in ("account_missing","auth_required","proxy_unavailable",
+                              "manual_review_required","network_backoff","cooldown",
+                              "probe_gap","probe_only","quiet_hours","session_rest",
+                              "kind_gap","operation_pacing"):
+                signal="other"
+            LOG.info("video-channel passive receive paused: account=%s guard=%s",identity.account_id,signal)
+        return decision.allowed
     except Exception:
         return False
 
