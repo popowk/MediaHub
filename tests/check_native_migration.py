@@ -8,6 +8,10 @@ import tempfile
 
 from mediahub import catalog
 from mediahub.upstream import sync
+import bootstrap
+from mediahub.xhs_stats_patch import transform as transform_stats
+from mediahub.xhs_realtime_patch import transform_monitor
+from mediahub.douyin_realtime_patch import transform as transform_douyin
 
 INIT = """
 import sys
@@ -47,7 +51,30 @@ def run_schema(root, db, mode):
     subprocess.run([sys.executable, "-c", INIT, str(db), mode],
                    cwd=root.resolve(), check=True, timeout=90)
 
+def check_previous_patches(old):
+    # Actual previous upstream blobs, both pristine and locally repaired.
+    files={"app/api/messages.py","app/engine/monitor.py","app/engine/im_receiver.py",*bootstrap.PREVIOUS_STATS_SHA}
+    for relative in files:
+        raw=(old/relative).read_bytes()
+        assert bootstrap.migration_patch_status(relative,raw),relative
+        if relative=="app/api/messages.py":
+            patched=raw.replace(bootstrap.DM_SCOPE_OLD,bootstrap.DM_SCOPE_NEW,1)
+            assert patched!=raw,relative
+        elif relative=="app/engine/monitor.py":
+            patched,status=transform_monitor(raw,expected=bootstrap.PREVIOUS_MONITOR_SHA)
+            assert status=="applied",relative
+        elif relative=="app/engine/im_receiver.py":
+            patched,status=transform_douyin(raw,expected=bootstrap.PREVIOUS_DOUYIN_SHA)
+            assert status=="applied",relative
+        else:
+            patched,status=transform_stats(relative,raw,expected=bootstrap.PREVIOUS_STATS_SHA[relative])
+            assert status=="applied",relative
+        assert bootstrap.migration_patch_status(relative,patched),relative
+        assert not bootstrap.migration_patch_status(relative,patched+b"\n# unknown local edit\n"),relative
+
+
 def main(old, new):
+    check_previous_patches(old)
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         db=root/"creatorhub.sqlite"
@@ -57,7 +84,7 @@ def main(old, new):
         with closing(sqlite3.connect(db)) as con:
             assert con.execute("PRAGMA quick_check").fetchone()==("ok",)
             tables={r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            assert {"workgrowthwatch","workmetricsnapshot"}<=tables,tables
+            assert {"workgrowthwatch","workmetricsnapshot","feedcollectiontask","feedwork","feeddiscovery"}<=tables,tables
         accounts=catalog.accounts(db,"xhs")
         assert len(accounts)==1 and accounts[0]["nickname"]=="migration-fixture"
         works=catalog.works(db,platform="xhs")

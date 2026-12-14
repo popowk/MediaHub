@@ -2,7 +2,7 @@
 from .source_patch import source_file, replace_source, transform_staged
 
 PATH = "app/engine/im_receiver.py"
-SHA = "1a7d9082d822bf35a10a7bbf397c41b2ca1cbc46"
+SHA = "a06cbfb39ce2bf2f72d84b2f4205f4d8408c9625"
 EDITS = [
   [
     "    async def _run(self, account_id: int):\n        from .. import runtime as app_runtime",
@@ -37,8 +37,8 @@ def verified_empty_incoming(message):
     )
 
 
-def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,),PATH)
+def transform(raw, *, expected=None):
+    return transform_staged(raw,expected or SHA,(EDITS,),PATH)
 
 
 def repair_douyin_realtime(source):

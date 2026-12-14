@@ -31,7 +31,8 @@ def main():
     assert b"mediahub-embed-style" in transformed and b"CreatorHub" in transformed
     adapted.feed(transformed.decode("utf-8"))
     assert original.urls and len(original.urls)==len(adapted.urls)
-    assert "growth-monitor" in original.tabs and original.tabs==adapted.tabs
+    assert {"growth-monitor","feed-collections"}<=original.tabs and original.tabs==adapted.tabs
+    assert b'data-panel="feed-collections"' in transformed
     assert b'data-panel="growth-monitor"' in transformed
     # New growth monitor must remain reachable in both navigation modes.
     assert b'.navitem[data-tab="growth-monitor"]' not in transformed.split(b'<style id="mediahub-embed-style">',1)[1].split(b'</style>',1)[0]
