@@ -301,7 +301,7 @@ class InboxRealtime:
                         conn.close()
                 finally:
                     with self.lock:
-                        self.rotating.discard(ident)
+                        # Keep the rotation reservation until tick removes the worker.
                         cancelled=stop.is_set() or self.closed or wb.stop_event.is_set()
                         if cancelled:
                             self.next_due.pop(ident,None)
