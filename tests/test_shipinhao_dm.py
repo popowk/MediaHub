@@ -968,3 +968,53 @@ class ChannelsNativeCoverageTests(unittest.TestCase):
                 persist.assert_called_once()
                 self.assertIsNotNone(observer.last_message)
         asyncio.run(exercise())
+
+
+class ChannelsSessionIdentityRaceTests(unittest.TestCase):
+    def test_message_waits_for_session_profile_then_is_persisted_once(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            identity=SimpleNamespace(account_id=7,platform="shipinhao")
+            observer=live.Observer(None,identity,page,"self",{})
+            def response(data):
+                return SimpleNamespace(body=AsyncMock(return_value=json.dumps({"data":data}).encode()))
+            row={"sessionId":"thread","svrMsgId":"late-peer","ts":int(time.time())-1,
+                 "fromUsername":"peer","textMsg":{"content":"打招呼后发来的消息"}}
+            with patch.object(live,"enabled",return_value=True),patch.object(live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",return_value={"added":1}) as persist,patch.object(live,"write_status"):
+                await observer.consume("get-new-msg",response({"msg":[row]}))
+                self.assertEqual(observer.last_identity_pending,1)
+                persist.assert_not_called()
+                # A duplicate native response must not grow the pending queue.
+                await observer.consume("get-new-msg",response({"msg":[row]}))
+                self.assertEqual(observer.last_identity_pending,1)
+                persist.assert_not_called()
+                await observer.consume("get-session-info",response({"sessionInfo":[
+                    {"sessionId":"thread","username":"peer","nickname":"Customer"}]}))
+                persist.assert_called_once()
+                message=persist.call_args.args[1][0]["messages"][0]
+                self.assertEqual(message["msg_id"],"late-peer")
+                self.assertEqual(message["direction"],"in")
+                self.assertEqual(message["text"],"打招呼后发来的消息")
+                self.assertEqual(observer.last_identity_pending,0)
+                self.assertEqual(observer.last_identity_resolved,1)
+                self.assertIsNotNone(observer.last_message)
+        asyncio.run(exercise())
+
+    def test_unresolved_identity_is_bounded_and_explicit_mismatch_is_not_buffered(self):
+        from mediahub import shipinhao_live as live
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,SimpleNamespace(account_id=7,platform="shipinhao"),page,"self",{})
+        now=int(time.time())-1
+        observer.profiles={"wrong-thread":{"username":"someone-else"}}
+        rows=[{"sessionId":"wrong-thread","svrMsgId":"m0","ts":now,"fromUsername":"peer"},
+              {"sessionId":"pending","svrMsgId":str(i),"ts":now,"fromUsername":"peer"}
+              for i in range(live.MAX_PENDING_IDENTITY_ROWS+2)]
+        observer.queue_pending_identity(rows)
+        self.assertEqual(observer.last_identity_pending,live.MAX_PENDING_IDENTITY_ROWS)
+        self.assertGreaterEqual(observer.last_identity_rejected,3)
+        observer.pending_identity_rows[0]=(0,observer.pending_identity_rows[0][1])
+        observer.prune_pending_identity()
+        self.assertEqual(observer.last_identity_expired,1)

@@ -24,6 +24,8 @@ LOG=logging.getLogger("mediahub.channels.live")
 _live=None
 ENDPOINTS={"get-new-msg","get-history-msg","get-session-info","get-finder-username"}
 MAX_PENDING_RESPONSES=16
+MAX_PENDING_IDENTITY_ROWS=100
+PENDING_IDENTITY_SECONDS=90
 IDLE_RESPONSE_SECONDS=600
 MIN_ROTATION_SECONDS=900
 NETWORK_FAILURE_LIMIT=2
@@ -98,7 +100,7 @@ def public_status(database, active, *, now=None):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
-        for key in ("last_native_row_count","last_native_verified_count"):
+        for key in ("last_native_row_count","last_native_verified_count","last_identity_pending","last_identity_resolved","last_identity_expired","last_identity_rejected"):
             count=data.get(key)
             if type(count) is int and 0<=count<=dm.MAX_ROWS:
                 result[key]=count
@@ -262,6 +264,11 @@ class Observer:
         self.last_native_row_count=None
         self.last_native_verified_count=None
         self.native_schema=None
+        self.pending_identity_rows=deque()
+        self.last_identity_pending=0
+        self.last_identity_resolved=0
+        self.last_identity_expired=0
+        self.last_identity_rejected=0
         self.last_session_response=None
         self.last_history_response=None
         self.last_message_types_at=None
@@ -288,8 +295,113 @@ class Observer:
             "last_native_row_count":self.last_native_row_count,
             "last_native_verified_count":self.last_native_verified_count,
             "native_schema":self.native_schema,
+            "last_identity_pending":self.last_identity_pending,
+            "last_identity_resolved":self.last_identity_resolved,
+            "last_identity_expired":self.last_identity_expired,
+            "last_identity_rejected":self.last_identity_rejected,
             "last_message_types_at":self.last_message_types_at,
             "last_message_types":self.last_message_types,"reason":self.reason})
+
+    def queue_pending_identity(self, rows):
+        """Hold only minimal, unverified inbound rows until their session peer arrives.
+
+        Some native responses precede get-session-info. Do not discard those
+        rows, but never persist or notify until the first-party session profile
+        proves that the sender is the peer for this conversation.
+        """
+        now=time.monotonic()
+        self.prune_pending_identity(now)
+        known={(row["sessionId"],row["svrMsgId"]) for _,row in self.pending_identity_rows}
+        for row in rows[:dm.MAX_ROWS]:
+            if not isinstance(row,dict):
+                continue
+            sender=dm.identifier(row.get("fromUsername") or row.get("fromUserName"))
+            receiver=dm.identifier(row.get("toUsername") or row.get("toUserName"))
+            conv=dm.identifier(row.get("sessionId"))
+            mid=dm.identifier(row.get("svrMsgId") or row.get("msgId") or row.get("seq"))
+            stamp=dm.timestamp(row.get("ts"))
+            if not sender or sender==self.self_uid or receiver or not conv or not mid or not stamp:
+                continue
+            profile=self.profiles.get(conv,{})
+            peer=dm.identifier(profile.get("username"))
+            if peer:
+                if peer!=sender:
+                    self.last_identity_rejected=min(1000000,self.last_identity_rejected+1)
+                # Matching peer rows were already accepted by verified_rows.
+                continue
+            key=(conv,mid)
+            if key in known:
+                continue
+            safe={"sessionId":conv,"svrMsgId":mid,"ts":stamp,"fromUsername":sender}
+            text_msg=row.get("textMsg")
+            if isinstance(text_msg,dict) and isinstance(text_msg.get("content"),str):
+                safe["textMsg"]={"content":text_msg["content"][:16000]}
+            greeting=row.get("greetingMsg")
+            if isinstance(greeting,dict):
+                safe["greetingMsg"]={"content":greeting.get("content","")[:16000]
+                    if isinstance(greeting.get("content",""),str) else ""}
+            for field in ("msgType","messageType","type"):
+                value=row.get(field)
+                if type(value) is int or isinstance(value,str):
+                    safe[field]=value
+                    break
+            self.pending_identity_rows.append((now+PENDING_IDENTITY_SECONDS,safe))
+            known.add(key)
+            if len(self.pending_identity_rows)>MAX_PENDING_IDENTITY_ROWS:
+                self.pending_identity_rows.popleft()
+                self.last_identity_rejected=min(1000000,self.last_identity_rejected+1)
+        self.last_identity_pending=len(self.pending_identity_rows)
+
+    def prune_pending_identity(self, now=None):
+        now=time.monotonic() if now is None else now
+        keep=deque()
+        for expires,row in self.pending_identity_rows:
+            if expires<=now:
+                self.last_identity_expired=min(1000000,self.last_identity_expired+1)
+            else:
+                keep.append((expires,row))
+        self.pending_identity_rows=keep
+        self.last_identity_pending=len(keep)
+
+    def flush_pending_identity(self):
+        """Persist rows only after session-info proves the sender/peer match."""
+        now=time.monotonic()
+        ready=[]
+        keep=deque()
+        for expires,row in self.pending_identity_rows:
+            if expires<=now:
+                self.last_identity_expired=min(1000000,self.last_identity_expired+1)
+                continue
+            peer=dm.identifier(self.profiles.get(row["sessionId"],{}).get("username"))
+            if not peer:
+                keep.append((expires,row))
+            elif peer==row["fromUsername"]:
+                ready.append(row)
+            else:
+                self.last_identity_rejected=min(1000000,self.last_identity_rejected+1)
+        self.pending_identity_rows=keep
+        self.last_identity_pending=len(keep)
+        if not ready:
+            return 0
+        accepted=verified_rows({"msg":ready},self.self_uid,self.profiles)
+        threads=dm.normalize(accepted,self.profiles,self.self_uid)
+        if not threads:
+            return 0
+        result=dm.persist(self.identity.account_id,threads)
+        count=sum(len(thread["messages"]) for thread in threads)
+        self.last_identity_resolved=min(1000000,self.last_identity_resolved+count)
+        accepted_ids={(thread["conv_id"],message["msg_id"])
+                      for thread in threads for message in thread["messages"]}
+        types=sorted({message_type(row) for row in accepted
+                      if (dm.identifier(row.get("sessionId")),
+                          dm.identifier(row.get("svrMsgId") or row.get("msgId"))) in accepted_ids})[:8]
+        if types:
+            self.last_message_types=types
+            self.last_message_types_at=int(time.time())
+        if isinstance(result,dict) and type(result.get("added")) is int and result["added"]>0:
+            self.last_message=int(time.time())
+        self.publish_status("observing",force=True)
+        return count
 
     def attach(self):
         for event,callback in (("response",self.on_response),
@@ -412,6 +524,9 @@ class Observer:
                     # Bounded in-memory identity cache; no customer body storage.
                     while len(self.profiles)>100:
                         self.profiles.pop(next(iter(self.profiles)))
+                    # Session metadata can arrive after the message response.
+                    # Revalidate and persist only rows now tied to this peer.
+                    self.flush_pending_identity()
                     self.publish_status("observing")
             elif name in ("get-new-msg","get-history-msg"):
                 if not isinstance(data.get("msg"),list):
@@ -427,6 +542,8 @@ class Observer:
                     return
                 schema_changed=self.native_schema!="valid_msg_list"
                 self.native_schema="valid_msg_list"
+                self.prune_pending_identity()
+                self.queue_pending_identity(data["msg"])
                 # The first-party page may fetch history on a session change.
                 # Observe only existing responses; never issue another request.
                 # A history response is not evidence of a live incremental poll.
