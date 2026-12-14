@@ -1018,3 +1018,42 @@ class ChannelsSessionIdentityRaceTests(unittest.TestCase):
         observer.pending_identity_rows[0]=(0,observer.pending_identity_rows[0][1])
         observer.prune_pending_identity()
         self.assertEqual(observer.last_identity_expired,1)
+
+    def test_guarded_reconciliation_drains_pending_without_native_session_response(self):
+        from unittest.mock import patch, Mock
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            identity=SimpleNamespace(account_id=7,platform="shipinhao")
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE,
+                remove_listener=Mock(),close=AsyncMock())
+            manager=SimpleNamespace(lock_for=lambda _:asyncio.Lock(),finish_page=AsyncMock())
+            observer=live.Observer(manager,identity,page,"self",{})
+            row={"sessionId":"thread","svrMsgId":"m1","ts":int(time.time())-1,
+                 "fromUsername":"peer","textMsg":{"content":"new message"}}
+            observer.queue_pending_identity([row])
+            observer.collecting=True
+            live.release_borrow(observer,success=True,self_uid="self",
+                profiles={"thread":{"username":"peer","nickname":"Customer"}})
+            self.assertEqual(observer.last_identity_pending,1)
+            def persisted(*args):
+                observer.stop.set()
+                return {"added":1}
+            with patch.object(live,"enabled",return_value=True),patch.object(
+                    live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",side_effect=persisted) as persist,patch.object(live,"write_status"):
+                await asyncio.wait_for(observer.run(),2)
+                persist.assert_called_once()
+                self.assertEqual(persist.call_args.args[1][0]["messages"][0]["msg_id"],"m1")
+                self.assertEqual(observer.last_identity_pending,0)
+                self.assertEqual(observer.last_identity_resolved,1)
+                self.assertIsNone(observer.last_session_response)
+                self.assertIsNone(observer.last_response)
+        asyncio.run(exercise())
+
+    def test_pending_reconciliation_requires_real_message_id(self):
+        from mediahub import shipinhao_live as live
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,SimpleNamespace(account_id=7),page,"self",{})
+        observer.queue_pending_identity([{"sessionId":"thread","seq":"123",
+            "ts":int(time.time())-1,"fromUsername":"peer"}])
+        self.assertEqual(observer.last_identity_pending,0)
