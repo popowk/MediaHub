@@ -208,6 +208,15 @@ class DMQueue:
                 "SELECT target,platform,account,event_time,status,attempts,reason,queued_at,sent_at,send_started_at,send_elapsed_ms FROM dm_delivery "
                 "ORDER BY event_time DESC,rowid DESC LIMIT ?", (min(200,max(1,int(limit))),))]
 
+    def next_delivery_wait(self, maximum=5.0):
+        """Wake at a future merge/retry deadline, without spinning on ready rows."""
+        now=time.time()
+        with closing(self.connect()) as db:
+            row=db.execute("""SELECT MIN(due_at) FROM dm_delivery
+                WHERE status='pending' AND due_at>?""",(now,)).fetchone()
+        due=row[0]
+        return maximum if due is None else max(0.25,min(maximum,due-time.time()))
+
     def health(self):
         """Aggregate every outstanding delivery, not only recent log rows."""
         now=int(time.time())

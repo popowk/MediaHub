@@ -12,6 +12,7 @@ class DeliveryCadenceTests(unittest.TestCase):
             notify_lock=Mock(),dm_queue=Mock(),notifications=Mock(),
             source=Mock(),logger=Mock(),alerts=Mock(),channels_login_alerts=Mock())
         wb.notify_lock.acquire.return_value=True
+        wb.dm_queue.next_delivery_wait.return_value=5
         wb.stop_event.is_set.return_value=False
         return wb
 
@@ -62,3 +63,22 @@ class DeliveryCadenceTests(unittest.TestCase):
         wb.stop_event.wait.assert_not_called()
         wb.alerts.tick.assert_not_called()
         wb.notify_lock.release.assert_called_once()
+
+    def test_idle_worker_wakes_at_next_local_delivery_deadline(self):
+        wb=self.workbench()
+        wb.dm_queue.drain_live.return_value=0
+        wb.dm_queue.next_delivery_wait.return_value=1.25
+        self.stop_after_idle(wb)
+        Workbench.notification_loop(wb)
+        wb.notify_wake.wait.assert_called_once_with(1.25)
+        wb.notify_lock.release.assert_called_once()
+
+    def test_deadline_query_failure_keeps_worker_alive_at_idle_cadence(self):
+        wb=self.workbench()
+        wb.dm_queue.drain_live.return_value=0
+        wb.dm_queue.next_delivery_wait.side_effect=RuntimeError("local test")
+        self.stop_after_idle(wb)
+        with patch("mediahub.web.log_error") as logged:
+            Workbench.notification_loop(wb)
+        wb.notify_wake.wait.assert_called_once_with(5)
+        logged.assert_called_once()

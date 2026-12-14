@@ -68,3 +68,17 @@ class DeliveryTimingTests(unittest.TestCase):
         row=DMQueue(self.path).list()[0]
         self.assertEqual((row["queued_at"],row["sent_at"],row["send_started_at"],row["send_elapsed_ms"]),
                          (1100,1200,None,None))
+
+    def test_next_delivery_wait_uses_future_deadline_not_ready_rows(self):
+        self.insert("ready")
+        self.insert("merged")
+        with closing(self.queue.connect()) as db,db:
+            db.execute("UPDATE dm_delivery SET due_at=1102 WHERE event_id='merged'")
+        with patch("mediahub.dm_queue.time.time",return_value=1100.75):
+            self.assertEqual(self.queue.next_delivery_wait(),1.25)
+        with patch("mediahub.dm_queue.time.time",return_value=1101.9):
+            self.assertEqual(self.queue.next_delivery_wait(),0.25)
+        with patch("mediahub.dm_queue.time.time",return_value=1102):
+            self.assertEqual(self.queue.next_delivery_wait(),5)
+        with patch("mediahub.dm_queue.time.time",return_value=1000):
+            self.assertEqual(self.queue.next_delivery_wait(),5)
