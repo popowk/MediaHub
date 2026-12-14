@@ -408,11 +408,11 @@ class QueueTest(unittest.TestCase):
                 n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
             with closing(sqlite3.connect(source)) as db,db:
                 db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
-                db.execute("INSERT INTO dmmessage VALUES(1,'douyin',1,'c','m1',1100,'in','hello')")
+                db.execute("INSERT INTO dmmessage VALUES(1,'douyin',1,'c','m1',1120,'in','hello')")
             with patch("mediahub.dm_queue.time.time",return_value=2000):
                 self.assertEqual(queue.scan(source,n),1)
             first=queue.list()[0]
-            self.assertEqual((first["event_time"],first["queued_at"],first["sent_at"]),(1100,2000,None))
+            self.assertEqual((first["event_time"],first["queued_at"],first["sent_at"]),(1120,2000,None))
             with patch("mediahub.dm_queue.time.time",return_value=2005),patch("mediahub.dm_queue.deliver") as send:
                 self.assertEqual(queue.drain(n,source=source),1)
                 self.assertIn("本地入队时间：",send.call_args.args[1])

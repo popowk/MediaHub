@@ -758,3 +758,49 @@ class ChannelsAuthClassificationTest(unittest.TestCase):
                                  ("authentication service error","upstream_error"),("temporary network failure","upstream_error")):
             with self.subTest(message=message),self.assertRaisesRegex(ReadError,category+":"):
                 unwrap({"errCode":123,"message":message})
+
+
+class PassiveChannelsAdmissionTests(unittest.TestCase):
+    def test_passive_receive_survives_local_read_cadence(self):
+        from unittest.mock import Mock
+        from mediahub.shipinhao_live import passive_decision
+        for signal in ("kind_gap","operation_pacing"):
+            with self.subTest(signal=signal):
+                risk=Mock()
+                allowed=SimpleNamespace(allowed=True,signal="")
+                risk.preflight.side_effect=[SimpleNamespace(allowed=False,signal=signal),allowed]
+                self.assertIs(passive_decision(risk,7,"read_light"),allowed)
+                normal,adjacent=risk.preflight.call_args_list
+                self.assertEqual(normal.args,(7,"read_light"))
+                self.assertNotIn("interactive_read",normal.kwargs)
+                self.assertEqual(adjacent.kwargs,{"now":normal.kwargs["now"],"interactive_read":True})
+
+    def test_hard_guards_never_get_an_adjacent_read_exception(self):
+        from unittest.mock import Mock
+        from mediahub.shipinhao_live import passive_decision
+        for signal in ("auth_required","proxy_unavailable","manual_review_required",
+                       "network_backoff","cooldown","probe_gap","quiet_hours","session_rest","unknown"):
+            with self.subTest(signal=signal):
+                denied=SimpleNamespace(allowed=False,signal=signal)
+                risk=Mock()
+                risk.preflight.return_value=denied
+                self.assertIs(passive_decision(risk,7,"read_light"),denied)
+                self.assertEqual(risk.preflight.call_count,1)
+
+    def test_session_rest_hidden_behind_local_cadence_still_blocks(self):
+        from unittest.mock import Mock
+        from mediahub.shipinhao_live import passive_decision
+        risk=Mock()
+        rest=SimpleNamespace(allowed=False,signal="session_rest")
+        risk.preflight.side_effect=[SimpleNamespace(allowed=False,signal="kind_gap"),rest]
+        self.assertIs(passive_decision(risk,7,"read_light"),rest)
+        self.assertEqual(risk.preflight.call_count,2)
+
+    def test_already_allowed_passive_read_needs_no_second_check(self):
+        from unittest.mock import Mock
+        from mediahub.shipinhao_live import passive_decision
+        risk=Mock()
+        decision=SimpleNamespace(allowed=True,signal="")
+        risk.preflight.return_value=decision
+        self.assertIs(passive_decision(risk,7,"read_light"),decision)
+        self.assertEqual(risk.preflight.call_count,1)
