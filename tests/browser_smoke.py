@@ -831,8 +831,15 @@ def main():
                 page.set_viewport_size({"width":390,"height":844})
                 page.screenshot(path=str(out/"overview-mobile.png"),full_page=True)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "mobile page overflows"
+                page.locator('.nav-button[data-tab="comments-view"]').click()
+                expect(page.locator("#view-comments-view")).to_be_visible()
+                expect(page.locator("#location-title")).to_have_text("评论管理")
+                expect(page.locator("#view-notify-view")).not_to_be_visible()
+                expect(page.locator("#view-inbox-view")).not_to_be_visible()
+                expect(page.locator("#comment-platform")).to_be_visible()
+                expect(page.locator("#comment-refresh")).to_be_visible()
                 # Each MediaHub top-level page must remain navigable at phone width.
-                for tab in ("account-list","work-list","inbox-view","notify-view","logs-view","settings-view"):
+                for tab in ("account-list","work-list","inbox-view","comments-view","notify-view","logs-view","settings-view"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator(f"#view-{tab}")).to_be_visible()
                     expect(page.locator(f'.nav-button[data-tab="{tab}"]')).to_have_attribute("aria-current","page")
