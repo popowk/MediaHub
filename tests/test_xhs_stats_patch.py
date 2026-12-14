@@ -164,3 +164,59 @@ class XhsExplicitPlaybackTest(unittest.TestCase):
             save_xhs_observations(1,seen,path)
             with closing(Store(path).connect()) as db:
                 self.assertEqual(dict(db.execute("SELECT metric,value FROM observation")),{"plays":123,"reads":456})
+
+class DirectCreatorReadTests(unittest.TestCase):
+    def test_authorized_creator_first_without_public_profile(self):
+        from mediahub.xhs_stats_patch import read_xhs_own_works
+        from unittest.mock import AsyncMock
+        public=AsyncMock(side_effect=AssertionError("no redundant public read"))
+        creator=AsyncMock(return_value=([{"noteId":"n","readCount":123}], ""))
+        seen,diagnostic={},{}
+        rows,error,used=asyncio.run(read_xhs_own_works(public,creator,object(),object(),
+            creator_login=True,observations=seen,diagnostics=diagnostic))
+        self.assertEqual((error,used),("",True))
+        self.assertEqual(rows[0]["play_count"],123)
+        self.assertEqual(seen["n"][1],{"reads":123})
+        self.assertEqual(diagnostic["source"],"creator_first")
+        creator.assert_awaited_once()
+        public.assert_not_awaited()
+
+    def test_live_profile_without_saved_creator_state_matches_only_own_ids(self):
+        from mediahub.xhs_stats_patch import read_xhs_own_works
+        from unittest.mock import AsyncMock
+        public=AsyncMock(return_value=([{"item_id":"own","play_count":0}],""))
+        creator=AsyncMock(return_value=([{"noteId":"own","viewCount":45},
+                                        {"noteId":"other","playCount":999}],""))
+        seen={}
+        rows,error,used=asyncio.run(read_xhs_own_works(public,creator,object(),object(),
+            creator_login=False,observations=seen))
+        self.assertEqual([r["item_id"] for r in rows],["own"])
+        self.assertEqual(seen["own"][1],{"reads":45})
+        self.assertNotIn("other",seen)
+        self.assertEqual((error,used),("",True))
+
+    def test_creator_auth_failure_does_not_trigger_public_read(self):
+        from mediahub.xhs_stats_patch import read_xhs_own_works
+        from unittest.mock import AsyncMock
+        public=AsyncMock()
+        creator=AsyncMock(return_value=([],"verification_required"))
+        rows,error,used=asyncio.run(read_xhs_own_works(public,creator,object(),object(),
+            creator_login=True,blocked=lambda e:e=="verification_required"))
+        self.assertEqual((rows,error,used),([],"verification_required",False))
+        public.assert_not_awaited()
+
+    def test_duplicate_native_rows_and_visible_fallback_keep_explicit_values(self):
+        from mediahub.xhs_stats_patch import merge_creator_note,read_visible_creator_metrics
+        from unittest.mock import AsyncMock,Mock
+        row=merge_creator_note({"noteId":"n","readCount":0},{"noteId":"n","title":"test"})
+        self.assertEqual(note_metrics(row),{"reads":0})
+        page=Mock(url="https://creator.xiaohongshu.com/new/note-manager")
+        page.evaluate=AsyncMock(return_value=[{"noteId":"n","readCount":99,"playCount":23},
+                                              {"noteId":"unrelated","playCount":88}])
+        collected={"n":row}
+        asyncio.run(read_visible_creator_metrics(page,collected))
+        self.assertEqual(note_metrics(collected["n"]),{"reads":0,"plays":23})
+        self.assertNotIn("unrelated",collected)
+        page.url="https://example.org/new/note-manager"
+        asyncio.run(read_visible_creator_metrics(page,collected))
+        self.assertEqual(page.evaluate.await_count,1)

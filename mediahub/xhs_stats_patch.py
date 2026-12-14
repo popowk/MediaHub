@@ -374,8 +374,35 @@ KS_EDITS = {
 }
 
 
+# Prefer the creator's own dashboard and read explicitly labelled visible counts
+# when the native list payload omits them. Older exact patch versions remain
+# recognizable by reversing this final stage first.
+DIRECT_CREATOR_EDITS = {
+  "app/api/account_works.py": [
+    [
+      "        items, fetch_error = await fetch_account_works(\n            app_runtime.browser,\n            identity,\n            platform,\n            uid,\n            block_media=bool(getattr(app_runtime.cfg.engine, \"block_media_resources\", False)),\n            author_stats_out=tk_author_stats if platform == \"tiktok\" else xhs_author_stats if platform == \"xhs\" else None,\n        )\n        if platform == \"xhs\" and xhs_creator_login and identity is not None and not str(fetch_error or \"\").startswith((\"risk_\", \"verification_required\", \"rate_limit\")):\n            from mediahub.xhs_stats_patch import enrich_xhs_work_metrics\n            items = await enrich_xhs_work_metrics(\n                items, fetch_creator_published, app_runtime.browser, identity,\n                creator_login=True,\n                block_media=bool(getattr(app_runtime.cfg.engine, \"block_media_resources\", False)),\n                observations=xhs_metric_observations,\n                allow_creator_only=True,\n                diagnostics=xhs_traffic,\n            )\n            if items:\n                fetch_error = \"\"\n        return items, fetch_error",
+      "        async def _public_works():\n            return await fetch_account_works(\n                app_runtime.browser,\n                identity,\n                platform,\n                uid,\n                block_media=bool(getattr(app_runtime.cfg.engine, \"block_media_resources\", False)),\n                author_stats_out=tk_author_stats if platform == \"tiktok\" else xhs_author_stats if platform == \"xhs\" else None,\n            )\n        if platform == \"xhs\" and identity is not None:\n            from mediahub.xhs_stats_patch import read_xhs_own_works\n            items, fetch_error, creator_used = await read_xhs_own_works(\n                _public_works, fetch_creator_published, app_runtime.browser, identity,\n                creator_login=xhs_creator_login,\n                block_media=bool(getattr(app_runtime.cfg.engine, \"block_media_resources\", False)),\n                observations=xhs_metric_observations, diagnostics=xhs_traffic,\n                blocked=lambda error: bool(error) and classify_platform_error(error)[0] in {RiskCategory.AUTH, RiskCategory.RISK},\n            )\n            if creator_used:\n                source = \"browser\"\n            return items, fetch_error\n        return await _public_works()"
+    ]
+  ],
+  "app/browser/xhs_fetcher.py": [
+    [
+      "                if \"login\" in page.url or \"passport\" in page.url:\n                    error = \"logged_out:创作平台未登录\"\n                    break",
+      "                failure = await _xhs_page_failure(page)\n                if failure:\n                    error = failure\n                    break"
+    ],
+    [
+      "                from mediahub.xhs_stats_patch import note_id\n                for x in arr:\n                    nid = note_id(x)\n                    if nid:\n                        collected[nid] = x",
+      "                from mediahub.xhs_stats_patch import merge_creator_note, note_id\n                for x in arr:\n                    nid = note_id(x)\n                    if nid:\n                        collected[nid] = merge_creator_note(collected.get(nid), x)"
+    ],
+    [
+      "                    await collect_creator_pages(page, responses, on_response, collected)\n                    break",
+      "                    from mediahub.xhs_stats_patch import read_visible_creator_metrics\n                    await read_visible_creator_metrics(page, collected)\n                    await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)\n                    break"
+    ]
+  ]
+}
+
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ()))
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ()))
 
 
 
@@ -458,6 +485,9 @@ def note_scopes(note):
     if not isinstance(note,dict):
         return []
     scopes=[note]
+    # Metric provenance from previous native/visible observations of this ID.
+    if isinstance(note.get("_mediahub_creator_counts"),dict):
+        scopes.append(note["_mediahub_creator_counts"])
     for key in ("note","noteInfo","note_info","noteCard","note_card"):
         child=note.get(key)
         if isinstance(child,dict):
@@ -483,12 +513,21 @@ def creator_note_rows(data):
         return
     if not isinstance(data,dict):
         return
-    for node in (data, data.get("data"), data.get("result"), data.get("pageData")):
-        if isinstance(node,dict):
-            for key in ("notes","note_infos","noteList","list","items","noteInfos","records"):
-                rows=node.get(key)
-                if isinstance(rows,list) and rows:
-                    yield rows
+    # Only traverse known pagination/envelope objects, at bounded depth.
+    pending=[(data,0)]
+    while pending:
+        node,depth=pending.pop(0)
+        if not isinstance(node,dict):
+            continue
+        for key in ("notes","note_infos","noteList","list","items","noteInfos","records"):
+            rows=node.get(key)
+            if isinstance(rows,list) and rows:
+                yield rows
+        if depth<3:
+            for key in ("data","result","pageData","page_data","pageInfo","page_info"):
+                child=node.get(key)
+                if isinstance(child,dict):
+                    pending.append((child,depth+1))
 
 def creator_work(note):
     ident=note_id(note)
@@ -537,6 +576,124 @@ def note_metrics(note):
             if metric in result:
                 break
     return result
+
+
+def merge_creator_note(previous, current):
+    """A sparse duplicate response cannot erase an earlier explicit count."""
+    if not isinstance(previous,dict):
+        return current
+    merged=dict(previous)
+    merged.update(current)
+    values=note_metrics(previous)
+    values.update(note_metrics(current))
+    merged["_mediahub_creator_counts"]={
+        {"reads":"readCount","plays":"playCount","impressions":"impressionCount"}[k]:v
+        for k,v in values.items()
+    }
+    return merged
+
+
+# Read visible, explicitly labelled counts only inside a row/card linked to a
+# known note ID. Do not scrape unlabeled icons, unrelated totals or page text.
+_CREATOR_VISIBLE_JS = r"""ids => {
+ const wanted=new Set(ids), out=[];
+ const links=[...document.querySelectorAll("a[href]")];
+ const noteId=a=>{
+   try{const u=new URL(a.href,location.href);
+     if(!["creator.xiaohongshu.com","www.xiaohongshu.com","xiaohongshu.com"].includes(u.hostname))return "";
+     const path=u.pathname.match(/(?:explore|discovery\\/item|note)\\/([a-f0-9]{24})(?:\\/|$)/i);
+     const id=(path&&path[1])||u.searchParams.get("noteId")||u.searchParams.get("note_id")||"";
+     return wanted.has(id)?id:"";
+   }catch{return "";}
+ };
+ for(const link of links){
+   const id=noteId(link);if(!id||!link.getClientRects().length)continue;
+   let node=link.parentElement;
+   for(let depth=0;node&&depth<5;depth++,node=node.parentElement){
+     const text=node.innerText||"";
+     if(!text||text.length>1500)break;
+     const seen=new Set([...node.querySelectorAll("a[href]")].map(noteId).filter(Boolean));
+     if(seen.size!==1||!seen.has(id))break;
+     const values={};
+     for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
+       const pattern=new RegExp("(?:^|\\\\s)(?:"+label+")\\\\s*[：:]?\\\\s*([0-9][0-9,.]*[万亿千wW]?\\\\+?)(?=$|\\\\s)","g");
+       const found=[...text.matchAll(pattern)].map(m=>m[1]);
+       if(found.length===1)values[key]=found[0];
+     }
+     if(Object.keys(values).length){out.push({noteId:id,...values});break;}
+   }
+ }
+ return out.slice(0,ids.length);
+}"""
+
+
+async def read_visible_creator_metrics(page,collected):
+    from urllib.parse import urlsplit
+    url=urlsplit(str(getattr(page,"url","")))
+    if url.scheme!="https" or url.hostname!="creator.xiaohongshu.com" or not url.path.startswith("/new/note-manager"):
+        return
+    missing=[ident for ident,note in collected.items()
+             if not {"reads","plays","impressions"}<=note_metrics(note).keys()][:200]
+    if not missing:
+        return
+    try:
+        rows=await page.evaluate(_CREATOR_VISIBLE_JS,missing)
+    except Exception:
+        return
+    if not isinstance(rows,list):
+        return
+    for row in rows:
+        ident=note_id(row)
+        if ident not in missing:
+            continue
+        # Native explicit values, including zero, take priority over UI.
+        current=collected[ident]
+        visible=note_metrics(row)
+        native=note_metrics(current)
+        if any(k not in native for k in visible):
+            collected[ident]=merge_creator_note(row,current)
+
+
+async def read_xhs_own_works(public_fetch,creator_fetch,browser,identity,*,creator_login,
+                             block_media=False,observations=None,diagnostics=None,blocked=None):
+    """Use the existing guarded operation and account-owned browser profile.
+
+    With no saved creator authorization, only enrich IDs from a successful
+    own-profile collection; never import unrelated creator-only notes.
+    """
+    diagnostics=diagnostics if diagnostics is not None else {}
+    blocked=blocked or (lambda error: False)
+    creator_result=None
+    async def once(*args,**kwargs):
+        nonlocal creator_result
+        if creator_result is None:
+            try:
+                creator_result=await creator_fetch(*args,**kwargs)
+            except Exception:
+                creator_result=([],"creator_fetch_error")
+        return creator_result
+    async def enrich(items,allow_new):
+        return await enrich_xhs_work_metrics(items,once,browser,identity,creator_login=True,
+            block_media=block_media,observations=observations,allow_creator_only=allow_new,
+            diagnostics=diagnostics)
+    if creator_login:
+        items=await enrich([],True)
+        if items and (diagnostics.get("plays") or diagnostics.get("reads")):
+            diagnostics["source"]="creator_first"
+            return items,"",True
+        if creator_result and blocked(creator_result[1]):
+            return [],creator_result[1],False
+    public,err=await public_fetch()
+    if blocked(err):
+        return public,err,False
+    if creator_login or (public and not err):
+        items=await enrich(public,creator_login)
+        diagnostics["source"]="creator_first" if creator_login else "matched_live_profile"
+        if items:
+            return items,"",bool(diagnostics.get("reads") or diagnostics.get("plays"))
+    else:
+        diagnostics["reason"]="creator_not_authorized"
+    return public,err,False
 
 
 def save_xhs_observations(account_id, observations, destination=None):
@@ -699,7 +856,7 @@ def own_profile_metrics(author, expected_uid):
         return {}
     return profile_counts(author)
 
-async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12):
+async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12, visible_reader=None):
     """Collect further pages only via the explicit next-page button in the current session."""
     for _ in range(max_pages-1):
         before=len(collected)
@@ -711,6 +868,8 @@ async def collect_creator_pages(page, responses, handler, collected, *, max_page
                 break
             await button.click(timeout=3000)
             await responses.wait(5000,handler,ready=lambda:len(collected)>before)
+            if visible_reader is not None:
+                await visible_reader(page,collected)
         except Exception:
             break
         if len(collected)<=before:

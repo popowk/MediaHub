@@ -63,6 +63,10 @@ def xhs_traffic_detail(value):
         "creator_no_notes":"创作者中心未返回笔记",
         "not_attempted":"未执行创作者中心阅读量读取",
     }
+    if value.get("source")=="creator_first":
+        suffix+="；优先读取创作者后台"
+    elif value.get("source")=="matched_live_profile":
+        suffix+="；使用已登录浏览器，按本人作品ID匹配"
     return suffix+("；"+messages[reason] if isinstance(reason,str) and reason in messages else "")
 
 def tasks(port):
