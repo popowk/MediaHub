@@ -20,12 +20,27 @@ CREATE INDEX IF NOT EXISTS work_tag_lookup ON work_tag(tag);
 COLUMNS="""w.platform,w.account_id,w.item_id,w.desc,w.media_type,w.create_time,
  w.fetched_at,w.status,w.play_count,w.like_count,w.comment_count,w.share_count,w.collect_count"""
 PLATFORM_SQL="w.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')"
+# Native XHS play_count is a legacy compatibility field that may contain reads.
+# Use only provenance-preserving local observations for XHS traffic. The
+# primary-key prefix makes these correlated lookups indexed and account-scoped.
+TRAFFIC_COLUMNS="""CASE WHEN w.platform='xhs' THEN
+    (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
+     AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
+     AND o.metric='plays' ORDER BY o.observed_at DESC LIMIT 1)
+    WHEN w.play_count>0 THEN w.play_count ELSE NULL END AS observed_plays,
+    CASE WHEN w.platform='xhs' THEN
+    (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
+     AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
+     AND o.metric='reads' ORDER BY o.observed_at DESC LIMIT 1)
+    ELSE NULL END AS observed_reads"""
 # SQL fragments are exclusively selected from this fixed allowlist.
 WORK_ORDERS={
     "latest":"w.create_time DESC,w.id DESC",
     "oldest":"w.create_time ASC,w.id ASC",
+    "plays":"observed_plays DESC,w.create_time DESC,w.id DESC",
+    "reads":"observed_reads DESC,w.create_time DESC,w.id DESC",
     **{key:f"CASE WHEN w.{column}>0 THEN 0 ELSE 1 END, w.{column} DESC,w.create_time DESC,w.id DESC"
-       for key,column in (("plays","play_count"),("likes","like_count"),("comments","comment_count"),
+       for key,column in (("likes","like_count"),("comments","comment_count"),
                           ("shares","share_count"),("favorites","collect_count"))},
 }
 
@@ -87,7 +102,7 @@ class WorkLabels:
         with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
             db.row_factory=sqlite3.Row
             db.execute("ATTACH DATABASE ? AS mh",(self.store.path.resolve().as_uri()+"?mode=ro",))
-            found=db.execute(f"""SELECT {COLUMNS},COALESCE(m.content_group,'') AS content_group,
+            found=db.execute(f"""SELECT {COLUMNS},{TRAFFIC_COLUMNS},COALESCE(m.content_group,'') AS content_group,
                 (SELECT json_group_array(t.tag) FROM mh.work_tag t
                  WHERE t.platform=w.platform AND t.account_id=CAST(w.account_id AS TEXT) AND t.item_id=w.item_id) AS tags
                 FROM accountwork w LEFT JOIN mh.work_meta m ON m.platform=w.platform
