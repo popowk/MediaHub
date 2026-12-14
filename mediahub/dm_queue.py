@@ -339,18 +339,18 @@ class DMQueue:
     @staticmethod
     def _insert_merged(db,item,window):
         route,event,_,platform,account,stamp,_,queued,conv=item
-        # Fixed window starts at first local arrival, rather than sliding
-        # forever under a continuous stream. Also bound platform event time
-        # span, so a delayed history fetch cannot combine distant messages.
+        # Merge by local arrival, not platform send timestamps. A guarded
+        # backfill may discover several recent messages together. Each still
+        # has its original event time and independently enforced freshness.
         now=int(time.time())
         group=db.execute("""SELECT batch_id,MIN(due_at) AS due
             FROM dm_delivery
             WHERE route_id=? AND conversation_key=? AND platform=? AND account=?
             AND status='pending' AND attempts=0 AND batch_id IS NOT NULL AND due_at>?
             GROUP BY batch_id
-            HAVING COUNT(*)<? AND MAX(event_time)-?<=? AND ?-MIN(event_time)<=?
+            HAVING COUNT(*)<?
             ORDER BY due,batch_id LIMIT 1""",
-            (route,conv,platform,account,now,MAX_MERGED_MESSAGES,stamp,window,stamp,window)).fetchone()
+            (route,conv,platform,account,now,MAX_MERGED_MESSAGES)).fetchone()
         batch,due=(group["batch_id"],group["due"]) if group else (event,now+window)
         return db.execute("""INSERT OR IGNORE INTO dm_delivery
             (route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key,batch_id,due_at)
