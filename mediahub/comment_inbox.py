@@ -34,6 +34,12 @@ class CommentInbox:
                 PRIMARY KEY(platform,account_id,item_id))""")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO comment_inbox_config VALUES(1,0)")
+            db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_baseline(id INTEGER PRIMARY KEY CHECK(id=1),started REAL NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO comment_inbox_baseline VALUES(1,?)",(time.time(),))
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_inbox_handled(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
+                comment_id TEXT NOT NULL,handled_at REAL NOT NULL,
+                PRIMARY KEY(platform,account_id,item_id,comment_id))""")
 
     def connect(self):
         return sqlite3.connect(self.path,timeout=10)
@@ -88,24 +94,29 @@ class CommentInbox:
             raise ValueError("不支持的评论平台")
         return (platform,platform)
 
-    def list(self,source,platform=""):
+    def list(self,source,platform="",account=""):
         scope=self.scope(platform)
+        if not isinstance(account,str) or (account and (not account.isascii() or not account.isdigit() or len(account)>18 or int(account)<=0)):
+            raise ValueError("无效账号")
+        work_sql=WORK_SQL+" AND (?='' OR CAST(w.account_id AS TEXT)=?)"
+        params=(*scope,account,account)
         if not Path(source).is_file():
-            return {"works":[],"comments":[],"available":False,"enabled":self.enabled()}
+            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
         tables={row["name"] for row in catalog.rows(source,
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
         if not {"accountwork","douyinaccount"}<=tables:
-            return {"works":[],"comments":[],"available":False}
+            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
         with closing(self.connect()) as db:
             attempts={(p,a,i):(due,count,state) for p,a,i,due,count,state in db.execute(
                 "SELECT platform,account_id,item_id,due,seen_count,state FROM comment_inbox_scan")}
         # Positive work totals are only hints, not individual unread comments.
-        works=catalog.rows(source,WORK_SQL+" AND a.status='active' AND w.comment_count>0 ORDER BY w.create_time DESC,w.id DESC LIMIT 200",scope)
+        works=catalog.rows(source,work_sql+" AND a.status='active' AND w.comment_count>0 ORDER BY w.create_time DESC,w.id DESC LIMIT 200",params)
+        accounts=catalog.rows(source,"SELECT id,platform,COALESCE(NULLIF(alias,''),NULLIF(nickname,''),'未知账号') AS name FROM douyinaccount WHERE platform IN ('douyin','xhs','shipinhao') AND (?='' OR platform=?) ORDER BY platform,id LIMIT 2000",scope)
         comments=[]
         if "commentrecord" in tables:
             comments=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to FROM ("+
-                WORK_SQL+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
-                "WHERE c.comment_id<>'' AND c.create_time>0 ORDER BY c.create_time DESC,c.id DESC LIMIT 200",scope)
+                work_sql+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
+                "WHERE c.comment_id<>'' AND c.create_time>0 ORDER BY c.create_time DESC,c.id DESC LIMIT 200",params)
             # Keep stable identity despite duplicates in the upstream table.
             unique={}
             for row in comments:
@@ -114,7 +125,31 @@ class CommentInbox:
         for w in works:
             due,count,state=attempts.get((w["platform"],w["account_id"],w["item_id"]),(0,None,"waiting"))
             w.update(scan_state=state,next_due=due,count_changed=count is not None and count!=w["comment_count"])
-        return {"works":works,"comments":comments,"available":True,"enabled":self.enabled()}
+        with closing(self.connect()) as db:
+            baseline=db.execute("SELECT started FROM comment_inbox_baseline WHERE id=1").fetchone()[0]
+            for c in comments:
+                key=(c["platform"],c["account_id"],c["item_id"],c["comment_id"])
+                handled=db.execute("SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
+                c["status"]="handled" if handled else "pending" if c["comment_time"]>=baseline else "history"
+        return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled()}
+
+    def mark(self,source,work_id,comment_id,handled):
+        if (type(work_id) is not int or work_id<=0 or not isinstance(comment_id,str)
+                or not 1<=len(comment_id)<=256 or type(handled) is not bool):
+            raise ValueError("无效评论处理参数")
+        rows=catalog.rows(source,"SELECT w.platform,w.account_id,w.item_id,c.comment_id FROM ("+
+            WORK_SQL+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
+            "WHERE w.work_id=? AND c.comment_id=? LIMIT 1",("","",work_id,comment_id))
+        if not rows:
+            raise ValueError("评论不存在或作品归属不明确")
+        c=rows[0]
+        key=(c["platform"],c["account_id"],c["item_id"],c["comment_id"])
+        with closing(self.connect()) as db,db:
+            if handled:
+                db.execute("INSERT OR REPLACE INTO comment_inbox_handled VALUES(?,?,?,?,?)",(*key,time.time()))
+            else:
+                db.execute("DELETE FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+        return {"handled":handled}
 
     def sync(self,wb,work_id):
         if type(work_id) is not int or work_id<=0:
