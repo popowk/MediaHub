@@ -131,7 +131,7 @@ async function dmLog(){
  if(activePolls.has("dmLog"))return;
  activePolls.add("dmLog");$("dm-reload").disabled=true;
  try{
-  const data=await request("/api/notifications/log"),labels={pending:"等待",sent:"成功",sending:"发送中",failed:"失败",uncertain:"结果待确认",cancelled:"取消"};
+  const data=await request("/api/notifications/log"),labels={pending:"等待",sent:"成功",sending:"发送中",failed:"失败",uncertain:"结果待确认",cancelled:"取消",expired:"已过期（不推送）"};
   const duration=n=>n<0?"时钟待核对":n<60?n+"秒":Math.floor(n/60)+"分"+n%60+"秒";
   const elapsed=ms=>ms<1000?ms+"毫秒":(ms/1000).toFixed(1)+"秒";
   const timing=r=>[Number.isInteger(r.queued_at)?"采集/入队 "+duration(r.queued_at-r.event_time):"",
