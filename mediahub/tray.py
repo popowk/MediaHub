@@ -14,12 +14,11 @@ def run(no_open=False):
         from .macos_tray import run as run_macos
         return run_macos(no_open)
     import pystray
-    from PIL import Image, ImageDraw
+    from PIL import Image
+    from pathlib import Path
     supervisor=Supervisor()
-    image=Image.new("RGBA",(64,64),(0,0,0,0))
-    draw=ImageDraw.Draw(image)
-    draw.rounded_rectangle((5,5,59,59),radius=12,fill="#2867d5")
-    draw.line([(16,42),(16,22),(32,37),(48,22),(48,42)],fill="white",width=5,joint="curve")
+    with Image.open(Path(__file__).with_name("app.ico")) as asset:
+        image=asset.convert("RGBA").resize((64,64),Image.Resampling.LANCZOS)
     stop_event=threading.Event()
     action_lock=threading.Lock()
 

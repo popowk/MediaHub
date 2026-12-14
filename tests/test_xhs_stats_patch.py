@@ -146,3 +146,21 @@ class XhsMetricCountTest(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class XhsExplicitPlaybackTest(unittest.TestCase):
+    def test_plays_reads_and_impressions_remain_separate(self):
+        self.assertEqual(note_metrics({"playCount":123,"readCount":456,"impressionCount":789}),
+                         {"plays":123,"reads":456,"impressions":789})
+        self.assertEqual(note_metrics({"video_play_count":0}),{"plays":0})
+        self.assertEqual(note_metrics({"viewCount":50}),{"reads":50})
+        self.assertEqual(note_metrics({"exposureNum":99}),{"impressions":99})
+        async def fetcher(*args,**kwargs):
+            return [{"noteId":"video","playCount":123,"readCount":456}],""
+        seen={}
+        rows=asyncio.run(enrich_xhs_work_metrics([{"item_id":"video"}],fetcher,object(),object(),creator_login=True,observations=seen))
+        self.assertEqual(rows[0]["play_count"],123)
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"metrics.sqlite"
+            save_xhs_observations(1,seen,path)
+            with closing(Store(path).connect()) as db:
+                self.assertEqual(dict(db.execute("SELECT metric,value FROM observation")),{"plays":123,"reads":456})

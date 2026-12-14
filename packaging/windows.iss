@@ -11,11 +11,13 @@ OutputBaseFilename=MediaHub-Windows-Setup
 Compression=lzma2
 SolidCompression=yes
 Uninstallable=yes
+SetupIconFile={#Payload}\mediahub\app.ico
+UninstallDisplayIcon={app}\mediahub\app.ico
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
-Name: "{group}\MediaHub"; Filename: "{cmd}"; Parameters: "/c ""{app}\setup.cmd"""; WorkingDir: "{app}"
-Name: "{userdesktop}\MediaHub"; Filename: "{cmd}"; Parameters: "/c ""{app}\setup.cmd"""; WorkingDir: "{app}"
+Name: "{group}\MediaHub"; Filename: "{cmd}"; Parameters: "/c ""{app}\setup.cmd"""; WorkingDir: "{app}"; IconFilename: "{app}\mediahub\app.ico"
+Name: "{userdesktop}\MediaHub"; Filename: "{cmd}"; Parameters: "/c ""{app}\setup.cmd"""; WorkingDir: "{app}"; IconFilename: "{app}\mediahub\app.ico"
 [Run]
 Filename: "{cmd}"; Parameters: "/c ""{app}\setup.cmd"""; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
 [Code]

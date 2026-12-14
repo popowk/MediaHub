@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from logging.handlers import RotatingFileHandler
 import queue
+from pathlib import Path
 import threading
 
 from .supervisor import Supervisor, open_workbench
@@ -109,10 +110,13 @@ def run(no_open=False):
             button=self.item.button()
             if button is None:
                 raise RuntimeError("macOS status item has no button")
-            image = NSImage.imageWithSystemSymbolName_accessibilityDescription_("chart.bar.xaxis", "MediaHub") if hasattr(NSImage,"imageWithSystemSymbolName_accessibilityDescription_") else None
+            image=NSImage.alloc().initWithContentsOfFile_(str(Path(__file__).with_name("app.ico")))
             if image is not None:
-                image.setTemplate_(True)
-                button.setImage_(image)
+                app.setApplicationIconImage_(image)
+                menu_image=image.copy()
+                menu_image.setSize_((18,18))
+                menu_image.setTemplate_(False)
+                button.setImage_(menu_image)
             else:
                 button.setTitle_("M")
             button.setToolTip_("MediaHub")

@@ -23,6 +23,7 @@ class SourcePayloadTest(unittest.TestCase):
                 names={i.filename for i in z.infolist() if not i.is_dir()}
                 self.assertTrue(set(RUNTIME_ROOTS[:-1]).issubset(names))
                 self.assertIn("mediahub/workbench.html",names)
+                self.assertIn("mediahub/app.ico",names)
                 for name in ("workbench.css","workbench-core.js","workbench-inbox.js","workbench-views.js","workbench_page.py"):
                     self.assertIn("mediahub/"+name,names)
                 self.assertIn("mediahub/install_update.py",names)
