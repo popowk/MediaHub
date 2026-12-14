@@ -872,3 +872,38 @@ class ChannelsGreetingTests(unittest.TestCase):
             self.assertEqual(status["last_message_types"],["greeting","nontext/type:17"])
             self.assertEqual(status["last_session_response"],98)
             self.assertEqual(status["last_message_types_at"],99)
+
+
+class ChannelsPartialProfileRecoveryTests(unittest.TestCase):
+    def test_valid_message_survives_successful_but_missing_profile_schema(self):
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock())
+        row={"sessionId":"t","svrMsgId":"m","ts":int(time.time())-1,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        page.evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":d})}
+            for d in ({"finderUsername":"self"},{"msg":[row],"isContinue":False},{})])
+        manager=SimpleNamespace(new_page=AsyncMock(return_value=page),finish_page=AsyncMock())
+        threads,err=asyncio.run(dm.collect(manager,object()))
+        self.assertEqual(err,"")
+        self.assertEqual(threads[0]["messages"][0]["text"],"hello")
+        self.assertTrue(threads[0]["collection_limited"])
+
+    def test_profile_permission_failure_is_not_hidden(self):
+        page=SimpleNamespace(url=dm.PAGE,goto=AsyncMock(),close=AsyncMock())
+        row={"sessionId":"t","svrMsgId":"m","ts":int(time.time())-1,
+             "fromUsername":"peer","toUsername":"self","textMsg":{"content":"hello"}}
+        page.evaluate=AsyncMock(side_effect=[{"status":200,"body":json.dumps({"data":d})}
+            for d in ({"finderUsername":"self"},{"msg":[row],"isContinue":False})]+[{"status":403}])
+        threads,err=asyncio.run(dm.collect(SimpleNamespace(new_page=AsyncMock(return_value=page),
+            finish_page=AsyncMock()),object()))
+        self.assertEqual(threads,[])
+        self.assertTrue(err.startswith("verification_required:"))
+
+    def test_missing_recipient_requires_verified_existing_peer(self):
+        from mediahub.shipinhao_live import verified_threads
+        row={"sessionId":"t","svrMsgId":"g","ts":int(time.time())-1,
+             "fromUsername":"peer","greetingMsg":{}}
+        self.assertEqual(verified_threads({"msg":[row]},"self",{}),[])
+        profile={"t":{"username":"peer"}}
+        messages=verified_threads({"msg":[row]},"self",profile)[0]["messages"]
+        self.assertEqual((messages[0]["direction"],messages[0]["text"]),("in","[打招呼]"))
+        self.assertEqual(verified_threads({"msg":[{**row,"toUsername":"other"}]},"self",profile),[])

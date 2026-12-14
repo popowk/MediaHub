@@ -160,7 +160,11 @@ def verified_rows(data,self_uid,profiles):
         receiver=dm.identifier(row.get("toUsername") or row.get("toUserName"))
         conv=dm.identifier(row.get("sessionId"))
         peer=dm.identifier(profiles.get(conv,{}).get("username"))
-        if (sender and sender!=self_uid and receiver==self_uid
+        # Some incoming envelopes omit recipient metadata. Accept only a
+        # verified existing session peer in that case; an explicit mismatched
+        # recipient or conflicting peer is never accepted.
+        receiver_confirmed=receiver==self_uid or (not receiver and peer and peer==sender)
+        if (sender and sender!=self_uid and receiver_confirmed
                 and (not peer or peer==sender)
                 and conv and dm.timestamp(row.get("ts"))
                 and dm.identifier(row.get("svrMsgId") or row.get("msgId"))):
