@@ -105,6 +105,36 @@ def direction(row,self_uid,peer_uid):
     return "unknown"
 
 
+GREETING_MARKER="[打招呼]"
+
+
+def message_content(row):
+    """Recognize explicit greeting envelopes, never guess numeric message types.
+
+    The actual greeting schema remains to be verified against a live account.
+    An unrecognized nontext message retains its identity and notification.
+    """
+    text_msg=row.get("textMsg")
+    body=text_msg.get("content") if isinstance(text_msg,dict) else None
+    if isinstance(body,str) and body.strip():
+        return body,"text"
+    greeting=row.get("greetingMsg")
+    explicit=isinstance(greeting,dict) or any(
+        isinstance(row.get(key),str) and row[key].strip().lower() in ("greeting","打招呼")
+        for key in ("msgType","messageType","type"))
+    if explicit:
+        content=greeting.get("content") if isinstance(greeting,dict) else None
+        return (content if isinstance(content,str) and content.strip() else GREETING_MARKER),"greeting"
+    return "","nontext"
+
+
+def prefer_existing_body(existing, candidate):
+    # Do not overwrite actual content with a synthetic greeting placeholder.
+    return bool(existing and existing.strip() and
+                (not candidate.strip() or
+                 (candidate==GREETING_MARKER and existing!=GREETING_MARKER)))
+
+
 def normalize(rows,profiles,self_uid):
     groups=defaultdict(dict)
     conflicts=set()
@@ -120,11 +150,7 @@ def normalize(rows,profiles,self_uid):
             continue
         info=profiles.get(conv,{})
         peer=identifier(info.get("username"))
-        text_msg=row.get("textMsg")
-        body=text_msg.get("content") if isinstance(text_msg,dict) else None
-        kind="text" if isinstance(body,str) else "nontext"
-        if not isinstance(body,str):
-            body=""
+        body,kind=message_content(row)
         candidate={"msg_id":mid,"direction":direction(row,self_uid,peer),
                    "text":body[:16000],"msg_type":kind,"create_time":stamp}
         key=(conv,mid)
@@ -142,7 +168,7 @@ def normalize(rows,profiles,self_uid):
                 continue
             if known:
                 candidate["direction"]=next(iter(known))
-            if not candidate["text"].strip() and existing["text"].strip():
+            if prefer_existing_body(existing["text"],candidate["text"]):
                 candidate["text"]=existing["text"]
                 candidate["msg_type"]=existing["msg_type"]
         groups[conv][mid]=candidate
@@ -367,7 +393,7 @@ def merge_message(msg,row):
         assign("direction",row["direction"])
     # History and native responses can have different levels of detail.
     # An empty/nontext copy must not erase previously captured text.
-    if row["text"].strip() or not (msg.text or "").strip():
+    if not prefer_existing_body(msg.text,row["text"]):
         assign("text",row["text"])
         assign("msg_type",row["msg_type"])
     assign("create_time",row["create_time"])
