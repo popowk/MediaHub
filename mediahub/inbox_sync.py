@@ -413,9 +413,15 @@ class InboxSync:
                     last=self.results.get(a["id"],{})
                     history_only=(automatic and a["platform"] in SUPPORTED and last.get("platform")==a["platform"] and last.get("state")=="collected" and bool(last.get("history_deferred")))
                 if history_only:
-                    self.sync_one(wb,a,automatic=True,history_only=True)
+                    result=self.sync_one(wb,a,automatic=True,history_only=True)
                 else:
-                    self.sync_one(wb,a,automatic=automatic)
+                    result=self.sync_one(wb,a,automatic=automatic)
+                if result.get("state")=="unavailable":
+                    # Backend disappeared during the account sweep. Leave
+                    # unprocessed accounts due, and recheck local readiness
+                    # before dispatching another read.
+                    state="unavailable"
+                    break
         except Exception as exc:
             state="error"
             record(wb.logger,exc,"CreatorHub","定时私信检查")
@@ -423,3 +429,7 @@ class InboxSync:
             with self.lock:
                 self.state=state
                 self.running=False
+                if automatic and state=="unavailable":
+                    # Only shorten the scheduler's local health check. Per-
+                    # account persisted due times and native guards are unchanged.
+                    self.next_tick=min(self.next_tick,time.monotonic()+5)
