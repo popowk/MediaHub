@@ -17,6 +17,15 @@ from .notifications import deliver, beijing_time, account_display, PLATFORM_NAME
 from .diagnostics import describe, display, service_host
 
 
+MERGE_SECONDS=10
+MAX_MERGED_MESSAGES=20
+
+
+def conversation_identity(row):
+    return hashlib.sha256(json.dumps([row["platform"],row["account_id"],row["conv_id"]],
+                                    ensure_ascii=False).encode()).hexdigest()
+
+
 def message_identity(row):
     return hashlib.sha256(json.dumps(
         [row["platform"],row["account_id"],row["conv_id"],row["msg_id"]],
@@ -109,6 +118,24 @@ def dm_message(source, queued):
             +("\n手机号归属地（号段）："+"；".join(p["number"]+" · "+(p["region"] or "未知") for p in phones) if phones else ""))
 
 
+def merged_message(source, rows):
+    if len(rows)==1:
+        return dm_message(source,rows[0])
+    # Each member still passes the original source identity verification.
+    messages=[dm_message(source,r) for r in rows]
+    heading=messages[0].split("\n私信内容：\n",1)[0]
+    bodies=[]
+    # Bound payload size; keep a timestamp and a visible entry for every
+    # message, even when unusually long bodies must be shortened.
+    allowance=min(3000,3000//len(rows))
+    for row,message in zip(rows,messages):
+        body=message.split("\n私信内容：\n",1)[-1]
+        if len(body)>allowance:
+            body=body[:allowance]+"…[剩余内容请在平台查看]"
+        bodies.append(beijing_time(row["event_time"])[11:]+"  "+body)
+    return heading+"\n合并消息："+str(len(rows))+" 条\n私信内容：\n"+"\n".join(bodies)
+
+
 def scan_signature(source, routes):
     """Cheap local change hint, not a replacement for bounded reconciliation."""
     try:
@@ -156,6 +183,14 @@ class DMQueue:
             for column in ("source_id","queued_at","sent_at","send_started_at","send_elapsed_ms"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE dm_delivery ADD COLUMN {column} INTEGER")
+            for column in ("conversation_key","batch_id"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE dm_delivery ADD COLUMN {column} TEXT")
+            db.execute("""CREATE INDEX IF NOT EXISTS dm_merge_open
+                ON dm_delivery(route_id,conversation_key,due_at)
+                WHERE status='pending' AND attempts=0 AND batch_id IS NOT NULL""")
+            db.execute("""CREATE INDEX IF NOT EXISTS dm_merge_members
+                ON dm_delivery(route_id,batch_id) WHERE batch_id IS NOT NULL""")
             # An interrupted send might have reached the robot: do not repeat blindly.
             db.execute("UPDATE dm_delivery SET status='uncertain', reason='InterruptedSend' WHERE status='sending'")
 
@@ -188,7 +223,7 @@ class DMQueue:
                 "oldest_ready_seconds":max(0,now-oldest) if oldest is not None else None,
                 "next_retry":row["next_retry"]}
 
-    def scan(self, source: Path, notifications, *, skip_unchanged=False):
+    def scan(self, source: Path, notifications, *, skip_unchanged=False, merge_window=0):
         routes = notifications.routes()
         if not routes or not source.is_file():
             self._last_scan_signature=None
@@ -263,7 +298,7 @@ class DMQueue:
                         event_id=identities[identity]
                         # Preserve the first source reference for each stable ID.
                         pending.setdefault(event_id,(route_id,event_id,name,r["platform"],
-                                                      str(r["account_id"]),r["create_time"],r["id"],now))
+                                                      str(r["account_id"]),r["create_time"],r["id"],now,conversation_identity(r)))
                     # Reconciliation often sees the same recent messages. Read
                     # existing IDs in bounded batches before attempting writes.
                     # Keep INSERT OR IGNORE for concurrent scans.
@@ -276,10 +311,19 @@ class DMQueue:
                             (route_id,*batch))}
                         new=[pending[event_id] for event_id in batch if event_id not in existing]
                         if new:
-                            added+=db.executemany(
-                                "INSERT OR IGNORE INTO dm_delivery "
-                                "(route_id,event_id,target,platform,account,event_time,source_id,queued_at) VALUES (?,?,?,?,?,?,?,?)",
-                                new).rowcount
+                            if merge_window:
+                                # Hold a write transaction across group selection
+                                # and insertion; the sender cannot claim a group
+                                # while a newly discovered member is joining it.
+                                if not db.in_transaction:
+                                    db.execute("BEGIN IMMEDIATE")
+                                for item in new:
+                                    added+=self._insert_merged(db,item,min(MERGE_SECONDS,max(1,int(merge_window))))
+                            else:
+                                added+=db.executemany(
+                                    "INSERT OR IGNORE INTO dm_delivery "
+                                    "(route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key) VALUES (?,?,?,?,?,?,?,?,?)",
+                                    new).rowcount
                     if cursor is None or last_id!=previous_id:
                         db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
                                    "DO UPDATE SET last_id=max(last_id,excluded.last_id)", (route_id,last_id))
@@ -287,6 +331,26 @@ class DMQueue:
             self._last_scan_signature=signature
             self._last_scan_at=scan_at
         return added
+
+    @staticmethod
+    def _insert_merged(db,item,window):
+        route,event,_,platform,account,stamp,_,queued,conv=item
+        # Fixed window starts at first local arrival, rather than sliding
+        # forever under a continuous stream. Also bound platform event time
+        # span, so a delayed history fetch cannot combine distant messages.
+        now=int(time.time())
+        group=db.execute("""SELECT batch_id,MIN(due_at) AS due
+            FROM dm_delivery
+            WHERE route_id=? AND conversation_key=? AND platform=? AND account=?
+            AND status='pending' AND attempts=0 AND batch_id IS NOT NULL AND due_at>?
+            GROUP BY batch_id
+            HAVING COUNT(*)<? AND MAX(event_time)-?<=? AND ?-MIN(event_time)<=?
+            ORDER BY due,batch_id LIMIT 1""",
+            (route,conv,platform,account,now,MAX_MERGED_MESSAGES,stamp,window,stamp,window)).fetchone()
+        batch,due=(group["batch_id"],group["due"]) if group else (event,now+window)
+        return db.execute("""INSERT OR IGNORE INTO dm_delivery
+            (route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key,batch_id,due_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",(*item,batch,due)).rowcount
 
     def _ready_batches(self, notifications, limit, excluded=()):
         now = int(time.time())
@@ -319,6 +383,7 @@ class DMQueue:
             prefix="""SELECT rowid AS delivery_rowid, * FROM dm_delivery
                 INDEXED BY dm_pending_route_order
                 WHERE status='pending' AND route_id=? AND due_at<=?
+                AND (batch_id IS NULL OR batch_id=event_id)
                 ORDER BY event_time,rowid LIMIT ?"""
             parts=["SELECT * FROM ("+prefix+")" for _ in eligible]
             rows=db.execute(f"""WITH candidates AS ({" UNION ALL ".join(parts)}),
@@ -402,7 +467,9 @@ class DMQueue:
     def _drain_endpoint(self, notifications, rows, source):
         count = 0
         for r in rows:
-            key = (r["route_id"],r["event_id"])
+            batch=r["batch_id"]
+            key = (r["route_id"],batch or r["event_id"])
+            predicate="route_id=? AND "+("batch_id=?" if batch else "event_id=?")
             target = notifications.route_target(r["target"],r["route_id"])
             if target is None:
                 # No auto-delivery to a deleted/changed destination.
@@ -411,24 +478,30 @@ class DMQueue:
                     continue
                 with closing(self.connect()) as db, db:
                     db.execute("UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' "
-                               "WHERE route_id=? AND event_id=? AND status='pending'",key)
+                               "WHERE "+predicate+" AND status='pending'",key)
                 continue
             with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                members=db.execute("SELECT * FROM dm_delivery WHERE "+predicate+
+                                   " AND status='pending' ORDER BY event_time,rowid",key).fetchall()
+                # Never send a partially ready group or a stale worker claim.
+                if not members or any(m["due_at"]>int(time.time()) for m in members):
+                    continue
                 claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
-                                     "WHERE route_id=? AND event_id=? AND status='pending'",key).rowcount
+                                     "WHERE "+predicate+" AND status='pending'",key).rowcount
             if not claimed:
                 continue
-            attempts = r["attempts"]+1
+            attempts = max(m["attempts"] for m in members)+1
             # Preparing a local message cannot have reached the remote robot.
             # Retry bounded local failures separately from ambiguous sends.
             try:
-                message = dm_message(source,r)
+                message = merged_message(source,members)
             except Exception as exc:
                 reason = display(describe(exc, "MediaHub", "准备私信提醒", platform=r["platform"], account=r["account"]))
                 status = "pending" if attempts < 4 else "failed"
                 due = int(time.time())+min(3600,60*2**(attempts-1)) if status=="pending" else 0
                 with closing(self.connect()) as db, db:
-                    db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE route_id=? AND event_id=?",
+                    db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE "+predicate+" AND status='sending'",
                                (status,reason,due,*key))
                 continue
             status, reason, due = "sent","",0
@@ -446,7 +519,7 @@ class DMQueue:
                 finally:
                     send_elapsed_ms=max(0,round((time.monotonic()-started)*1000))
                 sent_at=int(time.time())
-                count += 1
+                count += len(members)
             except HTTPError as exc:
                 reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
                 if exc.code == 429 and attempts < 4:
@@ -456,6 +529,6 @@ class DMQueue:
             except Exception as exc:
                 status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
             with closing(self.connect()) as db, db:
-                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE route_id=? AND event_id=?",
+                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE "+predicate+" AND status='sending'",
                            (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
         return count

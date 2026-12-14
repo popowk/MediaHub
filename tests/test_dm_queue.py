@@ -392,7 +392,7 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(wb.notify_wake.set.call_count,2)
                 self.assertEqual([c.args for c in wb.stop_event.wait.call_args_list],[(0.25,)]*3)
                 self.assertEqual(queue.scan(source,n,skip_unchanged=True),0)
-                with patch("mediahub.dm_queue.deliver") as deliver:
+                with patch("mediahub.dm_queue.deliver") as deliver,patch("mediahub.dm_queue.time.time",return_value=now+15):
                     self.assertEqual(queue.drain(n,source=source),2)
                     self.assertEqual(queue.drain(n,source=source),0)
                     bodies=[c.args[1] for c in deliver.call_args_list]
