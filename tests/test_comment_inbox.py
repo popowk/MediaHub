@@ -68,3 +68,26 @@ class CommentInboxTests(unittest.TestCase):
             self.inbox.run(self.wb)
             sync.assert_called_once_with(self.wb,3)
         self.assertFalse(self.inbox.running)
+
+    def test_account_filter_and_local_handled_status_survive_restart(self):
+        import time
+        stamp=int(time.time())+1
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(stamp,))
+        scoped=self.inbox.list(self.source,account="1")
+        self.assertEqual({w["work_id"] for w in scoped["works"]},{1})
+        self.assertEqual(len(scoped["comments"]),1)
+        self.assertEqual(scoped["comments"][0]["status"],"pending")
+        self.assertEqual(len(scoped["accounts"]),4)
+        self.inbox.mark(self.source,1,"m1",True)
+        restored=CommentInbox(self.path)
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"handled")
+        self.assertEqual(restored.list(self.source,"xhs")["comments"][0]["status"],"pending")
+        self.assertEqual(restored.list(self.source,"shipinhao")["comments"][0]["status"],"history")
+        restored.mark(self.source,1,"m1",False)
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"pending")
+        for work_id,comment_id in ((4,"m4"),(1,"m5"),(3,"m1")):
+            with self.assertRaises(ValueError):
+                restored.mark(self.source,work_id,comment_id,True)
+        with self.assertRaises(ValueError):
+            restored.list(self.source,account="invalid")
