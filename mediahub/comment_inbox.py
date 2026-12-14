@@ -47,6 +47,9 @@ class CommentInbox:
             raise ValueError("无效评论接收设置")
         with closing(self.connect()) as db,db:
             db.execute("UPDATE comment_inbox_config SET enabled=? WHERE id=1",(int(enabled),))
+        with self.worker_lock:
+            if enabled:
+                self.next_tick=0.0
         return {"enabled":enabled}
 
     def tick(self,wb):
@@ -88,7 +91,7 @@ class CommentInbox:
     def list(self,source,platform=""):
         scope=self.scope(platform)
         if not Path(source).is_file():
-            return {"works":[],"comments":[],"available":False}
+            return {"works":[],"comments":[],"available":False,"enabled":self.enabled()}
         tables={row["name"] for row in catalog.rows(source,
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
         if not {"accountwork","douyinaccount"}<=tables:
@@ -135,6 +138,8 @@ class CommentInbox:
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
                            (*key,now+3600,row[1] if row else None,"uncertain"))
+            if wb.stop_event.is_set():
+                return {"state":"unavailable"}
             result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
             due=time.time()+(300 if state=="collected" else 3600)
