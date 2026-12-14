@@ -63,6 +63,8 @@ def xhs_traffic_detail(value):
         "creator_no_notes":"创作者中心未返回笔记",
         "not_attempted":"未执行创作者中心阅读量读取",
     }
+    if type(value.get("detail_explicit_counts")) is int and value["detail_explicit_counts"]>0:
+        suffix+="；已取得数据中心实际累计指标"
     if type(value.get("detail_empty_series")) is int and value["detail_empty_series"]>0:
         suffix+="；数据中心返回空统计数组（非零值）"
     if type(value.get("detail_unmapped_series")) is int and value["detail_unmapped_series"]>0:

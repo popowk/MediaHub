@@ -274,3 +274,47 @@ class CreatorDataCenterSampleTests(unittest.TestCase):
         page.url="https://example.invalid/new/note-manager"
         asyncio.run(probe_creator_note_detail(page,rows))
         page.evaluate.assert_not_awaited()
+
+
+class CreatorActualSnakeCaseTests(unittest.TestCase):
+    def test_native_sample_saved_to_real_report(self):
+        from mediahub.xhs_stats_patch import creator_detail_note,creator_work
+        from mediahub.report import build_report
+        from datetime import timedelta
+        ident="a"*24
+        url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
+        sample={"code":0,"success":True,"data":{"note_info":{"id":ident,
+            "view_count":4,"type":"VIDEO","post_time":1797159627000,"desc":"样例"},
+            "view_count":4,"impl_count":29,"like_count":1,"collect_count":1,
+            "comment_count":0,"share_count":0,"hour":{"view_list":[{"count":1}]},
+            "day":{"imp_list":[{"count":28}]},"result":{"success":True,"code":0}}}
+        note=creator_detail_note(url,sample,ident)
+        self.assertEqual(note_metrics(note),{"reads":4,"impressions":29})
+        self.assertEqual(creator_work(note)["media_type"],"video")
+        self.assertEqual(creator_work(note)["create_time"],1797159627)
+        async def fetcher(*args,**kwargs):
+            return [note],""
+        seen={}
+        rows=asyncio.run(enrich_xhs_work_metrics([{"item_id":ident}],fetcher,object(),object(),
+            creator_login=True,observations=seen))
+        self.assertEqual(rows[0]["play_count"],4)
+        self.assertEqual(rows[0]["collect_count"],1)
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"metrics.sqlite"
+            save_xhs_observations(5,seen,path)
+            now=datetime.now(timezone.utc)
+            result=build_report(Store(path),now-timedelta(days=1),now+timedelta(seconds=1))
+            self.assertEqual(result["totals"]["reads"]["end"],4)
+            self.assertEqual(result["totals"]["impressions"]["end"],29)
+            self.assertIsNone(result["totals"]["plays"]["end"])
+
+    def test_next_note_selected_after_prior_observation(self):
+        from mediahub.xhs_stats_patch import detail_candidates
+        a,b="a"*24,"b"*24
+        rows={a:{"id":a},b:{"id":b}}
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"metrics.sqlite"
+            store=Store(path)
+            store.observe("xhs","5",a,datetime.now(timezone.utc),{"reads":4},"xhs_creator_note_manager")
+            self.assertEqual(detail_candidates(rows,5,path),[b,a])
+            self.assertEqual(detail_candidates(rows,6,path),[a,b])
