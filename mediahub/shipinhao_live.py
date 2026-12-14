@@ -90,12 +90,12 @@ def public_status(database, active, *, now=None):
         ident=data.get("account_id")
         if type(stamp) is not int or type(ident) is not int or ident<=0 or stamp>now+5:
             return result
-        if now-stamp>45:
-            return {**result,"state":"stale"}
         state=data.get("state")
         if state not in ("observing","stopped"):
             return result
-        result.update(state=state,account_id=ident,heartbeat=stamp)
+        # Stale is not online; retain only the same allowlisted last-known
+        # diagnostic evidence so the user can identify the affected account.
+        result.update(state="stale" if now-stamp>45 else state,account_id=ident,heartbeat=stamp)
         for key in ("last_response","last_message","last_session_response","last_message_types_at","last_history_response"):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
