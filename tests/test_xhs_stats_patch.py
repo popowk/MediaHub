@@ -74,6 +74,18 @@ class XhsMetricCountTest(unittest.TestCase):
         self.assertEqual(merge_creator_profile_counts(public,creator)["follower_count"],12000)
         self.assertEqual(merge_creator_profile_counts(public,{**creator,"user_id":"other"}),public)
 
+    def test_creator_profile_nested_identity_fills_only_missing_counts(self):
+        from mediahub.xhs_stats_patch import merge_creator_profile_counts
+        public={"basic_info":{"userId":"u"},"statistics":{"noteCount":9}}
+        creator={"userInfo":{"user_id":"u"},"statistics":{"fansCount":{"count":"123"},"noteCount":42}}
+        merged=merge_creator_profile_counts(public,creator)
+        self.assertEqual(merged["follower_count"],123)
+        self.assertNotIn("note_count",merged)
+        conflict={**creator,"userId":"other"}
+        self.assertEqual(merge_creator_profile_counts(public,conflict),public)
+        self.assertEqual(merge_creator_profile_counts({"nickname":"same"},creator),{"nickname":"same"})
+        self.assertEqual(merge_creator_profile_counts({**public,"fansCount":7},creator)["fansCount"],7)
+
     def test_native_profile_counts_require_verified_identity_and_ignore_likes(self):
         from mediahub.xhs_stats_patch import own_profile_metrics, flatten_creator_profile
         author={"user_id":"u","basic_info":{"nickname":"账号"},

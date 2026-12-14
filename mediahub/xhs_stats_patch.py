@@ -985,15 +985,17 @@ def merge_creator_profile_counts(public, creator):
     if not isinstance(public,dict) or not isinstance(creator,dict):
         return public
     # A browser can contain several accounts. Do not blend mismatched identities.
-    public_uid=str(public.get("user_id") or public.get("userId") or "")
-    creator_uid=str(creator.get("user_id") or creator.get("userId") or "")
-    if not public_uid or public_uid!=creator_uid:
+    public_ids=profile_identities(public)
+    if len(public_ids)!=1 or public_ids!=profile_identities(creator):
         return public
+    # The native response may put identity and counts in separate, known
+    # profile scopes. Normalize those scopes before filling missing counts.
+    current=profile_counts(public)
+    incoming=profile_counts(creator)
     result=dict(public)
-    for field in ("follower_count","note_count"):
-        value=_xhs_metric_count(creator.get(field))
-        if value is not None and value>0:
-            result[field]=value
+    for field,target in (("follower_count","follower_count"),("aweme_count","note_count")):
+        if field not in current and field in incoming:
+            result[target]=incoming[field]
     return result
 
 
@@ -1054,11 +1056,15 @@ def flatten_creator_profile(data):
         result["note_count"]=result["aweme_count"]
     return result
 
+def profile_identities(data):
+    return {str(n[k]) for n in profile_nodes(data) for k in ("user_id","userId")
+            if isinstance(n.get(k),str) and n[k]}
+
+
 def own_profile_metrics(author, expected_uid):
     if not expected_uid or not isinstance(author,dict):
         return {}
-    ids={str(n[k]) for n in profile_nodes(author) for k in ("user_id","userId") if isinstance(n.get(k),str) and n[k]}
-    if ids!={str(expected_uid)}:
+    if profile_identities(author)!={str(expected_uid)}:
         return {}
     return profile_counts(author)
 
