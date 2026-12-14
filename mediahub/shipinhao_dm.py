@@ -82,10 +82,11 @@ def unwrap(raw):
             message=" ".join(str(x) for x in (raw.get("message",""),raw.get("errmsg",""),raw.get("errMsg",""),base.get("errmsg",""),base.get("errMsg",""))).lower()
             code=str(value) if not isinstance(value,bool) and re.fullmatch(r"-?[0-9]{1,12}",str(value)) else ""
             suffix="; business_code="+code if code else ""
-            if any(x in message for x in ("登录","login","auth")):
-                raise ReadError("logged_out:视频号登录态失效"+suffix)
-            if any(x in message for x in ("验证","权限","受限","verify","forbidden")):
+            if any(x in message for x in ("验证","权限","受限","verify","verification","forbidden")):
                 raise ReadError("verification_required:视频号权限或验证限制"+suffix)
+            if any(x in message for x in ("登录态失效","登录态已失效","登录失效","登录过期","未登录","请登录","重新登录",
+                                          "login expired","login required","not logged in","please login","session expired","unauthenticated","authentication expired")):
+                raise ReadError("logged_out:视频号登录态失效"+suffix)
             raise ReadError("upstream_error:视频号读取接口返回错误"+suffix)
     return data
 
@@ -244,7 +245,11 @@ async def collect(mgr,identity):
                 page=await mgr.new_page(identity,block_media=False)
                 await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
             if not page.url.startswith(ORIGIN+"/platform/private_msg"):
-                return [],"logged_out:视频号私信页面未就绪; stage=navigate"
+                # Unexpected navigation alone is not proof of expired login.
+                target=urlsplit(page.url)
+                if target.scheme=="https" and target.netloc=="channels.weixin.qq.com" and "login" in target.path.lower().split("/"):
+                    return [],"logged_out:视频号跳转至登录页; stage=navigate"
+                return [],"invalid_response:视频号私信页面未就绪; stage=navigate"
             own=await read(page,"get-finder-username",{})
             self_uid=identifier(own.get("finderUsername") or own.get("username") or own.get("finder_username") or own.get("finderUserName"))
             if not self_uid:

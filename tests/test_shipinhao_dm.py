@@ -750,3 +750,11 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertIsNone(observer.last_full_at)
                 failure.assert_not_called()
         asyncio.run(exercise())
+
+class ChannelsAuthClassificationTest(unittest.TestCase):
+    def test_unknown_auth_error_is_not_confirmed_logout(self):
+        from mediahub.shipinhao_dm import ReadError,unwrap
+        for message,category in (("login expired","logged_out"),("login verification required","verification_required"),
+                                 ("authentication service error","upstream_error"),("temporary network failure","upstream_error")):
+            with self.subTest(message=message),self.assertRaisesRegex(ReadError,category+":"):
+                unwrap({"errCode":123,"message":message})

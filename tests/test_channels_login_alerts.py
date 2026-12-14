@@ -45,3 +45,14 @@ class ChannelsLoginAlertTests(unittest.TestCase):
                 account["status"]="invalid"
                 monitor.tick(wb)
                 self.assertEqual(send.call_count,2)
+                account["status"]="active"
+                poll("collected",102)
+                monitor.tick(wb)
+                poll("login_required",103)
+                monitor.tick(wb)
+                self.assertEqual(send.call_count,3)
+                poll("upstream_error",104)
+                monitor.tick(wb)
+                poll("login_required",105)
+                monitor.tick(wb)
+                self.assertEqual(send.call_count,3)

@@ -447,7 +447,7 @@ def _xhs_metric_count(value):
 
 # Explicit playback fields are independent of read/view and exposure.
 READ_KEYS = ("readCount","read_count","viewCount","view_count","views",
-             "readNum","read_num","viewNum","view_num")
+             "readNum","read_num","viewNum","view_num","watchCount","watch_count","watchNum","watch_num")
 PLAY_KEYS = ("videoPlayCount","video_play_count","playCount","play_count",
              "videoPlayNum","video_play_num","playNum","play_num")
 IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",

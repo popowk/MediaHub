@@ -57,6 +57,9 @@ class MacTrayTest(unittest.TestCase):
     def test_native_icon_visibility_and_main_loop(self):
         source=(ROOT/"mediahub"/"macos_tray.py").read_text(encoding="utf-8")
         self.assertIn("setVisible_(True)",source)
-        self.assertIn("setTemplate_(True)",source)
+        self.assertIn("setTemplate_(True)",source)  # monochrome fallback
+        self.assertIn("app.ico",source)
+        self.assertIn("setApplicationIconImage_",source)
+        self.assertIn("setTemplate_(False)",source)
         self.assertIn("NSRunLoopCommonModes",source)
         self.assertIn("finishLaunching()",source)

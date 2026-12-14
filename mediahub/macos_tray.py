@@ -118,7 +118,12 @@ def run(no_open=False):
                 menu_image.setTemplate_(False)
                 button.setImage_(menu_image)
             else:
-                button.setTitle_("M")
+                fallback=NSImage.imageWithSystemSymbolName_accessibilityDescription_("chart.bar.xaxis","MediaHub") if hasattr(NSImage,"imageWithSystemSymbolName_accessibilityDescription_") else None
+                if fallback is not None:
+                    fallback.setTemplate_(True)
+                    button.setImage_(fallback)
+                else:
+                    button.setTitle_("M")
             button.setToolTip_("MediaHub")
             logger.info("macOS status item created: visible=%s",self.item.isVisible())
             self.menu = NSMenu.alloc().initWithTitle_("MediaHub")

@@ -251,9 +251,12 @@ class Workbench:
                         next_alert=time.monotonic()+30
                         try:
                             self.alerts.tick(self)
-                            self.channels_login_alerts.tick(self)
                         except Exception as exc:
                             log_error(self.logger,exc,"数据异常提醒","计划任务调度")
+                        try:
+                            self.channels_login_alerts.tick(self)
+                        except Exception as exc:
+                            log_error(self.logger,exc,"视频号掉线提醒","本地状态检查")
                 finally:
                     self.notify_lock.release()
             # A successful batch may have left more ready deliveries. Keep

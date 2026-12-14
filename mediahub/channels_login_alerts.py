@@ -63,10 +63,15 @@ class ChannelLoginAlerts:
                 stamp=poll.get("finished")
                 stamp=stamp if type(stamp) in (int,float) and stamp<=now+5 else 0
                 native=signals.get(ident,0)
+                # Persist explicit poll evidence too: a later network error
+                # must not erase an unresolved logout or cause another alert.
+                if poll.get("state")=="login_required" and stamp>native:
+                    native=stamp
+                    db.execute("""INSERT INTO channels_login_signal VALUES(?,?)
+                        ON CONFLICT(account_id) DO UPDATE SET stamp=MAX(stamp,excluded.stamp)""",(ident,stamp))
                 # A later successful guarded collection establishes recovery.
                 bad=status=="invalid" or (native>0 and not (
                     poll.get("state") in ("collected","empty") and stamp>native))
-                bad=bad or (poll.get("state")=="login_required" and stamp>0)
                 if bad:
                     db.execute("INSERT OR IGNORE INTO channels_login_outage VALUES(?,?)",(ident,now))
                 elif status=="active":
