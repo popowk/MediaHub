@@ -79,3 +79,9 @@ class UpstreamMigrationTest(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as con:
                     self.assertEqual(con.execute("SELECT id FROM preserved ORDER BY id").fetchall(),
                                      [(42,)] if path==old else [(42,),(43,)])
+
+    def test_unknown_non_dm_patch_is_not_recognized(self):
+        for relative in ("app/browser/xhs_fetcher.py","app/browser/ks_fetcher.py",
+                         "app/api/account_works.py","app/engine/monitor.py","app/engine/im_receiver.py"):
+            with self.subTest(relative=relative):
+                self.assertFalse(bootstrap.migration_patch_status(relative,b"# local edit\n"))

@@ -13,7 +13,7 @@ log = logging.getLogger("mediahub.xhs_stats_patch")
 
 PATCHES = {
     "app/browser/xhs_fetcher.py": (
-        "a1f594e99c0c150a7c498b5ddf4e7cd05e469906",
+        "f965b23f242510862f55490eada68e68494ff726",
         (
             ('''                            "fans_count", "fansCount", "note_count", "noteCount"):''',
              '''                            "fans_count", "fansCount", "fansNum", "fans",
@@ -126,7 +126,7 @@ PATCHES = {
         ),
     ),
     "app/api/account_works.py": (
-        "3e021ced87293c4727c614d686c474f303055e9e",
+        "e8979c70a434e53248897361e997320bc2b2d463",
         (
             ('''from app.browser import fetch_account_works, fetch_douyin_account_works_api''',
              '''from app.browser import fetch_account_works, fetch_creator_published, fetch_douyin_account_works_api'''),
@@ -345,7 +345,7 @@ TRAFFIC_EDITS = {
 
 
 # Shared account-work compatibility fixes, pinned to the same CreatorHub revision.
-PATCHES["app/browser/ks_fetcher.py"] = ("4bad89629c9cd3682d51d46af6f6864db1718908", ())
+PATCHES["app/browser/ks_fetcher.py"] = ("c9c9a15645e5877f945b615dd2b5c2350dd5a25f", ())
 KS_EDITS = {
   "app/browser/ks_fetcher.py": [
     [
@@ -379,11 +379,11 @@ def all_edits(relative):
 
 
 
-def transform(relative: str, raw: bytes):
+def transform(relative: str, raw: bytes, *, expected=None):
     entry = PATCHES.get(relative)
     if entry is None:
         return None, "unknown_file"
-    expected, _ = entry
+    expected = expected or entry[0]
     edits = all_edits(relative)
     lf = raw.replace(b"\r\n", b"\n")
     canonical = lf

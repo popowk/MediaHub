@@ -18,10 +18,18 @@ from mediahub.source_patch import blob_sha, source_file, replace_source
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
-REVISION = "9e5d191d6a0f27c9abb6315e248b1c13a536e25a"
-PREVIOUS_REVISION = "91e08f32c4b4d5d728e00ef0984d5fac58003f30"
-PREVIOUS_DM_SHA = "d06fa0d102fc6c1c9ef80d3870897b24ebb88bc2"
-DM_SCOPE_ORIGINAL_SHA = "318ab6dd97b5dd9d02909b63f7bcbe0a43bc4d1a"
+# CreatorHub v0.12.0: exact commit behind the annotated release tag.
+REVISION = "32b03213f783374133927a4d0da178322f6ad36e"
+PREVIOUS_REVISION = "9e5d191d6a0f27c9abb6315e248b1c13a536e25a"
+PREVIOUS_DM_SHA = "318ab6dd97b5dd9d02909b63f7bcbe0a43bc4d1a"
+DM_SCOPE_ORIGINAL_SHA = "2bb3a4ea8434a1f6ef397b2e0b0e90cc8d816ca6"
+PREVIOUS_STATS_SHA = {
+    "app/api/account_works.py": "3e021ced87293c4727c614d686c474f303055e9e",
+    "app/browser/xhs_fetcher.py": "a1f594e99c0c150a7c498b5ddf4e7cd05e469906",
+    "app/browser/ks_fetcher.py": "4bad89629c9cd3682d51d46af6f6864db1718908",
+}
+PREVIOUS_MONITOR_SHA = "b91b608ddd1a715a522991e303e6a1225ee72cea"
+PREVIOUS_DOUYIN_SHA = "1a7d9082d822bf35a10a7bbf397c41b2ca1cbc46"
 DM_SCOPE_OLD = b"    async def _fetch_conversations():\n        nonlocal source\n"
 DM_SCOPE_NEW = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
 DM_HISTORY_OLD = (b'        if msgs and platform != "xhs":\n'
@@ -130,30 +138,53 @@ def backup_upstream_database(source):
         temporary.unlink(missing_ok=True)
 
 
+def migration_patch_status(relative, raw):
+    """Recognize only the previous release's original or known patched blobs."""
+    if relative=="app/api/messages.py":
+        return blob_sha(canonical_dm_source(raw))==PREVIOUS_DM_SHA
+    if relative in PREVIOUS_STATS_SHA:
+        from mediahub.xhs_stats_patch import transform
+        return transform(relative,raw,expected=PREVIOUS_STATS_SHA[relative])[1] in ("applied","already_fixed")
+    if relative=="app/engine/monitor.py":
+        from mediahub.xhs_realtime_patch import transform_monitor
+        return transform_monitor(raw,expected=PREVIOUS_MONITOR_SHA)[1] in ("applied","already_fixed")
+    if relative=="app/engine/im_receiver.py":
+        from mediahub.douyin_realtime_patch import transform
+        return transform(raw,expected=PREVIOUS_DOUYIN_SHA)[1] in ("applied","already_fixed")
+    return False
+
+
 def upgrade_source(source):
-    """Upgrade the one previously supported revision without force/reset/clean."""
+    """Upgrade the previous supported revision without force/reset/clean."""
     if git("rev-parse","HEAD",cwd=source,capture=True)!=PREVIOUS_REVISION:
         raise RuntimeError("上游版本未知；保留已有文件，请勿强制覆盖")
     if git("diff","--cached","--name-only",cwd=source,capture=True):
         raise RuntimeError("CreatorHub 存在暂存修改；保留本地文件")
     git("fetch","--no-tags","origin",REVISION,cwd=source)
-    # Only this previously patched file changed in the new revision. Other
-    # compatible patches stay in the working tree. Reject unknown edits.
-    relative="app/api/messages.py"
-    target=source_file(source,relative)
-    if target is None:
-        raise RuntimeError("CreatorHub 私信源码路径异常")
-    raw=target.read_bytes()
-    if blob_sha(canonical_dm_source(raw))!=PREVIOUS_DM_SHA:
-        raise RuntimeError("CreatorHub 私信源码存在未知修改；未覆盖")
+    # Restore only recognized MediaHub modifications in upstream files that
+    # actually change. Unchanged patches survive checkout byte-for-byte.
+    changed=set(git("diff","--name-only","HEAD",REVISION,cwd=source,capture=True).splitlines())
+    patched={"app/api/messages.py","app/engine/monitor.py","app/engine/im_receiver.py",*PREVIOUS_STATS_SHA}
+    originals={}
+    for relative in sorted(changed & patched):
+        target=source_file(source,relative)
+        if target is None:
+            raise RuntimeError("CreatorHub 兼容源码路径异常："+relative)
+        raw=target.read_bytes()
+        if not migration_patch_status(relative,raw):
+            raise RuntimeError("CreatorHub 源码存在未知修改；未覆盖："+relative)
+        originals[relative]=(target,raw)
     backup_upstream_database(source)
     try:
-        git("restore","--source=HEAD","--worktree","--",relative,cwd=source)
+        if originals:
+            git("restore","--source=HEAD","--worktree","--",*originals,cwd=source)
         git("checkout","--no-overwrite-ignore","--detach",REVISION,cwd=source)
     except (OSError,subprocess.CalledProcessError):
-        # Git refuses conflicting local changes; restore our old known patch.
+        # Git refuses conflicting local changes. If still on the previous
+        # revision, restore every recognized patch removed for checkout.
         if git("rev-parse","HEAD",cwd=source,capture=True)==PREVIOUS_REVISION:
-            target.write_bytes(raw)
+            for target,raw in originals.values():
+                target.write_bytes(raw)
         raise
 
 
