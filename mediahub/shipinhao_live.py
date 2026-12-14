@@ -636,6 +636,9 @@ class Observer:
                 if not self.collecting and time.monotonic()-self.last_native_activity>=IDLE_RESPONSE_SECONDS:
                     self.reason="response_idle"
                     break
+                # Expire unverified rows even while the native page is idle;
+                # the status panel must not show stale pending counts.
+                self.prune_pending_identity()
                 self.publish_status("observing")
                 try:
                     await asyncio.wait_for(self.stop.wait(),timeout=5)
