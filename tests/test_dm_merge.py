@@ -86,3 +86,63 @@ class MessageBatchTests(unittest.TestCase):
             self.assertEqual(self.drain(1500),0)
             send.assert_not_called()
         self.assertEqual({r["status"] for r in self.queue.list()},{"uncertain"})
+
+    def test_history_backfill_and_rewritten_ids_do_not_notify(self):
+        # Reproduce the delayed 08:30 / 08:31 / 13:21 history arriving
+        # in one 14:28 batch, followed by a genuinely fresh message.
+        now=30000
+        self.insert(1,now-21491,"old morning")
+        self.insert(2,now-21452,"old morning 2")
+        self.insert(3,now-4019,"old afternoon")
+        self.insert(4,now-900,"boundary")
+        self.insert(5,now-3,"fresh")
+        self.assertEqual(self.scan(now),1)
+        with patch("mediahub.dm_queue.deliver") as send:
+            self.assertEqual(self.drain(now+10),1)
+            send.assert_called_once()
+            self.assertIn("fresh",send.call_args.args[1])
+            self.assertNotIn("old morning",send.call_args.args[1])
+            self.assertNotIn("old afternoon",send.call_args.args[1])
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("UPDATE dmmessage SET id=id+100")
+            self.queue=DMQueue(self.path)
+            self.assertEqual(self.scan(now+12),0)
+            self.assertEqual(self.drain(now+22),0)
+            self.assertEqual(send.call_count,1)
+        with closing(sqlite3.connect(self.source)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM dmmessage").fetchone()[0],5)
+
+    def test_previous_pending_backlog_expires_without_network_send(self):
+        self.insert(1,1100,"old")
+        self.scan(1100)
+        self.queue=DMQueue(self.path)
+        with patch("mediahub.dm_queue.deliver") as send:
+            self.assertEqual(self.drain(3000),0)
+            send.assert_not_called()
+            self.assertEqual(self.scan(3001),0)
+            self.assertEqual(self.drain(3002),0)
+        self.assertEqual(self.queue.list()[0]["status"],"expired")
+        self.assertEqual(self.queue.list()[0]["attempts"],0)
+
+    def test_expired_group_leader_preserves_fresh_member_and_retry(self):
+        self.insert(1,1100,"old leader")
+        self.insert(2,1108,"fresh member")
+        self.scan(1108)
+        with patch("mediahub.dm_queue.deliver") as send,patch(
+                "mediahub.dm_queue.dm_message",side_effect=OSError("locked")):
+            self.assertEqual(self.drain(2000),0)
+            send.assert_not_called()
+        with closing(self.queue.connect()) as db,db:
+            rows=db.execute("SELECT event_id,batch_id,status,event_time,attempts FROM dm_delivery ORDER BY event_time").fetchall()
+            self.assertEqual(rows[0]["status"],"expired")
+            self.assertEqual(rows[1]["status"],"pending")
+            self.assertEqual(rows[1]["batch_id"],rows[1]["event_id"])
+            # Retry would normally become due after the freshness deadline;
+            # simulate a ready retry while the remaining message is fresh.
+            db.execute("UPDATE dm_delivery SET due_at=2001 WHERE status='pending'")
+        with patch("mediahub.dm_queue.deliver") as send:
+            self.assertEqual(self.drain(2001),1)
+            send.assert_called_once()
+            self.assertIn("fresh member",send.call_args.args[1])
+            self.assertNotIn("old leader",send.call_args.args[1])
+        self.assertEqual({r["status"] for r in self.queue.list()},{"expired","sent"})
