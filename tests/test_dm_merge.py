@@ -60,7 +60,7 @@ class MessageBatchTests(unittest.TestCase):
         self.assertEqual(len(self.queue.list()),5)
         self.assertTrue(all(r["status"]=="sent" for r in self.queue.list()))
 
-    def test_group_not_extended_forever_and_delayed_history_separated(self):
+    def test_group_not_extended_forever_and_delayed_history_combined(self):
         self.insert(1,1100,"first")
         self.insert(2,1120,"distant")
         self.scan(1120)
@@ -70,9 +70,10 @@ class MessageBatchTests(unittest.TestCase):
         self.scan(1130)
         with patch("mediahub.dm_queue.deliver") as send:
             self.assertEqual(self.drain(1130),3)
-            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_count,1)
+            self.assertIn("合并消息：3 条",send.call_args.args[1])
             self.assertEqual(self.drain(1140),1)
-            self.assertEqual(send.call_count,3)
+            self.assertEqual(send.call_count,2)
 
     def test_uncertain_group_never_replayed(self):
         self.insert(1,1100,"one")
@@ -146,3 +147,22 @@ class MessageBatchTests(unittest.TestCase):
             self.assertIn("fresh member",send.call_args.args[1])
             self.assertNotIn("old leader",send.call_args.args[1])
         self.assertEqual({r["status"] for r in self.queue.list()},{"expired","sent"})
+
+    def test_reported_delayed_arrivals_share_one_notification(self):
+        now=30000
+        self.insert(1,now-699,"first",platform="douyin")
+        self.insert(2,now-657,"second",platform="douyin")
+        self.insert(3,now-901,"expired",platform="douyin")
+        self.insert(4,now-650,"other customer",platform="douyin",conv="other")
+        self.assertEqual(self.scan(now),3)
+        with patch("mediahub.dm_queue.deliver") as send:
+            self.assertEqual(self.drain(now+9),0)
+            self.assertEqual(self.drain(now+10),3)
+            self.assertEqual(send.call_count,2)
+            messages=[call.args[1] for call in send.call_args_list]
+            merged=next(m for m in messages if "合并消息：2 条" in m)
+            self.assertIn("first",merged)
+            self.assertIn("second",merged)
+            self.assertNotIn("expired",merged)
+            self.assertNotIn("other customer",merged)
+        self.assertEqual(self.scan(now+12),0)
