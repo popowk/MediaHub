@@ -397,3 +397,16 @@ class InboxRealtimeTest(unittest.TestCase):
             task.next_due.clear()
             task.wait_since.clear()
             self.assertFalse(task.rotation_needed(1,100))
+
+    def test_only_one_healthy_stream_rotates_for_waiting_account(self):
+        from mediahub.inbox_realtime import RENEW_SECONDS
+        task=InboxRealtime(self.path)
+        task.eligible_ids=(1,2,3)
+        task.workers={1:(threading.Event(),Mock()),2:(threading.Event(),Mock())}
+        task.wait_since={3:100}
+        with patch("mediahub.inbox_realtime.time.monotonic",return_value=100+RENEW_SECONDS):
+            self.assertTrue(task.rotation_needed(1,100))
+            self.assertFalse(task.rotation_needed(2,100))
+            task.rotating.clear()
+            del task.workers[1]
+            self.assertFalse(task.rotation_needed(2,100))
