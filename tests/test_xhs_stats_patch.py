@@ -220,3 +220,9 @@ class DirectCreatorReadTests(unittest.TestCase):
         page.url="https://example.org/new/note-manager"
         asyncio.run(read_visible_creator_metrics(page,collected))
         self.assertEqual(page.evaluate.await_count,1)
+
+    def test_new_native_value_replaces_previous_canonical_value(self):
+        from mediahub.xhs_stats_patch import merge_creator_note
+        note=merge_creator_note({"noteId":"n","readCount":12},{"noteId":"n","stat":{"readCount":30}})
+        self.assertEqual(note_metrics(note),{"reads":30})
+        self.assertEqual(note_metrics(merge_creator_note(note,{"noteId":"n","readCount":0})),{"reads":0})

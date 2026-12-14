@@ -485,9 +485,6 @@ def note_scopes(note):
     if not isinstance(note,dict):
         return []
     scopes=[note]
-    # Metric provenance from previous native/visible observations of this ID.
-    if isinstance(note.get("_mediahub_creator_counts"),dict):
-        scopes.append(note["_mediahub_creator_counts"])
     for key in ("note","noteInfo","note_info","noteCard","note_card"):
         child=note.get(key)
         if isinstance(child,dict):
@@ -564,8 +561,11 @@ def creator_work(note):
 
 def note_metrics(note):
     result = {}
+    scopes=note_scopes(note)
+    if isinstance(note,dict) and isinstance(note.get("_mediahub_creator_counts"),dict):
+        scopes.insert(0,note["_mediahub_creator_counts"])
     for metric, keys in (("reads", READ_KEYS), ("plays", PLAY_KEYS), ("impressions", IMPRESSION_KEYS)):
-        for scope in note_scopes(note):
+        for scope in scopes:
             if not isinstance(scope, dict):
                 continue
             for key in keys:
@@ -601,13 +601,13 @@ _CREATOR_VISIBLE_JS = r"""ids => {
  const noteId=a=>{
    try{const u=new URL(a.href,location.href);
      if(!["creator.xiaohongshu.com","www.xiaohongshu.com","xiaohongshu.com"].includes(u.hostname))return "";
-     const path=u.pathname.match(/(?:explore|discovery\\/item|note)\\/([a-f0-9]{24})(?:\\/|$)/i);
+     const path=u.pathname.match(/(?:explore|discovery\/item|note)\/([a-f0-9]{24})(?:\/|$)/i);
      const id=(path&&path[1])||u.searchParams.get("noteId")||u.searchParams.get("note_id")||"";
-     return wanted.has(id)?id:"";
+     return /^[a-f0-9]{24}$/i.test(id)?id:"";
    }catch{return "";}
  };
  for(const link of links){
-   const id=noteId(link);if(!id||!link.getClientRects().length)continue;
+   const id=noteId(link);if(!wanted.has(id)||!link.getClientRects().length)continue;
    let node=link.parentElement;
    for(let depth=0;node&&depth<5;depth++,node=node.parentElement){
      const text=node.innerText||"";
@@ -616,7 +616,7 @@ _CREATOR_VISIBLE_JS = r"""ids => {
      if(seen.size!==1||!seen.has(id))break;
      const values={};
      for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
-       const pattern=new RegExp("(?:^|\\\\s)(?:"+label+")\\\\s*[：:]?\\\\s*([0-9][0-9,.]*[万亿千wW]?\\\\+?)(?=$|\\\\s)","g");
+       const pattern=new RegExp("(?:^|\\s)(?:"+label+")\\s*[：:]?\\s*([0-9][0-9,.]*[万亿千wW]?\\+?)(?=$|\\s)","g");
        const found=[...text.matchAll(pattern)].map(m=>m[1]);
        if(found.length===1)values[key]=found[0];
      }
