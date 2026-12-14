@@ -4,6 +4,15 @@ function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform
 function commentLink(w){const a=el("a","打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
+let commentSummaryPending=false;
+async function commentSummaryRefresh(){
+ if(!networkConfigurable||commentSummaryPending)return;commentSummaryPending=true;
+ try{const data=await request("/api/comment-inbox/summary");const badge=$("comment-nav-pending");const n=data.available&&Number.isInteger(data.pending)?Math.max(0,data.pending):0;setChanged(badge,"textContent",n>999?"999+":String(n));setChanged(badge,"hidden",n===0);}
+ catch(_){}finally{commentSummaryPending=false;}
+}
+setInterval(()=>{if(!document.hidden)commentSummaryRefresh();},30000);
+window.addEventListener("online",commentSummaryRefresh);
+
 async function commentsLoad(){
  if(commentsPending||commentsBusy)return;
  const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,seq=++commentsGeneration;
@@ -37,7 +46,7 @@ async function commentMark(c,handled){
  if(commentsBusy)return;commentsBusy=true;let error="";
  try{await postJSON("/api/comment-inbox/mark",{work_id:c.work_id,comment_id:c.comment_id,handled});}
  catch(e){error="保存失败："+e.message;}
- finally{commentsBusy=false;await commentsLoad();if(error)$("comment-status").textContent=error;}
+ finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
 }
 async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();$("comment-status").textContent=message;}}
 $("comment-platform").onchange=()=>{$("comment-account").value="";commentsLoad();};$("comment-account").onchange=commentsLoad;$("comment-state").onchange=commentsLoad;$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
@@ -56,7 +65,7 @@ $("lan-logout").onclick=async()=>{try{await postJSON("/api/session/logout",{});l
 $("network-form").onsubmit=async e=>{e.preventDefault();if(networkBusy||!networkLoaded)return;const enabled=$("network-enabled").checked;if(enabled&&!confirm("启用局域网管理员访问？HTTP 不加密，请仅在可信网络使用，不要进行公网端口转发。"))return;const payload={enabled,host:$("network-interface").value==="manual"?$("network-host").value.trim():$("network-interface").value,native:$("network-native").checked,password:$("network-password").value};networkBusy=true;networkControls();try{const data=await postJSON("/api/network",payload);$("network-password").value="";showNetwork(data);$("network-message").textContent=!data.live_apply?"配置已保存，重启服务后生效。":data.active?.error?"配置已保存，但监听启动失败："+data.active.error:data.active?.enabled?"配置已保存，局域网访问已生效。":"配置已保存，局域网访问已关闭。";}catch(e){$("network-message").textContent=e.message;}finally{networkBusy=false;networkControls();}};
 $("settings-tab-network").onclick=()=>selectSettings("network");
 $("settings-tab-model").onclick=()=>selectSettings("model");$("settings-tab-maintenance").onclick=()=>selectSettings("maintenance");$("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
-function go(tab){if(tab!=="logs-view")cancelLogRead();const nav=document.querySelector('.nav-button[data-tab="'+tab+'"]');if(nav)$("location-title").textContent=nav.querySelector("span")?.textContent.trim()||nav.textContent.trim();for(const node of document.querySelectorAll(".view"))node.hidden=node.id!=="view-"+tab;for(const b of document.querySelectorAll(".nav-button")){b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false");}if(tab==="report"){reportAccountOptions();refreshReport();}if(tab==="account-list")accountsLoad();if(tab==="work-list")worksPage(true,0,true);if(tab==="inbox-view")inboxLoad();if(tab==="comments-view")commentsLoad();if(tab==="notify-view")selectNotifications(notifyPane);if(tab==="logs-view")logLoad();if(tab==="settings-view")selectSettings(settingsPane);window.scrollTo(0,0);}
+function go(tab){if(tab!=="logs-view")cancelLogRead();const nav=document.querySelector('.nav-button[data-tab="'+tab+'"]');if(nav)$("location-title").textContent=nav.querySelector("span")?.textContent.trim()||nav.textContent.trim();for(const node of document.querySelectorAll(".view"))node.hidden=node.id!=="view-"+tab;for(const b of document.querySelectorAll(".nav-button")){b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false");}if(tab==="report"){reportAccountOptions();refreshReport();}if(tab==="account-list")accountsLoad();if(tab==="work-list")worksPage(true,0,true);if(tab==="inbox-view")inboxLoad();if(tab==="comments-view"){commentsLoad();commentSummaryRefresh();}if(tab==="notify-view")selectNotifications(notifyPane);if(tab==="logs-view")logLoad();if(tab==="settings-view")selectSettings(settingsPane);window.scrollTo(0,0);}
 for(const b of document.querySelectorAll(".nav-button"))b.onclick=()=>go(b.dataset.tab);
 function accountLabel(a){return a.alias||a.nickname||("#"+a.id);}
 function accountName(id){const a=catalogAccounts.find(a=>String(a.id)===String(id));return a?accountLabel(a):"账号 #"+id;}
