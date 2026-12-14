@@ -262,7 +262,8 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 "last_response":95,"last_message":90,"private":"never expose"})
             self.assertEqual(public_status(path,True,now=110),{"state":"observing","limit":1,
                 "account_id":7,"heartbeat":100,"last_response":95,"last_message":90})
-            self.assertEqual(public_status(path,True,now=146)["state"],"stale")
+            self.assertEqual(public_status(path,True,now=146),{"state":"stale","limit":1,
+                "account_id":7,"heartbeat":100,"last_response":95,"last_message":90})
             self.assertEqual(public_status(path,False,now=110),{"state":"disabled","limit":1})
             write_status(path,{"state":"stopped","account_id":7,"heartbeat":110,"reason":"platform_error"})
             self.assertEqual(public_status(path,True,now=111)["reason"],"platform_error")
