@@ -505,12 +505,12 @@ class QueueTest(unittest.TestCase):
         from unittest.mock import Mock
         from mediahub.web import Workbench
         wb=SimpleNamespace(worker=Mock(),inbox_worker=Mock(),report_worker=Mock(),
-            notify_scan_worker=Mock(),notify_worker=Mock(),stop_event=Mock(),
+            notify_scan_worker=Mock(),notify_worker=Mock(),comment_notify_worker=Mock(),stop_event=Mock(),
             notify_wake=Mock(),notify_scan_wake=Mock(),inbox_realtime=Mock())
         Workbench.start_workers(wb)
         Workbench.stop_workers(wb)
         Workbench.join_workers(wb)
-        for worker in (wb.worker,wb.inbox_worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker):
+        for worker in (wb.worker,wb.inbox_worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker,wb.comment_notify_worker):
             worker.start.assert_called_once_with()
             worker.join.assert_called_once_with(timeout=3)
         for event in (wb.stop_event,wb.notify_wake,wb.notify_scan_wake):
@@ -576,7 +576,7 @@ class QueueTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
         from mediahub.web import Workbench
-        wb=SimpleNamespace(inbox_sync=Mock(),inbox_realtime=Mock(),
+        wb=SimpleNamespace(inbox_sync=Mock(),inbox_realtime=Mock(),comment_inbox=Mock(),
             stop_event=Mock(),logger=Mock())
         wb.stop_event.is_set.side_effect=[False,True]
         wb.inbox_sync.tick.side_effect=RuntimeError("synthetic scheduler failure")
@@ -584,6 +584,7 @@ class QueueTest(unittest.TestCase):
             Workbench.inbox_loop(wb)
         wb.inbox_realtime.tick.assert_called_once_with(wb)
         wb.inbox_sync.tick.assert_called_once_with(wb)
+        wb.comment_inbox.tick.assert_called_once_with(wb)
         wb.stop_event.wait.assert_called_once_with(5)
         logged.assert_called_once()
         # Structural regression: the maintenance loop no longer owns either
