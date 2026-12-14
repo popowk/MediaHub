@@ -18,6 +18,7 @@ SUPPORTED=("douyin","xhs")
 INTERVALS=(5,10,15,30,60)
 CHANNELS_MANUAL_INTERVAL=300
 CHANNELS_AUTO_INTERVAL=300
+LOCAL_RECONNECT_SECONDS=60
 
 
 class InboxSync:
@@ -321,18 +322,34 @@ class InboxSync:
             self.save(ident,platform,{"state":"syncing","started":now},now+max(3600 if preview else 900,delay))
             result={"state":"uncertain"}
             conn=None
+            local_refused=False
             try:
                 conn=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=120)
-                conn.request("POST",f"/api/accounts/{ident}/dm/sync",
-                             headers={"Accept":"application/json","Connection":"close",
-                                      "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
-                response=conn.getresponse()
-                raw=response.read(16385)
-                result=dm_sync_result(response.status,raw) if len(raw)<=16384 else {"state":"invalid_response","http_status":response.status}
-                # HTTP rate limits are authoritative even for non-JSON or oversized bodies.
-                # Video-channel adapters may expose the original status in remote_http.
-                if response.status==429 or result.get("remote_http")==429:
-                    result["state"]="rate_limited"
+                try:
+                    conn.connect()
+                except ConnectionRefusedError:
+                    # TCP connection to the local service failed before any
+                    # HTTP operation was submitted. This is not a platform
+                    # failure or an ambiguous dispatch.
+                    local_refused=True
+                    result={"state":"unavailable","error":"ConnectionRefusedError"}
+                else:
+                    if wb.stop_event.is_set():
+                        result={"state":"unavailable","error":"ShutdownBeforeDispatch"}
+                    else:
+                        conn.request("POST",f"/api/accounts/{ident}/dm/sync",
+                                     headers={"Accept":"application/json","Connection":"close",
+                                              "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
+                        response=conn.getresponse()
+                        try:
+                            raw=response.read(16385)
+                            result=dm_sync_result(response.status,raw) if len(raw)<=16384 else {"state":"invalid_response","http_status":response.status}
+                            # HTTP rate limits are authoritative even for non-JSON or oversized bodies.
+                            # Video-channel adapters may expose the original status in remote_http.
+                            if response.status==429 or result.get("remote_http")==429:
+                                result["state"]="rate_limited"
+                        finally:
+                            response.close()
             except (OSError,http.client.HTTPException,ValueError) as exc:
                 result={"state":"uncertain","error":type(exc).__name__}
                 record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
@@ -347,7 +364,11 @@ class InboxSync:
             finished=time.time()
             with self.lock:
                 delay=self.minutes*60
-            if platform=="shipinhao" and result["state"] in ("collected","empty"):
+            if local_refused:
+                # The next scheduler turn still checks upstream readiness,
+                # account status, the admission gate and CreatorHub risk policy.
+                delay=LOCAL_RECONNECT_SECONDS
+            elif platform=="shipinhao" and result["state"] in ("collected","empty"):
                 delay=CHANNELS_AUTO_INTERVAL
             elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
                 delay=max(delay,3600)

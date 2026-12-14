@@ -487,3 +487,58 @@ class InboxSyncTest(unittest.TestCase):
             self.assertEqual(restored.next_due[2],10300)
             self.assertEqual(restored.results[1]["next_due"],10300)
             self.assertEqual(restored.next_due[3],10900)
+
+
+    def test_local_connection_refusal_recovers_without_platform_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"notifications.sqlite"
+            task=InboxSync(path)
+            task.configure(True,5,True)
+            wb=Mock(upstream_port=53271)
+            wb.stop_event=threading.Event()
+            wb.upstream_status.status.return_value={"ready":True}
+            account={"id":5,"platform":"shipinhao","status":"active"}
+            with patch("mediahub.inbox_sync.time.time",return_value=10000),patch(
+                    "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                conn=connection.return_value
+                conn.connect.side_effect=ConnectionRefusedError()
+                result=task.sync_one(wb,account,automatic=True)
+                self.assertEqual((result["state"],result["next_due"]),("unavailable",10060))
+                conn.request.assert_not_called()
+                conn.close.assert_called_once()
+            task=InboxSync(path)
+            with patch("mediahub.inbox_sync.time.time",return_value=10059),patch(
+                    "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                self.assertEqual(task.sync_one(wb,account,automatic=True)["state"],"deferred")
+                connection.assert_not_called()
+            with patch("mediahub.inbox_sync.time.time",return_value=10060),patch(
+                    "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                wb.upstream_status.status.return_value={"ready":False}
+                self.assertEqual(task.sync_one(wb,account,automatic=True)["state"],"unavailable")
+                connection.assert_not_called()
+                wb.upstream_status.status.return_value={"ready":True}
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=b'{"ok":true,"fetched":0,"added":0}'
+                result=task.sync_one(wb,account,automatic=True)
+                self.assertIn(result["state"],("empty","collected"))
+                self.assertEqual(result["next_due"],10360)
+                connection.return_value.request.assert_called_once()
+                response.close.assert_called_once()
+
+    def test_ambiguous_connection_or_post_dispatch_failure_keeps_channels_cooldown(self):
+        account={"id":5,"platform":"shipinhao","status":"active"}
+        for phase,error in (("connect",TimeoutError()),("request",ConnectionRefusedError()),
+                            ("getresponse",TimeoutError())):
+            with self.subTest(phase=phase):
+                task=InboxSync()
+                task.configure(True,5,True)
+                wb=Mock(upstream_port=53271)
+                wb.stop_event=threading.Event()
+                wb.upstream_status.status.return_value={"ready":True}
+                with patch("mediahub.inbox_sync.time.time",return_value=10000),patch(
+                        "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                    getattr(connection.return_value,phase).side_effect=error
+                    result=task.sync_one(wb,account,automatic=True)
+                    self.assertEqual((result["state"],result["next_due"]),("uncertain",13600))
+                    connection.return_value.close.assert_called_once()
