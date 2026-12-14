@@ -318,3 +318,37 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
             store.observe("xhs","5",a,datetime.now(timezone.utc),{"reads":4},"xhs_creator_note_manager")
             self.assertEqual(detail_candidates(rows,5,path),[b,a])
             self.assertEqual(detail_candidates(rows,6,path),[a,b])
+
+    def test_failed_detail_attempt_rotates_without_fabricating_observations(self):
+        import json
+        from unittest.mock import AsyncMock, Mock, patch
+        from collections import OrderedDict
+        from mediahub import xhs_stats_patch as stats
+        from mediahub import upstream
+        a,b,c="a"*24,"b"*24,"c"*24
+        rows={ident:{"id":ident} for ident in (a,b,c)}
+        page=Mock(url="https://creator.xiaohongshu.com/new/note-manager")
+        sample={"success":True,"code":0,"data":{"noteInfo":{"id":b},
+            "viewData":[],"fansData":[]}}
+        page.evaluate=AsyncMock(side_effect=[{"status":500},
+            {"status":200,"body":json.dumps(sample)},{"status":429}])
+        with TemporaryDirectory() as tmp, patch.object(upstream,"DEFAULT_STORE",Path(tmp)/"metrics.sqlite"), patch.object(stats,"_DETAIL_ATTEMPTS",OrderedDict()):
+            async def exercise():
+                self.assertEqual(await stats.probe_creator_note_detail(page,rows,account_id=5),"")
+                self.assertEqual(await stats.probe_creator_note_detail(page,rows,account_id=5),"")
+                self.assertTrue((await stats.probe_creator_note_detail(page,rows,account_id=5)).startswith("rate_limited:"))
+            asyncio.run(exercise())
+            self.assertEqual([call.args[1].split("=")[-1] for call in page.evaluate.await_args_list],[a,b,c])
+            self.assertEqual(stats.note_metrics(rows[b]),{})
+            self.assertEqual(rows[b]["_mediahub_detail_status"],"empty_series")
+            self.assertEqual(stats.detail_candidates(rows,6),[a,b,c])
+            self.assertEqual(stats.detail_candidates(rows,5),[a,b,c])
+
+    def test_detail_attempt_cache_is_bounded(self):
+        from unittest.mock import patch
+        from collections import OrderedDict
+        from mediahub import xhs_stats_patch as stats
+        with patch.object(stats,"_DETAIL_ATTEMPTS",OrderedDict()), patch.object(stats,"_MAX_DETAIL_ATTEMPTS",2):
+            for ident in ("a"*24,"b"*24,"c"*24):
+                stats.remember_detail_attempt(5,ident)
+            self.assertEqual(list(stats._DETAIL_ATTEMPTS),[("5","b"*24),("5","c"*24)])
