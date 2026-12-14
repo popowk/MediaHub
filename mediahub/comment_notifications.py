@@ -1,0 +1,91 @@
+"""Bounded comment notification worker, independent of private message delivery."""
+from contextlib import closing
+import sqlite3
+import time
+
+from .comment_inbox import WORK_SQL
+from .notifications import deliver,beijing_time,PLATFORM_NAMES
+from .diagnostics import record
+
+
+class CommentNotifications:
+    def __init__(self,path):
+        self.path=path
+        with closing(self.connect()) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_notice_delivery(
+                route_id TEXT NOT NULL,platform TEXT NOT NULL,account_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,comment_id TEXT NOT NULL,stamp REAL NOT NULL,state TEXT NOT NULL,
+                PRIMARY KEY(route_id,platform,account_id,item_id,comment_id))""")
+
+    def connect(self):
+        return sqlite3.connect(self.path,timeout=5)
+
+    def tick(self,wb):
+        if wb.stop_event.is_set() or not wb.source.is_file():
+            return
+        routes=wb.notifications.comment_routes()
+        if not routes:
+            return
+        now=time.time()
+        budget=5
+        with closing(self.connect()) as db,db:
+            # Only comments newer than the last hour are eligible; retain
+            # claims longer than that horizon to prevent replay.
+            db.execute("DELETE FROM comment_notice_delivery WHERE stamp<?",(now-7*86400,))
+        for name,route in routes.items():
+            if not budget or wb.stop_event.is_set():
+                return
+            route_id=route.get("comment_route_id")
+            enabled_at=route.get("comment_enabled_at")
+            if not route_id or type(enabled_at) not in (int,float):
+                continue
+            platform=route.get("platform","")
+            account=route.get("account","")
+            if platform not in ("","douyin","xhs","shipinhao"):
+                continue
+            with closing(sqlite3.connect(wb.source.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+                db.row_factory=sqlite3.Row
+                tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
+                if len(tables)!=3:
+                    return
+                db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                rows=[dict(r) for r in db.execute("""SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
+                    c.comment_id,c.text,c.user_nickname,c.create_time
+                    FROM ("""+WORK_SQL+""") w JOIN commentrecord c
+                    ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                    WHERE c.comment_id<>'' AND c.create_time>=? AND c.create_time<=?
+                    AND (?='' OR CAST(w.account_id AS TEXT)=?)
+                    AND NOT EXISTS (SELECT 1 FROM mh.comment_notice_delivery d
+                        WHERE d.route_id=? AND d.platform=w.platform AND d.account_id=w.account_id
+                        AND d.item_id=w.item_id AND d.comment_id=c.comment_id)
+                    AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
+                        WHERE h.platform=w.platform AND h.account_id=w.account_id
+                        AND h.item_id=w.item_id AND h.comment_id=c.comment_id)
+                    ORDER BY c.create_time,c.id LIMIT 20""",
+                    (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
+            for c in rows:
+                if not budget or wb.stop_event.is_set():
+                    return
+                target=wb.notifications.comment_target(name,route_id)
+                if target is None:
+                    break
+                key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
+                with closing(self.connect()) as db,db:
+                    claimed=db.execute("INSERT OR IGNORE INTO comment_notice_delivery VALUES(?,?,?,?,?,?,?)",
+                                       (*key,now,"uncertain")).rowcount
+                if not claimed:
+                    continue
+                budget-=1
+                message=("MediaHub 新评论提醒\n平台："+PLATFORM_NAMES[c["platform"]]+
+                         "\n账号："+str(c["account_name"])[:100]+
+                         "\n作品："+str(c["title"] or c["item_id"])[:160]+
+                         "\n评论人："+str(c["user_nickname"] or "未知评论人")[:100]+
+                         "\n时间（北京时间）："+beijing_time(c["create_time"])+
+                         "\n评论内容：\n"+str(c["text"] or "非文本评论")[:1000])
+                try:
+                    deliver(target,message)
+                except Exception as exc:
+                    record(wb.logger,exc,"作品评论","通知发送结果未确认")
+                else:
+                    with closing(self.connect()) as db,db:
+                        db.execute("UPDATE comment_notice_delivery SET state='sent' WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
