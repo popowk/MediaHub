@@ -933,3 +933,38 @@ class ChannelsNativeHistoryTests(unittest.TestCase):
                 self.assertEqual(observer.last_native_activity,initial)
                 self.assertEqual(observer.last_message_types,["greeting"])
         asyncio.run(exercise())
+
+
+class ChannelsNativeCoverageTests(unittest.TestCase):
+    def test_unrecognized_and_unverified_responses_are_distinguished(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            observer=live.Observer(None,SimpleNamespace(account_id=1),page,"self",{})
+            observer.cursor="opaque"
+            observer.last_full_at=1
+            initial=observer.last_native_activity
+            def response(data):
+                return SimpleNamespace(body=AsyncMock(return_value=json.dumps({"data":data}).encode()))
+            with patch.object(live,"enabled",return_value=True),patch.object(live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",return_value={"added":1}) as persist,patch.object(live,"write_status"):
+                await observer.consume("get-new-msg",response({"unrecognized":[]}))
+                self.assertEqual(observer.native_schema,"missing_msg_list")
+                self.assertIsNone(observer.last_response)
+                self.assertIsNone(observer.cursor)
+                self.assertEqual(observer.last_native_activity,initial)
+                row={"sessionId":"t","svrMsgId":"g","ts":int(time.time())-1,
+                     "fromUsername":"peer","toUsername":"someone_else","greetingMsg":{}}
+                await observer.consume("get-new-msg",response({"msg":[row]}))
+                self.assertEqual(observer.native_schema,"valid_msg_list")
+                self.assertEqual((observer.last_native_row_count,observer.last_native_verified_count),(1,0))
+                self.assertIsNone(observer.last_message)
+                persist.assert_not_called()
+                await observer.consume("get-new-msg",response({"msg":[]}))
+                self.assertEqual((observer.last_native_row_count,observer.last_native_verified_count),(1,0))
+                await observer.consume("get-new-msg",response({"msg":[{**row,"toUsername":"self"}]}))
+                self.assertEqual((observer.last_native_row_count,observer.last_native_verified_count),(1,1))
+                persist.assert_called_once()
+                self.assertIsNotNone(observer.last_message)
+        asyncio.run(exercise())
