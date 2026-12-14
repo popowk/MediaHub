@@ -61,3 +61,23 @@ class WorkbenchTest(unittest.TestCase):
             (root/ASSETS[0][1]).write_bytes(b"")
             with self.assertRaises(ValueError):
                 assemble(root)
+
+    def test_xhs_traffic_display_does_not_relabel_or_hide_plays(self):
+        node=shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        core=(ROOT/"workbench-core.js").read_text(encoding="utf-8")
+        views=(ROOT/"workbench-views.js").read_text(encoding="utf-8")
+        functions="\n".join(next(line for line in source.splitlines() if line.startswith("function "+name+"("))
+            for source,name in [(core,"reportTraffic"),(views,"catalogTraffic")])
+        script='''const assert=require("node:assert/strict");
+const fmt=x=>x==null?"—":String(x),conservative=x=>x>0?fmt(x):"—";
+const names={plays:"播放",reads:"阅读"},statuses={observed:"已观测"};
+'''+functions+'''
+assert.equal(catalogTraffic({platform:"xhs",play_count:999}),"—");
+assert.equal(catalogTraffic({platform:"xhs",observed_plays:0,observed_reads:42}),"0 播放 / 42 阅读");
+assert.equal(catalogTraffic({platform:"douyin",play_count:10}),"10");
+assert.equal(reportTraffic({platform:"xhs",metrics:{plays:{end:10}}},true)[0],"10 播放");
+assert.equal(reportTraffic({platform:"xhs",metrics:{plays:{end:0},reads:{end:42}}},true)[0],"0 播放 / 42 阅读");
+'''
+        subprocess.run([node,"-e",script],check=True)
