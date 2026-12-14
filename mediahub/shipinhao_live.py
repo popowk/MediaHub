@@ -22,7 +22,7 @@ from . import shipinhao_dm as dm
 
 LOG=logging.getLogger("mediahub.channels.live")
 _live=None
-ENDPOINTS={"get-new-msg","get-session-info","get-finder-username"}
+ENDPOINTS={"get-new-msg","get-history-msg","get-session-info","get-finder-username"}
 MAX_PENDING_RESPONSES=16
 IDLE_RESPONSE_SECONDS=600
 MIN_ROTATION_SECONDS=900
@@ -94,10 +94,16 @@ def public_status(database, active, *, now=None):
         if state not in ("observing","stopped"):
             return result
         result.update(state=state,account_id=ident,heartbeat=stamp)
-        for key in ("last_response","last_message","last_session_response","last_message_types_at"):
+        for key in ("last_response","last_message","last_session_response","last_message_types_at","last_history_response"):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
+        for key in ("last_native_row_count","last_native_verified_count"):
+            count=data.get(key)
+            if type(count) is int and 0<=count<=dm.MAX_ROWS:
+                result[key]=count
+        if data.get("native_schema") in ("missing_msg_list","valid_msg_list"):
+            result["native_schema"]=data["native_schema"]
         nontext=data.get("last_nontext_count")
         if type(nontext) is int and 0<=nontext<=dm.MAX_ROWS:
             result["last_nontext_count"]=nontext
@@ -160,7 +166,11 @@ def verified_rows(data,self_uid,profiles):
         receiver=dm.identifier(row.get("toUsername") or row.get("toUserName"))
         conv=dm.identifier(row.get("sessionId"))
         peer=dm.identifier(profiles.get(conv,{}).get("username"))
-        if (sender and sender!=self_uid and receiver==self_uid
+        # Some incoming envelopes omit recipient metadata. Accept only a
+        # verified existing session peer in that case; an explicit mismatched
+        # recipient or conflicting peer is never accepted.
+        receiver_confirmed=receiver==self_uid or (not receiver and peer and peer==sender)
+        if (sender and sender!=self_uid and receiver_confirmed
                 and (not peer or peer==sender)
                 and conv and dm.timestamp(row.get("ts"))
                 and dm.identifier(row.get("svrMsgId") or row.get("msgId"))):
@@ -249,7 +259,11 @@ class Observer:
         self.last_response=None
         self.last_message=None
         self.last_nontext_count=0
+        self.last_native_row_count=None
+        self.last_native_verified_count=None
+        self.native_schema=None
         self.last_session_response=None
+        self.last_history_response=None
         self.last_message_types_at=None
         self.last_message_types=[]
         self.network_failures=0
@@ -270,6 +284,10 @@ class Observer:
             "heartbeat":int(time.time()),"last_response":self.last_response,
             "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,
             "last_session_response":self.last_session_response,
+            "last_history_response":self.last_history_response,
+            "last_native_row_count":self.last_native_row_count,
+            "last_native_verified_count":self.last_native_verified_count,
+            "native_schema":self.native_schema,
             "last_message_types_at":self.last_message_types_at,
             "last_message_types":self.last_message_types,"reason":self.reason})
 
@@ -395,15 +413,44 @@ class Observer:
                     while len(self.profiles)>100:
                         self.profiles.pop(next(iter(self.profiles)))
                     self.publish_status("observing")
-            elif name=="get-new-msg":
+            elif name in ("get-new-msg","get-history-msg"):
                 if not isinstance(data.get("msg"),list):
+                    changed=self.native_schema!="missing_msg_list"
+                    self.native_schema="missing_msg_list"
+                    if changed:
+                        LOG.info("video-channel native response missing supported message list")
+                        self.publish_status("observing",force=True)
+                    # No false heartbeat, and do not advance a checkpoint on
+                    # an unrecognized response. The guarded read reconciles.
+                    self.cursor=None
+                    self.last_full_at=None
                     return
-                first=self.last_response is None
-                self.last_response=int(time.time())
-                self.last_native_activity=time.monotonic()
-                self.network_failures=0
+                schema_changed=self.native_schema!="valid_msg_list"
+                self.native_schema="valid_msg_list"
+                # The first-party page may fetch history on a session change.
+                # Observe only existing responses; never issue another request.
+                # A history response is not evidence of a live incremental poll.
+                if name=="get-new-msg":
+                    first=self.last_response is None
+                    self.last_response=int(time.time())
+                    self.last_native_activity=time.monotonic()
+                    self.network_failures=0
+                else:
+                    first=self.last_history_response is None
+                    self.last_history_response=int(time.time())
                 rows=verified_rows(data,self.self_uid,self.profiles)
                 threads=dm.normalize(rows,self.profiles,self.self_uid)
+                first=first or schema_changed
+                # Empty heartbeat replies must not erase the last evidence of
+                # an incoming batch that failed verification or normalization.
+                if data["msg"]:
+                    received=min(len(data["msg"]),dm.MAX_ROWS)
+                    verified=sum(len(t["messages"]) for t in threads)
+                    first=first or (received,verified)!=(self.last_native_row_count,self.last_native_verified_count)
+                    self.last_native_row_count=received
+                    self.last_native_verified_count=verified
+                    if received>verified:
+                        LOG.info("video-channel native batch rows=%d verified_incoming=%d",received,verified)
                 nontext=sum(1 for thread in threads for message in thread["messages"]
                             if message["msg_type"]=="nontext" or not message["text"].strip())
                 first=first or nontext!=self.last_nontext_count

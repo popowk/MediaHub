@@ -319,10 +319,22 @@ async def collect(mgr,identity):
             if candidates:
                 info=await read(page,"get-session-info",{"sessionId":[c["conv_id"] for c in candidates]})
                 if not isinstance(info.get("sessionInfo"),list):
-                    raise ReadError("invalid_response:视频号会话信息字段未确认; stage=get-session-info")
-                wanted={c["conv_id"] for c in candidates}
-                profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
-                          if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
+                    # A successful transport/business response lacking optional
+                    # customer metadata must not discard verified message rows.
+                    # Actual auth/risk/transport errors from read() still stop.
+                    from .shipinhao_live import verified_rows
+                    known_profiles=observer.profiles if observer is not None else {}
+                    accepted_rows=verified_rows({"msg":rows},self_uid,known_profiles)
+                    if not accepted_rows:
+                        raise ReadError("invalid_response:视频号会话信息字段未确认; stage=get-session-info")
+                    rows=accepted_rows
+                    profiles={c["conv_id"]:known_profiles[c["conv_id"]] for c in candidates
+                              if c["conv_id"] in known_profiles}
+                    limited=True
+                else:
+                    wanted={c["conv_id"] for c in candidates}
+                    profiles={identifier(r.get("sessionId")):r for r in info["sessionInfo"]
+                              if isinstance(r,dict) and identifier(r.get("sessionId")) in wanted}
             result=normalize(rows,profiles,self_uid)
             if (rows or limited) and not result:
                 return [],"not_captured:视频号消息读取不完整，未确认空会话; stage=normalize"
@@ -350,6 +362,8 @@ async def collect(mgr,identity):
             if observer is not None and observer.stop.is_set():
                 return [],"not_captured:视频号常驻监听已停止; stage=normalize"
             success=invalid==0 and (not limited or bool(result))
+            # Partial metadata recovery never establishes a new cursor;
+            # the next guarded reconciliation will retry the full history.
             if success and observer is None:
                 from .shipinhao_live import retain,rotation_ready
                 if await rotation_ready(mgr,identity):
