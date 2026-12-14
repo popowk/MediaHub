@@ -19,6 +19,9 @@ from .diagnostics import describe, display, service_host
 
 MERGE_SECONDS=10
 MAX_MERGED_MESSAGES=20
+# Historical sync is not a real-time notification. Allow ordinary guarded
+# five-minute polling and transient reconnects without replaying old chats.
+MAX_NOTICE_AGE=15*60
 
 
 def conversation_identity(row):
@@ -247,7 +250,7 @@ class DMQueue:
             # Share that read, and ordinary cursor reads for equal cursors,
             # without sharing per-route activation or delivery identities.
             columns="id,platform,account_id,conv_id,msg_id,create_time,direction"
-            cutoff=max(min(r["enabled_at"] for r in routes.values()),now-172800)
+            cutoff=max(min(r["enabled_at"] for r in routes.values()),now-MAX_NOTICE_AGE)
             recent=src.execute(f"""SELECT {columns} FROM dmmessage
                 WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
                 (cutoff,)).fetchall()
@@ -275,7 +278,7 @@ class DMQueue:
                     if rows:
                         last_id=rows[-1]["id"]
                     candidates={r["id"]:r for r in rows}
-                    route_cutoff=max(route["enabled_at"],now-172800)
+                    route_cutoff=max(route["enabled_at"],now-MAX_NOTICE_AGE)
                     candidates.update({r["id"]:r for r in recent
                                        if isinstance(r["create_time"],int) and r["create_time"]>route_cutoff})
                     pending={}
@@ -284,6 +287,7 @@ class DMQueue:
                             or not r["msg_id"] or not r["conv_id"] or r["account_id"] is None
                             or not isinstance(r["create_time"], int)
                             or not route["enabled_at"] < r["create_time"] <= now+300
+                            or r["create_time"] <= now-MAX_NOTICE_AGE
                             or (route["platform"] and route["platform"] != r["platform"])
                             or (route["account"] and route["account"] != str(r["account_id"]))):
                             continue
@@ -485,8 +489,25 @@ class DMQueue:
                 members=db.execute("SELECT * FROM dm_delivery WHERE "+predicate+
                                    " AND status='pending' ORDER BY event_time,rowid",key).fetchall()
                 # Never send a partially ready group or a stale worker claim.
-                if not members or any(m["due_at"]>int(time.time()) for m in members):
+                now=int(time.time())
+                if not members or any(m["due_at"]>now for m in members):
                     continue
+                cutoff=now-MAX_NOTICE_AGE
+                # Retain delivery identities as terminal records; do not
+                # delete them or re-notify them after a history rewrite.
+                expired=[m for m in members if m["event_time"]<=cutoff]
+                if expired:
+                    db.execute("UPDATE dm_delivery SET status='expired',reason='历史消息超过15分钟，不再推送',due_at=0 "
+                               "WHERE "+predicate+" AND status='pending' AND event_time<=?",(*key,cutoff))
+                    members=[m for m in members if m["event_time"]>cutoff]
+                    if not members:
+                        continue
+                    # If the old representative expired, promote a surviving
+                    # member so retry selection cannot lose the remaining group.
+                    if batch and not any(m["event_id"]==batch for m in members):
+                        batch=members[0]["event_id"]
+                        db.execute("UPDATE dm_delivery SET batch_id=? WHERE "+predicate+" AND status='pending'",(batch,*key))
+                        key=(r["route_id"],batch)
                 claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
                                      "WHERE "+predicate+" AND status='pending'",key).rowcount
             if not claimed:
