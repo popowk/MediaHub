@@ -189,8 +189,9 @@ class VideoChannelAdapterTest(unittest.TestCase):
     def test_native_live_response_requires_real_sender_receiver_and_id(self):
         from mediahub.shipinhao_live import endpoint,verified_threads
         self.assertEqual(endpoint(dm.ORIGIN+dm.PREFIX+"get-new-msg"),"get-new-msg")
+        self.assertEqual(endpoint(dm.ORIGIN+dm.PREFIX+"get-history-msg"),"get-history-msg")
         for url in ("https://evil.example"+dm.PREFIX+"get-new-msg",
-                    dm.ORIGIN+dm.PREFIX+"send-msg",dm.ORIGIN+dm.PREFIX+"get-history-msg"):
+                    dm.ORIGIN+dm.PREFIX+"send-msg"):
             self.assertIsNone(endpoint(url))
         now=int(time.time())-2
         row={"sessionId":"thread","svrMsgId":9007199254740993,"ts":now,
@@ -907,3 +908,28 @@ class ChannelsPartialProfileRecoveryTests(unittest.TestCase):
         messages=verified_threads({"msg":[row]},"self",profile)[0]["messages"]
         self.assertEqual((messages[0]["direction"],messages[0]["text"]),("in","[打招呼]"))
         self.assertEqual(verified_threads({"msg":[{**row,"toUsername":"other"}]},"self",profile),[])
+
+
+class ChannelsNativeHistoryTests(unittest.TestCase):
+    def test_page_native_history_is_received_without_faking_incremental_health(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            observer=live.Observer(None,SimpleNamespace(account_id=1),page,"self",{})
+            initial=observer.last_native_activity
+            base={"sessionId":"t","ts":int(time.time())-1,"fromUsername":"peer","toUsername":"self"}
+            rows=[{**base,"svrMsgId":"g","greetingMsg":{}},
+                  {**base,"svrMsgId":"wrong","toUsername":"another","textMsg":{"content":"wrong"}}]
+            response=SimpleNamespace(body=AsyncMock(return_value=json.dumps({"data":{"msg":rows}}).encode()))
+            with patch.object(live,"enabled",return_value=True),patch.object(live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",return_value={"added":1}) as persist,patch.object(live,"write_status"):
+                await observer.consume("get-history-msg",response)
+                persist.assert_called_once()
+                messages=persist.call_args.args[1][0]["messages"]
+                self.assertEqual([m["msg_id"] for m in messages],["g"])
+                self.assertIsNotNone(observer.last_history_response)
+                self.assertIsNone(observer.last_response)
+                self.assertEqual(observer.last_native_activity,initial)
+                self.assertEqual(observer.last_message_types,["greeting"])
+        asyncio.run(exercise())

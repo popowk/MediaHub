@@ -22,7 +22,7 @@ from . import shipinhao_dm as dm
 
 LOG=logging.getLogger("mediahub.channels.live")
 _live=None
-ENDPOINTS={"get-new-msg","get-session-info","get-finder-username"}
+ENDPOINTS={"get-new-msg","get-history-msg","get-session-info","get-finder-username"}
 MAX_PENDING_RESPONSES=16
 IDLE_RESPONSE_SECONDS=600
 MIN_ROTATION_SECONDS=900
@@ -94,7 +94,7 @@ def public_status(database, active, *, now=None):
         if state not in ("observing","stopped"):
             return result
         result.update(state=state,account_id=ident,heartbeat=stamp)
-        for key in ("last_response","last_message","last_session_response","last_message_types_at"):
+        for key in ("last_response","last_message","last_session_response","last_message_types_at","last_history_response"):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
@@ -254,6 +254,7 @@ class Observer:
         self.last_message=None
         self.last_nontext_count=0
         self.last_session_response=None
+        self.last_history_response=None
         self.last_message_types_at=None
         self.last_message_types=[]
         self.network_failures=0
@@ -274,6 +275,7 @@ class Observer:
             "heartbeat":int(time.time()),"last_response":self.last_response,
             "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,
             "last_session_response":self.last_session_response,
+            "last_history_response":self.last_history_response,
             "last_message_types_at":self.last_message_types_at,
             "last_message_types":self.last_message_types,"reason":self.reason})
 
@@ -399,13 +401,20 @@ class Observer:
                     while len(self.profiles)>100:
                         self.profiles.pop(next(iter(self.profiles)))
                     self.publish_status("observing")
-            elif name=="get-new-msg":
+            elif name in ("get-new-msg","get-history-msg"):
                 if not isinstance(data.get("msg"),list):
                     return
-                first=self.last_response is None
-                self.last_response=int(time.time())
-                self.last_native_activity=time.monotonic()
-                self.network_failures=0
+                # The first-party page may fetch history on a session change.
+                # Observe only existing responses; never issue another request.
+                # A history response is not evidence of a live incremental poll.
+                if name=="get-new-msg":
+                    first=self.last_response is None
+                    self.last_response=int(time.time())
+                    self.last_native_activity=time.monotonic()
+                    self.network_failures=0
+                else:
+                    first=self.last_history_response is None
+                    self.last_history_response=int(time.time())
                 rows=verified_rows(data,self.self_uid,self.profiles)
                 threads=dm.normalize(rows,self.profiles,self.self_uid)
                 nontext=sum(1 for thread in threads for message in thread["messages"]
