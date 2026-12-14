@@ -804,3 +804,71 @@ class PassiveChannelsAdmissionTests(unittest.TestCase):
         risk.preflight.return_value=decision
         self.assertIs(passive_decision(risk,7,"read_light"),decision)
         self.assertEqual(risk.preflight.call_count,1)
+
+
+class ChannelsGreetingTests(unittest.TestCase):
+    def test_explicit_greeting_and_unknown_numeric_type_keep_identity(self):
+        from mediahub.shipinhao_live import verified_threads,message_type
+        now=int(time.time())-1
+        base={"sessionId":"t","ts":now,"fromUsername":"peer","toUsername":"self"}
+        greeting={**base,"svrMsgId":"g","greetingMsg":{}}
+        unknown={**base,"svrMsgId":"u","msgType":17}
+        text={**base,"svrMsgId":"t","textMsg":{"content":"打招呼"}}
+        rows=verified_threads({"msg":[greeting,unknown,text]},"self",{})[0]["messages"]
+        by_id={r["msg_id"]:r for r in rows}
+        self.assertEqual((by_id["g"]["text"],by_id["g"]["msg_type"]),("[打招呼]","greeting"))
+        self.assertEqual((by_id["u"]["text"],by_id["u"]["msg_type"]),("","nontext"))
+        self.assertEqual(by_id["t"]["msg_type"],"text")
+        self.assertEqual(message_type(unknown),"nontext/type:17")
+        self.assertEqual(message_type({**unknown,"msgType":"secret customer text"}),"nontext")
+        self.assertEqual(dm.message_content({**greeting,"greetingMsg":{"content":"你好"}}),("你好","greeting"))
+
+    def test_greeting_placeholder_cannot_overwrite_existing_body(self):
+        now=int(time.time())-1
+        base={"sessionId":"t","svrMsgId":"m","ts":now,"fromUsername":"peer","toUsername":"self"}
+        text={**base,"textMsg":{"content":"真实正文"}}
+        greeting={**base,"greetingMsg":{}}
+        self.assertEqual(dm.normalize([text,greeting],{},"self")[0]["messages"][0]["text"],"真实正文")
+        self.assertEqual(dm.normalize([greeting,text],{},"self")[0]["messages"][0]["text"],"真实正文")
+        msg=SimpleNamespace(id=1,direction="in",text="真实正文",msg_type="text",create_time=now)
+        self.assertFalse(dm.merge_message(msg,dm.normalize([greeting],{},"self")[0]["messages"][0]))
+
+    def test_native_diagnostic_survives_empty_poll_and_excludes_wrong_recipient(self):
+        from unittest.mock import Mock,patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+            observer=live.Observer(None,SimpleNamespace(account_id=1),page,"self",{})
+            base={"sessionId":"t","ts":int(time.time())-1,"fromUsername":"peer","toUsername":"self"}
+            def response(data):
+                return SimpleNamespace(body=AsyncMock(return_value=json.dumps({"data":data}).encode()))
+            with patch.object(live,"enabled",return_value=True),patch.object(live,"account_allowed",return_value=True),patch.object(
+                    dm,"persist",return_value={"added":1}) as persist,patch.object(live,"write_status"):
+                await observer.consume("get-session-info",response({"sessionInfo":[]}))
+                self.assertIsNotNone(observer.last_session_response)
+                self.assertIsNone(observer.last_response)
+                await observer.consume("get-new-msg",response({"msg":[
+                    {**base,"svrMsgId":"g","greetingMsg":{}},
+                    {**base,"svrMsgId":"unknown","msgType":17},
+                    {**base,"svrMsgId":"wrong","toUsername":"another","msgType":88}]}))
+                self.assertEqual(observer.last_message_types,["greeting","nontext/type:17"])
+                stamp=observer.last_message_types_at
+                await observer.consume("get-new-msg",response({"msg":[]}))
+                self.assertEqual(observer.last_message_types,["greeting","nontext/type:17"])
+                self.assertEqual(observer.last_message_types_at,stamp)
+                persist.assert_called_once()
+        asyncio.run(exercise())
+
+    def test_status_exposes_only_bounded_classifications(self):
+        import tempfile
+        from pathlib import Path
+        from mediahub.shipinhao_live import write_status,public_status
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"queue.db"
+            write_status(path,{"state":"observing","account_id":1,"heartbeat":100,
+                "last_session_response":98,"last_message_types_at":99,
+                "last_message_types":["greeting","nontext/type:17","private","nontext/type:99999"]})
+            status=public_status(path,True,now=101)
+            self.assertEqual(status["last_message_types"],["greeting","nontext/type:17"])
+            self.assertEqual(status["last_session_response"],98)
+            self.assertEqual(status["last_message_types_at"],99)

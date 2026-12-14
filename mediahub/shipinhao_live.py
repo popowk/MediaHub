@@ -94,13 +94,16 @@ def public_status(database, active, *, now=None):
         if state not in ("observing","stopped"):
             return result
         result.update(state=state,account_id=ident,heartbeat=stamp)
-        for key in ("last_response","last_message"):
+        for key in ("last_response","last_message","last_session_response","last_message_types_at"):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
         nontext=data.get("last_nontext_count")
         if type(nontext) is int and 0<=nontext<=dm.MAX_ROWS:
             result["last_nontext_count"]=nontext
+        types=data.get("last_message_types")
+        if isinstance(types,list):
+            result["last_message_types"]=[t for t in types[:8] if valid_message_type(t)]
         reason=data.get("reason")
         if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation","network_error","page_crashed","local_read_error"):
             result["reason"]=reason
@@ -120,7 +123,30 @@ def endpoint(url):
     return name if name in ENDPOINTS else None
 
 
-def verified_threads(data,self_uid,profiles):
+def valid_message_type(value):
+    if not isinstance(value,str):
+        return False
+    if value in ("text","greeting","nontext"):
+        return True
+    return (value.startswith("nontext/type:") and
+            value[13:].isascii() and value[13:].isdigit() and
+            1<=len(value[13:])<=5 and int(value[13:])<=65535)
+
+
+def message_type(row):
+    _,kind=dm.message_content(row)
+    if kind!="nontext":
+        return kind
+    for key in ("msgType","messageType","type"):
+        code=row.get(key)
+        if type(code) is int and 0<=code<=65535:
+            return "nontext/type:"+str(code)
+        if isinstance(code,str) and code.isascii() and code.isdigit() and 1<=len(code)<=5 and int(code)<=65535:
+            return "nontext/type:"+str(int(code))
+    return "nontext"
+
+
+def verified_rows(data,self_uid,profiles):
     # Only native new-message rows scoped to the verified self UID and a real
     # server message ID. Do not infer a sender from a nickname or unread count.
     rows=data.get("msg")
@@ -136,9 +162,14 @@ def verified_threads(data,self_uid,profiles):
         peer=dm.identifier(profiles.get(conv,{}).get("username"))
         if (sender and sender!=self_uid and receiver==self_uid
                 and (not peer or peer==sender)
+                and conv and dm.timestamp(row.get("ts"))
                 and dm.identifier(row.get("svrMsgId") or row.get("msgId"))):
             accepted.append(row)
-    return dm.normalize(accepted,profiles,self_uid)
+    return accepted
+
+
+def verified_threads(data,self_uid,profiles):
+    return dm.normalize(verified_rows(data,self_uid,profiles),profiles,self_uid)
 
 
 def passive_decision(risk, account_id, kind):
@@ -218,6 +249,9 @@ class Observer:
         self.last_response=None
         self.last_message=None
         self.last_nontext_count=0
+        self.last_session_response=None
+        self.last_message_types_at=None
+        self.last_message_types=[]
         self.network_failures=0
         self.reason=None
         self.listeners=[]
@@ -234,7 +268,10 @@ class Observer:
         write_status(os.environ.get("MEDIAHUB_NOTIFICATION_DB"),{
             "state":state,"account_id":self.identity.account_id,
             "heartbeat":int(time.time()),"last_response":self.last_response,
-            "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,"reason":self.reason})
+            "last_message":self.last_message,"last_nontext_count":self.last_nontext_count,
+            "last_session_response":self.last_session_response,
+            "last_message_types_at":self.last_message_types_at,
+            "last_message_types":self.last_message_types,"reason":self.reason})
 
     def attach(self):
         for event,callback in (("response",self.on_response),
@@ -348,6 +385,7 @@ class Observer:
             elif name=="get-session-info":
                 values=data.get("sessionInfo")
                 if isinstance(values,list):
+                    self.last_session_response=int(time.time())
                     for row in values[:dm.MAX_THREADS]:
                         if isinstance(row,dict):
                             ident=dm.identifier(row.get("sessionId"))
@@ -356,6 +394,7 @@ class Observer:
                     # Bounded in-memory identity cache; no customer body storage.
                     while len(self.profiles)>100:
                         self.profiles.pop(next(iter(self.profiles)))
+                    self.publish_status("observing")
             elif name=="get-new-msg":
                 if not isinstance(data.get("msg"),list):
                     return
@@ -363,13 +402,23 @@ class Observer:
                 self.last_response=int(time.time())
                 self.last_native_activity=time.monotonic()
                 self.network_failures=0
-                threads=verified_threads(data,self.self_uid,self.profiles)
+                rows=verified_rows(data,self.self_uid,self.profiles)
+                threads=dm.normalize(rows,self.profiles,self.self_uid)
                 nontext=sum(1 for thread in threads for message in thread["messages"]
                             if message["msg_type"]=="nontext" or not message["text"].strip())
                 first=first or nontext!=self.last_nontext_count
                 self.last_nontext_count=nontext
                 if threads:
                     result=dm.persist(self.identity.account_id,threads)
+                    # Record only safe classifications of real, normalized
+                    # message IDs. Empty poll replies cannot erase this evidence.
+                    accepted={(t["conv_id"],m["msg_id"]) for t in threads for m in t["messages"]}
+                    types=sorted({message_type(row) for row in rows if
+                                  (dm.identifier(row.get("sessionId")),dm.identifier(row.get("svrMsgId") or row.get("msgId"))) in accepted})[:8]
+                    if types:
+                        first=first or types!=self.last_message_types
+                        self.last_message_types=types
+                        self.last_message_types_at=int(time.time())
                     if isinstance(result,dict) and type(result.get("added")) is int and result["added"]>0:
                         self.last_message=int(time.time())
                         first=True
