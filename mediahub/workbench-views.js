@@ -1,3 +1,89 @@
+let commentsPending=false,commentsBusy=false,commentsGeneration=0;
+const commentStates={waiting:"待检查",collected:"已收取",deferred:"平台暂缓",uncertain:"结果待确认",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
+function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
+function commentLink(w){const a=el("a","打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
+function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}
+const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
+let commentSummaryPending=false;
+async function commentSummaryRefresh(){
+ if(!networkConfigurable||commentSummaryPending)return;commentSummaryPending=true;
+ try{const data=await request("/api/comment-inbox/summary");const badge=$("comment-nav-pending");const n=data.available&&Number.isInteger(data.pending)?Math.max(0,data.pending):0;setChanged(badge,"textContent",n>999?"999+":String(n));setChanged(badge,"hidden",n===0);}
+ catch(_){}finally{commentSummaryPending=false;}
+}
+setInterval(()=>{if(!document.hidden)commentSummaryRefresh();},30000);
+window.addEventListener("online",commentSummaryRefresh);
+
+async function commentsLoad(){
+ if(commentsPending||commentsBusy)return;
+ const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,seq=++commentsGeneration;
+ commentsPending=true;
+ const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value;
+ try{
+  if(!networkConfigurable){$("comment-status").textContent="仅本机可管理评论通知";return;}
+  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account}));
+  if(seq!==commentsGeneration||!current())return;
+  const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
+  syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
+  if(account!==$("comment-account").value)return;
+  $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
+  const box=$("comment-rows"),works=$("comment-works");box.replaceChildren();works.replaceChildren();
+  const rows=(data.comments||[]).filter(c=>!filter||c.status===filter);
+  for(const c of rows){
+   const row=tr(box,[commentTime(c.comment_time),(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),c.user_nickname||"未知评论人",c.text||"非文本评论",commentHandling[c.status]||"历史",""]);
+   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button","回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
+  }
+  if(!rows.length)tr(box,["暂无匹配评论","—","—","—","—","—","—"]);
+  for(const w of data.works||[]){
+   const row=tr(works,[(platforms[w.platform]||w.platform)+" / "+w.account_name,(w.title||w.item_id).slice(0,100),fmt(w.comment_count),(commentStates[w.scan_state]||"待检查")+(w.count_changed?" · 评论数变化":""),""]);
+   const sync=el("button","同步评论");sync.type="button";sync.disabled=w.next_due>Date.now()/1000;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
+  }
+  const pending=(data.comments||[]).filter(c=>c.status==="pending").length;
+  $("comment-status").textContent=data.available?"近期 "+data.comments.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
+ }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
+ finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
+}
+let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
+function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-done"])$(id).disabled=busy;}
+async function openCommentDraft(c){
+ if(commentDraftBusy)return;
+ if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("当前草稿有未保存修改，切换评论？"))return;
+ const seq=++commentDraftSeq;commentDraftControls(true);
+ try{
+  const result=await postJSON("/api/comment-inbox/draft",{work_id:c.work_id,comment_id:c.comment_id});
+  if(seq!==commentDraftSeq)return;
+  const t=result.target;commentDraftTarget={...t,saved:result.draft};$("comment-reply-panel").hidden=false;
+  $("comment-draft-target").textContent=(platforms[t.platform]||t.platform)+" · "+t.account_name+" · "+(t.title||t.item_id)+" · "+(t.user_nickname||"未知评论人")+"："+(t.text||"非文本评论");
+  $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
+  $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
+  $("comment-reply-panel").scrollIntoView({block:"nearest"});
+ }catch(e){$("comment-status").textContent="打开回复失败："+e.message;}
+ finally{commentDraftControls(false);}
+}
+async function saveCommentDraft(){
+ if(!commentDraftTarget||commentDraftBusy)return false;
+ const t=commentDraftTarget,content=$("comment-draft-content").value;commentDraftControls(true);
+ try{const result=await postJSON("/api/comment-inbox/draft",{work_id:t.work_id,comment_id:t.comment_id,content});t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";return true;}
+ catch(e){$("comment-draft-status").textContent="保存失败："+e.message;return false;}
+ finally{commentDraftControls(false);}
+}
+$("comment-draft-close").onclick=()=>{if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("关闭未保存的草稿？"))return;commentDraftTarget=null;$("comment-reply-panel").hidden=true;};
+$("comment-draft-save").onclick=saveCommentDraft;
+$("comment-draft-copy").onclick=async()=>{const content=$("comment-draft-content").value;if(!content.trim())return;try{await navigator.clipboard.writeText(content);$("comment-draft-status").textContent="已复制，请到平台粘贴回复。";}catch(_){$("comment-draft-content").focus();$("comment-draft-content").select();$("comment-draft-status").textContent="请使用系统复制快捷键。";}};
+$("comment-draft-done").onclick=async()=>{
+ if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
+ const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);
+ try{await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";await commentsLoad();commentSummaryRefresh();}
+ catch(e){$("comment-draft-status").textContent="更新状态失败："+e.message;}
+ finally{commentDraftControls(false);}
+};
+async function commentMark(c,handled){
+ if(commentsBusy)return;commentsBusy=true;let error="";
+ try{await postJSON("/api/comment-inbox/mark",{work_id:c.work_id,comment_id:c.comment_id,handled});}
+ catch(e){error="保存失败："+e.message;}
+ finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
+}
+async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();$("comment-status").textContent=message;}}
+$("comment-platform").onchange=()=>{$("comment-account").value="";commentsLoad();};$("comment-account").onchange=commentsLoad;$("comment-state").onchange=commentsLoad;$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
 function selectNotifications(pane){notifyPane=pane;$("notify-feishu").hidden=pane!=="feishu";$("notify-alert").hidden=pane!=="alert";$("notify-tab-feishu").setAttribute("aria-pressed",String(pane==="feishu"));$("notify-tab-alert").setAttribute("aria-pressed",String(pane==="alert"));if(pane==="feishu"){loadScopeAccounts("dm").then(targetsLoad);historyLoad();if($("dm-history").open)dmLog();}else alertsLoad();}
 function networkControls(){const enabled=$("network-enabled").checked;for(const id of ["network-interface","network-password","network-native"])$(id).disabled=!networkLoaded||networkBusy||!enabled;const manual=$("network-interface").value==="manual";$("network-manual-field").hidden=!manual;$("network-host").disabled=!networkLoaded||networkBusy||!enabled||!manual;$("network-enabled").disabled=!networkLoaded||networkBusy;$("network-save").disabled=!networkLoaded||networkBusy;}
 let networkInterfaces=[];
@@ -13,7 +99,7 @@ $("lan-logout").onclick=async()=>{try{await postJSON("/api/session/logout",{});l
 $("network-form").onsubmit=async e=>{e.preventDefault();if(networkBusy||!networkLoaded)return;const enabled=$("network-enabled").checked;if(enabled&&!confirm("启用局域网管理员访问？HTTP 不加密，请仅在可信网络使用，不要进行公网端口转发。"))return;const payload={enabled,host:$("network-interface").value==="manual"?$("network-host").value.trim():$("network-interface").value,native:$("network-native").checked,password:$("network-password").value};networkBusy=true;networkControls();try{const data=await postJSON("/api/network",payload);$("network-password").value="";showNetwork(data);$("network-message").textContent=!data.live_apply?"配置已保存，重启服务后生效。":data.active?.error?"配置已保存，但监听启动失败："+data.active.error:data.active?.enabled?"配置已保存，局域网访问已生效。":"配置已保存，局域网访问已关闭。";}catch(e){$("network-message").textContent=e.message;}finally{networkBusy=false;networkControls();}};
 $("settings-tab-network").onclick=()=>selectSettings("network");
 $("settings-tab-model").onclick=()=>selectSettings("model");$("settings-tab-maintenance").onclick=()=>selectSettings("maintenance");$("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
-function go(tab){if(tab!=="logs-view")cancelLogRead();const nav=document.querySelector('.nav-button[data-tab="'+tab+'"]');if(nav)$("location-title").textContent=nav.querySelector("span")?.textContent.trim()||nav.textContent.trim();for(const node of document.querySelectorAll(".view"))node.hidden=node.id!=="view-"+tab;for(const b of document.querySelectorAll(".nav-button")){b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false");}if(tab==="report"){reportAccountOptions();refreshReport();}if(tab==="account-list")accountsLoad();if(tab==="work-list")worksPage(true,0,true);if(tab==="inbox-view")inboxLoad();if(tab==="notify-view")selectNotifications(notifyPane);if(tab==="logs-view")logLoad();if(tab==="settings-view")selectSettings(settingsPane);window.scrollTo(0,0);}
+function go(tab){if(tab!=="logs-view")cancelLogRead();const nav=document.querySelector('.nav-button[data-tab="'+tab+'"]');if(nav)$("location-title").textContent=nav.querySelector("span")?.textContent.trim()||nav.textContent.trim();for(const node of document.querySelectorAll(".view"))node.hidden=node.id!=="view-"+tab;for(const b of document.querySelectorAll(".nav-button")){b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false");}if(tab==="report"){reportAccountOptions();refreshReport();}if(tab==="account-list")accountsLoad();if(tab==="work-list")worksPage(true,0,true);if(tab==="inbox-view")inboxLoad();if(tab==="comments-view"){commentsLoad();commentSummaryRefresh();}if(tab==="notify-view")selectNotifications(notifyPane);if(tab==="logs-view")logLoad();if(tab==="settings-view")selectSettings(settingsPane);window.scrollTo(0,0);}
 for(const b of document.querySelectorAll(".nav-button"))b.onclick=()=>go(b.dataset.tab);
 function accountLabel(a){return a.alias||a.nickname||("#"+a.id);}
 function accountName(id){const a=catalogAccounts.find(a=>String(a.id)===String(id));return a?accountLabel(a):"账号 #"+id;}
@@ -163,7 +249,7 @@ $("alert-form").onsubmit=async e=>{e.preventDefault();await alertAction("create"
 $("alert-reload").onclick=alertsLoad;
 const activePolls=new Set();
 function visibleView(id){return !document.hidden&&!nativeMode&&!$(id).hidden;}
-function pollVisible(){if(document.hidden)return;if(visibleView("view-logs-view"))logLoad();if(visibleView("view-inbox-view")){inboxCachedRefresh();inboxStatusRefresh();}status();refreshReport();if(visibleView("view-settings-view")&&settingsPane==="network")networkStatusTick();if(visibleView("view-settings-view")&&settingsPane==="model")sharedAIStatus();if(visibleView("view-notify-view")&&notifyPane==="feishu"&&$("dm-history").open)dmLog();if(visibleView("view-account-list"))loadAccountSyncRuns();}
+function pollVisible(){if(document.hidden)return;if(visibleView("view-logs-view"))logLoad();if(visibleView("view-inbox-view")){inboxCachedRefresh();inboxStatusRefresh();}status();refreshReport();if(visibleView("view-settings-view")&&settingsPane==="network")networkStatusTick();if(visibleView("view-settings-view")&&settingsPane==="model")sharedAIStatus();if(visibleView("view-notify-view")&&notifyPane==="feishu"&&$("dm-history").open)dmLog();if(visibleView("view-comments-view"))commentsLoad();if(visibleView("view-account-list"))loadAccountSyncRuns();}
 setReportPeriod("total");load();reportAccountOptions();status();
 setInterval(()=>{if(!document.hidden)status();},5000);
 setInterval(()=>{if(visibleView("view-settings-view")&&settingsPane==="model")sharedAIStatus();},10000);

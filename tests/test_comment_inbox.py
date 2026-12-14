@@ -1,0 +1,173 @@
+import sqlite3
+from contextlib import closing
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from mediahub.comment_inbox import CommentInbox
+
+
+class CommentInboxTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source=Path(tmp.name)/"upstream.sqlite"
+        self.path=Path(tmp.name)/"local.sqlite"
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,alias TEXT,nickname TEXT,status TEXT);
+                CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,comment_count INTEGER,create_time INTEGER);
+                CREATE TABLE commentrecord(id INTEGER PRIMARY KEY,platform TEXT,watch_id INTEGER,aweme_id TEXT,comment_id TEXT,text TEXT,user_nickname TEXT,create_time INTEGER,reply_to TEXT);
+                INSERT INTO douyinaccount VALUES(1,'douyin','抖音号','','active'),(2,'xhs','','小红书号','active'),(3,'shipinhao','','视频号','active'),(4,'shipinhao','','其他账号','active');
+                INSERT INTO accountwork VALUES(1,'douyin',1,'same','抖音作品',2,100),(2,'xhs',2,'same','小红书作品',3,200),(3,'shipinhao',3,'c','视频号作品',1,300),(4,'shipinhao',3,'ambiguous','重复作品',1,400),(5,'shipinhao',4,'ambiguous','重复作品',1,400);
+                INSERT INTO commentrecord VALUES(1,'douyin',0,'same','m1','评论1','客户1',1000,''),(2,'douyin',0,'same','m1','评论1','客户1',1000,''),(3,'xhs',0,'same','m1','评论2','客户2',1001,''),(4,'shipinhao',0,'c','m3','评论3','客户3',1002,''),(5,'shipinhao',0,'ambiguous','m4','归属不明','客户4',1003,''),(6,'douyin',1,'same','m5','外部监控','客户5',1004,''),(7,'xhs',0,'same','','无ID','客户6',1005,'');
+            """)
+        self.inbox=CommentInbox(self.path)
+        self.wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),
+                                stop_event=threading.Event(),logger=Mock())
+        self.wb.upstream_status.status.return_value={"ready":True}
+
+    def test_only_verified_own_work_comments_and_no_invented_unread_counts(self):
+        data=self.inbox.list(self.source)
+        self.assertEqual({w["work_id"] for w in data["works"]},{1,2,3})
+        self.assertEqual([r["text"] for r in data["comments"]],["评论3","评论2","评论1"])
+        self.assertEqual(self.inbox.list(self.source,"xhs")["comments"][0]["account_name"],"小红书号")
+        self.assertFalse(data["enabled"])
+        with self.assertRaises(ValueError):
+            self.inbox.list(self.source,"kuaishou")
+
+    def test_manual_sync_uses_exact_verified_native_work_and_persists_cooldown(self):
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"fetched":1}) as call:
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"collected")
+            call.assert_called_once_with(12345,"/api/account-works/3/comments/sync",timeout=120)
+            self.assertEqual(CommentInbox(self.path).sync(self.wb,3)["state"],"deferred")
+            with self.assertRaises(ValueError):
+                self.inbox.sync(self.wb,4)
+            self.assertEqual(call.call_count,1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=2 WHERE id=3")
+        self.assertTrue(self.inbox.list(self.source,"shipinhao")["works"][0]["count_changed"])
+
+    def test_uncertain_read_preserves_cooldown_and_auto_disabled_by_default(self):
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",side_effect=TimeoutError) as call:
+            self.inbox.run(self.wb)
+            call.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                self.inbox.sync(self.wb,3)
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"deferred")
+        self.inbox.configure(True)
+        self.assertTrue(CommentInbox(self.path).enabled())
+
+    def test_auto_reads_at_most_one_candidate(self):
+        self.inbox.configure(True)
+        with patch.object(self.inbox,"sync") as sync:
+            self.inbox.run(self.wb)
+            sync.assert_called_once_with(self.wb,3)
+        self.assertFalse(self.inbox.running)
+
+    def test_account_filter_and_local_handled_status_survive_restart(self):
+        import time
+        stamp=int(time.time())+1
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(stamp,))
+        scoped=self.inbox.list(self.source,account="1")
+        self.assertEqual({w["work_id"] for w in scoped["works"]},{1})
+        self.assertEqual(len(scoped["comments"]),1)
+        self.assertEqual(scoped["comments"][0]["status"],"pending")
+        self.assertEqual(len(scoped["accounts"]),4)
+        self.inbox.mark(self.source,1,"m1",True)
+        restored=CommentInbox(self.path)
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"handled")
+        self.assertEqual(restored.list(self.source,"xhs")["comments"][0]["status"],"pending")
+        self.assertEqual(restored.list(self.source,"shipinhao")["comments"][0]["status"],"history")
+        restored.mark(self.source,1,"m1",False)
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"pending")
+        for work_id,comment_id in ((4,"m4"),(1,"m5"),(3,"m1")):
+            with self.assertRaises(ValueError):
+                restored.mark(self.source,work_id,comment_id,True)
+        with self.assertRaises(ValueError):
+            restored.list(self.source,account="invalid")
+
+    def test_pending_sidebar_count_deduplicates_and_excludes_handled_or_unowned_comments(self):
+        import time
+        stamp=int(time.time())+1
+        self.assertEqual(self.inbox.summary(self.source),{"pending":0,"available":True})
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=?",(stamp,))
+        self.assertEqual(self.inbox.summary(self.source),{"pending":3,"available":True})
+        self.inbox.mark(self.source,2,"m1",True)
+        self.assertEqual(CommentInbox(self.path).summary(self.source)["pending"],2)
+        self.assertEqual(self.inbox.summary(self.source.with_name("missing.sqlite")),{"pending":0,"available":False})
+
+    def test_comment_webhooks_are_opt_in_scoped_recent_and_deduplicated(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        url="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+        n.add("a",url,dm_enabled=True,platform="douyin",account="1")
+        n.add("b",url,platform="xhs",account="2")
+        self.wb.notifications=n
+        worker=CommentNotifications(self.path)
+        with patch("mediahub.comment_notifications.deliver") as send,patch(
+                "mediahub.notifications.time.time",return_value=now-10):
+            worker.tick(self.wb)
+            send.assert_not_called()
+            old_dm=n.routes()["a"]["route_id"]
+            n.configure_comments("a",True)
+            n.configure_comments("b",True)
+            self.assertEqual(n.routes()["a"]["route_id"],old_dm)
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(now-5,))
+            with patch("mediahub.comment_notifications.time.time",return_value=now):
+                worker.tick(self.wb)
+                self.assertEqual(send.call_count,2)
+                messages=[c.args[1] for c in send.call_args_list]
+                self.assertTrue(any("评论1" in m and "抖音号" in m for m in messages))
+                self.assertTrue(any("评论2" in m and "小红书号" in m for m in messages))
+                CommentNotifications(self.path).tick(self.wb)
+                self.assertEqual(send.call_count,2)
+
+    def test_uncertain_comment_delivery_not_replayed(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        n.add("a","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="shipinhao")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-10):
+            n.configure_comments("a",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (4,5)",(now-5,))
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
+                "mediahub.comment_notifications.deliver",side_effect=TimeoutError) as send:
+            CommentNotifications(self.path).tick(self.wb)
+            CommentNotifications(self.path).tick(self.wb)
+            send.assert_called_once()
+
+    def test_reply_draft_is_scoped_persistent_and_never_marks_sent(self):
+        self.assertEqual(self.inbox.draft(self.source,1,"m1")["draft"],"")
+        saved=self.inbox.draft(self.source,1,"m1","您好，请问您需要哪种摄像头？")
+        self.assertEqual(saved["target"]["user_nickname"],"客户1")
+        restored=CommentInbox(self.path)
+        self.assertEqual(restored.draft(self.source,1,"m1")["draft"],saved["draft"])
+        self.assertEqual(restored.draft(self.source,2,"m1")["draft"],"")
+        self.assertEqual(restored.list(self.source,"douyin")["comments"][0]["status"],"history")
+        restored.draft(self.source,1,"m1","")
+        self.assertEqual(restored.draft(self.source,1,"m1")["draft"],"")
+        for work,comment,content in ((3,"m1","wrong"),(4,"m4","ambiguous"),(1,"m1","x"*2001)):
+            with self.assertRaises(ValueError):
+                restored.draft(self.source,work,comment,content)
+
+    def test_reply_target_rejects_conflicting_duplicate_rows(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
+        with self.assertRaises(ValueError):
+            self.inbox.draft(self.source,1,"m1","reply")
