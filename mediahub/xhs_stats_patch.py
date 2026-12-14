@@ -408,7 +408,7 @@ DETAIL_CREATOR_EDITS = {
                     break''',
          '''                    await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)
                     from mediahub.xhs_stats_patch import probe_creator_note_detail
-                    detail_error = await probe_creator_note_detail(page, collected)
+                    detail_error = await probe_creator_note_detail(page, collected, account_id=identity.account_id)
                     if detail_error:
                         error = detail_error
                     break''')
@@ -566,10 +566,12 @@ def creator_work(note):
         value=_xhs_metric_count(first(*keys))
         if value is not None:
             work[field]=value
-    stamp=_xhs_metric_count(first("createTime","create_time","publishTime","postTime","time"))
+    stamp=_xhs_metric_count(first("createTime","create_time","publishTime","postTime","post_time","time"))
     if stamp:
         work["create_time"]=stamp//1000 if stamp>10**12 else stamp
     kind=first("type","noteType","note_type")
+    if isinstance(kind,str):
+        kind=kind.lower()
     if kind in ("video","normal","image","images"):
         work["media_type"]="video" if kind=="video" else "images"
     return work
@@ -609,8 +611,13 @@ def creator_detail_note(url, payload, expected_id=None):
         if not isinstance(payload,dict) or payload.get("success") is not True or type(payload.get("code")) is not int or payload["code"]!=0:
             return None
         data=payload.get("data")
-        info=data.get("noteInfo") if isinstance(data,dict) else None
+        if not isinstance(data,dict):
+            return None
+        info=data.get("note_info") or data.get("noteInfo")
         if not isinstance(info,dict):
+            return None
+        result=data.get("result")
+        if isinstance(result,dict) and (result.get("success") is False or result.get("code",0)!=0):
             return None
         ident=note_id(info)
         if not re.fullmatch(r"[0-9a-fA-F]{24}",ident) or (expected_id is not None and ident!=expected_id):
@@ -618,9 +625,22 @@ def creator_detail_note(url, payload, expected_id=None):
         if parts.path.endswith("/note/base") and parse_qs(parts.query).get("note_id")!=[ident]:
             return None
         # Allowlisted metadata only; do not retain token, link, cover or series.
-        note={k:info[k] for k in ("title","postTime","type") if k in info}
+        note={k:info[k] for k in ("title","desc","postTime","post_time","type") if k in info}
         note["id"]=ident
+        # The supplied native datacenter response uses lifetime totals at
+        # data.view_count and data.impl_count, not hour/day trend arrays.
+        # Prefer the top-level totals and retain the nested fallback.
         values=note_metrics({"noteInfo":info})
+        values.update(note_metrics(data))
+        exposure=_xhs_metric_count(data.get("impl_count"))
+        if exposure is not None:
+            values["impressions"]=exposure
+        for field in ("like_count","comment_count","collect_count","share_count"):
+            count=_xhs_metric_count(data.get(field))
+            if count is None:
+                count=_xhs_metric_count(info.get(field))
+            if count is not None:
+                note[field]=count
         note["_mediahub_creator_counts"]={
             {"reads":"readCount","plays":"playCount","impressions":"impressionCount"}[k]:v for k,v in values.items()
         }
@@ -631,15 +651,39 @@ def creator_detail_note(url, payload, expected_id=None):
         return None
 
 
-async def probe_creator_note_detail(page, collected):
-    """One optional read inside the existing authorized creator collection."""
+def detail_candidates(collected,account_id=None,destination=None):
+    """Prefer never-observed notes, then oldest observations for this account.
+    No per-note network requests are made while selecting candidates.
+    """
+    from contextlib import closing
+    candidates=[key for key in collected if isinstance(key,str) and re.fullmatch(r"[0-9a-fA-F]{24}",key)]
+    if account_id is None:
+        return [key for key in candidates if not ({"plays","reads"} & note_metrics(collected[key]).keys())]
+    last={}
+    try:
+        from .metrics import Store
+        from .upstream import DEFAULT_STORE
+        store=Store(destination or DEFAULT_STORE)
+        with closing(store.connect()) as db:
+            last=dict(db.execute("""SELECT item_id,MAX(observed_at) FROM observation
+                WHERE platform='xhs' AND account_id=? AND metric IN ('reads','plays')
+                AND value IS NOT NULL GROUP BY item_id""",(str(account_id),)))
+    except Exception:
+        pass
+    return sorted(candidates,key=lambda key:(bool({"plays","reads"} & note_metrics(collected[key]).keys()),
+                                           key in last,last.get(key,""),key))
+
+
+async def probe_creator_note_detail(page, collected, *, account_id=None):
+    """One optional read inside the existing authorized creator collection.
+    Rotate by stored coverage, never repeatedly prioritize the same note.
+    """
     from urllib.parse import urlsplit
     try:
         origin=urlsplit(str(page.url))
         if origin.scheme!="https" or origin.netloc!="creator.xiaohongshu.com" or not origin.path.startswith("/new/note-manager"):
             return ""
-        ident=next((key for key,note in collected.items()
-                    if re.fullmatch(r"[0-9a-fA-F]{24}",key) and not ({"plays","reads"} & note_metrics(note).keys())),None)
+        ident=next(iter(detail_candidates(collected,account_id)),None)
         if ident is None:
             return ""
         url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
@@ -668,7 +712,8 @@ async def probe_creator_note_detail(page, collected):
         if note is not None:
             old=collected[ident]
             # Prefer existing full title/type metadata, use detail only for missing fields.
-            detail={k:v for k,v in note.items() if k.startswith("_mediahub_") or not old.get(k)}
+            detail={k:v for k,v in note.items() if k.startswith("_mediahub_")
+                    or k in ("like_count","comment_count","collect_count","share_count") or not old.get(k)}
             collected[ident]=merge_creator_note(old,detail)
         return ""
     except Exception:
@@ -859,6 +904,11 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         if not note:
             continue
         values = note_metrics(note)
+        if note.get("_mediahub_detail_status")=="explicit_counts":
+            for field in ("like_count","comment_count","collect_count","share_count"):
+                count=_xhs_metric_count(note.get(field))
+                if count is not None:
+                    work[field]=count
         if "plays" in values:
             work["play_count"] = values["plays"]
             diagnostics["plays"]=diagnostics.get("plays",0)+1
