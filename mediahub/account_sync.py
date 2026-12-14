@@ -63,6 +63,10 @@ def xhs_traffic_detail(value):
         "creator_no_notes":"创作者中心未返回笔记",
         "not_attempted":"未执行创作者中心阅读量读取",
     }
+    if type(value.get("detail_empty_series")) is int and value["detail_empty_series"]>0:
+        suffix+="；数据中心返回空统计数组（非零值）"
+    if type(value.get("detail_unmapped_series")) is int and value["detail_unmapped_series"]>0:
+        suffix+="；数据中心返回未确认口径的统计序列"
     if value.get("source")=="creator_first":
         suffix+="；优先读取创作者后台"
     elif value.get("source")=="matched_live_profile":

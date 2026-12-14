@@ -226,3 +226,51 @@ class DirectCreatorReadTests(unittest.TestCase):
         note=merge_creator_note({"noteId":"n","readCount":12},{"noteId":"n","stat":{"readCount":30}})
         self.assertEqual(note_metrics(note),{"reads":30})
         self.assertEqual(note_metrics(merge_creator_note(note,{"noteId":"n","readCount":0})),{"reads":0})
+
+
+class CreatorDataCenterSampleTests(unittest.TestCase):
+    def setUp(self):
+        self.ident="a"*24
+        self.url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+self.ident
+        self.sample={"success":True,"code":0,"data":{"noteInfo":{
+            "id":self.ident,"title":"样例视频","postTime":1797159627000,
+            "type":"video","xsec_token":"redacted-fixture","coverUrl":"https://example.invalid"},
+            "viewData":[],"fansData":[]}}
+
+    def test_sample_without_fake_counts(self):
+        from mediahub.xhs_stats_patch import creator_detail_note,creator_work,note_metrics
+        row=creator_detail_note(self.url,self.sample,self.ident)
+        self.assertEqual(creator_work(row)["create_time"],1797159627)
+        self.assertEqual(creator_work(row)["media_type"],"video")
+        self.assertEqual(note_metrics(row),{})
+        self.assertEqual(row["_mediahub_detail_status"],"empty_series")
+        self.assertNotIn("redacted-fixture",str(row))
+        latest="https://creator.xiaohongshu.com/api/galaxy/creator/home/latest_note_data"
+        self.assertEqual(creator_detail_note(latest,self.sample)["id"],self.ident)
+        self.assertIsNone(creator_detail_note(self.url.replace(self.ident,"0"*24),self.sample))
+        self.assertIsNone(creator_detail_note(self.url.replace("creator.xiaohongshu.com","example.invalid"),self.sample))
+
+    def test_unknown_series_not_summed(self):
+        from mediahub.xhs_stats_patch import creator_detail_note,note_metrics
+        self.sample["data"]["viewData"]=[{"date":"2026-12-14","playCount":12}]
+        self.sample["data"]["fansData"]=[{"value":123}]
+        row=creator_detail_note(self.url,self.sample)
+        self.assertEqual(note_metrics(row),{})
+        self.assertEqual(row["_mediahub_detail_status"],"unmapped_series")
+
+    def test_one_probe_preserves_known_count_and_respects_origin(self):
+        import json
+        from mediahub.xhs_stats_patch import probe_creator_note_detail,note_metrics
+        from unittest.mock import AsyncMock,Mock
+        page=Mock(url="https://creator.xiaohongshu.com/new/note-manager")
+        page.evaluate=AsyncMock(return_value={"status":200,"body":json.dumps(self.sample)})
+        rows={self.ident:{"noteId":self.ident,"impressionCount":50},"b"*24:{"noteId":"b"*24}}
+        self.assertEqual(asyncio.run(probe_creator_note_detail(page,rows)),"")
+        page.evaluate.assert_awaited_once()
+        self.assertEqual(page.evaluate.call_args.args[1],self.url)
+        self.assertEqual(note_metrics(rows[self.ident]),{"impressions":50})
+        self.assertEqual(rows[self.ident]["_mediahub_detail_status"],"empty_series")
+        page.evaluate.reset_mock()
+        page.url="https://example.invalid/new/note-manager"
+        asyncio.run(probe_creator_note_detail(page,rows))
+        page.evaluate.assert_not_awaited()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import json
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 import re
@@ -401,8 +402,22 @@ DIRECT_CREATOR_EDITS = {
 }
 
 
+DETAIL_CREATOR_EDITS = {
+    "app/browser/xhs_fetcher.py": [
+        ('''                    await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)
+                    break''',
+         '''                    await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)
+                    from mediahub.xhs_stats_patch import probe_creator_note_detail
+                    detail_error = await probe_creator_note_detail(page, collected)
+                    if detail_error:
+                        error = detail_error
+                    break''')
+    ]
+}
+
+
 def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ()))
+    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ()))
 
 
 
@@ -551,7 +566,7 @@ def creator_work(note):
         value=_xhs_metric_count(first(*keys))
         if value is not None:
             work[field]=value
-    stamp=_xhs_metric_count(first("createTime","create_time","publishTime","time"))
+    stamp=_xhs_metric_count(first("createTime","create_time","publishTime","postTime","time"))
     if stamp:
         work["create_time"]=stamp//1000 if stamp>10**12 else stamp
     kind=first("type","noteType","note_type")
@@ -576,6 +591,88 @@ def note_metrics(note):
             if metric in result:
                 break
     return result
+
+
+CREATOR_DETAIL_PATHS = frozenset((
+    "/api/galaxy/creator/home/latest_note_data",
+    "/api/galaxy/creator/datacenter/note/base",
+))
+
+
+def creator_detail_note(url, payload, expected_id=None):
+    """Recognize the observed noteInfo envelope; never infer series totals."""
+    from urllib.parse import urlsplit,parse_qs
+    try:
+        parts=urlsplit(url)
+        if parts.scheme!="https" or parts.netloc!="creator.xiaohongshu.com" or parts.path not in CREATOR_DETAIL_PATHS:
+            return None
+        if not isinstance(payload,dict) or payload.get("success") is not True or type(payload.get("code")) is not int or payload["code"]!=0:
+            return None
+        data=payload.get("data")
+        info=data.get("noteInfo") if isinstance(data,dict) else None
+        if not isinstance(info,dict):
+            return None
+        ident=note_id(info)
+        if not re.fullmatch(r"[0-9a-fA-F]{24}",ident) or (expected_id is not None and ident!=expected_id):
+            return None
+        if parts.path.endswith("/note/base") and parse_qs(parts.query).get("note_id")!=[ident]:
+            return None
+        # Allowlisted metadata only; do not retain token, link, cover or series.
+        note={k:info[k] for k in ("title","postTime","type") if k in info}
+        note["id"]=ident
+        values=note_metrics({"noteInfo":info})
+        note["_mediahub_creator_counts"]={
+            {"reads":"readCount","plays":"playCount","impressions":"impressionCount"}[k]:v for k,v in values.items()
+        }
+        note["_mediahub_detail_status"]=("explicit_counts" if values else
+            "empty_series" if data.get("viewData")==[] and data.get("fansData")==[] else "unmapped_series")
+        return note
+    except (ValueError,TypeError):
+        return None
+
+
+async def probe_creator_note_detail(page, collected):
+    """One optional read inside the existing authorized creator collection."""
+    from urllib.parse import urlsplit
+    try:
+        origin=urlsplit(str(page.url))
+        if origin.scheme!="https" or origin.netloc!="creator.xiaohongshu.com" or not origin.path.startswith("/new/note-manager"):
+            return ""
+        ident=next((key for key,note in collected.items()
+                    if re.fullmatch(r"[0-9a-fA-F]{24}",key) and not ({"plays","reads"} & note_metrics(note).keys())),None)
+        if ident is None:
+            return ""
+        url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
+        result=await page.evaluate("""async url => {
+            const controller=new AbortController();
+            const timer=setTimeout(()=>controller.abort(),8000);
+            try{
+                const r=await fetch(url,{method:"GET",credentials:"same-origin",redirect:"error",signal:controller.signal});
+                if(!r.ok)return {status:r.status};
+                const body=await r.text();
+                return {status:r.status,body:body.length<=524288?body:""};
+            }finally{clearTimeout(timer);}
+        }""",url)
+        if not isinstance(result,dict):
+            return ""
+        status=result.get("status")
+        if status==401:
+            return "logged_out:创作者数据中心登录失效"
+        if status==403:
+            return "verification_required:创作者数据中心权限检查"
+        if status==429:
+            return "rate_limited:创作者数据中心请求受限"
+        if status!=200 or not isinstance(result.get("body"),str) or len(result["body"])>524288:
+            return ""
+        note=creator_detail_note(url,json.loads(result["body"]),ident)
+        if note is not None:
+            old=collected[ident]
+            # Prefer existing full title/type metadata, use detail only for missing fields.
+            detail={k:v for k,v in note.items() if k.startswith("_mediahub_") or not old.get(k)}
+            collected[ident]=merge_creator_note(old,detail)
+        return ""
+    except Exception:
+        return ""
 
 
 def merge_creator_note(previous, current):
@@ -753,6 +850,10 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
                 if work is not None:
                     items.append(work)
     diagnostics.update({"notes":len(by_id),"reads":0,"impressions":0})
+    for state in ("empty_series","unmapped_series","explicit_counts"):
+        count=sum(n.get("_mediahub_detail_status")==state for n in by_id.values())
+        if count:
+            diagnostics["detail_"+state]=count
     for work in items:
         note = by_id.get(str(work.get("item_id") or ""))
         if not note:
