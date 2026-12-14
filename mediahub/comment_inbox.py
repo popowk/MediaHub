@@ -41,6 +41,11 @@ class CommentInbox:
                 comment_id TEXT NOT NULL,handled_at REAL NOT NULL,
                 PRIMARY KEY(platform,account_id,item_id,comment_id))""")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_reply_draft(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
+                comment_id TEXT NOT NULL,content TEXT NOT NULL,updated_at REAL NOT NULL,
+                PRIMARY KEY(platform,account_id,item_id,comment_id))""")
+
     def connect(self):
         return sqlite3.connect(self.path,timeout=10)
 
@@ -156,17 +161,42 @@ class CommentInbox:
                 LIMIT 1000)""",("","")).fetchone()
             return {"pending":row[0],"available":True}
 
-    def mark(self,source,work_id,comment_id,handled):
+    def target(self,source,work_id,comment_id):
         if (type(work_id) is not int or work_id<=0 or not isinstance(comment_id,str)
-                or not 1<=len(comment_id)<=256 or type(handled) is not bool):
-            raise ValueError("无效评论处理参数")
-        rows=catalog.rows(source,"SELECT w.platform,w.account_id,w.item_id,c.comment_id FROM ("+
+                or not 1<=len(comment_id)<=256):
+            raise ValueError("无效评论参数")
+        rows=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time FROM ("+
             WORK_SQL+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
-            "WHERE w.work_id=? AND c.comment_id=? LIMIT 1",("","",work_id,comment_id))
+            "WHERE w.work_id=? AND c.comment_id=? ORDER BY c.id DESC LIMIT 2",("","",work_id,comment_id))
         if not rows:
             raise ValueError("评论不存在或作品归属不明确")
-        c=rows[0]
-        key=(c["platform"],c["account_id"],c["item_id"],c["comment_id"])
+        if len(rows)>1 and any(rows[0][field]!=rows[1][field] for field in ("text","user_nickname","comment_time")):
+            raise ValueError("同一评论的原始记录不一致，请在平台确认")
+        return rows[0]
+
+    @staticmethod
+    def key(c):
+        return (c["platform"],c["account_id"],c["item_id"],c["comment_id"])
+
+    def draft(self,source,work_id,comment_id,content=None):
+        c=self.target(source,work_id,comment_id)
+        key=self.key(c)
+        with closing(self.connect()) as db,db:
+            if content is not None:
+                if not isinstance(content,str) or len(content)>2000:
+                    raise ValueError("回复草稿最多2000字符")
+                if content.strip():
+                    db.execute("INSERT OR REPLACE INTO comment_reply_draft VALUES(?,?,?,?,?,?)",
+                               (*key,content,time.time()))
+                else:
+                    db.execute("DELETE FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+            row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
+        return {"target":c,"draft":row[0] if row else ""}
+
+    def mark(self,source,work_id,comment_id,handled):
+        if type(handled) is not bool:
+            raise ValueError("无效评论处理参数")
+        key=self.key(self.target(source,work_id,comment_id))
         with closing(self.connect()) as db,db:
             if handled:
                 db.execute("INSERT OR REPLACE INTO comment_inbox_handled VALUES(?,?,?,?,?)",(*key,time.time()))
