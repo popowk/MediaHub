@@ -1,0 +1,70 @@
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from mediahub.comment_inbox import CommentInbox
+
+
+class CommentInboxTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source=Path(tmp.name)/"upstream.sqlite"
+        self.path=Path(tmp.name)/"local.sqlite"
+        with sqlite3.connect(self.source) as db:
+            db.executescript("""
+                CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,alias TEXT,nickname TEXT,status TEXT);
+                CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,comment_count INTEGER,create_time INTEGER);
+                CREATE TABLE commentrecord(id INTEGER PRIMARY KEY,platform TEXT,watch_id INTEGER,aweme_id TEXT,comment_id TEXT,text TEXT,user_nickname TEXT,create_time INTEGER,reply_to TEXT);
+                INSERT INTO douyinaccount VALUES(1,'douyin','抖音号','','active'),(2,'xhs','','小红书号','active'),(3,'shipinhao','','视频号','active'),(4,'shipinhao','','其他账号','active');
+                INSERT INTO accountwork VALUES(1,'douyin',1,'same','抖音作品',2,100),(2,'xhs',2,'same','小红书作品',3,200),(3,'shipinhao',3,'c','视频号作品',1,300),(4,'shipinhao',3,'ambiguous','重复作品',1,400),(5,'shipinhao',4,'ambiguous','重复作品',1,400);
+                INSERT INTO commentrecord VALUES(1,'douyin',0,'same','m1','评论1','客户1',1000,''),(2,'douyin',0,'same','m1','评论1','客户1',1000,''),(3,'xhs',0,'same','m1','评论2','客户2',1001,''),(4,'shipinhao',0,'c','m3','评论3','客户3',1002,''),(5,'shipinhao',0,'ambiguous','m4','归属不明','客户4',1003,''),(6,'douyin',1,'same','m5','外部监控','客户5',1004,''),(7,'xhs',0,'same','','无ID','客户6',1005,'');
+            """)
+        self.inbox=CommentInbox(self.path)
+        self.wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),
+                                stop_event=threading.Event(),logger=Mock())
+        self.wb.upstream_status.status.return_value={"ready":True}
+
+    def test_only_verified_own_work_comments_and_no_invented_unread_counts(self):
+        data=self.inbox.list(self.source)
+        self.assertEqual({w["work_id"] for w in data["works"]},{1,2,3})
+        self.assertEqual([r["text"] for r in data["comments"]],["评论3","评论2","评论1"])
+        self.assertEqual(self.inbox.list(self.source,"xhs")["comments"][0]["account_name"],"小红书号")
+        self.assertFalse(data["enabled"])
+        with self.assertRaises(ValueError):
+            self.inbox.list(self.source,"kuaishou")
+
+    def test_manual_sync_uses_exact_verified_native_work_and_persists_cooldown(self):
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"fetched":1}) as call:
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"collected")
+            call.assert_called_once_with(12345,"/api/account-works/3/comments/sync",timeout=120)
+            self.assertEqual(CommentInbox(self.path).sync(self.wb,3)["state"],"deferred")
+            with self.assertRaises(ValueError):
+                self.inbox.sync(self.wb,4)
+            self.assertEqual(call.call_count,1)
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE accountwork SET comment_count=2 WHERE id=3")
+        self.assertTrue(self.inbox.list(self.source,"shipinhao")["works"][0]["count_changed"])
+
+    def test_uncertain_read_preserves_cooldown_and_auto_disabled_by_default(self):
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",side_effect=TimeoutError) as call:
+            self.inbox.run(self.wb)
+            call.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                self.inbox.sync(self.wb,3)
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"deferred")
+        self.inbox.configure(True)
+        self.assertTrue(CommentInbox(self.path).enabled())
+
+    def test_auto_reads_at_most_one_candidate(self):
+        self.inbox.configure(True)
+        with patch.object(self.inbox,"sync") as sync:
+            self.inbox.run(self.wb)
+            sync.assert_called_once_with(self.wb,3)
+        self.assertFalse(self.inbox.running)
