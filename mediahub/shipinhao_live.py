@@ -90,12 +90,12 @@ def public_status(database, active, *, now=None):
         ident=data.get("account_id")
         if type(stamp) is not int or type(ident) is not int or ident<=0 or stamp>now+5:
             return result
-        if now-stamp>45:
-            return {**result,"state":"stale"}
         state=data.get("state")
         if state not in ("observing","stopped"):
             return result
-        result.update(state=state,account_id=ident,heartbeat=stamp)
+        # Stale is not online; retain only the same allowlisted last-known
+        # diagnostic evidence so the user can identify the affected account.
+        result.update(state="stale" if now-stamp>45 else state,account_id=ident,heartbeat=stamp)
         for key in ("last_response","last_message","last_session_response","last_message_types_at","last_history_response"):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
@@ -318,7 +318,7 @@ class Observer:
         """
         now=time.monotonic()
         self.prune_pending_identity(now)
-        known={(row["sessionId"],row["svrMsgId"]) for _,row in self.pending_identity_rows}
+        known={(row["sessionId"],row["svrMsgId"]):row for _,row in self.pending_identity_rows}
         for row in rows[:dm.MAX_ROWS]:
             if not isinstance(row,dict):
                 continue
@@ -338,8 +338,6 @@ class Observer:
                 # Matching peer rows were already accepted by verified_rows.
                 continue
             key=(conv,mid)
-            if key in known:
-                continue
             safe={"sessionId":conv,"svrMsgId":mid,"ts":stamp,"fromUsername":sender}
             text_msg=row.get("textMsg")
             if isinstance(text_msg,dict) and isinstance(text_msg.get("content"),str):
@@ -348,16 +346,36 @@ class Observer:
             if isinstance(greeting,dict):
                 safe["greetingMsg"]={"content":greeting.get("content","")[:16000]
                     if isinstance(greeting.get("content",""),str) else ""}
+            # Preserve explicit greeting labels even when another alias carries
+            # a numeric message type. Never retain arbitrary type strings.
             for field in ("msgType","messageType","type"):
                 value=row.get(field)
-                if type(value) is int or isinstance(value,str):
+                if isinstance(value,str) and value.strip().lower() in ("greeting","打招呼"):
+                    safe[field]=value.strip().lower()
+                elif type(value) is int and 0<=value<=65535:
                     safe[field]=value
-                    break
+                elif isinstance(value,str) and value.isascii() and value.isdigit() and 1<=len(value)<=5 and int(value)<=65535:
+                    safe[field]=value
+            prior=known.get(key)
+            if prior is not None:
+                # A richer repeat of the same native row may supply its body
+                # before the peer is known. Do not extend its original TTL.
+                if prior["fromUsername"]==sender and prior["ts"]==stamp:
+                    before,_=dm.message_content(prior)
+                    after,_=dm.message_content(safe)
+                    if after.strip() and (not before.strip() or
+                            (before==dm.GREETING_MARKER and after!=before)):
+                        prior.clear()
+                        prior.update(safe)
+                continue
             self.pending_identity_rows.append((now+PENDING_IDENTITY_SECONDS,safe))
-            known.add(key)
+            known[key]=safe
             if len(self.pending_identity_rows)>MAX_PENDING_IDENTITY_ROWS:
-                self.pending_identity_rows.popleft()
+                _,removed=self.pending_identity_rows.popleft()
+                known.pop((removed["sessionId"],removed["svrMsgId"]),None)
                 self.last_identity_rejected=min(1000000,self.last_identity_rejected+1)
+                self.cursor=None
+                self.last_full_at=None
         self.last_identity_pending=len(self.pending_identity_rows)
 
     def prune_pending_identity(self, now=None):
@@ -366,6 +384,8 @@ class Observer:
         for expires,row in self.pending_identity_rows:
             if expires<=now:
                 self.last_identity_expired=min(1000000,self.last_identity_expired+1)
+                self.cursor=None
+                self.last_full_at=None
             else:
                 keep.append((expires,row))
         self.pending_identity_rows=keep
@@ -379,6 +399,8 @@ class Observer:
         for expires,row in self.pending_identity_rows:
             if expires<=now:
                 self.last_identity_expired=min(1000000,self.last_identity_expired+1)
+                self.cursor=None
+                self.last_full_at=None
                 continue
             peer=dm.identifier(self.profiles.get(row["sessionId"],{}).get("username"))
             if not peer:

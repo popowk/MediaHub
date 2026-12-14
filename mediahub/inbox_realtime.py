@@ -35,6 +35,7 @@ class InboxRealtime:
         self.states={}
         self.next_due={}
         self.wait_since={}
+        self.rotating=set()
         with closing(self.connect()) as db,db:
             db.execute("CREATE TABLE IF NOT EXISTS inbox_realtime(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO inbox_realtime VALUES(1,0)")
@@ -121,6 +122,7 @@ class InboxRealtime:
             for ident,(stop,worker) in list(self.workers.items()):
                 if not worker.is_alive():
                     del self.workers[ident]
+                    self.rotating.discard(ident)
                 elif ident not in ids or not self.enabled:
                     self._stop_worker(ident,stop)
             for ident in list(self.states):
@@ -176,10 +178,17 @@ class InboxRealtime:
         if now-started<RENEW_SECONDS:
             return False
         with self.lock:
-            return any(other!=ident and other not in self.workers
-                       and other in self.eligible_ids
-                       and now>=self.next_due.get(other,0)
-                       for other in self.wait_since)
+            # Reserve only one retiring slot at a time. Two healthy streams
+            # must not both disconnect for the same waiting account.
+            if self.rotating or len(self.workers)<MAX_STREAMS:
+                return False
+            waiting=any(other!=ident and other not in self.workers
+                        and other in self.eligible_ids
+                        and now>=self.next_due.get(other,0)
+                        for other in self.wait_since)
+            if waiting:
+                self.rotating.add(ident)
+            return waiting
 
     def run(self,wb,ident,stop):
         conn=None
@@ -292,6 +301,7 @@ class InboxRealtime:
                         conn.close()
                 finally:
                     with self.lock:
+                        # Keep the rotation reservation until tick removes the worker.
                         cancelled=stop.is_set() or self.closed or wb.stop_event.is_set()
                         if cancelled:
                             self.next_due.pop(ident,None)
