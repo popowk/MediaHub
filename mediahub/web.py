@@ -34,6 +34,7 @@ from .vault import Vault
 from .dm_queue import DMQueue, MERGE_SECONDS
 from .channels_login_alerts import ChannelLoginAlerts
 from .inbox_sync import InboxSync
+from .comment_inbox import CommentInbox
 from .inbox_realtime import InboxRealtime, xhs_realtime_status, configure_xhs_realtime
 from .history import History, markdown_bytes
 from .exports import xlsx_bytes, docx_bytes, printable_html
@@ -85,6 +86,7 @@ class Workbench:
         self.dm_queue = DMQueue(destination.parent / "notifications.sqlite")
         self.channels_login_alerts = ChannelLoginAlerts(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
+        self.comment_inbox = CommentInbox(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.notify_scan_status = {"last_ok":None,"error":False}
         self.inbox_realtime = InboxRealtime(destination.parent / "notifications.sqlite",
@@ -170,6 +172,10 @@ class Workbench:
                 self.inbox_sync.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时私信同步")
+            try:
+                self.comment_inbox.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","作品评论接收")
             self.stop_event.wait(5)
 
     def loop(self):
@@ -591,6 +597,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
                     else:
                         self.response(lines)
+                elif parts.path == "/api/comment-inbox":
+                    if access.lan:
+                        self.response({"error":"评论通知仅限本机访问"},403)
+                    else:
+                        self.response(workbench.comment_inbox.list(workbench.source,parse_qs(parts.query).get("platform",[""])[0]))
                 elif parts.path.startswith("/api/catalog/"):
                     q = parse_qs(parts.query)
                     def param(key, default=""):
@@ -723,6 +734,23 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync"):
+                if access.lan:
+                    self.response({"error":"评论通知仅限本机访问"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    result=(workbench.comment_inbox.configure(data.get("enabled"))
+                        if parts.path.endswith("/configure") else workbench.comment_inbox.sync(workbench,data.get("work_id")))
+                    self.response(result)
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"CreatorHub","作品评论同步")
+                    self.response({"error":error_text(detail)},502)
                 return
             if parts.path == "/api/inbox-xhs-realtime":
                 if access.lan:
