@@ -18,21 +18,66 @@ WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     AND NOT EXISTS (SELECT 1 FROM accountwork other WHERE other.platform=w.platform
         AND other.item_id=w.item_id AND other.id<>w.id)
     AND (?='' OR w.platform=?)"""
-COMMENT_SCOPE="c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id"
 
 
 class CommentInbox:
     def __init__(self,path):
         self.path=Path(path)
         self.gate=threading.Lock()
+        self.worker_lock=threading.Lock()
+        self.next_tick=0.0
+        self.running=False
         with closing(self.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS comment_inbox_scan(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
                 due REAL NOT NULL,seen_count INTEGER,state TEXT NOT NULL,
                 PRIMARY KEY(platform,account_id,item_id))""")
+            db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO comment_inbox_config VALUES(1,0)")
 
     def connect(self):
         return sqlite3.connect(self.path,timeout=10)
+
+    def enabled(self):
+        with closing(self.connect()) as db:
+            return bool(db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()[0])
+
+    def configure(self,enabled):
+        if type(enabled) is not bool:
+            raise ValueError("无效评论接收设置")
+        with closing(self.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_config SET enabled=? WHERE id=1",(int(enabled),))
+        return {"enabled":enabled}
+
+    def tick(self,wb):
+        with self.worker_lock:
+            if self.running or wb.stop_event.is_set() or time.monotonic()<self.next_tick:
+                return
+            self.next_tick=time.monotonic()+300
+            if not self.enabled():
+                return
+            self.running=True
+            try:
+                threading.Thread(target=self.run,args=(wb,),daemon=True).start()
+            except Exception:
+                self.running=False
+                raise
+
+    def run(self,wb):
+        try:
+            if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
+                return
+            now=time.time()
+            candidates=[w for w in self.list(wb.source)["works"] if w["next_due"]<=now
+                and (w["scan_state"]!="collected" or w["count_changed"])]
+            candidates.sort(key=lambda w:(not w["count_changed"],w["next_due"],-(w["create_time"] or 0)))
+            if candidates and not wb.stop_event.is_set() and self.enabled():
+                self.sync(wb,candidates[0]["work_id"])
+        except Exception as exc:
+            wb.logger.warning("Comment inbox collection failed: %s",type(exc).__name__)
+        finally:
+            with self.worker_lock:
+                self.running=False
 
     @staticmethod
     def scope(platform):
@@ -52,7 +97,7 @@ class CommentInbox:
             attempts={(p,a,i):(due,count,state) for p,a,i,due,count,state in db.execute(
                 "SELECT platform,account_id,item_id,due,seen_count,state FROM comment_inbox_scan")}
         # Positive work totals are only hints, not individual unread comments.
-        works=catalog.rows(source,WORK_SQL+" AND w.comment_count>0 ORDER BY w.create_time DESC,w.id DESC LIMIT 200",scope)
+        works=catalog.rows(source,WORK_SQL+" AND a.status='active' AND w.comment_count>0 ORDER BY w.create_time DESC,w.id DESC LIMIT 200",scope)
         comments=[]
         if "commentrecord" in tables:
             comments=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to FROM ("+
@@ -66,7 +111,7 @@ class CommentInbox:
         for w in works:
             due,count,state=attempts.get((w["platform"],w["account_id"],w["item_id"]),(0,None,"waiting"))
             w.update(scan_state=state,next_due=due,count_changed=count is not None and count!=w["comment_count"])
-        return {"works":works,"comments":comments,"available":True}
+        return {"works":works,"comments":comments,"available":True,"enabled":self.enabled()}
 
     def sync(self,wb,work_id):
         if type(work_id) is not int or work_id<=0:
