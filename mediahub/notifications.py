@@ -89,10 +89,33 @@ class Notifications:
                 return dict(target)
             return None
 
+    def comment_routes(self):
+        with self.lock:
+            return {name:dict(item) for name,item in self.targets.items() if item.get("comment_enabled")}
+
+    def comment_target(self,name,route_id):
+        with self.lock:
+            item=self.targets.get(name)
+            return dict(item) if item and item.get("comment_enabled") and item.get("comment_route_id")==route_id else None
+
+    def configure_comments(self,name,enabled):
+        if not isinstance(name,str) or type(enabled) is not bool:
+            raise ValueError("无效评论通知设置")
+        with self.lock:
+            if name not in self.targets:
+                raise ValueError("推送目标不存在")
+            targets=dict(self.targets)
+            item=dict(targets[name])
+            if bool(item.get("comment_enabled"))!=enabled or (enabled and not item.get("comment_route_id")):
+                item.update(comment_enabled=enabled,comment_route_id=uuid.uuid4().hex,comment_enabled_at=time.time())
+                targets[name]=item
+                self.persist(targets)
+        return self.public()
+
     def public(self):
         with self.lock:
             return [{"name": name, "provider":item.get("provider","feishu"), "signed": bool(item["secret"]),
-                     "dm_enabled": bool(item.get("dm_enabled")), "platform": item.get("platform", ""),
+                     "dm_enabled": bool(item.get("dm_enabled")), "comment_enabled":bool(item.get("comment_enabled")), "platform": item.get("platform", ""),
                      "account": item.get("account", ""), "secure_storage": self.secure_storage}
                     for name, item in self.targets.items()]
 
@@ -117,6 +140,11 @@ class Notifications:
             same = previous.get("provider","feishu")==provider and all(previous.get(k) == route[k] for k in route)
             route["route_id"] = previous.get("route_id") if same else uuid.uuid4().hex
             route["enabled_at"] = previous.get("enabled_at") if same else int(time.time())
+            if previous.get("comment_enabled"):
+                same_comment=all(previous.get(k)==route.get(k) for k in ("url","secret","platform","account")) and previous.get("provider","feishu")==provider
+                route.update(comment_enabled=True,
+                    comment_route_id=previous.get("comment_route_id") if same_comment and previous.get("comment_route_id") else uuid.uuid4().hex,
+                    comment_enabled_at=previous.get("comment_enabled_at",time.time()) if same_comment else time.time())
             targets[name] = route
             self.persist(targets)
         return self.public()
