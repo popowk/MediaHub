@@ -352,3 +352,34 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
             for ident in ("a"*24,"b"*24,"c"*24):
                 stats.remember_detail_attempt(5,ident)
             self.assertEqual(list(stats._DETAIL_ATTEMPTS),[("5","b"*24),("5","c"*24)])
+
+    def test_detail_attempt_rotation_survives_restart_without_fake_metrics(self):
+        from unittest.mock import patch
+        from collections import OrderedDict
+        from contextlib import closing
+        from mediahub import xhs_stats_patch as stats
+        a,b,c="a"*24,"b"*24,"c"*24
+        rows={ident:{"id":ident} for ident in (a,b,c)}
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"metrics.sqlite"
+            with patch.object(stats,"_DETAIL_ATTEMPTS",OrderedDict()):
+                stats.remember_detail_attempt(5,a,persist=True,destination=path)
+            with patch.object(stats,"_DETAIL_ATTEMPTS",OrderedDict()):
+                self.assertEqual(stats.detail_candidates(rows,5,path),[b,c,a])
+                self.assertEqual(stats.detail_candidates(rows,6,path),[a,b,c])
+                stats.remember_detail_attempt(5,b,persist=True,destination=path)
+                self.assertEqual(stats.detail_candidates(rows,5,path),[c,a,b])
+            with closing(Store(path).connect()) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM observation").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM xhs_detail_attempt").fetchone()[0],2)
+
+    def test_persistent_detail_attempts_are_bounded(self):
+        from unittest.mock import patch
+        from contextlib import closing
+        from mediahub import xhs_stats_patch as stats
+        with TemporaryDirectory() as tmp, patch.object(stats,"_MAX_DETAIL_ATTEMPTS",2):
+            path=Path(tmp)/"metrics.sqlite"
+            for i,ident in enumerate(("a"*24,"b"*24,"c"*24)):
+                stats.persist_detail_attempt(5,ident,f"2026-12-14T00:00:0{i}+00:00",path)
+            with closing(Store(path).connect()) as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT item_id FROM xhs_detail_attempt ORDER BY attempted_at")],["b"*24,"c"*24])

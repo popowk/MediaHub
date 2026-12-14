@@ -314,13 +314,18 @@ class UnifiedGatewayTest(unittest.TestCase):
                 finally:
                     for _ in range(server.max_native_streams):
                         server.native_stream_slots.release()
-                for _ in range(server.max_native):
-                    self.assertTrue(server.native_slots.acquire(blocking=False))
+                # The client can receive response headers before the previous
+                # native handler returns and releases its semaphore in finally.
+                # Wait for that real release, not a scheduling assumption.
+                acquired=0
                 try:
+                    for _ in range(server.max_native):
+                        self.assertTrue(server.native_slots.acquire(timeout=3))
+                        acquired+=1
                     with OPENER.open(base+"/creatorhub/api/dm/stream?account_id=1",timeout=5) as response:
                         self.assertIn(b"event: ready",response.read())
                 finally:
-                    for _ in range(server.max_native):
+                    for _ in range(acquired):
                         server.native_slots.release()
 
     def test_native_stream_distinguishes_upstream_and_browser_reset(self):
