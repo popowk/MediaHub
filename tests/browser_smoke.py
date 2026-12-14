@@ -287,7 +287,7 @@ def main():
                     search=q.get("search",[""])[0]
                     archived=q.get("archived",["0"])[0]=="1"
                     leads=q.get("leads",["0"])[0]=="1"
-                    route.fulfill(json=[c for c in conversations if bool(c.get("archived"))==archived and ((scope=="all" and c["platform"] not in ("kuaishou","shipinhao")) or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not leads or c["account_id"]==1 and not archived) and (not search or search in c["peer_nickname"] or search=="13800138000" and c["account_id"]==1 and not archived)])
+                    route.fulfill(json=[c for c in conversations if bool(c.get("archived"))==archived and ((scope=="all" and c["platform"]!="kuaishou") or str(c["account_id"])==scope) and (not unread or c["unread_count"]>0) and (not leads or c["account_id"]==1 and not archived) and (not search or search in c["peer_nickname"] or search=="13800138000" and c["account_id"]==1 and not archived)])
                 page.route("**/api/inbox/aggregate?*",aggregate)
                 reads=[]
                 def mark_read(route):
@@ -325,8 +325,7 @@ def main():
                 page.route("**/api/inbox/reply",inbox_reply)
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
-                expect(page.locator("#inbox-account option[value='3']")).to_be_enabled()
-                expect(page.locator("#inbox-account option[value='3']")).to_contain_text("试验性摘要")
+                expect(page.locator("#inbox-account option[value='3']")).to_have_count(0)
                 expect(page.locator("#inbox-account option[value='4']")).to_be_enabled()
                 expect(page.locator("#inbox-account option[value='4']")).to_contain_text("试验性收发")
                 expect(page.locator("#inbox-unread-total")).to_have_text("支持账号本地未读：3 条")
@@ -492,11 +491,11 @@ def main():
                 page.locator("#inbox-receive-settings summary").click()
                 expect(page.locator("#inbox-receive-settings")).not_to_have_attribute("open","")
                 page.locator("#inbox-account").select_option("all")
-                expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                expect(page.locator("#inbox-conversations button")).to_have_count(3)
                 page.locator("#inbox-leads-only").check()
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
                 page.locator("#inbox-leads-only").uncheck()
-                expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                expect(page.locator("#inbox-conversations button")).to_have_count(3)
                 page.evaluate("""async()=>{const original=request,reads=[];await inboxList();
                     const rows=inboxConvs.slice(),box=document.querySelector("#inbox-conversations");
                     box.querySelector("button").focus();
@@ -520,7 +519,7 @@ def main():
                 expect(page.locator("#inbox-conversations button").filter(has_text="客户 A")).to_have_count(1)
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
                 page.locator("#inbox-search").fill("")
-                expect(page.locator("#inbox-conversations button")).to_have_count(2)
+                expect(page.locator("#inbox-conversations button")).to_have_count(3)
                 page.locator("#inbox-unread-only").check()
                 expect(page.locator("#inbox-conversations button")).to_have_count(1)
                 page.locator("#inbox-unread-only").uncheck()
@@ -531,8 +530,8 @@ def main():
                 expect(page.locator("#inbox-peer")).to_contain_text("运营账号 B")
                 expect(page.locator("#inbox-thread-status")).to_contain_text("最近 30 条")
                 page.locator("#inbox-search").fill("")
-                expect(page.locator("#inbox-conversations button")).to_have_count(2)
-                page.locator("#inbox-conversations button").first.click()
+                expect(page.locator("#inbox-conversations button")).to_have_count(3)
+                page.locator("#inbox-conversations button").filter(has_text="客户 A").click()
                 expect(page.locator("#inbox-peer")).to_contain_text("运营账号 A")
                 expect(page.locator("#inbox-contact-phones")).to_contain_text("13800138000（北京）")
                 expect(page.locator("#inbox-contact-phones button")).to_have_text("复制")
@@ -589,13 +588,7 @@ def main():
                 expect(page.locator("#inbox-history")).to_be_disabled()
                 expect(page.locator("#inbox-mark-read")).to_be_disabled()
                 page.locator("#inbox-archive-only").uncheck()
-                page.locator("#inbox-account").select_option("3")
-                page.locator("#inbox-conversations button").filter(has_text="快手客户").click()
-                expect(page.locator("#inbox-thread-status")).to_have_text("仅会话摘要，暂不支持历史和回复")
-                expect(page.locator("#inbox-thread")).to_contain_text("试验摘要")
-                expect(page.locator("#inbox-history")).to_be_disabled()
-                expect(page.locator("#inbox-send")).to_be_disabled()
-                expect(page.locator("#inbox-sync-now")).to_be_enabled()
+                expect(page.locator("#inbox-account option[value='3']")).to_have_count(0)
                 page.locator("#inbox-account").select_option("4")
                 page.locator("#inbox-limit").select_option("30")
                 page.locator("#inbox-conversations button").filter(has_text="视频号客户").click()
