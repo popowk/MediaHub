@@ -62,3 +62,25 @@ class WorkLabelsTest(unittest.TestCase):
             self.assertEqual(labels.list_works(source,sort="oldest")[0]["item_id"],"1")
             with self.assertRaises(ValueError):
                 labels.list_works(source,sort="w.id; DROP TABLE accountwork")
+
+    def test_xhs_catalog_uses_verified_metric_not_legacy_play_field(self):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"upstream.db"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT,media_type TEXT,create_time INTEGER,fetched_at TEXT,status TEXT,play_count INTEGER,like_count INTEGER,comment_count INTEGER,share_count INTEGER,collect_count INTEGER)")
+                db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",[
+                    (n,platform,account,item,"test","video",n,"2026-12-09","",legacy,0,0,0,0)
+                    for n,platform,account,item,legacy in [(1,"xhs",1,"same",9999),(2,"xhs",2,"same",8888),
+                    (3,"xhs",1,"missing",7777),(4,"douyin",1,"other",30)]])
+            store=Store(root/"metrics.sqlite")
+            now=datetime.now(timezone.utc)
+            store.observe("xhs","1","same",now,{"reads":42,"plays":0},"creator")
+            store.observe("xhs","2","same",now,{"reads":3,"plays":100},"creator")
+            labels=WorkLabels(store)
+            rows=labels.list_works(source,sort="plays")
+            self.assertEqual([r["observed_plays"] for r in rows],[100,30,0,None])
+            self.assertEqual([r["observed_reads"] for r in labels.list_works(source,sort="reads")],[42,3,None,None])
+            row=labels.list_works(source,platform="xhs",account="1",search="same")[0]
+            self.assertEqual((row["observed_plays"],row["observed_reads"]),(0,42))
