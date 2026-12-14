@@ -1057,3 +1057,32 @@ class ChannelsSessionIdentityRaceTests(unittest.TestCase):
         observer.queue_pending_identity([{"sessionId":"thread","seq":"123",
             "ts":int(time.time())-1,"fromUsername":"peer"}])
         self.assertEqual(observer.last_identity_pending,0)
+
+    def test_pending_duplicate_enriches_body_and_keeps_original_expiry(self):
+        from mediahub import shipinhao_live as live
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,SimpleNamespace(account_id=7),page,"self",{})
+        row={"sessionId":"thread","svrMsgId":"m1","ts":int(time.time())-1,
+             "fromUsername":"peer","msgType":3}
+        observer.queue_pending_identity([row])
+        expires=observer.pending_identity_rows[0][0]
+        observer.queue_pending_identity([{**row,"messageType":"greeting"}])
+        self.assertEqual(dm.message_content(observer.pending_identity_rows[0][1]),(dm.GREETING_MARKER,"greeting"))
+        observer.queue_pending_identity([{**row,"textMsg":{"content":"hello"}}])
+        observer.queue_pending_identity([{**row,"fromUsername":"other","textMsg":{"content":"wrong"}}])
+        self.assertEqual(len(observer.pending_identity_rows),1)
+        self.assertEqual(observer.pending_identity_rows[0][0],expires)
+        self.assertEqual(dm.message_content(observer.pending_identity_rows[0][1]),("hello","text"))
+
+    def test_pending_identity_expiry_invalidates_incremental_checkpoint(self):
+        from mediahub import shipinhao_live as live
+        page=SimpleNamespace(is_closed=lambda:False,url=dm.PAGE)
+        observer=live.Observer(None,SimpleNamespace(account_id=7),page,"self",{})
+        observer.cursor="cursor"
+        observer.last_full_at=1
+        observer.queue_pending_identity([{"sessionId":"thread","svrMsgId":"m1",
+            "ts":int(time.time())-1,"fromUsername":"peer"}])
+        observer.prune_pending_identity(observer.pending_identity_rows[0][0]+1)
+        self.assertEqual(observer.last_identity_expired,1)
+        self.assertIsNone(observer.cursor)
+        self.assertIsNone(observer.last_full_at)
