@@ -91,3 +91,14 @@ class CommentInboxTests(unittest.TestCase):
                 restored.mark(self.source,work_id,comment_id,True)
         with self.assertRaises(ValueError):
             restored.list(self.source,account="invalid")
+
+    def test_pending_sidebar_count_deduplicates_and_excludes_handled_or_unowned_comments(self):
+        import time
+        stamp=int(time.time())+1
+        self.assertEqual(self.inbox.summary(self.source),{"pending":0,"available":True})
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE commentrecord SET create_time=?",(stamp,))
+        self.assertEqual(self.inbox.summary(self.source),{"pending":3,"available":True})
+        self.inbox.mark(self.source,2,"m1",True)
+        self.assertEqual(CommentInbox(self.path).summary(self.source)["pending"],2)
+        self.assertEqual(self.inbox.summary(self.source.with_name("missing.sqlite")),{"pending":0,"available":False})
