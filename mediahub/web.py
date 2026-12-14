@@ -601,7 +601,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if access.lan:
                         self.response({"error":"评论通知仅限本机访问"},403)
                     else:
-                        self.response(workbench.comment_inbox.list(workbench.source,parse_qs(parts.query).get("platform",[""])[0]))
+                        q=parse_qs(parts.query)
+                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0]))
                 elif parts.path.startswith("/api/catalog/"):
                     q = parse_qs(parts.query)
                     def param(key, default=""):
@@ -735,7 +736,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
-            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync"):
+            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark"):
                 if access.lan:
                     self.response({"error":"评论通知仅限本机访问"},403)
                     return
@@ -743,8 +744,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
-                    result=(workbench.comment_inbox.configure(data.get("enabled"))
-                        if parts.path.endswith("/configure") else workbench.comment_inbox.sync(workbench,data.get("work_id")))
+                    if parts.path.endswith("/configure"):
+                        result=workbench.comment_inbox.configure(data.get("enabled"))
+                    elif parts.path.endswith("/mark"):
+                        result=workbench.comment_inbox.mark(workbench.source,data.get("work_id"),data.get("comment_id"),data.get("handled"))
+                    else:
+                        result=workbench.comment_inbox.sync(workbench,data.get("work_id"))
                     self.response(result)
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
