@@ -1009,9 +1009,9 @@ class ChannelsSessionIdentityRaceTests(unittest.TestCase):
         observer=live.Observer(None,SimpleNamespace(account_id=7,platform="shipinhao"),page,"self",{})
         now=int(time.time())-1
         observer.profiles={"wrong-thread":{"username":"someone-else"}}
-        rows=[{"sessionId":"wrong-thread","svrMsgId":"m0","ts":now,"fromUsername":"peer"},
-              {"sessionId":"pending","svrMsgId":str(i),"ts":now,"fromUsername":"peer"}
-              for i in range(live.MAX_PENDING_IDENTITY_ROWS+2)]
+        rows=[{"sessionId":"wrong-thread","svrMsgId":"m0","ts":now,"fromUsername":"peer"}]
+        rows.extend({"sessionId":"pending","svrMsgId":str(i),"ts":now,"fromUsername":"peer"}
+                    for i in range(live.MAX_PENDING_IDENTITY_ROWS+2))
         observer.queue_pending_identity(rows)
         self.assertEqual(observer.last_identity_pending,live.MAX_PENDING_IDENTITY_ROWS)
         self.assertGreaterEqual(observer.last_identity_rejected,3)

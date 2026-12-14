@@ -100,9 +100,16 @@ def public_status(database, active, *, now=None):
             value=data.get(key)
             if type(value) is int and 0<value<=now+5:
                 result[key]=value
-        for key in ("last_native_row_count","last_native_verified_count","last_identity_pending","last_identity_resolved","last_identity_expired","last_identity_rejected"):
+        for key in ("last_native_row_count","last_native_verified_count"):
             count=data.get(key)
             if type(count) is int and 0<=count<=dm.MAX_ROWS:
+                result[key]=count
+        pending=data.get("last_identity_pending")
+        if type(pending) is int and 0<=pending<=MAX_PENDING_IDENTITY_ROWS:
+            result["last_identity_pending"]=pending
+        for key in ("last_identity_resolved","last_identity_expired","last_identity_rejected"):
+            count=data.get(key)
+            if type(count) is int and 0<=count<=1000000:
                 result[key]=count
         if data.get("native_schema") in ("missing_msg_list","valid_msg_list"):
             result["native_schema"]=data["native_schema"]
