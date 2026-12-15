@@ -328,6 +328,6 @@ def runtime_detail(logger, *, version=None, revision=None, patches=None):
         allowed=("applied","already_fixed","skipped_missing_or_unsafe","skipped_unrecognized_source","skipped_changed_source","failed","unknown")
         data["patches"]={key: value if isinstance(value,str) and value in allowed else "unknown"
                          for key,value in patches.items()
-                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws","xhs_creator_fetcher","xhs_account_works")}
+                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws","xhs_creator_fetcher","xhs_account_works","interaction_probe")}
     if data:
         logger.info("runtime detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))

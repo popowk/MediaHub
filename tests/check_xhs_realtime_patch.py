@@ -317,6 +317,13 @@ def main(root):
                     fourth=ns["_register_dm_stream"](key,8)
                     assert not fourth.is_set()
                     assert events[0].is_set()
+    from mediahub.interaction_probe import PATH as PROBE_PATH,transform as transform_probe
+    raw=(root/PROBE_PATH).read_bytes()
+    patched,status=transform_probe(raw)
+    assert status=="applied"
+    assert b"attach(ctx, identity)" in patched
+    assert transform_probe(patched)==(None,"already_fixed")
+    assert transform_probe(raw+b"\n# unknown modification")==(None,"skipped_unrecognized_source")
     print("Native XHS, message API, macOS and video-channel compatibility verified")
 
 

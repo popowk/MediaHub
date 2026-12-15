@@ -89,6 +89,8 @@ class Workbench:
         self.channels_login_alerts = ChannelLoginAlerts(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.comment_inbox = CommentInbox(destination.parent / "notifications.sqlite")
+        from .interaction_probe import InteractionProbe
+        self.interaction_probe=InteractionProbe(destination.parent / "notifications.sqlite")
         self.comment_notifications = CommentNotifications(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.notify_scan_status = {"last_ok":None,"error":False}
@@ -188,6 +190,10 @@ class Workbench:
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","作品评论接收")
                 task_detail(self.logger,"comment_collect","failed",incident=detail.get("incident"),state="failed")
+            try:
+                self.interaction_probe.tick(self.logger)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             self.stop_event.wait(5)
 
     def loop(self):
@@ -652,6 +658,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
                         self.response(lines)
+                elif parts.path == "/api/interaction-inbox":
+                    q=parse_qs(parts.query)
+                    self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
+                        q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0])))
                 elif parts.path == "/api/comment-inbox/delivery":
                     if access.lan:
                         self.response({"error":"评论推送记录仅限本机访问"},403)

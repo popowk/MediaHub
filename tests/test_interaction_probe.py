@@ -1,0 +1,69 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+from mediahub.interaction_probe import InteractionProbe,classify,describe,save_observation
+
+class InteractionProbeTest(unittest.TestCase):
+    def test_endpoint_is_exact_first_party(self):
+        self.assertEqual(classify("douyin","https://www.douyin.com/aweme/v1/web/notice/?x=secret"),"notifications")
+        self.assertEqual(classify("xhs","https://edith.xiaohongshu.com/api/sns/web/v1/you/mentions"),"mentions")
+        for url in ("https://www.douyin.com.evil/aweme/v1/web/notice/",
+                    "https://www.douyin.com/aweme/v1/web/notice/del/",
+                    "http://www.douyin.com/aweme/v1/web/notice/"):
+            self.assertIsNone(classify("douyin",url))
+
+    def test_schema_distinguishes_missing_and_empty(self):
+        self.assertEqual(describe({"status_code":0,"notice_list":[]}),("notice_list",0))
+        self.assertEqual(describe({"success":True,"data":{"message_list":[{"content":"private"}]}}),("message_list",1))
+        self.assertEqual(describe({"code":0,"data":{}}),("unknown",None))
+        self.assertEqual(describe({"status_code":5,"notice_list":[]}),("rejected",None))
+
+    def test_opt_in_and_low_volume_no_payload_logging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            logger=Mock()
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("CREATE TABLE comment_inbox_config(id INTEGER PRIMARY KEY,enabled INTEGER)")
+                db.execute("INSERT INTO comment_inbox_config VALUES(1,0)")
+            save_observation(path,"xhs",5,"mentions",200,"message_list",1)
+            probe.tick(logger)
+            logger.info.assert_not_called()
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("UPDATE comment_inbox_config SET enabled=1")
+            save_observation(path,"xhs",5,"mentions",200,"message_list",1)
+            probe.next_tick=0
+            probe.tick(logger)
+            self.assertEqual(json.loads(logger.info.call_args.args[1])["rows_count"],1)
+            probe.next_tick=0
+            probe.tick(logger)
+            logger.info.assert_called_once()
+
+    def test_xhs_normalization_and_deduplication(self):
+        import time
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        row={"id":"n1","type":"comment/item","title":"评论了你的笔记","time":now,
+             "userInfo":{"nickname":"甲","xsecToken":"SECRET"},
+             "commentInfo":{"id":"c1","content":"你好","illegalInfo":{"illegalStatus":"NORMAL"}},
+             "itemInfo":{"id":"f1","type":"note_info","content":"作品","xsecToken":"SECRET"}}
+        payload={"success":True,"code":0,"data":{"messageList":[row,row,{**row,"id":"n2","time":now-40*86400},
+            {**row,"id":"n3","commentInfo":{"content":"不可见","illegalInfo":{"illegalStatus":"NOT_NORMAL"}}}]}}
+        events=xhs_events("mentions",payload,now)
+        self.assertEqual(len(events),1)
+        self.assertNotIn("SECRET",str(events))
+        self.assertEqual(events[0][5],"你好")
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("CREATE TABLE comment_inbox_config(id INTEGER PRIMARY KEY,enabled INTEGER)")
+                db.execute("INSERT INTO comment_inbox_config VALUES(1,1)")
+            for account in (5,5,6):
+                save_observation(path,"xhs",account,"mentions",200,"messageList",1,events)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM interaction_event").fetchone()[0],2)

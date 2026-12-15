@@ -1,0 +1,290 @@
+"""Passive, opt-in discovery of native account notification responses.
+
+No navigation, extra HTTP requests or platform read-marking calls.
+Only recognized XHS notification rows are retained locally; unknown Douyin
+payloads remain schema diagnostics until verified.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from urllib.parse import urlsplit
+import weakref
+
+from .source_patch import source_file, replace_source, transform_staged
+
+PATH="app/browser/manager.py"
+SHA="e4e068395993d2f29009dd953f7420b2a59b3d07"
+EDITS=((
+    '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            return ctx',
+    '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            from mediahub.interaction_probe import attach\n            attach(ctx, identity)\n            return ctx',
+),)
+ENDPOINTS={
+    "douyin":{"/aweme/v1/web/notice/":"notifications","/aweme/v1/web/notice/count/":"unread_count"},
+    "xhs":{"/api/sns/web/v1/you/mentions":"mentions","/api/sns/web/v1/you/likes":"likes",
+           "/api/sns/web/v1/you/connections":"connections"},
+}
+HOSTS={"douyin":{"www.douyin.com"},"xhs":{"edith.xiaohongshu.com","www.xiaohongshu.com"}}
+PAGE_HOSTS={"douyin":"www.douyin.com","xhs":"www.xiaohongshu.com"}
+MAX_BYTES=512*1024
+MAX_PENDING=4
+_contexts=weakref.WeakKeyDictionary()
+
+def classify(platform,url):
+    try:
+        u=urlsplit(url)
+        if u.scheme!="https" or u.netloc not in HOSTS.get(platform,set()):
+            return None
+        return ENDPOINTS.get(platform,{}).get(u.path)
+    except (ValueError,TypeError):
+        return None
+
+def describe(data):
+    # Count only explicitly recognized array shapes. Never confuse a missing
+    # list with an empty list, and never store arbitrary keys or field values.
+    if not isinstance(data,dict):
+        return "invalid",None
+    status=data.get("status_code")
+    if type(status) is int and status!=0 or data.get("success") is False:
+        return "rejected",None
+    if type(data.get("code")) is int and data["code"]!=0:
+        return "rejected",None
+    for obj in (data,data.get("data")):
+        if not isinstance(obj,dict):
+            continue
+        for key in ("notice_list","notices","message_list","messageList"):
+            if isinstance(obj.get(key),list):
+                return key,min(len(obj[key]),100000)
+        if any(type(obj.get(k)) is int for k in ("unread_count","unreadCount","count")) or isinstance(obj.get("interactive_group"),list):
+            return "count_shape",None
+    return "unknown",None
+
+def xhs_events(category,payload,now=None):
+    """Recognize the documented XHS notification state shape, with explicit
+    snake-case API aliases. Do not guess identities, dates or notice types."""
+    now=int(time.time()) if now is None else now
+    if category not in ("mentions","likes","connections") or not isinstance(payload,dict):
+        return []
+    if payload.get("success") is False or payload.get("code",0)!=0:
+        return []
+    data=payload.get("data",payload)
+    if not isinstance(data,dict):
+        return []
+    rows=data.get("messageList",data.get("message_list"))
+    if not isinstance(rows,list):
+        return []
+    def string(value,limit):
+        return value.strip()[:limit] if isinstance(value,str) else ""
+    def ident(value):
+        return value if isinstance(value,str) and 0<len(value)<=160 and value.isprintable() and value.strip()==value else ""
+    def obj(row,*keys):
+        for key in keys:
+            if isinstance(row.get(key),dict):
+                return row[key]
+        return {}
+    events={}
+    for row in rows[:500]:
+        if not isinstance(row,dict):
+            continue
+        key=ident(row.get("id"))
+        stamp=row.get("time")
+        if type(stamp) is not int:
+            continue
+        if stamp>=10**12:
+            stamp//=1000
+        if not key or not now-30*86400<=stamp<=now+300:
+            continue
+        user=obj(row,"userInfo","user_info","user")
+        comment=obj(row,"commentInfo","comment_info")
+        item=obj(row,"itemInfo","item_info")
+        # Deleted or non-normal content is not surfaced.
+        if any(obj(x,"illegalInfo","illegal_info").get("illegalStatus",
+                obj(x,"illegalInfo","illegal_info").get("illegal_status","")) not in ("","NORMAL")
+               for x in (comment,item)):
+            continue
+        title=string(row.get("title"),300)
+        actor=string(user.get("nickname"),160)
+        body=string(comment.get("content"),2000)
+        if not title and not body:
+            continue
+        note_id=ident(item.get("id")) if item.get("type")=="note_info" else ""
+        events.setdefault(key,(key,category,stamp,actor,title,body,note_id,string(item.get("content"),300)))
+    return list(events.values())
+
+class InteractionProbe:
+    def __init__(self,path):
+        self.path=Path(path)
+        self.seen={}
+        self.next_tick=0.0
+        with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
+                http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
+                PRIMARY KEY(platform,account_id,category))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_event(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,event_id TEXT NOT NULL,
+                category TEXT NOT NULL,event_time INTEGER NOT NULL,actor TEXT NOT NULL,
+                title TEXT NOT NULL,body TEXT NOT NULL,note_id TEXT NOT NULL,note_title TEXT NOT NULL,
+                PRIMARY KEY(platform,account_id,event_id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
+
+    def list(self,source,platform="",account="",category="",offset=0):
+        from . import catalog
+        if platform not in ("","douyin","xhs") or category not in ("","mentions","likes","connections"):
+            raise ValueError("无效互动通知筛选")
+        account=str(account)
+        if account and (not account.isdecimal() or len(account)>18):
+            raise ValueError("无效账号")
+        accounts=[a for a in catalog.accounts(source) if a["platform"] in ENDPOINTS and a["status"]=="active"]
+        names={(a["platform"],a["id"]):a.get("alias") or a.get("nickname") or str(a["id"]) for a in accounts}
+        with closing(sqlite3.connect(self.path,timeout=2)) as db:
+            db.row_factory=sqlite3.Row
+            enabled=db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()
+            rows=db.execute("""SELECT * FROM interaction_event WHERE event_time>=?
+                AND (?='' OR platform=?) AND (?='' OR CAST(account_id AS TEXT)=?)
+                AND (?='' OR category=?) ORDER BY event_time DESC,event_id DESC LIMIT 2000""",
+                (int(time.time())-30*86400,platform,platform,account,account,category,category)).fetchall()
+            rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
+                  for row in rows if (row["platform"],row["account_id"]) in names]
+            status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
+                    for row in db.execute("SELECT * FROM interaction_probe ORDER BY stamp DESC LIMIT 500")
+                    if (row["platform"],row["account_id"]) in names]
+        offset=max(0,min(2000,int(offset)))
+        return {"enabled":bool(enabled and enabled[0]),"rows":rows[offset:offset+100],"has_more":len(rows)>offset+100,
+                "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
+                "observations":status}
+
+    def tick(self,logger):
+        if time.monotonic()<self.next_tick:
+            return
+        self.next_tick=time.monotonic()+15
+        # Only the Workbench process owns its rotating log. Log changed
+        # observations and keep response bodies out of exported diagnostics.
+        with closing(sqlite3.connect(self.path,timeout=.2)) as db:
+            rows=db.execute("SELECT platform,account_id,category,http_status,schema_kind,rows_count,stamp FROM interaction_probe WHERE stamp>=? ORDER BY stamp DESC LIMIT 500",(int(time.time())-7*86400,)).fetchall()
+        active=set()
+        for platform,account,category,status,schema,count,stamp in rows:
+            key=(platform,account,category)
+            if platform not in ENDPOINTS or category not in ENDPOINTS[platform].values() or type(account) is not int or account<=0:
+                continue
+            if schema not in ("invalid","rejected","unknown","notice_list","notices","message_list","messageList","count_shape"):
+                continue
+            if type(status) is not int or not 100<=status<=599 or (count is not None and (type(count) is not int or not 0<=count<=100000)):
+                continue
+            if type(stamp) is not int or not 0<stamp<=time.time()+5:
+                continue
+            active.add(key)
+            signature=(status,schema,count)
+            if self.seen.get(key)==signature:
+                continue
+            self.seen[key]=signature
+            logger.info("interaction detail %s",json.dumps({"platform":platform,"account_id":account,"category":category,
+                "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp},separators=(",",":")))
+        self.seen={k:v for k,v in self.seen.items() if k in active}
+
+def save_observation(path,platform,account,category,status,schema,count,events=()):
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
+            # Recheck existing comment-receive opt-in immediately before
+            # persistence. No additional permissions or configuration writes.
+            enabled=db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()
+            if enabled!=(1,):
+                return
+            db.execute("""INSERT INTO interaction_probe VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(platform,account_id,category) DO UPDATE SET
+                http_status=excluded.http_status,schema_kind=excluded.schema_kind,
+                rows_count=excluded.rows_count,stamp=excluded.stamp""",
+                (platform,account,category,status,schema,count,int(time.time())))
+            if platform=="xhs" and status==200 and events:
+                db.executemany("""INSERT OR IGNORE INTO interaction_event VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                               [(platform,account,*event) for event in events[:500]])
+                db.execute("DELETE FROM interaction_event WHERE event_time<?",(int(time.time())-30*86400,))
+                db.execute("""DELETE FROM interaction_event WHERE rowid IN (
+                    SELECT rowid FROM interaction_event WHERE platform=? AND account_id=?
+                    ORDER BY event_time DESC,rowid DESC LIMIT -1 OFFSET 2000)""",(platform,account))
+    except (OSError,ValueError,sqlite3.Error):
+        return
+
+def attach(context,identity):
+    path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
+    platform=getattr(identity,"platform",None)
+    account=getattr(identity,"account_id",None)
+    if not path or platform not in ENDPOINTS or type(account) is not int or account<=0:
+        return
+    try:
+        if context in _contexts:
+            return
+        pending=set()
+        # Restrict the source to native top-level first-party pages in this
+        # account-owned context. Do not inspect arbitrary third-party responses.
+        async def read(response,category):
+            try:
+                status=response.status
+                events=[]
+                if status!=200:
+                    schema,count="rejected",None
+                else:
+                    size=await response.header_value("content-length")
+                    if size and int(size)>MAX_BYTES:
+                        return
+                    raw=await asyncio.wait_for(response.body(),timeout=4)
+                    if len(raw)>MAX_BYTES:
+                        return
+                    payload=json.loads(raw)
+                    schema,count=describe(payload)
+                    if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
+                        events=xhs_events(category,payload)
+                save_observation(path,platform,account,category,status,schema,count,events)
+            except (Exception,):
+                return
+
+        def receive(response):
+            try:
+                category=classify(platform,response.url)
+                if category is None or len(pending)>=MAX_PENDING:
+                    return
+                req=response.request
+                if req.method!="GET" or req.resource_type not in ("fetch","xhr"):
+                    return
+                frame=req.frame
+                if frame!=frame.page.main_frame:
+                    return
+                page=urlsplit(frame.url)
+                if page.scheme!="https" or page.netloc!=PAGE_HOSTS[platform]:
+                    return
+                # Avoid reading response bodies entirely when disabled.
+                with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
+                    if db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()!=(1,):
+                        return
+                task=asyncio.create_task(read(response,category))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+            except Exception:
+                return
+
+        def close(*_):
+            for task in tuple(pending):
+                task.cancel()
+            pending.clear()
+        context.on("response",receive)
+        context.on("close",close)
+        _contexts[context]=True
+    except Exception:
+        # Diagnostic observer failure never affects the platform workflow.
+        return
+
+def transform(raw):
+    return transform_staged(raw,SHA,(EDITS,),PATH)
+
+def repair(source):
+    target=source_file(source,PATH)
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    changed,status=transform(raw)
+    return replace_source(target,raw,changed) if status=="applied" else status
