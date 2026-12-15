@@ -456,6 +456,9 @@ class NativeStatusTest(unittest.TestCase):
                 response.status=200
                 response.getheader.return_value="text/event-stream"
                 response.readline.side_effect=[b': keepalive\n',b'\n',
+                    b'data: {"type":"receiver_status","account_id":99,"status":"connected"}\n',b'\n',
+                    b'data: {"type":"receiver_stopped","account_id":99}\n',b'\n',
+                    b'data: {"type":"receiver_status","account_id":1,"status":"invalid"}\n',b'\n',
                     b'data: {"type":"receiver_status","account_id":1,"status":"connected"}\n',b'\n',
                     b'data: {"type":"receiver_status","account_id":1,"status":"reconnecting"}\n',b'\n',b'']
                 task.run(wb,1,threading.Event())
@@ -474,3 +477,17 @@ class ThreeDouyinStreamsTest(unittest.TestCase):
             task.workers={i:(threading.Event(),Mock()) for i in (2,4,6)}
             with patch("mediahub.inbox_realtime.time.monotonic",return_value=10000):
                 self.assertFalse(any(task.rotation_needed(i,0) for i in (2,4,6)))
+
+    def test_expected_rotation_is_waiting_not_transport_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task=InboxRealtime(Path(tmp)/"state.db")
+            wb=Mock();wb.stop_event.is_set.return_value=False;wb.upstream_port=12345
+            with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection,patch.object(task,"rotation_needed",return_value=True):
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.getheader.return_value="text/event-stream"
+                task.run(wb,1,threading.Event())
+            self.assertEqual(task.states[1]["state"],"waiting")
+            self.assertEqual(task.states[1]["native_status"],"unknown")
+            details=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list if call.args[0]=="detail %s"]
+            self.assertEqual((details[-1]["state"],details[-1]["exit_reason"]),("waiting","rotation"))
