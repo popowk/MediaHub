@@ -77,14 +77,17 @@ class BranchCleanupTest(unittest.TestCase):
 
     def test_followup_integration_allowlist_is_exact(self):
         self.assertEqual(cleanup.INTEGRATION_SHA,
-                         "9d5536c4e82d2d9c4e09907ed4001e61da675525")
+                         "14d0298651e4fd9eb2ddd0c5bfc2c7eeb63c85b2")
         self.assertEqual(cleanup.SUPERSEDED[39],
                          ("fix/xhs-status-request-scope",
                           "567076dea068ce9828178676952d9a512d09027d"))
         self.assertEqual(cleanup.SUPERSEDED[41],
                          ("chore/final-unused-import-cleanup",
                           "b8dd60f84317f980662936552c81b60c1e80e828"))
-        self.assertTrue({9,19}.isdisjoint(cleanup.SUPERSEDED))
+        self.assertNotIn(19,cleanup.SUPERSEDED)
+        self.assertEqual(cleanup.SUPERSEDED[9],("feat/inbox-historical-contacts","41b5a7724abdc780a57eb5f2fa149192e50118a3"))
+        self.assertEqual(cleanup.SUPERSEDED[149],("feat/xhs-passive-notification-counts","8ad7de5ce0c31e3b73c31ccd6ccfbdcccdaa09d0"))
+        self.assertEqual(cleanup.SUPERSEDED[153],("feat/local-contact-history-current","f92399b855c17a0eac016bf9dc7712eaeb2e4dce"))
         self.assertTrue({26,32}.issubset(cleanup.SUPERSEDED))
         self.assertEqual(cleanup.SUPERSEDED[70],("fix/dm-independent-endpoint-refill","d7671f41920871642b72261c21c4cb59e0917cdc"))
         self.assertTrue({68,69,70,71,72}.issubset(cleanup.SUPERSEDED))
