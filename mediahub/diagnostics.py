@@ -284,19 +284,23 @@ def display(detail):
 
 def task_detail(logger,task,stage,**fields):
     """Low-volume allowlisted task telemetry; never accept raw request text."""
-    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_collect","work_sync"):
+    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_collect","dm_realtime","dm_queue_scan","work_sync"):
         return
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return
     data={"task":task,"stage":stage}
-    for key in ("account_id","work_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due"):
+    for key in ("account_id","work_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed"):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
+    if type(fields.get("partial")) is bool:
+        data["partial"]=fields["partial"]
     for key,allowed in (
         ("platform",("douyin","xhs","shipinhao","kuaishou","tiktok")),
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
-        ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished")),
+        ("configured_mode",("api","browser","hybrid")),
+        ("remote_stage",("navigate","get-finder-username","get-history-msg","get-new-msg","get-session-info","normalize")),
+        ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled")),
     ):
         value=fields.get(key)
         if isinstance(value,str) and value in allowed:
