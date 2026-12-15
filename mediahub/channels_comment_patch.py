@@ -45,10 +45,10 @@ def request_ids(url, body):
 
 # Locate a read-only comment entry only inside a uniquely identified work.
 # Never infer an ID from visible text, a substring, list position or a title.
-ENTRY_SELECTOR='button, a, [role="button"], [class*="comment-count"], [class*="comment-btn"]'
+ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"]'
 ENTRY_MATCH=r"""(nodes, target) => {
     const keys = ['objectId','exportId','object_id','export_id'];
-    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid'];
+    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
@@ -61,50 +61,71 @@ ENTRY_MATCH=r"""(nodes, target) => {
         return out;
     };
     const indexes=[];
-    if(nodes.length>800)return indexes;
+    let controls=0, unscoped=0, conflicts=0;
+    if(nodes.length>800)return {indexes,controls,unscoped,conflicts,overflow:true};
     for(let i=0;i<nodes.length;i++){
-        const node=nodes[i], label=(node.innerText||node.getAttribute('aria-label')||'').trim();
+        const node=nodes[i], label=(node.innerText||'').trim();
         const classes=String(node.getAttribute('class')||'');
-        const knownLabel=/^(评论|评论管理|评论\s*\d+|\d+\s*评论)$/.test(label);
+        const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
+        const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
         const knownClass=/(^|\s)[\w-]*comment-(count|btn)[\w-]*(\s|$)/.test(classes);
         if(!knownLabel && !(knownClass && /^\d*$/.test(label)))continue;
         if(node.matches(':disabled,[aria-disabled="true"]')||!node.getClientRects().length)continue;
-        let scope=node;
+        controls++;
+        let scope=node, scoped=false;
         for(let depth=0;scope&&depth<6;depth++,scope=scope.parentElement){
             if(scope.matches('body,html,main,table,tbody,ul,ol'))break;
             const ids=objectIds(scope);
-            const descendants=scope.querySelectorAll('a[href],[data-object-id],[data-export-id],[data-objectid],[data-exportid]');
+            const descendants=scope.querySelectorAll('a[href],'+attrs.map(a=>'['+a+']').join(','));
             if(descendants.length>60)break;
             for(const child of descendants)for(const v of objectIds(child))ids.add(v);
             if(ids.size){
+                scoped=true;
                 if(ids.size===1&&ids.has(target))indexes.push(i);
+                else conflicts++;
                 break;
             }
         }
+        if(!scoped)unscoped++;
     }
-    return indexes;
+    return {indexes:indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
+        nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false};
 }"""
 
 async def open_scoped_entry(page, target, click):
     if not scalar(target):
         return "missing"
     matches=[]
+    controls=unscoped=conflicts=0
+    incomplete=len(page.frames)>12
     for frame in page.frames[:12]:
         try:
             loc=frame.locator(ENTRY_SELECTOR)
-            indexes=await loc.evaluate_all(ENTRY_MATCH,target)
-            for index in indexes:
+            found=await loc.evaluate_all(ENTRY_MATCH,target)
+            controls+=found["controls"]
+            unscoped+=found["unscoped"]
+            conflicts+=found["conflicts"]
+            incomplete=incomplete or found["overflow"]
+            for index in found["indexes"]:
                 matches.append(loc.nth(index))
                 if len(matches)>1:
                     return "ambiguous"
         except Exception:
-            continue
+            incomplete=True
+    if incomplete:
+        return "scan_incomplete"
     if not matches:
+        if not controls:
+            return "no_control"
+        if unscoped:
+            return "unscoped"
+        if conflicts:
+            return "identity_mismatch"
         return "missing"
     candidate=matches[0]
     try:
         # Recheck identity immediately before clicking, since list DOM can move.
-        if await candidate.evaluate("(node,target)=>("+ENTRY_MATCH+")([node],target)",target)!=[0]:
+        if await candidate.evaluate("(node,target)=>("+ENTRY_MATCH+")([node],target).indexes",target)!=[0]:
             return "changed"
         if not await candidate.is_visible():
             return "changed"
@@ -213,8 +234,18 @@ class CommentCapture:
             return "视频号评论作品归属未确认"
         if self.entry_status=="opened":
             return "视频号已打开目标评论入口但未捕获评论响应"
-        if self.entry_status in ("missing","ambiguous","changed","click_failed"):
-            return "视频号评论入口未确认"
+        entry_errors={
+            "missing":"视频号评论入口未确认",
+            "no_control":"视频号评论入口未找到可见评论按钮",
+            "unscoped":"视频号评论入口缺少明确作品标识",
+            "identity_mismatch":"视频号评论入口作品标识不匹配",
+            "ambiguous":"视频号评论入口存在多个候选按钮",
+            "changed":"视频号评论入口点击前已变化",
+            "click_failed":"视频号评论入口点击失败",
+            "scan_incomplete":"视频号评论入口扫描不完整",
+        }
+        if self.entry_status in entry_errors:
+            return entry_errors[self.entry_status]
         return "未拦截到评论响应(若需采集公开作品评论及全量二级回复，请连接桌面微信 Finder CDP 协议通道)"
 
     def summary(self):
