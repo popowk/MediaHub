@@ -836,7 +836,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"互动通知","保存回复草稿")
                     self.response({"error":error_text(detail)},500)
                 return
-            if parts.path == "/api/interaction-inbox/mark":
+            if parts.path in ("/api/interaction-inbox/mark","/api/interaction-inbox/mark-batch"):
                 if access.lan:
                     self.response({"error":"仅本机可管理互动消息"},403)
                     return
@@ -844,8 +844,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
-                    self.response(workbench.interaction_probe.mark(workbench.source,data.get("platform"),
-                        data.get("account_id"),data.get("event_id"),data.get("handled")))
+                    if parts.path.endswith("/mark-batch"):
+                        self.response(workbench.interaction_probe.mark_batch(workbench.source,data.get("events"),data.get("handled")))
+                    else:
+                        self.response(workbench.interaction_probe.mark(workbench.source,data.get("platform"),
+                            data.get("account_id"),data.get("event_id"),data.get("handled")))
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
