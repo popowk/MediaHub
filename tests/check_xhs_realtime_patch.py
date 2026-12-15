@@ -321,7 +321,8 @@ def main(root):
     raw=(root/PROBE_PATH).read_bytes()
     patched,status=transform_probe(raw)
     assert status=="applied"
-    assert b"attach(ctx, identity)" in patched
+    assert patched.count(b"attach(ctx, identity)")==2
+    assert b"detach(self._contexts[old_key])" in patched
     assert transform_probe(patched)==(None,"already_fixed")
     assert transform_probe(raw+b"\n# unknown modification")==(None,"skipped_unrecognized_source")
     print("Native XHS, message API, macOS and video-channel compatibility verified")

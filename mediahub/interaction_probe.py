@@ -24,6 +24,12 @@ EDITS=((
     '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            return ctx',
     '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            from mediahub.interaction_probe import attach\n            attach(ctx, identity)\n            return ctx',
 ),)
+RESIDENT_EDITS=(
+    ('            if old_key not in self._contexts:\n                return False\n            if new_key in self._contexts:',
+     '            if old_key not in self._contexts:\n                return False\n            from mediahub.interaction_probe import detach\n            detach(self._contexts[old_key])\n            if new_key in self._contexts:'),
+    ('        if minimized:\n            pages = list(getattr(ctx, "pages", ()) or ())\n            if pages:\n                await self._set_chromium_window_state(ctx, pages[0], "minimized")',
+     '        from mediahub.interaction_probe import attach\n        attach(ctx, identity)\n        if minimized:\n            pages = list(getattr(ctx, "pages", ()) or ())\n            if pages:\n                await self._set_chromium_window_state(ctx, pages[0], "minimized")'),
+)
 ENDPOINTS={
     "douyin":{"/aweme/v1/web/notice/":"notifications","/aweme/v1/web/notice/count/":"unread_count"},
     "xhs":{"/api/sns/web/v1/you/mentions":"mentions","/api/sns/web/v1/you/likes":"likes",
@@ -313,6 +319,66 @@ class InteractionProbe:
         self.seen={k:v for k,v in self.seen.items() if k in active}
         return changed
 
+# Only read the already loaded native notification page. Never navigate, click,
+# refresh or request a notification endpoint from this observer.
+XHS_STATE_JS=r"""() => {
+ if(location.protocol!=="https:"||location.host!=="www.xiaohongshu.com"||location.pathname.replace(/\/$/,"")!=="/notification")return null;
+ const map=window.__INITIAL_STATE__?.notification?.notificationMap;
+ if(!map||typeof map!=="object")return null;
+ const str=(v,n)=>typeof v==="string"?v.slice(0,n):"";
+ const ident=v=>typeof v==="string"&&v.length<=160?v:"";
+ const status=o=>({illegalStatus:str(o?.illegalInfo?.illegalStatus,40)});
+ const out={};
+ for(const tab of ["mentions","likes","connections"]){
+  if(!Array.isArray(map[tab]?.messageList))continue;
+  out[tab]={messageList:map[tab].messageList.slice(0,100).filter(r=>r&&typeof r==="object").map(r=>{
+   const u=r.userInfo||r.user||{},c=r.commentInfo||{},i=r.itemInfo||{};
+   return {id:ident(r.id),time:Number.isSafeInteger(r.time)?r.time:null,title:str(r.title,300),
+    userInfo:{nickname:str(u.nickname,160)},commentInfo:{id:ident(c.id),content:str(c.content,2000),illegalInfo:status(c)},
+    itemInfo:{id:ident(i.id),type:str(i.type,40),content:str(i.content,300),illegalInfo:status(i)}};
+  })};
+ }
+ return out;
+}"""
+
+def notification_page(url):
+    try:
+        u=urlsplit(url)
+        return u.scheme=="https" and u.netloc=="www.xiaohongshu.com" and u.path.rstrip("/")=="/notification"
+    except (ValueError,TypeError):
+        return False
+
+def capture_enabled(path):
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
+            return db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()==(1,)
+    except (OSError,ValueError,sqlite3.Error):
+        return False
+
+async def sample_resident(context,path,account,active,seen):
+    if not active() or not capture_enabled(path):
+        seen.clear()
+        return
+    for page in list(context.pages)[:12]:
+        if not active():
+            return
+        if page.is_closed() or not notification_page(page.url):
+            continue
+        try:
+            state=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=3)
+            if not active() or not notification_page(page.url) or not isinstance(state,dict):
+                continue
+            for category in ("mentions","likes","connections"):
+                if category not in state:
+                    continue
+                events=xhs_events(category,state[category])
+                signature=tuple(events)
+                if events and seen.get(category)!=signature:
+                    if save_observation(path,"xhs",account,category,None,None,None,events) is True:
+                        seen[category]=signature
+        except (Exception,):
+            continue
+
 def save_observation(path,platform,account,category,status,schema,count,events=()):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
@@ -320,12 +386,15 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
             enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
             if enabled!=(1,):
                 return
-            db.execute("""INSERT INTO interaction_probe VALUES(?,?,?,?,?,?,?)
-                ON CONFLICT(platform,account_id,category) DO UPDATE SET
-                http_status=excluded.http_status,schema_kind=excluded.schema_kind,
-                rows_count=excluded.rows_count,stamp=excluded.stamp""",
-                (platform,account,category,status,schema,count,int(time.time())))
-            if platform=="xhs" and status==200 and events:
+            # A DOM snapshot is not an HTTP observation. Do not invent a
+            # successful HTTP status or overwrite genuine transport diagnostics.
+            if status is not None:
+                db.execute("""INSERT INTO interaction_probe VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(platform,account_id,category) DO UPDATE SET
+                    http_status=excluded.http_status,schema_kind=excluded.schema_kind,
+                    rows_count=excluded.rows_count,stamp=excluded.stamp""",
+                    (platform,account,category,status,schema,count,int(time.time())))
+            if platform=="xhs" and status in (None,200) and events:
                 db.executemany("""INSERT INTO interaction_event
                     (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
@@ -335,8 +404,17 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                 db.execute("""DELETE FROM interaction_event WHERE rowid IN (
                     SELECT rowid FROM interaction_event WHERE platform=? AND account_id=?
                     ORDER BY event_time DESC,rowid DESC LIMIT -1 OFFSET 2000)""",(platform,account))
+        return True
     except (OSError,ValueError,sqlite3.Error):
-        return
+        return False
+
+def detach(context):
+    try:
+        old=_contexts.pop(context,None)
+        if old:
+            old[1]()
+    except Exception:
+        pass
 
 def attach(context,identity):
     path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
@@ -345,9 +423,24 @@ def attach(context,identity):
     if not path or platform not in ENDPOINTS or type(account) is not int or account<=0:
         return
     try:
-        if context in _contexts:
+        previous=_contexts.get(context)
+        identity_key=(platform,account)
+        if previous and previous[0]==identity_key:
             return
+        detach(context)
         pending=set()
+        active=True
+        resident_task=None
+        def is_active():
+            return active
+        async def resident_loop():
+            seen={}
+            while active:
+                try:
+                    await sample_resident(context,path,account,is_active,seen)
+                except Exception:
+                    pass
+                await asyncio.sleep(30)
         # Restrict the source to native top-level first-party pages in this
         # account-owned context. Do not inspect arbitrary third-party responses.
         async def read(response,category):
@@ -367,14 +460,15 @@ def attach(context,identity):
                     schema,count=describe(payload)
                     if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
                         events=xhs_events(category,payload)
-                save_observation(path,platform,account,category,status,schema,count,events)
+                if active:
+                    save_observation(path,platform,account,category,status,schema,count,events)
             except (Exception,):
                 return
 
         def receive(response):
             try:
                 category=classify(platform,response.url)
-                if category is None or len(pending)>=MAX_PENDING:
+                if not active or category is None or len(pending)>=MAX_PENDING:
                     return
                 req=response.request
                 if req.method!="GET" or req.resource_type not in ("fetch","xhr"):
@@ -386,9 +480,8 @@ def attach(context,identity):
                 if page.scheme!="https" or page.netloc!=PAGE_HOSTS[platform]:
                     return
                 # Avoid reading response bodies entirely when disabled.
-                with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
-                    if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
-                        return
+                if not capture_enabled(path):
+                    return
                 task=asyncio.create_task(read(response,category))
                 pending.add(task)
                 task.add_done_callback(pending.discard)
@@ -396,18 +489,29 @@ def attach(context,identity):
                 return
 
         def close(*_):
+            nonlocal active
+            active=False
             for task in tuple(pending):
                 task.cancel()
             pending.clear()
+            if resident_task is not None:
+                resident_task.cancel()
+            for event,handler in (("response",receive),("close",close)):
+                try:
+                    context.remove_listener(event,handler)
+                except Exception:
+                    pass
         context.on("response",receive)
         context.on("close",close)
-        _contexts[context]=True
+        _contexts[context]=(identity_key,close)
+        if platform=="xhs":
+            resident_task=asyncio.create_task(resident_loop())
     except Exception:
         # Diagnostic observer failure never affects the platform workflow.
         return
 
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,),PATH)
+    return transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

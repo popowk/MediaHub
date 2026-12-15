@@ -154,3 +154,36 @@ class InteractionProbeTest(unittest.TestCase):
                 self.assertIn("账号甲",send.call_args.args[1])
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT state FROM interaction_delivery").fetchall(),[("uncertain",)])
+
+    def test_resident_page_state_without_navigation_or_http_status(self):
+        import asyncio,time
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from mediahub.interaction_probe import sample_resident,notification_page
+        now=int(time.time())
+        self.assertFalse(notification_page("https://www.xiaohongshu.com.evil/notification"))
+        self.assertFalse(notification_page("https://www.xiaohongshu.com/explore"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            page=Mock()
+            page.url="https://www.xiaohongshu.com/notification"
+            page.is_closed.return_value=False
+            page.evaluate=AsyncMock(return_value={"connections":{"messageList":[
+                {"id":"n1","time":now,"title":"关注了你","user":{"nickname":"甲"}}]}})
+            context=SimpleNamespace(pages=[page])
+            seen={}
+            asyncio.run(sample_resident(context,path,5,lambda:True,seen))
+            page.evaluate.assert_not_awaited()
+            probe.configure(True)
+            asyncio.run(sample_resident(context,path,5,lambda:True,seen))
+            asyncio.run(sample_resident(context,path,5,lambda:True,seen))
+            self.assertEqual(page.evaluate.await_count,2)
+            page.goto.assert_not_called()
+            page.reload.assert_not_called()
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM interaction_event").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT count(*) FROM interaction_probe").fetchone()[0],0)
+            probe.configure(False)
+            asyncio.run(sample_resident(context,path,5,lambda:True,seen))
+            self.assertFalse(seen)
