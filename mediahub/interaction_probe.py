@@ -454,7 +454,9 @@ async def sample_resident(context,path,account,active,seen):
     if not active() or not capture_enabled(path):
         seen.clear()
         return
-    for page in list(context.pages)[:12]:
+    count_seen=False
+    pages=sorted(list(context.pages)[:12],key=lambda page:not notification_page(page.url))
+    for page in pages:
         if not active():
             return
         if page.is_closed() or not count_page(page.url):
@@ -464,10 +466,11 @@ async def sample_resident(context,path,account,active,seen):
             if not active() or not count_page(page.url) or not isinstance(state,dict):
                 continue
             counts=state.get("counts")
-            if isinstance(counts,dict):
-                signature=tuple(sorted((k,v) for k,v in counts.items() if type(v) is int))
+            if not count_seen and isinstance(counts,dict):
+                signature=tuple(sorted((k,v) for k,v in counts.items() if k in ("mentions","likes","connections","unreadCount") and type(v) is int and 0<=v<=1000000))
+                count_seen=bool(signature)
                 previous=seen.get("counts")
-                if not previous or previous[0]!=signature or time.monotonic()-previous[1]>=300:
+                if signature and (not previous or previous[0]!=signature or time.monotonic()-previous[1]>=300):
                     if save_unread(path,account,counts):
                         seen["counts"]=(signature,time.monotonic())
             if not notification_page(page.url):
