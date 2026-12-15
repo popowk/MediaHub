@@ -125,3 +125,31 @@ class InteractionProbeTest(unittest.TestCase):
                 self.assertTrue(probe.tick(logger))
             probe.next_tick=0
             self.assertFalse(probe.tick(logger))
+
+    def test_optional_interaction_delivery_opt_in_scope_and_uncertain_dedup(self):
+        import time,threading
+        from types import SimpleNamespace
+        from unittest.mock import patch,Mock
+        from mediahub.notifications import Notifications
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            n=Notifications()
+            n.add("bot","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="xhs",account="5")
+            wb=SimpleNamespace(notifications=n,source=None,stop_event=threading.Event(),logger=Mock())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.configure_interaction("bot","likes",True)
+            for account in (5,6):
+                for category in ("likes","connections"):
+                    events=xhs_events(category,{"messageList":[{"id":category,"time":now-1,"title":"互动"}]},now)
+                    save_observation(path,"xhs",account,category,200,"messageList",1,events)
+            with patch("mediahub.catalog.accounts",return_value=[{"id":5,"platform":"xhs","status":"active","nickname":"账号甲"},{"id":6,"platform":"xhs","status":"active"}]),patch("mediahub.notifications.deliver",side_effect=TimeoutError) as send:
+                probe.deliver_optional(wb)
+                probe.deliver_optional(wb)
+                send.assert_called_once()
+                self.assertIn("账号甲",send.call_args.args[1])
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT state FROM interaction_delivery").fetchall(),[("uncertain",)])

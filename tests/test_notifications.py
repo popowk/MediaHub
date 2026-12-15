@@ -68,3 +68,19 @@ class NotificationTest(unittest.TestCase):
                     ding+"&sign=untrusted",ding+"#frag"):
             with self.assertRaises(ValueError):
                 validate_url(bad,"dingtalk")
+
+    def test_independent_interaction_routes_and_scope_changes(self):
+        n=Notifications()
+        url="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+        n.add("a",url,platform="xhs",account="2")
+        n.configure_interaction("a","likes",True)
+        first=n.interaction_routes()[0][2]["id"]
+        n.configure_interaction("a","connections",True)
+        self.assertEqual(n.interaction_routes()[0][2]["id"],first)
+        self.assertEqual(n.public()[0]["interaction_categories"],["connections","likes"])
+        n.add("a",url,dm_enabled=True,platform="xhs",account="2")
+        self.assertEqual(n.interaction_routes()[0][2]["id"],first)
+        n.add("a",url,platform="xhs",account="3")
+        self.assertIsNone(n.interaction_target("a","likes",first))
+        n.configure_interaction("a","likes",False)
+        self.assertEqual(n.public()[0]["interaction_categories"],["connections"])

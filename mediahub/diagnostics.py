@@ -284,7 +284,7 @@ def display(detail):
 
 def task_detail(logger,task,stage,**fields):
     """Low-volume allowlisted task telemetry; never accept raw request text."""
-    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_send","dm_collect","dm_realtime","dm_queue_scan","work_sync"):
+    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_send","dm_collect","dm_realtime","dm_queue_scan","work_sync","interaction_delivery"):
         return
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return

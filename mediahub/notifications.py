@@ -112,11 +112,45 @@ class Notifications:
                 self.persist(targets)
         return self.public()
 
+    def configure_interaction(self,name,category,enabled):
+        if not isinstance(name,str) or category not in ("likes","connections") or type(enabled) is not bool:
+            raise ValueError("无效互动推送设置")
+        with self.lock:
+            if name not in self.targets:
+                raise ValueError("推送目标不存在")
+            targets=dict(self.targets)
+            item=dict(targets[name])
+            routes=dict(item.get("interaction_routes") or {})
+            if enabled and item.get("platform","") not in ("","xhs","douyin"):
+                raise ValueError("当前平台不支持互动通知")
+            if enabled and category not in routes:
+                routes[category]={"id":uuid.uuid4().hex,"enabled_at":time.time()}
+            elif not enabled:
+                routes.pop(category,None)
+            item["interaction_routes"]=routes
+            targets[name]=item
+            self.persist(targets)
+        return self.public()
+
+    def interaction_routes(self):
+        with self.lock:
+            return [(name,category,dict(route),item.get("platform",""),item.get("account",""))
+                    for name,item in self.targets.items()
+                    for category,route in (item.get("interaction_routes") or {}).items()
+                    if category in ("likes","connections") and isinstance(route,dict)]
+
+    def interaction_target(self,name,category,route_id):
+        with self.lock:
+            item=self.targets.get(name)
+            route=(item.get("interaction_routes") or {}).get(category) if item else None
+            return dict(item) if route and route.get("id")==route_id else None
+
     def public(self):
         with self.lock:
             return [{"name": name, "provider":item.get("provider","feishu"), "signed": bool(item["secret"]),
                      "dm_enabled": bool(item.get("dm_enabled")), "comment_enabled":bool(item.get("comment_enabled")), "platform": item.get("platform", ""),
-                     "account": item.get("account", ""), "secure_storage": self.secure_storage}
+                     "account": item.get("account", ""), "secure_storage": self.secure_storage,
+                     "interaction_categories":sorted(k for k in (item.get("interaction_routes") or {}) if k in ("likes","connections"))}
                     for name, item in self.targets.items()]
 
     def add(self, name, url, secret="", dm_enabled=False, platform="", account="", provider="feishu"):
@@ -145,6 +179,10 @@ class Notifications:
                 route.update(comment_enabled=True,
                     comment_route_id=previous.get("comment_route_id") if same_comment and previous.get("comment_route_id") else uuid.uuid4().hex,
                     comment_enabled_at=previous.get("comment_enabled_at",time.time()) if same_comment else time.time())
+            if previous.get("interaction_routes") and platform in ("","douyin","xhs"):
+                same_interaction=all(previous.get(k)==route.get(k) for k in ("url","secret","platform","account")) and previous.get("provider","feishu")==provider
+                route["interaction_routes"]={k:(dict(v) if same_interaction else {"id":uuid.uuid4().hex,"enabled_at":time.time()})
+                    for k,v in previous["interaction_routes"].items() if k in ("likes","connections")}
             targets[name] = route
             self.persist(targets)
         return self.public()

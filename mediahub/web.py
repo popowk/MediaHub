@@ -278,6 +278,11 @@ class Workbench:
                 detail=log_error(self.logger,exc,"作品评论","评论通知检查")
                 task_detail(self.logger,"comment_delivery","failed",incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started)*1000))
+            try:
+                exhausted=(self.interaction_probe.deliver_optional(self) is True) or exhausted
+            except Exception as exc:
+                detail=log_error(self.logger,exc,"互动通知","互动通知发送检查")
+                task_detail(self.logger,"interaction_delivery","failed",incident=detail.get("incident"),state="uncertain")
             if self.stop_event.wait(1):
                 break
             # A full batch can leave queued comments. Recheck after a bounded
@@ -844,6 +849,22 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"互动通知","保存接收设置")
+                    self.response({"error":error_text(detail)},500)
+                return
+            if parts.path == "/api/notifications/interactions":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动推送"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.notifications.configure_interaction(data.get("name"),data.get("category"),data.get("enabled")))
+                    workbench.comment_notify_wake.set()
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存推送设置")
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/notifications/comments":

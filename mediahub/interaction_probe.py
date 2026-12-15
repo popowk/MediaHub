@@ -123,6 +123,7 @@ class InteractionProbe:
         self.seen={}
         self.next_tick=0.0
         self.event_signature=None
+        self.route_offset=0
         with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
@@ -142,6 +143,85 @@ class InteractionProbe:
             db.execute("CREATE INDEX IF NOT EXISTS interaction_comment ON interaction_event(platform,account_id,note_id,comment_id)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
             db.execute("INSERT OR IGNORE INTO interaction_config VALUES(1,0)")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_delivery(
+                route_id TEXT NOT NULL,platform TEXT NOT NULL,account_id INTEGER NOT NULL,event_id TEXT NOT NULL,
+                category TEXT NOT NULL,target TEXT NOT NULL,stamp INTEGER NOT NULL,state TEXT NOT NULL,
+                PRIMARY KEY(route_id,platform,account_id,event_id))""")
+
+    def deliver_optional(self,wb):
+        from . import catalog
+        from .notifications import deliver,beijing_time,PLATFORM_NAMES
+        from .diagnostics import record,task_detail
+        routes=wb.notifications.interaction_routes()
+        if not routes or wb.stop_event.is_set():
+            return False
+        names={(a["platform"],a["id"]):a.get("alias") or a.get("nickname") or "未命名账号"
+               for a in catalog.accounts(wb.source) if a["status"]=="active"}
+        now=int(time.time())
+        budget=5
+        start=self.route_offset%len(routes)
+        self.route_offset=(start+1)%len(routes)
+        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            db.execute("DELETE FROM interaction_delivery WHERE stamp<?",(now-7*86400,))
+        for name,category,route,platform,account in routes[start:]+routes[:start]:
+            if not budget or wb.stop_event.is_set():
+                break
+            route_id=route.get("id")
+            enabled_at=route.get("enabled_at")
+            if not route_id or type(enabled_at) not in (int,float):
+                continue
+            with closing(sqlite3.connect(self.path,timeout=2)) as db:
+                db.row_factory=sqlite3.Row
+                rows=db.execute("""SELECT e.* FROM interaction_event e
+                    WHERE e.category=? AND e.event_time>? AND e.event_time<=? AND e.handled_at IS NULL
+                    AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
+                    AND NOT EXISTS (SELECT 1 FROM interaction_delivery d WHERE d.route_id=? AND d.platform=e.platform
+                        AND d.account_id=e.account_id AND d.event_id=e.event_id)
+                    ORDER BY e.event_time,e.rowid LIMIT 20""",
+                    (category,max(now-3600,enabled_at),now,platform,platform,account,account,route_id)).fetchall()
+            for event in rows:
+                if not budget or wb.stop_event.is_set():
+                    break
+                key=(event["platform"],event["account_id"])
+                if key not in names:
+                    continue
+                target=wb.notifications.interaction_target(name,category,route_id)
+                if target is None:
+                    break
+                with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+                    db.execute("BEGIN IMMEDIATE")
+                    enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+                    if not enabled or not enabled[0]:
+                        return False
+                    claimed=db.execute("""INSERT OR IGNORE INTO interaction_delivery
+                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain' FROM interaction_event
+                        WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL""",
+                        (route_id,name,now,*key,event["event_id"],category)).rowcount
+                if not claimed:
+                    continue
+                budget-=1
+                state="uncertain"
+                incident=None
+                started=time.monotonic()
+                try:
+                    message=("MediaHub 新互动提醒\n平台："+PLATFORM_NAMES[event["platform"]]+
+                        "\n账号："+str(names[key])[:100]+"\n客户："+(event["actor"] or "未知客户")[:100]+
+                        "\n时间（北京时间）："+beijing_time(event["event_time"])+
+                        "\n互动内容："+event["title"][:300]+
+                        ("\n作品："+event["note_title"][:160] if event["note_title"] else ""))
+                    deliver(target,message)
+                    state="sent"
+                except Exception as exc:
+                    incident=record(wb.logger,exc,"互动通知","发送结果未确认",platform=event["platform"],
+                                    account=str(event["account_id"]),stage="interaction_delivery").get("incident")
+                finally:
+                    with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+                        db.execute("UPDATE interaction_delivery SET state=? WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
+                                   (state,route_id,*key,event["event_id"]))
+                    task_detail(wb.logger,"interaction_delivery","finished",platform=event["platform"],account_id=event["account_id"],
+                                incident=incident,state=state,elapsed_ms=round((time.monotonic()-started)*1000),
+                                delay_seconds=max(0,int(time.time()-event["event_time"])))
+        return budget==0
 
     def configure(self,enabled):
         if type(enabled) is not bool:
