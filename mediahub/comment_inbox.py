@@ -84,8 +84,12 @@ class CommentInbox:
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            candidate=self.next_work(wb.source,time.time())
-            if candidate and not wb.stop_event.is_set() and self.enabled():
+            now=time.time()
+            candidates=[w for w in self.list(wb.source)["works"] if w["next_due"]<=now
+                and (w["scan_state"]!="collected" or w["count_changed"])]
+            candidates.sort(key=lambda w:(not w["count_changed"],w["next_due"],-(w["create_time"] or 0)))
+            if candidates and not wb.stop_event.is_set() and self.enabled():
+                candidate=candidates[0]
                 self.sync(wb,candidate["work_id"])
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
