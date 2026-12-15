@@ -37,6 +37,9 @@ class CommentInbox:
             db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
                 PRIMARY KEY(platform,account_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_account_turn(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,started REAL NOT NULL,
+                PRIMARY KEY(platform,account_id))""")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO comment_inbox_config VALUES(1,0)")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_baseline(id INTEGER PRIMARY KEY CHECK(id=1),started REAL NOT NULL)")
@@ -89,8 +92,26 @@ class CommentInbox:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
             candidate=self.next_work(wb.source,time.time())
-            if candidate and not wb.stop_event.is_set() and self.enabled():
-                self.sync(wb,candidate["work_id"])
+            seen=set()
+            # Keep the existing global first selection. Then give up to three
+            # distinct Douyin accounts one guarded read each in this round.
+            # Requests remain sequential; never bypass per-account or per-work
+            # cooldowns, and stop the round on uncertain transport failure.
+            while candidate and not wb.stop_event.is_set() and self.enabled():
+                is_douyin=candidate["platform"]=="douyin"
+                if is_douyin:
+                    if candidate["account_id"] in seen:
+                        break
+                    seen.add(candidate["account_id"])
+                started=time.monotonic()
+                result=self.sync(wb,candidate["work_id"])
+                if isinstance(result,dict) and result.get("state") in ("busy","unavailable","failed"):
+                    break
+                if len(seen)>=3 or not wb.upstream_status.status(max_age=2)["ready"]:
+                    break
+                candidate=self.next_work(wb.source,time.time(),douyin_only=True,exclude_accounts=tuple(sorted(seen)))
+                if candidate and candidate["platform"]!="douyin":
+                    break
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
                      "work_id":candidate.get("work_id")} if isinstance(candidate,dict) else {}
@@ -102,7 +123,7 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
-    def next_work(self,source,now):
+    def next_work(self,source,now,*,douyin_only=False,exclude_accounts=()):
         """Select from the full local catalog, not the 200 rows displayed in UI."""
         source=Path(source).resolve()
         if not source.is_file():
@@ -116,11 +137,16 @@ class CommentInbox:
             # Prioritize changed counts across all accounts, even on old
             # works outside the visible list. Periodically reconcile recent
             # successful works with unchanged counts (e.g. replaced comments).
-            # One scheduled request per turn; preserve the persisted cooldown.
+            # One request per distinct Douyin account per round. Persist the
+            # actual last dispatch across restarts; manual reads also count.
+            excluded=tuple(exclude_accounts[:3])+(0,)*(3-len(exclude_accounts[:3]))
             row=db.execute("""SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
+                LEFT JOIN mh.comment_account_turn turn ON turn.platform=w.platform AND turn.account_id=w.account_id
                 WHERE (w.comment_count>0 OR s.seen_count>0)
+                  AND (?=0 OR w.platform='douyin')
+                  AND (w.platform<>'douyin' OR (w.account_id NOT IN (?,?,?) AND COALESCE(turn.started,0)<=?))
                   AND COALESCE(s.due,0)<=?
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
@@ -132,8 +158,9 @@ class CommentInbox:
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
+                    CASE WHEN w.platform='douyin' THEN COALESCE(turn.started,0) ELSE 0 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now,now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+                ("","",int(douyin_only),*excluded,now-300,now,now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -285,6 +312,9 @@ class CommentInbox:
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
                            (*key,now+3600,row[1] if row else None,"uncertain"))
+                db.execute("INSERT INTO comment_account_turn VALUES(?,?,?) "
+                           "ON CONFLICT(platform,account_id) DO UPDATE SET started=excluded.started",
+                           (w["platform"],w["account_id"],now))
             if wb.stop_event.is_set():
                 task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
                 return {"state":"unavailable"}
