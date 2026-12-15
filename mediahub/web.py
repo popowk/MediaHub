@@ -108,7 +108,7 @@ class Workbench:
         self.logs = Logs(log_path)
         if not self.logger.handlers:
             handler = RotatingFileHandler(log_path / "workbench.log", maxBytes=1048576,
-                                          backupCount=5, encoding="utf-8")
+                                          backupCount=20, encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             self.logger.addHandler(handler)
         self.worker = threading.Thread(target=self.loop, daemon=True)
