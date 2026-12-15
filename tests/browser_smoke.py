@@ -882,11 +882,17 @@ def main():
                 page.wait_for_function("!interactionPending")
                 expect(page.locator("#interaction-status")).to_contain_text("待处理 1")
                 row=page.locator("#interaction-rows tr").first
+                page.locator("#interaction-select-page").check()
+                expect(page.locator("#interaction-selection")).to_have_text("已选1条")
+                expect(page.locator("#interaction-batch-done")).to_be_enabled()
                 row.evaluate("(node)=>node.dataset.refreshProbe='retained'")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url):
                     page.locator("#interaction-refresh").click()
                 page.wait_for_function("!interactionPending")
                 expect(row).to_have_attribute("data-refresh-probe","retained")
+                expect(page.locator("#interaction-select-page")).to_be_checked()
+                page.locator("#interaction-select-page").uncheck()
+                expect(page.locator("#interaction-batch-done")).to_be_disabled()
                 page.locator("#interaction-rows").get_by_role("button",name="回复草稿").click()
                 expect(page.locator("#comment-reply-panel")).to_be_visible()
                 expect(page.locator("#comment-draft-content")).to_have_value("本地回复草稿")
