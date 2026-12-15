@@ -39,6 +39,7 @@ class CommentNotifications:
         return sqlite3.connect(self.path,timeout=5)
 
     def tick(self,wb):
+        """Return whether the bounded batch budget was exhausted."""
         if wb.stop_event.is_set() or not wb.source.is_file():
             return
         routes=wb.notifications.comment_routes()
@@ -55,7 +56,7 @@ class CommentNotifications:
         self.route_offset=(start+1)%len(ordered)
         for name,route in ordered[start:]+ordered[:start]:
             if not budget or wb.stop_event.is_set():
-                return
+                return not budget
             route_id=route.get("comment_route_id")
             enabled_at=route.get("comment_enabled_at")
             if not route_id or type(enabled_at) not in (int,float):
@@ -90,7 +91,7 @@ class CommentNotifications:
                     (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
             for c in rows:
                 if not budget or wb.stop_event.is_set():
-                    return
+                    return not budget
                 target=wb.notifications.comment_target(name,route_id)
                 if target is None:
                     break
@@ -127,3 +128,4 @@ class CommentNotifications:
                         db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?
                             WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
                             (state,time.time(),elapsed,*key))
+        return not budget
