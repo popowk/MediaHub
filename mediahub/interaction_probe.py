@@ -295,10 +295,12 @@ class InteractionProbe:
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
         return {"target":target,"draft":row[0] if row else ""}
 
-    def list(self,source,platform="",account="",category="",offset=0):
+    def list(self,source,platform="",account="",category="",offset=0,state=""):
         from . import catalog
         if platform not in ("","douyin","xhs") or category not in ("","mentions","likes","connections"):
             raise ValueError("无效互动通知筛选")
+        if state not in ("","pending","handled"):
+            raise ValueError("无效互动处理状态")
         account=str(account)
         if account and (not account.isdecimal() or len(account)>18):
             raise ValueError("无效账号")
@@ -317,15 +319,18 @@ class InteractionProbe:
                 AND (?='' OR e.category=?)"""
             params=(int(time.time())-30*86400,platform,platform,account,account,category,category)
             offset=max(0,min(2**63-1,int(offset)))
-            pending=db.execute("SELECT COUNT(*)"+scope+" AND e.handled_at IS NULL",params).fetchone()[0]
-            rows=db.execute("SELECT e.*"+scope+
+            total,pending=db.execute("SELECT COUNT(*),COUNT(CASE WHEN e.handled_at IS NULL THEN 1 END)"+scope,params).fetchone()
+            filtered= pending if state=="pending" else total-pending if state=="handled" else total
+            offset=min(offset,max(0,((filtered-1)//100)*100))
+            condition={"":"", "pending":" AND e.handled_at IS NULL", "handled":" AND e.handled_at IS NOT NULL"}[state]
+            rows=db.execute("SELECT e.*"+scope+condition+
                 " ORDER BY e.event_time DESC,e.event_id DESC,e.platform,e.account_id LIMIT 101 OFFSET ?",(*params,offset)).fetchall()
             rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]} for row in rows]
             status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
                     for row in db.execute("""SELECT p.* FROM interaction_probe p JOIN active_interaction_accounts a
                         ON a.platform=p.platform AND a.account_id=p.account_id ORDER BY p.stamp DESC LIMIT 500""")]
         return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,
-                "pending":pending,
+                "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
 
