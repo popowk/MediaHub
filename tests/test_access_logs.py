@@ -86,14 +86,17 @@ class AccessLogsTest(unittest.TestCase):
             root=Path(tmp)
             normal="2026 INFO sync done"
             detail="2026 INFO detail "+args[1]
-            failure='2026 ERROR failure {"incident":"abc"}'
+            failure='2026 ERROR failure {"incident":"abcdef123456","stack":[{"file":"inbox_sync.py","line":42}]}'
+            unrelated='2026 ERROR failure {"incident":"111111111111","stack":[]}'
             trace='2026 WARNING HTTP trace {"status":502}'
-            (root/"workbench.log").write_text("\n".join((normal,detail,failure,trace))+"\n",encoding="utf-8")
+            (root/"workbench.log").write_text("\n".join((normal,detail,failure,unrelated,trace))+"\n",encoding="utf-8")
             logs=Logs(root)
             self.assertEqual(logs.read(mode="normal"),[trace,failure,normal])
             self.assertEqual(logs.read(mode="detail"),[trace,failure,detail])
             self.assertEqual(logs.read("douyin","INFO",mode="detail"),[detail])
             self.assertEqual(logs.read(mode="detail",task="comment_collect"),[detail])
+            self.assertEqual(logs.read(mode="detail",task="comment_collect",level="ERROR"),[failure])
+            self.assertEqual(logs.read(mode="detail",task="comment_collect"),[failure,detail])
             self.assertEqual(logs.read(mode="detail",task="dm_collect"),[])
             self.assertEqual(logs.read(mode="all"),[trace,failure,detail,normal])
             with self.assertRaises(ValueError):
