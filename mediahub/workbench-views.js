@@ -32,10 +32,18 @@ async function commentsLoad(){
   $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
   $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
   for(const c of rows){
-   const row=tr(box,[commentTime(c.comment_time),(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),c.user_nickname||"未知评论人",c.text||"非文本评论",commentHandling[c.status]||"历史",""]);
+   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),commentHandling[c.status]||"历史",""]);
+   row.classList.add("comment-entry");
+   row.children[0].classList.add("comment-content");
+   row.children[1].classList.add("comment-author");
+   row.children[2].classList.add("comment-account");
+   row.children[3].classList.add("comment-work");
+   row.children[4].classList.add("comment-time");
+   row.children[5].classList.add("comment-status-cell");
+   row.children[6].classList.add("comment-actions");
    const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button","回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
   }
-  if(!rows.length)tr(box,["暂无匹配评论","—","—","—","—","—","—"]);
+  if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
   for(const w of data.works||[]){
    const row=tr(works,[(platforms[w.platform]||w.platform)+" / "+w.account_name,(w.title||w.item_id).slice(0,100),fmt(w.comment_count),(commentStates[w.scan_state]||"待检查")+(w.count_changed?" · 评论数变化":""),""]);
    const sync=el("button","同步评论");sync.type="button";sync.disabled=w.next_due>Date.now()/1000;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
@@ -55,7 +63,10 @@ async function openCommentDraft(c){
   const result=await postJSON("/api/comment-inbox/draft",{work_id:c.work_id,comment_id:c.comment_id});
   if(seq!==commentDraftSeq)return;
   const t=result.target;commentDraftTarget={...t,saved:result.draft};$("comment-reply-panel").hidden=false;
-  $("comment-draft-target").textContent=(platforms[t.platform]||t.platform)+" · "+t.account_name+" · "+(t.title||t.item_id)+" · "+(t.user_nickname||"未知评论人")+"："+(t.text||"非文本评论");
+  const target=$("comment-draft-target");
+  target.replaceChildren(el("strong",t.text||"非文本评论"),el("span",(t.user_nickname||"未知评论人")+" · "+(platforms[t.platform]||t.platform)+" / "+t.account_name+" · "+(t.title||t.item_id)));
+  target.firstElementChild.classList.add("comment-draft-text");
+  target.lastElementChild.classList.add("comment-draft-meta");
   $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
   $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
   $("comment-reply-panel").scrollIntoView({block:"nearest"});
