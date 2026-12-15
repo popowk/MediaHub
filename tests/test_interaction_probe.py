@@ -54,6 +54,7 @@ class InteractionProbeTest(unittest.TestCase):
         self.assertEqual(len(events),1)
         self.assertNotIn("SECRET",str(events))
         self.assertEqual(events[0][5],"你好")
+        self.assertEqual(events[0][-1],"c1")
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"state.db"
             probe=InteractionProbe(path)
@@ -82,3 +83,26 @@ class InteractionProbeTest(unittest.TestCase):
             self.assertEqual(InteractionProbe(path).configure(False),{"enabled":False})
             with self.assertRaises(ValueError):
                 probe.configure("true")
+
+    def test_mark_is_local_and_scoped(self):
+        import time
+        from unittest.mock import patch
+        from mediahub.comment_inbox import CommentInbox
+        from mediahub.interaction_probe import xhs_events
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            CommentInbox(path)
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            now=int(time.time())
+            events=xhs_events("mentions",{"messageList":[{"id":"n","time":now,"title":"评论",
+                "commentInfo":{"id":"c","content":"正文"},"itemInfo":{"id":"work","type":"note_info"}}]},now)
+            save_observation(path,"xhs",5,"mentions",200,"messageList",1,events)
+            with patch("mediahub.catalog.accounts",return_value=[{"id":5,"platform":"xhs","status":"active"}]):
+                self.assertEqual(probe.list(None)["pending"],1)
+                with self.assertRaises(ValueError):
+                    probe.mark(None,"xhs",6,"n",True)
+                self.assertEqual(probe.mark(None,"xhs",5,"n",True),{"handled":True})
+                self.assertEqual(probe.list(None)["pending"],0)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT platform,account_id,item_id,comment_id FROM comment_inbox_handled").fetchone(),("xhs",5,"work","c"))

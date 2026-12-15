@@ -147,11 +147,16 @@ async function interactionLoad(){
   for(const a of data.accounts||[])if(!platform||a.platform===platform)select.add(new Option((platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)));
   select.value=account;
   const body=$("interaction-rows");body.replaceChildren();
-  for(const x of data.rows||[])tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+  for(const x of data.rows||[]){
+   tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+   const td=el("td"),button=el("button",x.handled_at?"已处理":"标记处理");button.type="button";button.disabled=!!x.handled_at||!x.event_id;
+   button.onclick=async()=>{button.disabled=true;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:true});interactionRevision++;interactionLoad();}catch(e){button.disabled=false;$("interaction-status").textContent="处理失败："+e.message;}};
+   td.append(button);body.lastElementChild.append(td);
+ }
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
-  $("interaction-status").textContent=!data.enabled?"接收未启用：请开启接收互动":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
+  $("interaction-status").textContent=!data.enabled?"接收未启用：请开启接收互动":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知 · 待处理 "+(data.pending??"—")+" 条":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
  }catch(e){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}

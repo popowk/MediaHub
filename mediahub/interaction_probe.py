@@ -113,7 +113,8 @@ def xhs_events(category,payload,now=None):
         if not title and not body:
             continue
         note_id=ident(item.get("id")) if item.get("type")=="note_info" else ""
-        events.setdefault(key,(key,category,stamp,actor,title,body,note_id,string(item.get("content"),300)))
+        comment_id=ident(comment.get("id")) if category=="mentions" and body and note_id else ""
+        events.setdefault(key,(key,category,stamp,actor,title,body,note_id,string(item.get("content"),300),comment_id))
     return list(events.values())
 
 class InteractionProbe:
@@ -131,7 +132,13 @@ class InteractionProbe:
                 category TEXT NOT NULL,event_time INTEGER NOT NULL,actor TEXT NOT NULL,
                 title TEXT NOT NULL,body TEXT NOT NULL,note_id TEXT NOT NULL,note_title TEXT NOT NULL,
                 PRIMARY KEY(platform,account_id,event_id))""")
+            columns={row[1] for row in db.execute("PRAGMA table_info(interaction_event)")}
+            if "comment_id" not in columns:
+                db.execute("ALTER TABLE interaction_event ADD COLUMN comment_id TEXT NOT NULL DEFAULT ''")
+            if "handled_at" not in columns:
+                db.execute("ALTER TABLE interaction_event ADD COLUMN handled_at INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
+            db.execute("CREATE INDEX IF NOT EXISTS interaction_comment ON interaction_event(platform,account_id,note_id,comment_id)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
             db.execute("INSERT OR IGNORE INTO interaction_config VALUES(1,0)")
 
@@ -141,6 +148,29 @@ class InteractionProbe:
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
             db.execute("UPDATE interaction_config SET enabled=? WHERE id=1",(int(enabled),))
         return {"enabled":enabled}
+
+    def mark(self,source,platform,account,event_id,handled):
+        from . import catalog
+        if (platform not in ENDPOINTS or type(account) is not int or account<=0 or
+                not isinstance(event_id,str) or not 0<len(event_id)<=160 or type(handled) is not bool):
+            raise ValueError("无效互动处理设置")
+        if not any(a["id"]==account and a["platform"]==platform and a["status"]=="active" for a in catalog.accounts(source)):
+            raise ValueError("账号不可用")
+        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT note_id,comment_id FROM interaction_event WHERE platform=? AND account_id=? AND event_id=?",
+                           (platform,account,event_id)).fetchone()
+            if row is None:
+                raise ValueError("互动消息不存在")
+            db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",
+                       (int(time.time()) if handled else None,platform,account,event_id))
+            # A local interaction mark never changes the platform's read state.
+            # When an exact comment identity exists, suppress subsequent historical
+            # comment deliveries too. Unmark does not undo a separate history mark.
+            if handled and all(row):
+                db.execute("INSERT OR IGNORE INTO comment_inbox_handled VALUES(?,?,?,?,?)",
+                           (platform,account,row[0],row[1],time.time()))
+        return {"handled":handled}
 
     def list(self,source,platform="",account="",category="",offset=0):
         from . import catalog
@@ -165,6 +195,7 @@ class InteractionProbe:
                     if (row["platform"],row["account_id"]) in names]
         offset=max(0,min(2000,int(offset)))
         return {"enabled":bool(enabled and enabled[0]),"rows":rows[offset:offset+100],"has_more":len(rows)>offset+100,
+                "pending":sum(row["handled_at"] is None for row in rows),
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
 
@@ -209,7 +240,10 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                 rows_count=excluded.rows_count,stamp=excluded.stamp""",
                 (platform,account,category,status,schema,count,int(time.time())))
             if platform=="xhs" and status==200 and events:
-                db.executemany("""INSERT OR IGNORE INTO interaction_event VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                db.executemany("""INSERT INTO interaction_event
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
+                    comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''""",
                                [(platform,account,*event) for event in events[:500]])
                 db.execute("DELETE FROM interaction_event WHERE event_time<?",(int(time.time())-30*86400,))
                 db.execute("""DELETE FROM interaction_event WHERE rowid IN (
