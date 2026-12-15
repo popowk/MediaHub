@@ -88,6 +88,7 @@ jobs:
             app/engine
             app/browser
             app/api/messages.py
+            app/api/comment_rules.py
             app/windowing.py
             app/db.py
             app/models.py
@@ -136,6 +137,10 @@ jobs:
           PYTHONPATH: .
       - name: Validate Channels comment response scope and native patch
         run: python tests/check_channels_comment_patch.py .native-compat
+        env:
+          PYTHONPATH: .
+      - name: Validate pinned exact comment reply adapter
+        run: python tests/check_exact_comment_reply_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate adapted original assets
