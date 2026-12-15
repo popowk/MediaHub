@@ -182,6 +182,32 @@ class CommentInboxTests(unittest.TestCase):
         self.assertEqual(self.inbox.list(self.source,"douyin",status="draft")["comments"],[])
         self.assertEqual(len(self.inbox.list(self.source,"xhs",status="draft")["comments"]),1)
 
+    def test_native_and_historical_handling_share_exact_owned_comment(self):
+        import time
+        from mediahub.interaction_probe import InteractionProbe,save_observation,xhs_events
+        now=int(time.time())
+        probe=InteractionProbe(self.path)
+        probe.configure(True)
+        def event(event_id):
+            return xhs_events("mentions",{"messageList":[{"id":event_id,"time":now,
+                "title":"评论","commentInfo":{"id":"m1","content":"评论2"},
+                "itemInfo":{"id":"same","type":"note_info"}}]},now)
+        self.assertTrue(save_observation(self.path,"xhs",2,"mentions",200,"messageList",1,event("native1")))
+        self.assertTrue(save_observation(self.path,"xhs",3,"mentions",200,"messageList",1,event("other")))
+        self.inbox.mark(self.source,2,"m1",True)
+        self.assertTrue(save_observation(self.path,"xhs",2,"mentions",200,"messageList",1,event("native2")))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_event WHERE account_id=2 AND handled_at IS NOT NULL").fetchone()[0],2)
+            self.assertIsNone(db.execute("SELECT handled_at FROM interaction_event WHERE event_id='other'").fetchone()[0])
+        with patch("mediahub.catalog.accounts",return_value=[{"id":2,"platform":"xhs","status":"active"}]):
+            probe.mark(self.source,"xhs",2,"native1",False)
+            self.assertEqual(self.inbox.list(self.source,"xhs")["comments"][0]["status"],"history")
+            self.assertEqual(probe.list(self.source)["pending"],2)
+            probe.mark(self.source,"xhs",2,"native2",True)
+            self.assertEqual(self.inbox.list(self.source,"xhs")["comments"][0]["status"],"handled")
+            self.assertEqual(probe.list(self.source)["pending"],0)
+        self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
+
     def test_reply_target_rejects_conflicting_duplicate_rows(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
