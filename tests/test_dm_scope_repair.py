@@ -6,7 +6,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bootstrap import repair_dm_scope, repair_dm_history, DM_HISTORY_OLD, DM_HISTORY_NEW, repair_dm_channels, DM_CHANNELS_OLD, DM_CHANNELS_NEW
+from bootstrap import (repair_dm_messages, DM_SCOPE_OLD, DM_SCOPE_NEW, DM_HISTORY_OLD,
+                       DM_HISTORY_NEW, DM_CHANNELS_OLD, DM_CHANNELS_NEW,
+                       repair_dm_scope as repair_v013_scope, repair_dm_channels as repair_v013_channels,
+                       repair_dm_history as repair_v013_history, current_dm_edits, canonical_current_dm)
+
+# Retain coverage for the legacy migration recognizer; v0.13 fixes the
+# closure bug itself and uses separately versioned replacements.
+def repair_dm_scope(root):
+    return repair_dm_messages(root, DM_SCOPE_OLD, DM_SCOPE_NEW)
+
+def repair_dm_history(root):
+    return repair_dm_messages(root, DM_HISTORY_OLD, DM_HISTORY_NEW)
+
+def repair_dm_channels(root):
+    return repair_dm_messages(root, DM_CHANNELS_OLD, DM_CHANNELS_NEW)
 
 # Synthetic minimal reproduction, not upstream source.
 FIXTURE = b'''async def sync_demo(mode):
@@ -149,3 +163,27 @@ class VideoChannelPatchTest(unittest.TestCase):
                     compile(target.read_bytes(),"fixture","exec")
                     target.write_bytes(target.read_bytes()+b"# local edit"+ending)
                     self.assertEqual(repair_dm_channels(root),"skipped_unrecognized_source")
+
+class V013DmRepairTest(unittest.TestCase):
+    def test_exact_replacements_preserve_new_scope_and_explicit_channels_gate(self):
+        import bootstrap
+        fixture=b"\n".join(before for before,_ in current_dm_edits())
+        sha=bootstrap.blob_sha(fixture)
+        for ending in (b"\n",b"\r\n"):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                target=root/"app/api/messages.py"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(fixture.replace(b"\n",ending))
+                with patch("bootstrap.DM_SCOPE_ORIGINAL_SHA",sha):
+                    self.assertEqual(repair_v013_scope(root),"already_fixed")
+                    self.assertEqual(repair_v013_channels(root),"applied")
+                    self.assertEqual(repair_v013_history(root),"applied")
+                    self.assertEqual(bootstrap.repair_dm_nickname(root),"applied")
+                    fixed=target.read_bytes()
+                    self.assertEqual(canonical_current_dm(fixed),fixture)
+                    self.assertIn(b"mediahub_channels: bool = False",fixed)
+                    self.assertIn(b'platform == "shipinhao" and mediahub_channels',fixed)
+                    self.assertEqual(repair_v013_channels(root),"already_fixed")
+                    target.write_bytes(fixed+b"# unrelated edit"+ending)
+                    self.assertEqual(repair_v013_channels(root),"skipped_unrecognized_source")
