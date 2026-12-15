@@ -606,7 +606,9 @@ def main():
                 page.locator("#inbox-text").fill("视频号测试回复")
                 expect(page.locator("#inbox-send")).to_be_enabled()
                 page.locator("#inbox-send").click()
-                expect(page.locator("#inbox-thread-status")).to_contain_text("已提交发送任务")
+                expect(page.locator("#inbox-thread-status")).to_contain_text("发送成功")
+                expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：发送成功")
+                expect(page.locator("#inbox-text")).to_have_value("")
                 assert len(replies)==2 and replies[-1]["account_id"]==4 and replies[-1]["conv_id"]=="wx:1",replies
                 expect(page.locator("#inbox-history")).to_be_disabled()
                 expect(page.locator("#inbox-limit")).to_be_enabled()
