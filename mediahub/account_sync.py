@@ -71,6 +71,11 @@ def xhs_traffic_detail(value):
     plays=value.get("plays")
     if type(plays) is int and 0<=plays<=100000:
         suffix+=f"；播放量 {plays} 条笔记"
+    saved=value.get("saved_notes")
+    if type(saved) is int and 0<=saved<=100000:
+        suffix+=f"；流量快照已写入 {saved} 条笔记"
+    if value.get("save_status")=="failed":
+        suffix+="；流量快照写入失败，作品同步成功不代表统计已保存"
     messages={
         "play_observed":"已取得明确播放量",
         "read_observed":"已取得阅读量",
@@ -210,7 +215,12 @@ class AccountSync:
                         state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
                         failure_code=work_failure_code(detail) if status=="failed" else None,
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
-                        added=result.get("added") if isinstance(result,dict) else None)
+                        added=result.get("added") if isinstance(result,dict) else None,
+                        **({k:traffic.get(v) for k,v in (
+                            ("traffic_notes","notes"),("traffic_reads","reads"),("traffic_plays","plays"),
+                            ("traffic_impressions","impressions"),("traffic_saved_notes","saved_notes"),
+                            ("traffic_save_status","save_status"),("traffic_reason","reason"))}
+                            if isinstance(traffic,dict) else {}))
                     if isinstance(traffic,dict):
                         # Reuse existing fixed diagnostic descriptions, never
                         # print raw traffic payloads or claim missing metrics are zero.

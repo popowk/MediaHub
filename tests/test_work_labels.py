@@ -76,7 +76,9 @@ class WorkLabelsTest(unittest.TestCase):
                     (3,"xhs",1,"missing",7777),(4,"douyin",1,"other",30)]])
             store=Store(root/"metrics.sqlite")
             now=datetime.now(timezone.utc)
-            store.observe("xhs","1","same",now,{"reads":42,"plays":0},"creator")
+            store.observe("xhs","1","same",now,{"reads":42,"plays":0,"impressions":120},"creator")
+            from datetime import timedelta
+            store.observe("xhs","1","same",now+timedelta(seconds=1),{"plays":9999},"creatorhub_accountwork")
             store.observe("xhs","2","same",now,{"reads":3,"plays":100},"creator")
             labels=WorkLabels(store)
             rows=labels.list_works(source,sort="plays")
@@ -84,3 +86,4 @@ class WorkLabelsTest(unittest.TestCase):
             self.assertEqual([r["observed_reads"] for r in labels.list_works(source,sort="reads")],[42,3,None,None])
             row=labels.list_works(source,platform="xhs",account="1",search="same")[0]
             self.assertEqual((row["observed_plays"],row["observed_reads"]),(0,42))
+            self.assertEqual(row["observed_impressions"],120)

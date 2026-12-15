@@ -313,7 +313,7 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["collect_count"],1)
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/"metrics.sqlite"
-            save_xhs_observations(5,seen,path)
+            self.assertEqual(save_xhs_observations(5,seen,path),{"saved_notes":1,"save_status":"saved"})
             now=datetime.now(timezone.utc)
             result=build_report(Store(path),now-timedelta(days=1),now+timedelta(seconds=1))
             self.assertEqual(result["totals"]["reads"]["end"],4)
@@ -416,3 +416,29 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
                 stats.persist_detail_attempt(5,ident,f"2026-12-14T00:00:0{i}+00:00",path)
             with closing(Store(path).connect()) as db:
                 self.assertEqual([row[0] for row in db.execute("SELECT item_id FROM xhs_detail_attempt ORDER BY attempted_at")],["b"*24,"c"*24])
+
+class NativeCreatorDetailCaptureTest(unittest.TestCase):
+    def test_native_detail_merges_only_own_note_and_preserves_metrics(self):
+        from mediahub.xhs_stats_patch import remember_creator_detail,merge_creator_details
+        from mediahub.xhs_stats_patch import note_metrics
+        own="a"*24
+        other="b"*24
+        details={}
+        for ident in (own,other):
+            url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
+            remember_creator_detail(details,url,{"success":True,"code":0,"data":{
+                "note_info":{"id":ident,"type":"VIDEO"},"view_count":42,"impl_count":120}})
+        works={own:{"noteId":own,"play_count":12}}
+        merge_creator_details(works,details)
+        self.assertEqual(set(works),{own})
+        self.assertEqual(note_metrics(works[own]),{"plays":12,"reads":42,"impressions":120})
+        self.assertEqual(note_metrics({"noteId":own,"view_count":3,"impl_count":9}),{"reads":3,"impressions":9})
+
+    def test_observation_failure_is_visible_not_a_false_success(self):
+        from unittest.mock import patch
+        from datetime import datetime,timezone
+        from mediahub.xhs_stats_patch import save_xhs_observations
+        from mediahub.metrics import Store
+        with TemporaryDirectory() as tmp,patch.object(Store,"observe_batch",side_effect=OSError("private path")):
+            result=save_xhs_observations(5,{"a"*24:(datetime.now(timezone.utc),{"reads":42})},Path(tmp)/"metrics.sqlite")
+            self.assertEqual(result,{"saved_notes":0,"save_status":"failed"})

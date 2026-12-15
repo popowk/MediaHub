@@ -26,13 +26,18 @@ PLATFORM_SQL="w.platform IN ('douyin','shipinhao','xhs','kuaishou','tiktok')"
 TRAFFIC_COLUMNS="""CASE WHEN w.platform='xhs' THEN
     (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
      AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
-     AND o.metric='plays' ORDER BY o.observed_at DESC LIMIT 1)
+     AND o.metric='plays' AND o.source<>'creatorhub_accountwork' ORDER BY o.observed_at DESC LIMIT 1)
     WHEN w.play_count>0 THEN w.play_count ELSE NULL END AS observed_plays,
     CASE WHEN w.platform='xhs' THEN
     (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
      AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
      AND o.metric='reads' ORDER BY o.observed_at DESC LIMIT 1)
-    ELSE NULL END AS observed_reads"""
+    ELSE NULL END AS observed_reads,
+    CASE WHEN w.platform='xhs' THEN
+    (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
+     AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
+     AND o.metric='impressions' ORDER BY o.observed_at DESC LIMIT 1)
+    ELSE NULL END AS observed_impressions"""
 # SQL fragments are exclusively selected from this fixed allowlist.
 WORK_ORDERS={
     "latest":"w.create_time DESC,w.id DESC",

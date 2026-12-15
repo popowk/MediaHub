@@ -74,7 +74,9 @@ class WorkbenchTest(unittest.TestCase):
 const fmt=x=>x==null?"—":String(x),conservative=x=>x>0?fmt(x):"—";
 const names={plays:"播放",reads:"阅读"},statuses={observed:"已观测"};
 '''+functions+'''
-assert.equal(catalogTraffic({platform:"xhs",play_count:999}),"—");
+assert.equal(catalogTraffic({platform:"xhs",play_count:999}),"999 上游统计（口径待确认）");
+assert.equal(catalogTraffic({platform:"xhs",play_count:0}),"暂无流量数据");
+assert.equal(catalogTraffic({platform:"xhs",media_type:"video",observed_reads:42,observed_impressions:100}),"42 观看 / 100 曝光");
 assert.equal(catalogTraffic({platform:"xhs",observed_plays:0,observed_reads:42}),"0 播放 / 42 阅读");
 assert.equal(catalogTraffic({platform:"douyin",play_count:10}),"10");
 assert.equal(reportTraffic({platform:"xhs",metrics:{plays:{end:10}}},true)[0],"10 播放");

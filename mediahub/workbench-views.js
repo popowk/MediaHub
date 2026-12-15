@@ -226,7 +226,7 @@ $("accounts-reload").onclick=accountsLoad;$("accounts-platform").onchange=render
 function fillWorkAccounts(){syncSelectOptions($("works-account"),accountChoices($("works-platform").value));}
 const stamp=x=>x>0?new Date(x*1000).toLocaleString():"—";
 const conservative=x=>x>0?fmt(x):"—";
-function catalogTraffic(row){if(row.platform!=="xhs")return conservative(row.play_count);const values=[];if(Number.isInteger(row.observed_plays)&&row.observed_plays>=0)values.push(fmt(row.observed_plays)+" 播放");if(Number.isInteger(row.observed_reads)&&row.observed_reads>=0)values.push(fmt(row.observed_reads)+" 阅读");return values.join(" / ")||"—";}
+function catalogTraffic(row){if(row.platform!=="xhs")return conservative(row.play_count);const values=[];if(Number.isInteger(row.observed_plays)&&row.observed_plays>=0)values.push(fmt(row.observed_plays)+" 播放");if(Number.isInteger(row.observed_reads)&&row.observed_reads>=0)values.push(fmt(row.observed_reads)+(row.media_type==="video"?" 观看":" 阅读"));if(Number.isInteger(row.observed_impressions)&&row.observed_impressions>=0)values.push(fmt(row.observed_impressions)+" 曝光");if(values.length)return values.join(" / ");return Number.isInteger(row.play_count)&&row.play_count>0?fmt(row.play_count)+" 上游统计（口径待确认）":"暂无流量数据";}
 
 let selectedWork=null,groupOffset=0,groupName="",workDetailGeneration=0;
 const WORK_FILTER_TTL=30000;

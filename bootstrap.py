@@ -455,7 +455,9 @@ def main() -> int:
                                 from mediahub.updates import current_version
                                 runtime_detail(workbench.logger,version=current_version(),revision=REVISION,
                                     patches={"channels_comments":comment_result,"channels_dm":channels_result,
-                                             "douyin_receiver":douyin_result,"douyin_ws":douyin_ws_result})
+                                             "douyin_receiver":douyin_result,"douyin_ws":douyin_ws_result,
+                                             "xhs_creator_fetcher":xhs_stats_result.get("app/browser/xhs_fetcher.py"),
+                                             "xhs_account_works":xhs_stats_result.get("app/api/account_works.py")})
                                 reply_result=repair_dm_channels_reply(source)
                                 workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
                                 if sys.platform=="darwin":

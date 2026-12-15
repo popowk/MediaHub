@@ -526,9 +526,55 @@ PREVIOUS_PROFILE_EDITS = (('''        if prof and (prof.get("nickname") or prof.
                     s.commit()
             return _done("ok")'''),)
 
+# Native detail responses can arrive during ordinary creator-center loading.
+# Retain only verified details for notes already present in the own-work list.
+PASSIVE_DETAIL_EDITS = {
+    "app/browser/xhs_fetcher.py": (
+        ('''    from mediahub.xhs_stats_patch import is_creator_note_response
+    collected: Dict[str, dict] = {}
+    api_seen: list = []
+    error = ""''',
+         '''    from mediahub.xhs_stats_patch import is_creator_note_response, is_creator_detail_response, remember_creator_detail, merge_creator_details
+    collected: Dict[str, dict] = {}
+    detail_rows: Dict[str, dict] = {}
+    api_seen: list = []
+    error = ""'''),
+        ('''        from mediahub.xhs_stats_patch import is_creator_note_response
+        if not is_creator_note_response(url) or resp.status != 200:
+            return''',
+         '''        from mediahub.xhs_stats_patch import is_creator_note_response
+        if resp.status != 200:
+            return
+        if not is_creator_note_response(url):
+            from mediahub.xhs_stats_patch import is_creator_detail_response
+            if is_creator_detail_response(url):
+                try:
+                    remember_creator_detail(detail_rows, url, await resp.json())
+                except Exception:
+                    pass
+            return'''),
+        ('''                    is_creator_note_response(r.url) and r.status == 200))''',
+         '''                    (is_creator_note_response(r.url) or
+                     is_creator_detail_response(r.url))
+                    and r.status == 200))'''),
+        ('''                    from mediahub.xhs_stats_patch import probe_creator_note_detail
+                    detail_error = await probe_creator_note_detail(page, collected, account_id=identity.account_id)''',
+         '''                    merge_creator_details(collected, detail_rows)
+                    from mediahub.xhs_stats_patch import probe_creator_note_detail
+                    detail_error = await probe_creator_note_detail(page, collected, account_id=identity.account_id)'''),
+    ),
+}
+
+OBSERVATION_SAVE_EDITS = {
+    "app/api/account_works.py": (
+        ('''            save_xhs_observations(account_id, xhs_metric_observations)''',
+         '''            xhs_traffic.update(save_xhs_observations(account_id, xhs_metric_observations))'''),
+    ),
+}
+
 def all_edits(relative, expected=None):
     base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ()))
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ()))
 
 
 
@@ -604,7 +650,7 @@ READ_KEYS = ("readCount","read_count","viewCount","view_count","views",
 PLAY_KEYS = ("videoPlayCount","video_play_count","playCount","play_count",
              "videoPlayNum","video_play_num","playNum","play_num")
 IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",
-                   "exposureCount","exposure_count","exposureNum","exposure_num","impressionNum","impression_num")
+                   "exposureCount","exposure_count","exposureNum","exposure_num","impressionNum","impression_num","impl_count")
 
 
 def note_scopes(note):
@@ -714,6 +760,26 @@ CREATOR_DETAIL_PATHS = frozenset((
     "/api/galaxy/creator/datacenter/note/base",
 ))
 
+
+def is_creator_detail_response(url):
+    from urllib.parse import urlsplit
+    try:
+        parts=urlsplit(url)
+        return parts.scheme=="https" and parts.netloc=="creator.xiaohongshu.com" and parts.path in CREATOR_DETAIL_PATHS
+    except (ValueError,TypeError):
+        return False
+
+def remember_creator_detail(details,url,payload):
+    note=creator_detail_note(url,payload)
+    if note is not None and (note["id"] in details or len(details)<200):
+        details[note["id"]]=merge_creator_note(details.get(note["id"]),note)
+
+def merge_creator_details(collected,details):
+    for ident in collected.keys() & details.keys():
+        detail=details[ident]
+        current=collected[ident]
+        collected[ident]=merge_creator_note(current,{k:v for k,v in detail.items()
+            if k.startswith("_mediahub_") or k in ("like_count","comment_count","collect_count","share_count") or not current.get(k)})
 
 def creator_detail_note(url, payload, expected_id=None):
     """Recognize the observed noteInfo envelope; never infer series totals."""
@@ -1010,6 +1076,7 @@ def save_xhs_observations(account_id, observations, destination=None):
     """Store separately sourced metrics only after upstream work commit."""
     from .metrics import Store
     from .upstream import DEFAULT_STORE
+    saved=0
     try:
         store = Store(destination or DEFAULT_STORE)
         pending = []
@@ -1017,13 +1084,15 @@ def save_xhs_observations(account_id, observations, destination=None):
             pending.append(("xhs", str(account_id), item_id, when, values, "xhs_creator_note_manager"))
             if len(pending) >= 200:
                 store.observe_batch(pending)
+                saved+=len(pending)
                 pending.clear()
         if pending:
             store.observe_batch(pending)
-    except (OSError, ValueError, OverflowError) as exc:
-        log.warning("XHS metric observation save failed: %s", type(exc).__name__)
+            saved+=len(pending)
     except Exception as exc:
         log.warning("XHS metric observation save failed: %s", type(exc).__name__)
+        return {"saved_notes":saved,"save_status":"failed"}
+    return {"saved_notes":saved,"save_status":"saved"}
 
 
 async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,

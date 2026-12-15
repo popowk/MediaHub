@@ -158,6 +158,8 @@ class AccountSyncTest(unittest.TestCase):
         self.assertIn("仅有曝光量",text)
         self.assertIn("未确认创作者中心读取授权",xhs_traffic_detail({"reason":"creator_not_authorized"}))
         self.assertEqual(xhs_traffic_detail({"reason":"secret"}),"")
+        self.assertIn("流量快照已写入 2 条笔记",xhs_traffic_detail({"saved_notes":2,"save_status":"saved"}))
+        self.assertIn("流量快照写入失败",xhs_traffic_detail({"saved_notes":0,"save_status":"failed"}))
 
     def test_kuaishou_empty_feed_not_misclassified_as_risk(self):
         from mediahub.account_sync import failure_reason
