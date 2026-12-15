@@ -358,7 +358,7 @@ class InboxRealtime:
                             exit_reason="cancelled"
                         else:
                             self.next_due[ident]=time.monotonic()+delay
-                            if rotated and exit_reason=="rotation":
+                            if exit_reason=="rotation":
                                 self.set_state(ident,"waiting",native_status="unknown")
                                 diagnostic_state="waiting"
                             else:
