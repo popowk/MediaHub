@@ -26,6 +26,16 @@ class InboxSyncTest(unittest.TestCase):
         with patch("mediahub.inbox_sync.catalog.accounts",return_value=accounts) as directory, patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
             connection.return_value.getresponse.return_value=response
             task.run(wb)
+            details=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list
+                     if call.args and call.args[0]=="detail %s"]
+            finished=[d for d in details if d.get("task")=="dm_collect" and d.get("stage")=="finished"]
+            self.assertEqual(len(finished),2)
+            self.assertEqual(finished[0]["platform"],"douyin")
+            self.assertEqual(finished[0]["state"],"collected")
+            self.assertEqual(finished[0]["fetched"],2)
+            self.assertEqual(finished[0]["added"],1)
+            self.assertIn("elapsed_ms",finished[0])
+            self.assertNotIn("private",json.dumps(details))
             self.assertEqual(connection.call_count,2)
             self.assertEqual([c.args[:2] for c in connection.return_value.request.call_args_list],
                              [("POST","/api/accounts/1/dm/sync"),("POST","/api/accounts/3/dm/sync")])
