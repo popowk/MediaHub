@@ -72,6 +72,53 @@ def describe(data):
             return "count_shape",None
     return "unknown",None
 
+# Allowlisted candidate field names only. No arbitrary keys, identifiers,
+# strings, numeric values, URLs or response bodies survive this inspection.
+DOUYIN_SHAPE_FIELDS=("nid","nid_str","notice_id","notice_id_str","type","notice_type",
+    "create_time","createTime","comment_notice","commentNotice","digg_notice",
+    "diggNotice","follow_notice","followNotice","mention_notice","mentionNotice",
+    "comment","reply_comment","replyComment","level1_comment","level1Comment",
+    "parent_id","parentId","from_user","fromUser","user","aweme","item","item_id",
+    "aweme_id","comment_id","cid","text","content","nickname","uid")
+DOUYIN_SHAPE_TYPES=("object","array","string","integer","boolean","null","other")
+
+
+def douyin_shape(payload):
+    if not isinstance(payload,dict):
+        return {}
+    schema,_=describe(payload)
+    if schema not in ("notice_list_v2","notice_list","notices","message_list","messageList"):
+        return {}
+    rows=next((obj[schema] for obj in (payload,payload.get("data"))
+               if isinstance(obj,dict) and isinstance(obj.get(schema),list)),[])
+    shape={}
+    def walk(obj,depth):
+        if depth>2 or not isinstance(obj,dict):
+            return
+        for field in DOUYIN_SHAPE_FIELDS:
+            if field not in obj:
+                continue
+            value=obj[field]
+            kind=("object" if isinstance(value,dict) else "array" if isinstance(value,list)
+                  else "string" if isinstance(value,str) else "boolean" if type(value) is bool
+                  else "integer" if type(value) is int else "null" if value is None else "other")
+            shape.setdefault(field,set()).add(kind)
+            if isinstance(value,dict):
+                walk(value,depth+1)
+    for row in rows[:10]:
+        walk(row,0)
+    return {key:sorted(types) for key,types in sorted(shape.items())}
+
+
+def clean_douyin_shape(shape):
+    if not isinstance(shape,dict):
+        return {}
+    return {key:sorted(set(value)) for key,value in shape.items()
+            if key in DOUYIN_SHAPE_FIELDS and isinstance(value,list)
+            and 0<len(value)<=len(DOUYIN_SHAPE_TYPES)
+            and all(isinstance(x,str) and x in DOUYIN_SHAPE_TYPES for x in value)}
+
+
 def xhs_events(category,payload,now=None):
     """Recognize the documented XHS notification state shape, with explicit
     snake-case API aliases. Do not guess identities, dates or notice types."""
@@ -137,6 +184,10 @@ class InteractionProbe:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
+                PRIMARY KEY(platform,account_id,category))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_shape(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
+                profile TEXT NOT NULL,stamp INTEGER NOT NULL,
                 PRIMARY KEY(platform,account_id,category))""")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_event(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,event_id TEXT NOT NULL,
@@ -437,7 +488,7 @@ class InteractionProbe:
         """Age out idle stores as well as busy accounts, at most hourly."""
         now=int(time.time())
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
+            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
                 if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
                     db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
 
@@ -451,7 +502,9 @@ class InteractionProbe:
         # Only the Workbench process owns its rotating log. Log changed
         # observations and keep response bodies out of exported diagnostics.
         with closing(sqlite3.connect(self.path,timeout=.2)) as db:
-            rows=db.execute("SELECT platform,account_id,category,http_status,schema_kind,rows_count,stamp FROM interaction_probe WHERE stamp>=? ORDER BY stamp DESC LIMIT 500",(int(time.time())-7*86400,)).fetchall()
+            rows=db.execute("""SELECT p.platform,p.account_id,p.category,p.http_status,p.schema_kind,p.rows_count,p.stamp,s.profile
+                FROM interaction_probe p LEFT JOIN interaction_shape s ON s.platform=p.platform AND s.account_id=p.account_id
+                AND s.category=p.category AND s.stamp=p.stamp WHERE p.stamp>=? ORDER BY p.stamp DESC LIMIT 500""",(int(time.time())-7*86400,)).fetchall()
             # A transactionally maintained revision avoids a full-table scan
             # on every idle tick and also notices newly verified comment IDs.
             signature=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
@@ -459,7 +512,7 @@ class InteractionProbe:
         changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
         self.event_signature=signature if enabled and enabled[0] else None
         active=set()
-        for platform,account,category,status,schema,count,stamp in rows:
+        for platform,account,category,status,schema,count,stamp,profile in rows:
             key=(platform,account,category)
             if platform not in ENDPOINTS or category not in ENDPOINTS[platform].values() or type(account) is not int or account<=0:
                 continue
@@ -470,12 +523,16 @@ class InteractionProbe:
             if type(stamp) is not int or not 0<stamp<=time.time()+5:
                 continue
             active.add(key)
-            signature=(status,schema,count)
+            try:
+                shape=clean_douyin_shape(json.loads(profile)) if platform=="douyin" and profile and len(profile)<=8192 else {}
+            except (ValueError,TypeError,RecursionError):
+                shape={}
+            signature=(status,schema,count,json.dumps(shape,sort_keys=True))
             if self.seen.get(key)==signature:
                 continue
             self.seen[key]=signature
             logger.info("interaction detail %s",json.dumps({"platform":platform,"account_id":account,"category":category,
-                "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp},separators=(",",":")))
+                "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
         return changed
 
@@ -587,7 +644,7 @@ async def sample_resident(context,path,account,active,seen):
         except (Exception,):
             continue
 
-def save_observation(path,platform,account,category,status,schema,count,events=()):
+def save_observation(path,platform,account,category,status,schema,count,events=(),shape=None):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
             # Recheck independent interaction opt-in immediately before persistence.
@@ -597,11 +654,20 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
             # A DOM snapshot is not an HTTP observation. Do not invent a
             # successful HTTP status or overwrite genuine transport diagnostics.
             if status is not None:
+                observed=int(time.time())
                 db.execute("""INSERT INTO interaction_probe VALUES(?,?,?,?,?,?,?)
                     ON CONFLICT(platform,account_id,category) DO UPDATE SET
                     http_status=excluded.http_status,schema_kind=excluded.schema_kind,
                     rows_count=excluded.rows_count,stamp=excluded.stamp""",
-                    (platform,account,category,status,schema,count,int(time.time())))
+                    (platform,account,category,status,schema,count,observed))
+                if platform=="douyin":
+                    safe=clean_douyin_shape(shape)
+                    if safe:
+                        db.execute("""INSERT INTO interaction_shape VALUES(?,?,?,?,?)
+                            ON CONFLICT(platform,account_id,category) DO UPDATE SET profile=excluded.profile,stamp=excluded.stamp""",
+                            (platform,account,category,json.dumps(safe,separators=(",",":")),observed))
+                    else:
+                        db.execute("DELETE FROM interaction_shape WHERE platform=? AND account_id=? AND category=?",(platform,account,category))
             if platform=="xhs" and status in (None,200) and events:
                 before=db.total_changes
                 db.executemany("""INSERT INTO interaction_event
@@ -658,6 +724,7 @@ def attach(context,identity):
             try:
                 status=response.status
                 events=[]
+                shape={}
                 if type(status) is not int or not 100<=status<=599:
                     return
                 if status!=200:
@@ -679,8 +746,10 @@ def attach(context,identity):
                                 schema,count=describe(payload)
                                 if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
                                     events=xhs_events(category,payload)
+                                elif platform=="douyin":
+                                    shape=douyin_shape(payload)
                 if active:
-                    save_observation(path,platform,account,category,status,schema,count,events)
+                    save_observation(path,platform,account,category,status,schema,count,events,shape)
             except asyncio.TimeoutError:
                 if active and type(status) is int and 100<=status<=599:
                     save_observation(path,platform,account,category,status,"read_timeout",None)
