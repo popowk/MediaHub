@@ -90,9 +90,9 @@ class CommentInbox:
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
                      "work_id":candidate.get("work_id")} if isinstance(candidate,dict) else {}
-            record(wb.logger,exc,"CreatorHub","作品评论接收",
+            detail=record(wb.logger,exc,"CreatorHub","作品评论接收",
                    platform=context.get("platform"),account=str(context.get("account_id") or ""),stage="comment_scheduler")
-            task_detail(wb.logger,"comment_collect","failed",**context,state="failed",
+            task_detail(wb.logger,"comment_collect","failed",**context,incident=detail.get("incident"),state="failed",
                         elapsed_ms=round((time.monotonic()-started)*1000))
         finally:
             with self.worker_lock:
