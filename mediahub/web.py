@@ -226,8 +226,11 @@ class Workbench:
         while not self.stop_event.is_set():
             self.notify_scan_wake.clear()
             try:
+                scan_started=time.monotonic()
                 added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True,merge_window=MERGE_SECONDS)
                 self.notify_scan_status={"last_ok":int(time.time()),"error":False}
+                task_detail(self.logger,"dm_queue_scan","finished",state="collected" if added else "empty",
+                            queued=added,elapsed_ms=round((time.monotonic()-scan_started)*1000))
                 if added:
                     self.logger.info("dm queued=%d",added)
                     self.notify_wake.set()
