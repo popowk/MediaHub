@@ -348,15 +348,15 @@ class InboxRealtimeTest(unittest.TestCase):
                 "mediahub.inbox_realtime.threading.Thread") as worker:
             worker.return_value.is_alive.return_value=True
             task.tick(self.wb)
-            self.assertEqual(set(task.workers),{3,4})
+            self.assertEqual(set(task.workers),{1,3,4})
             status=task.public()
-            self.assertEqual((status["eligible_count"],status["allocated_count"]),(5,2))
+            self.assertEqual((status["eligible_count"],status["allocated_count"]),(5,3))
             self.assertEqual({a["account_id"] for a in status["accounts"] if a["notification_priority"]},{3,4})
-            self.assertEqual({a["account_id"] for a in status["accounts"] if not a["allocated"]},{1,2,5})
+            self.assertEqual({a["account_id"] for a in status["accounts"] if not a["allocated"]},{2,5})
             routes.clear()
             routes["new"]={"platform":"douyin","account":"1"}
             task.tick(self.wb)
-            self.assertEqual(set(task.workers),{3,4})
+            self.assertEqual(set(task.workers),{1,3,4})
             self.assertFalse(any(stop.is_set() for stop,_ in task.workers.values()))
             worker.assert_called()
 
@@ -369,7 +369,7 @@ class InboxRealtimeTest(unittest.TestCase):
                 "mediahub.inbox_realtime.time.monotonic",return_value=100),patch(
                 "mediahub.inbox_realtime.threading.Thread") as worker:
             task.tick(self.wb)
-            self.assertEqual(set(task.workers),{3,4})
+            self.assertEqual(set(task.workers),{2,3,4})
             self.assertEqual(worker.call_count,MAX_STREAMS)
             self.assertEqual(task.next_due[1],120)
             self.assertTrue(all(a["notification_priority"] for a in task.public()["accounts"]))
@@ -397,12 +397,12 @@ class InboxRealtimeTest(unittest.TestCase):
     def test_rotation_only_for_due_waiting_account(self):
         from mediahub.inbox_realtime import RENEW_SECONDS
         task=InboxRealtime(self.path)
-        task.eligible_ids=(1,2,3)
-        task.workers={1:(threading.Event(),Mock()),2:(threading.Event(),Mock())}
-        task.wait_since={3:100}
+        task.eligible_ids=(1,2,3,4)
+        task.workers={i:(threading.Event(),Mock()) for i in (1,2,3)}
+        task.wait_since={4:100}
         with patch("mediahub.inbox_realtime.time.monotonic",return_value=100+RENEW_SECONDS):
             self.assertTrue(task.rotation_needed(1,100))
-            task.next_due[3]=100+RENEW_SECONDS+60
+            task.next_due[4]=100+RENEW_SECONDS+60
             self.assertFalse(task.rotation_needed(1,100))
             task.next_due.clear()
             task.wait_since.clear()
@@ -411,9 +411,9 @@ class InboxRealtimeTest(unittest.TestCase):
     def test_only_one_healthy_stream_rotates_for_waiting_account(self):
         from mediahub.inbox_realtime import RENEW_SECONDS
         task=InboxRealtime(self.path)
-        task.eligible_ids=(1,2,3)
-        task.workers={1:(threading.Event(),Mock()),2:(threading.Event(),Mock())}
-        task.wait_since={3:100}
+        task.eligible_ids=(1,2,3,4)
+        task.workers={i:(threading.Event(),Mock()) for i in (1,2,3)}
+        task.wait_since={4:100}
         with patch("mediahub.inbox_realtime.time.monotonic",return_value=100+RENEW_SECONDS):
             self.assertTrue(task.rotation_needed(1,100))
             self.assertFalse(task.rotation_needed(2,100))
@@ -465,3 +465,12 @@ class NativeStatusTest(unittest.TestCase):
                 self.assertEqual(details[-1]["events"],0)
                 self.assertEqual(details[-1]["heartbeats"],1)
                 self.assertEqual(details[-1]["exit_reason"],"eof")
+
+class ThreeDouyinStreamsTest(unittest.TestCase):
+    def test_three_active_accounts_keep_all_slots_without_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task=InboxRealtime(Path(tmp)/"state.db")
+            task.eligible_ids=(2,4,6)
+            task.workers={i:(threading.Event(),Mock()) for i in (2,4,6)}
+            with patch("mediahub.inbox_realtime.time.monotonic",return_value=10000):
+                self.assertFalse(any(task.rotation_needed(i,0) for i in (2,4,6)))

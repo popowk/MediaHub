@@ -16,7 +16,7 @@ import time
 from . import catalog
 from .diagnostics import record, task_detail
 
-MAX_STREAMS=2
+MAX_STREAMS=3
 RENEW_SECONDS=600
 MAX_PRIORITY_WAIT_SECONDS=1800
 MAX_LINE=65536
