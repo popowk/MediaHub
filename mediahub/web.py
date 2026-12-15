@@ -99,6 +99,7 @@ class Workbench:
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.notify_wake = threading.Event()
+        self.comment_notify_wake = threading.Event()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -128,6 +129,7 @@ class Workbench:
         self.stop_event.set()
         self.notify_wake.set()
         self.notify_scan_wake.set()
+        self.comment_notify_wake.set()
         self.inbox_realtime.shutdown()
 
     def join_workers(self):
@@ -252,6 +254,7 @@ class Workbench:
 
     def comment_notification_loop(self):
         while not self.stop_event.is_set():
+            self.comment_notify_wake.clear()
             started=time.monotonic()
             try:
                 self.comment_notifications.tick(self)
@@ -259,7 +262,11 @@ class Workbench:
                 detail=log_error(self.logger,exc,"作品评论","评论通知检查")
                 task_detail(self.logger,"comment_delivery","failed",incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started)*1000))
-            self.stop_event.wait(30)
+            # Local wakeups never increase platform request frequency.
+            # Retain a periodic fallback for comments collected by CreatorHub.
+            if self.stop_event.wait(1):
+                break
+            self.comment_notify_wake.wait(29)
 
     def notification_loop(self):
         # Serialize external sends, but never block the local scanner.
