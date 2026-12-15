@@ -107,6 +107,9 @@ def public_status(database, active, *, now=None):
         pending=data.get("last_identity_pending")
         if type(pending) is int and 0<=pending<=MAX_PENDING_IDENTITY_ROWS:
             result["last_identity_pending"]=pending
+        failures=data.get("network_failures")
+        if type(failures) is int and 0<=failures<=NETWORK_FAILURE_LIMIT:
+            result["network_failures"]=failures
         for key in ("last_identity_resolved","last_identity_expired","last_identity_rejected"):
             count=data.get(key)
             if type(count) is int and 0<=count<=1000000:
@@ -307,7 +310,8 @@ class Observer:
             "last_identity_expired":self.last_identity_expired,
             "last_identity_rejected":self.last_identity_rejected,
             "last_message_types_at":self.last_message_types_at,
-            "last_message_types":self.last_message_types,"reason":self.reason})
+            "last_message_types":self.last_message_types,"reason":self.reason,
+            "network_failures":self.network_failures})
 
     def queue_pending_identity(self, rows):
         """Hold only minimal, unverified inbound rows until their session peer arrives.
@@ -436,7 +440,8 @@ class Observer:
     def attach(self):
         for event,callback in (("response",self.on_response),
                                ("requestfailed",self.on_request_failed),
-                               ("crash",self.on_crash)):
+                               ("crash",self.on_crash),
+                               ("close",self.on_close)):
             self.page.on(event,callback)
             self.listeners.append((event,callback))
 
@@ -453,6 +458,14 @@ class Observer:
             self.reason="page_crashed"
             self.stop.set()
 
+    def on_close(self,*_):
+        if not self.stop.is_set():
+            self.cursor=None
+            self.last_full_at=None
+            self.reason="closed"
+            self.stop.set()
+            self.publish_status("stopped",force=True)
+
     def on_request_failed(self,request):
         if self.stop.is_set() or self.collecting:
             return
@@ -468,10 +481,18 @@ class Observer:
         # Ignore cancelled navigations and unrelated resources. Two confirmed
         # failures without a valid native response trigger the original guard.
         self.network_failures+=1
+        # Even one interrupted incremental poll may have lost a batch.
+        # Keep the native page alive on the first failure, but require the
+        # next guarded reconciliation to establish a fresh history cursor.
+        self.cursor=None
+        self.last_full_at=None
         if self.network_failures>=NETWORK_FAILURE_LIMIT:
             self.reason="network_error"
             self.stop.set()
             record_platform_failure(self.identity,error="network_error:视频号原生私信网络异常")
+            self.publish_status("stopped",force=True)
+        else:
+            self.publish_status("observing",force=True)
 
     def on_response(self,response):
         if self.stop.is_set() or self.page.is_closed() or self.collecting:
@@ -581,6 +602,7 @@ class Observer:
                     first=self.last_response is None
                     self.last_response=int(time.time())
                     self.last_native_activity=time.monotonic()
+                    first=first or self.network_failures>0
                     self.network_failures=0
                 else:
                     first=self.last_history_response is None

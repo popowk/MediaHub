@@ -248,7 +248,7 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 self.assertFalse(live.retain(None,identity,page,"self",{}))
                 await observer.task
                 self.assertIsNone(live._live)
-                self.assertEqual([c.args[0] for c in page.on.call_args_list],["response","requestfailed","crash"])
+                self.assertEqual([c.args[0] for c in page.on.call_args_list],["response","requestfailed","crash","close"])
                 self.assertEqual(page.remove_listener.call_args_list,page.on.call_args_list)
         asyncio.run(exercise())
 
@@ -712,8 +712,12 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 observer.on_request_failed(SimpleNamespace(**{**vars(request),"frame":object()}))
                 observer.on_request_failed(SimpleNamespace(**{**vars(request),"url":dm.ORIGIN+"/other"}))
                 self.assertEqual(observer.network_failures,0)
+                observer.cursor="old-cursor"
+                observer.last_full_at=100
                 observer.on_request_failed(request)
                 self.assertFalse(observer.stop.is_set())
+                self.assertIsNone(observer.cursor)
+                self.assertIsNone(observer.last_full_at)
                 with patch.object(live,"enabled",return_value=True),patch.object(
                         live,"account_allowed",return_value=True),patch.object(live,"write_status"):
                     await observer.consume("get-new-msg",SimpleNamespace(body=AsyncMock(
@@ -740,6 +744,16 @@ class VideoChannelAdapterTest(unittest.TestCase):
             self.assertEqual(observer.reason,"page_crashed")
             observer.detach()
             self.assertEqual(page.on.call_args_list,page.remove_listener.call_args_list)
+            observer=live.Observer(None,identity,page,"self",{})
+            observer.cursor="old"
+            observer.last_full_at=100
+            with patch.object(live,"record_platform_failure") as failure,patch.object(live,"write_status"):
+                observer.on_close(page)
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"closed")
+                self.assertIsNone(observer.cursor)
+                self.assertIsNone(observer.last_full_at)
+                failure.assert_not_called()
             observer=live.Observer(None,identity,page,"self",{})
             observer.cursor="old"
             observer.last_full_at=100
