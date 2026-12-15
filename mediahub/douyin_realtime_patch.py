@@ -71,9 +71,18 @@ def repair_ws(source):
     changed,status=transform_ws(raw)
     return replace_source(target,raw,changed) if status=="applied" else status
 
+REPLAY_STATUS_EDITS=(
+    ('        if is_active and platform == "douyin" and (not st["task"] or st["task"].done()):\n            st["task"] = asyncio.create_task(self._run(account_id))',
+     '        if is_active and platform == "douyin" and (not st["task"] or st["task"].done()):\n            st.pop("native_status", None)\n            st["task"] = asyncio.create_task(self._run(account_id))\n        elif is_active and platform == "douyin" and st.get("native_status") in ("connected", "reconnecting"):\n            q.put_nowait({"type": "receiver_status", "account_id": account_id, "status": st["native_status"]})'),
+    ('                self.publish(account_id, {"type": "receiver_stopped", "account_id": account_id})',
+     '                state.pop("native_status", None)\n                self.publish(account_id, {"type": "receiver_stopped", "account_id": account_id})'),
+    ('        def on_status(status):\n            if status in ("connected", "reconnecting"):\n                self.publish(account_id, {"type": "receiver_status", "account_id": account_id, "status": status})',
+     '        def on_status(status):\n            state = self._accts.get(account_id)\n            if (state and state.get("task") is asyncio.current_task()\n                    and status in ("connected", "reconnecting")):\n                state["native_status"] = status\n                self.publish(account_id, {"type": "receiver_status", "account_id": account_id, "status": status})'),
+)
+
 def transform(raw, *, expected=None):
     # Keep migration validation for the older upstream revision intact.
-    stages=(EDITS,RECEIVER_STATUS_EDITS) if expected in (None,SHA) else (EDITS,)
+    stages=(EDITS,RECEIVER_STATUS_EDITS,REPLAY_STATUS_EDITS) if expected in (None,SHA) else (EDITS,)
     return transform_staged(raw,expected or SHA,stages,PATH)
 
 

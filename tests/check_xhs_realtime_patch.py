@@ -271,6 +271,9 @@ def main(root):
     assert previous_status=="applied"
     assert transform_douyin(previous)==(repaired,"applied")
     assert b'"type": "receiver_status"' in repaired
+    assert b'st.pop("native_status", None)' in repaired
+    assert b'state["native_status"] = status' in repaired
+    assert b'q.put_nowait({"type": "receiver_status"' in repaired
     assert b"on_status=on_status" in repaired
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing,repair_dm_stream_limit

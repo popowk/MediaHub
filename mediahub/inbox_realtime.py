@@ -257,6 +257,7 @@ class InboxRealtime:
             has_data=False
             receiver_status=None
             receiver_stopped=False
+            control_frame=False
             superseded=False
             rotated=False
             while not stop.is_set() and not wb.stop_event.is_set():
@@ -286,11 +287,13 @@ class InboxRealtime:
                     if len(payload)<=256 and (b"receiver_stopped" in payload or b"receiver_status" in payload):
                         try:
                             control=json.loads(payload)
-                            if isinstance(control,dict) and type(control.get("account_id")) is int and control["account_id"]==ident:
-                                if control.get("type")=="receiver_stopped":
-                                    receiver_stopped=True
-                                elif control.get("type")=="receiver_status" and control.get("status") in ("connected","reconnecting"):
-                                    receiver_status=control["status"]
+                            if isinstance(control,dict) and control.get("type") in ("receiver_stopped","receiver_status"):
+                                control_frame=True
+                                if type(control.get("account_id")) is int and control["account_id"]==ident:
+                                    if control["type"]=="receiver_stopped":
+                                        receiver_stopped=True
+                                    elif control.get("status") in ("connected","reconnecting"):
+                                        receiver_status=control["status"]
                         except (ValueError,RecursionError):
                             pass
                 elif not line:
@@ -311,7 +314,7 @@ class InboxRealtime:
                             self.set_state(ident,"subscribed",native_status=native_status)
                             task_detail(logger,"dm_realtime","finished",**context,state="subscribed",
                                         native_status=native_status,heartbeats=heartbeats,events=received_events)
-                    elif has_data and event in ("","message"):
+                    elif has_data and not control_frame and event in ("","message"):
                         received_events+=1
                         diagnostic_state="receiving"
                         self.set_state(ident,"receiving",last_event=int(time.time()))
@@ -323,6 +326,7 @@ class InboxRealtime:
                     has_data=False
                     receiver_status=None
                     receiver_stopped=False
+                    control_frame=False
             if rotated and not receiver_stopped and not superseded:
                 delay=60
         except Exception as exc:
@@ -354,9 +358,13 @@ class InboxRealtime:
                             exit_reason="cancelled"
                         else:
                             self.next_due[ident]=time.monotonic()+delay
-                            self.set_state(ident,"fallback",native_status="unknown")
-                            if diagnostic_state not in ("uncertain","unavailable"):
-                                diagnostic_state="fallback"
+                            if rotated and exit_reason=="rotation":
+                                self.set_state(ident,"waiting",native_status="unknown")
+                                diagnostic_state="waiting"
+                            else:
+                                self.set_state(ident,"fallback",native_status="unknown")
+                                if diagnostic_state not in ("uncertain","unavailable"):
+                                    diagnostic_state="fallback"
             task_detail(logger,"dm_realtime","finished",**context,state=diagnostic_state,
                         events=received_events,heartbeats=heartbeats,native_status=native_status or "unknown",
                         exit_reason=exit_reason,elapsed_ms=round((time.time()-diagnostic_started)*1000),
