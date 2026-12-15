@@ -1,4 +1,4 @@
-"""Apply exact reply support only to the two verified CreatorHub v0.13.0 files."""
+"""Apply exact reply support only to the three verified CreatorHub v0.13.0 files."""
 from .source_patch import source_file,transform_staged,replace_source
 
 API="app/api/comment_rules.py"
@@ -40,7 +40,7 @@ RUNNER_EDITS=[
     ("        uncertain = uncertain or (\n            not ok and str(err or \"\").startswith(\"write_uncertain:\"))",
      """        if exact:
             from mediahub.exact_comment_reply import numeric_id
-            if not ok or not numeric_id(result):
+            if ok and not numeric_id(result):
                 ok=False
                 uncertain=True
                 err="精确回复未取得明确的评论 ID，请人工核对"
@@ -53,7 +53,7 @@ def transform(raw,path):
     return transform_staged(raw,sha,(edits,),path)
 
 def repair(source):
-    # Validate both source files before enabling the adapter. The route also
+    # Validate all three source files before enabling the adapter. The route also
     # checks runner capability, so a partial write cannot enable sending.
     prepared=[]
     for path in (SCHEDULER,RUNNER,API):
