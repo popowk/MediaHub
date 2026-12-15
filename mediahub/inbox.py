@@ -5,6 +5,9 @@ from .native_gateway import dm_sync_result
 from .message_display import display_rows
 from .contact_details import nickname_rows, phone_details, phone_search, matches_phone
 import json
+import logging
+import time
+from .diagnostics import task_detail, record
 import re
 from pathlib import Path
 
@@ -231,9 +234,24 @@ def reply(wb,ident,conv_id,text,key):
     if not isinstance(key,str) or not re.fullmatch(r"[a-f0-9]{32}",key):
         raise ValueError("无效发送编号")
     wb.upstream_status.require()
-    result=catalog.call(wb.upstream_port,"/api/account-actions",payload,timeout=120,idempotency_key=key)
-    if not isinstance(result,dict) or result.get("ok") is not True or type(result.get("id")) is not int:
-        raise ValueError("发送结果未确认")
+    a=account(wb.source,ident,experimental=True)
+    logger=getattr(wb,"logger",None) or logging.getLogger("mediahub.workbench")
+    context={"platform":a["platform"],"account_id":ident}
+    started=time.perf_counter()
+    task_detail(logger,"dm_send","dispatch",**context)
+    try:
+        result=catalog.call(wb.upstream_port,"/api/account-actions",payload,timeout=120,idempotency_key=key)
+        if not isinstance(result,dict) or result.get("ok") is not True or type(result.get("id")) is not int or result["id"]<=0:
+            raise ValueError("发送结果未确认")
+    except Exception as exc:
+        detail=record(logger,exc,"CreatorHub","手动私信发送",platform=a["platform"],account=str(ident))
+        task_detail(logger,"dm_send","failed",**context,state="uncertain",
+                    incident=detail.get("incident"),elapsed_ms=round((time.perf_counter()-started)*1000))
+        raise
     state=result.get("status")
-    return {"id":result["id"],"status":state if state in REPLY_STATES else "unknown",
-            "sent":state=="done" and result.get("ran") is True}
+    state=state if state in REPLY_STATES else "unknown"
+    sent=state=="done"
+    task_detail(logger,"dm_send","finished",**context,task_id=result["id"],
+                state=state,sent=int(sent),elapsed_ms=round((time.perf_counter()-started)*1000),
+                source=result.get("method"))
+    return {"id":result["id"],"status":state,"sent":sent}

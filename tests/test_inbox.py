@@ -302,3 +302,25 @@ class InboxTest(unittest.TestCase):
             db.execute("DELETE FROM dmconversation WHERE account_id=1")
         self.assertEqual(inbox.aggregate_conversations(self.source,leads=True),[])
         self.assertEqual([r["account_id"] for r in inbox.aggregate_conversations(self.source,archived=True,search="13800138000")],[1])
+
+    def test_manual_reply_diagnostics_confirm_done_receipt_and_redact_content(self):
+        import json
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),logger=Mock())
+        with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"id":27,"status":"done","ran":False,
+                "method":"browser","execution_error":"private upstream body"}):
+            result=inbox.reply(wb,1,"c:1","private reply","a"*32)
+        self.assertTrue(result["sent"])
+        rows=[json.loads(c.args[1]) for c in wb.logger.info.call_args_list if c.args[0]=="detail %s"]
+        self.assertEqual([x["stage"] for x in rows],["dispatch","finished"])
+        self.assertEqual((rows[-1]["task"],rows[-1]["account_id"],rows[-1]["task_id"],rows[-1]["state"],rows[-1]["sent"]),
+                         ("dm_send",1,27,"done",1))
+        self.assertNotIn("private",str(rows))
+        self.assertNotIn("a"*32,str(rows))
+        wb.logger.reset_mock()
+        with patch("mediahub.inbox.catalog.call",side_effect=TimeoutError("private reply")):
+            with self.assertRaises(TimeoutError):
+                inbox.reply(wb,1,"c:1","private reply","a"*32)
+        rows=[json.loads(c.args[1]) for c in wb.logger.info.call_args_list if c.args[0]=="detail %s"]
+        self.assertEqual(rows[-1]["state"],"uncertain")
+        self.assertRegex(rows[-1]["incident"],r"^[a-f0-9]{12}$")
+        self.assertNotIn("private reply",str(rows))
