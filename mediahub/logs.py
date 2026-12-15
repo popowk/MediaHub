@@ -14,7 +14,7 @@ class Logs:
     def files(self):
         found=[]
         for p in self.directory.glob("workbench.log*"):
-            if not re.fullmatch(r"workbench\.log(?:\.[1-5])?",p.name):
+            if not re.fullmatch(r"workbench\.log(?:\.(?:[1-9]|1[0-9]|20))?",p.name):
                 continue
             try:
                 if p.is_file() and not p.is_symlink():
