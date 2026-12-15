@@ -1,0 +1,70 @@
+"""Apply exact reply support only to the two verified CreatorHub v0.13.0 files."""
+from .source_patch import source_file,transform_staged,replace_source
+
+API="app/api/comment_rules.py"
+RUNNER="app/engine/comment_task_runner.py"
+API_SHA="f7f116993f8edbd983fa08d2d9653224e8ed2ff1"
+RUNNER_SHA="995f7ad8ee5e8ed86b09766b23ff757b50eaa451"
+
+API_EDITS=[("router = APIRouter()","router = APIRouter()\nfrom mediahub.exact_comment_reply import install as install_exact_reply\ninstall_exact_reply(router)")]
+
+RUNNER_EDITS=[
+    ("class CommentTaskRunnerMixin:",
+     "class CommentTaskRunnerMixin:\n    mediahub_exact_reply_supported=True"),
+    ("async def execute_comment_task(self, task_id: int, *, scheduled: bool = False) -> dict:",
+     "async def execute_comment_task(self, task_id: int, *, scheduled: bool = False, exact_manual: bool = False) -> dict:"),
+    ("                account_id = t.account_id if t else None\n            if await has_active_open_browser(account_id):",
+     """                account_id = t.account_id if t else None
+                exact = bool(t and t.content_source=="mediahub_exact_reply")
+                if exact and (scheduled or not exact_manual):
+                    return {"ok":False,"error":"精确回复只允许 MediaHub 主动提交"}
+                if exact_manual and not exact:
+                    return {"ok":False,"error":"无效精确回复任务"}
+            if await has_active_open_browser(account_id):"""),
+    ("return await self._execute_comment_task_locked(task_id)",
+     "return await self._execute_comment_task_locked(task_id, exact_manual=exact_manual)"),
+    ("async def _execute_comment_task_locked(self, task_id: int) -> dict:",
+     "async def _execute_comment_task_locked(self, task_id: int, *, exact_manual: bool = False) -> dict:"),
+    ("            bili_write_mode = (",
+     """            exact = t.content_source=="mediahub_exact_reply"
+            if exact or exact_manual:
+                from mediahub.exact_comment_reply import numeric_id
+                if (not exact or not exact_manual or platform!="douyin" or dy_write_mode!="api"
+                        or acc.platform!="douyin" or acc.status!="active"
+                        or not numeric_id(aweme_id) or not numeric_id(target_cid)):
+                    return {"ok":False,"error":"精确回复目标或 API 通道不可用"}
+            bili_write_mode = ("""),
+    ("        uncertain = uncertain or (\n            not ok and str(err or \"\").startswith(\"write_uncertain:\"))",
+     """        if exact:
+            from mediahub.exact_comment_reply import numeric_id
+            if not ok or not numeric_id(result):
+                ok=False
+                uncertain=True
+                err="精确回复未取得明确的评论 ID，请人工核对"
+        uncertain = uncertain or (
+            not ok and str(err or "").startswith("write_uncertain:"))""")
+]
+
+def transform(raw,path):
+    sha,edits={API:(API_SHA,API_EDITS),RUNNER:(RUNNER_SHA,RUNNER_EDITS)}[path]
+    return transform_staged(raw,sha,(edits,),path)
+
+def repair(source):
+    # Validate both source files before enabling the adapter. The route also
+    # checks runner capability, so a partial write cannot enable sending.
+    prepared=[]
+    for path in (RUNNER,API):
+        target=source_file(source,path)
+        if target is None:
+            return "skipped_missing_or_unsafe"
+        raw=target.read_bytes()
+        changed,status=transform(raw,path)
+        if status not in ("applied","already_fixed"):
+            return status
+        if changed is not None:
+            prepared.append((target,raw,changed))
+    for target,raw,changed in prepared:
+        status=replace_source(target,raw,changed)
+        if status!="applied":
+            return status
+    return "applied" if prepared else "already_fixed"
