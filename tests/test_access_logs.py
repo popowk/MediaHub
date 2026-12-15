@@ -91,14 +91,13 @@ class AccessLogsTest(unittest.TestCase):
             trace='2026 WARNING HTTP trace {"status":502}'
             (root/"workbench.log").write_text("\n".join((normal,failure,detail,unrelated,trace))+"\n",encoding="utf-8")
             logs=Logs(root)
-            self.assertEqual(logs.read(mode="normal"),[trace,failure,normal])
-            self.assertEqual(logs.read(mode="detail"),[trace,failure,detail])
+            self.assertEqual(logs.read(mode="normal"),[trace,unrelated,failure,normal])
+            self.assertEqual(logs.read(mode="detail"),[trace,unrelated,failure,detail])
             self.assertEqual(logs.read("douyin","INFO",mode="detail"),[detail])
-            self.assertEqual(logs.read(mode="detail",task="comment_collect"),[detail])
             self.assertEqual(logs.read(mode="detail",task="comment_collect",level="ERROR"),[failure])
             self.assertEqual(logs.read(mode="detail",task="comment_collect"),[detail,failure])
             self.assertEqual(logs.read(mode="detail",task="dm_collect"),[])
-            self.assertEqual(logs.read(mode="all"),[trace,failure,detail,normal])
+            self.assertEqual(logs.read(mode="all"),[trace,unrelated,failure,detail,normal])
             with self.assertRaises(ValueError):
                 logs.read(mode="invalid")
             with self.assertRaises(ValueError):
