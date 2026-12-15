@@ -106,7 +106,9 @@ DM_V013_CHANNEL_GATE_NEW = DM_V013_CHANNEL_GATE_OLD.replace(
     b'}\n            else None', b'} and not (platform == "shipinhao" and mediahub_channels)\n            else None')
 DM_V013_CHANNELS_OLD = _indent_dm(DM_CHANNELS_OLD)
 DM_V013_CHANNELS_NEW = _indent_dm(DM_CHANNELS_NEW).replace(
-    b'if platform == "shipinhao":', b'if platform == "shipinhao" and mediahub_channels:',1)
+    b'if platform == "shipinhao":', b'if platform == "shipinhao" and mediahub_channels:',1).replace(
+    b'return {"ok": True, "fetched": 0, "skipped": True}',
+    b'return {"ok": True, "fetched": 0, "skipped": True, "reason": err.split(":", 1)[-1]}',1)
 DM_V013_NICKNAME_OLD = _indent_dm(DM_NICKNAME_OLD)
 DM_V013_NICKNAME_NEW = _indent_dm(DM_NICKNAME_NEW)
 DM_V013_NICKNAME_LOOP_OLD = _indent_dm(DM_NICKNAME_LOOP_OLD)
