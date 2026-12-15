@@ -131,6 +131,10 @@ jobs:
         run: python tests/check_xhs_stats_patch.py .native-compat
         env:
           PYTHONPATH: .
+      - name: Validate Channels comment response scope and native patch
+        run: python tests/check_channels_comment_patch.py .native-compat
+        env:
+          PYTHONPATH: .
       - name: Validate adapted original assets
         run: python tests/check_native_assets.py .native-compat/app/web
         env:
