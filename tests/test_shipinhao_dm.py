@@ -767,6 +767,37 @@ class VideoChannelAdapterTest(unittest.TestCase):
                 failure.assert_not_called()
         asyncio.run(exercise())
 
+    def test_missed_native_response_requires_guarded_history_recovery(self):
+        from unittest.mock import patch
+        from mediahub import shipinhao_live as live
+        async def exercise():
+            page=SimpleNamespace(url=dm.PAGE,main_frame=object(),is_closed=lambda:False)
+            identity=SimpleNamespace(account_id=1,platform="shipinhao")
+            request=SimpleNamespace(method="POST",frame=page.main_frame)
+            with patch.object(live,"enabled",return_value=True),patch.object(live,"account_allowed",return_value=True),patch.object(live,"write_status"),patch.object(live,"record_platform_failure") as failure:
+                for status in (500,502,503):
+                    observer=live.Observer(None,identity,page,"self",{})
+                    observer.cursor="old"
+                    observer.last_full_at=100
+                    observer.on_response(SimpleNamespace(url=dm.ORIGIN+dm.PREFIX+"get-new-msg",status=status,request=request))
+                    self.assertTrue(observer.stop.is_set())
+                    self.assertEqual(observer.reason,"native_http_error")
+                    self.assertIsNone(observer.cursor)
+                    self.assertIsNone(observer.last_full_at)
+                    self.assertIsNone(observer.last_response)
+                observer=live.Observer(None,identity,page,"self",{})
+                observer.cursor="old"
+                observer.last_full_at=100
+                await observer.consume("get-new-msg",SimpleNamespace(body=AsyncMock(return_value=b"x"*(dm.MAX_BYTES+1))))
+                self.assertTrue(observer.stop.is_set())
+                self.assertEqual(observer.reason,"native_oversized")
+                self.assertIsNone(observer.cursor)
+                self.assertIsNone(observer.last_full_at)
+                self.assertIsNone(observer.last_response)
+                failure.assert_not_called()
+        asyncio.run(exercise())
+
+
 class ChannelsAuthClassificationTest(unittest.TestCase):
     def test_unknown_auth_error_is_not_confirmed_logout(self):
         from mediahub.shipinhao_dm import ReadError,unwrap
