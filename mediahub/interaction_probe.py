@@ -163,11 +163,16 @@ class InteractionProbe:
             return False
         names={(a["platform"],a["id"]):a.get("alias") or a.get("nickname") or "未命名账号"
                for a in catalog.accounts(wb.source) if a["status"]=="active"}
+        if not names:
+            return False
         now=int(time.time())
         budget=5
         start=self.route_offset%len(routes)
         self.route_offset=(start+1)%len(routes)
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+            if not enabled or not enabled[0]:
+                return False
             db.execute("DELETE FROM interaction_delivery WHERE stamp<?",(now-7*86400,))
         for name,category,route,platform,account in routes[start:]+routes[:start]:
             if not budget or wb.stop_event.is_set():
@@ -178,7 +183,11 @@ class InteractionProbe:
                 continue
             with closing(sqlite3.connect(self.path,timeout=2)) as db:
                 db.row_factory=sqlite3.Row
-                rows=db.execute("""SELECT e.* FROM interaction_event e
+                # Scope before LIMIT: stale accounts must not starve active routes.
+                db.execute("CREATE TEMP TABLE active_interaction_accounts(platform TEXT,account_id INTEGER,PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
+                db.executemany("INSERT OR IGNORE INTO active_interaction_accounts VALUES(?,?)",names)
+                rows=db.execute("""SELECT e.* FROM interaction_event e JOIN active_interaction_accounts a
+                    ON a.platform=e.platform AND a.account_id=e.account_id
                     WHERE e.category=? AND e.event_time>? AND e.event_time<=? AND e.handled_at IS NULL
                     AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
                     AND NOT EXISTS (SELECT 1 FROM interaction_delivery d WHERE d.route_id=? AND d.platform=e.platform
