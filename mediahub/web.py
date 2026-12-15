@@ -815,6 +815,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"CreatorHub","作品评论同步")
+                    if parts.path.endswith("/sync"):
+                        task_detail(workbench.logger,"comment_collect","failed",
+                                    work_id=data.get("work_id") if isinstance(data,dict) else None,
+                                    incident=detail.get("incident"),state="failed")
                     self.response({"error":error_text(detail)},502)
                 return
             if parts.path == "/api/inbox-xhs-realtime":
