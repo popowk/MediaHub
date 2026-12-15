@@ -575,3 +575,30 @@ class InboxSyncTest(unittest.TestCase):
         self.assertEqual(task.state,"unavailable")
         self.assertEqual(task.next_tick,105)
         self.assertNotIn(2,task.next_due)
+
+    def test_account_failure_does_not_starve_later_accounts_or_shorten_cooldown(self):
+        task=InboxSync()
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        accounts=[{"id":1,"platform":"douyin","status":"active"},
+                  {"id":2,"platform":"xhs","status":"active"}]
+        def sync(wb, account, **kwargs):
+            if account["id"]==1:
+                task.save(1,"douyin",{"state":"syncing","started":10000},15000)
+                raise RuntimeError("private response body")
+            return {"state":"collected"}
+        with patch("mediahub.inbox_sync.time.time",return_value=10000),patch(
+                "mediahub.inbox_sync.catalog.accounts",return_value=accounts),patch.object(
+                task,"sync_one",side_effect=sync) as collect:
+            task.run(wb,automatic=True)
+            self.assertEqual([c.args[1]["id"] for c in collect.call_args_list],[1,2])
+            self.assertEqual(task.next_due[1],15000)
+            self.assertEqual(task.results[1]["state"],"uncertain")
+            self.assertEqual(task.state,"error")
+            task.run(wb,automatic=True)
+            self.assertEqual([c.args[1]["id"] for c in collect.call_args_list],[1,2,2])
+        details=[json.loads(c.args[1]) for c in wb.logger.info.call_args_list
+                 if c.args[0]=="detail %s"]
+        self.assertEqual(details[-1]["account_id"],1)
+        self.assertNotIn("private response body",json.dumps(details))

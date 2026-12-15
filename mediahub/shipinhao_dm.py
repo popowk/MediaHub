@@ -116,15 +116,19 @@ def message_content(row):
     """
     text_msg=row.get("textMsg")
     body=text_msg.get("content") if isinstance(text_msg,dict) else None
-    if isinstance(body,str) and body.strip():
-        return body,"text"
     greeting=row.get("greetingMsg")
     explicit=isinstance(greeting,dict) or any(
         isinstance(row.get(key),str) and row[key].strip().lower() in ("greeting","打招呼")
         for key in ("msgType","messageType","type"))
     if explicit:
         content=greeting.get("content") if isinstance(greeting,dict) else None
-        return (content if isinstance(content,str) and content.strip() else GREETING_MARKER),"greeting"
+        # Native envelopes may carry explicit greeting metadata and a textMsg
+        # body at the same time. Preserve the actual text and greeting type.
+        if isinstance(content,str) and content.strip():
+            return content,"greeting"
+        return (body if isinstance(body,str) and body.strip() else GREETING_MARKER),"greeting"
+    if isinstance(body,str) and body.strip():
+        return body,"text"
     return "","nontext"
 
 

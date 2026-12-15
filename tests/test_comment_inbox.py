@@ -228,12 +228,17 @@ class CommentInboxTests(unittest.TestCase):
         worker=CommentNotifications(self.path)
         with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
                 "mediahub.comment_notifications.deliver") as send:
-            worker.tick(self.wb)
+            self.assertTrue(worker.tick(self.wb))
             self.assertEqual(send.call_count,5)
             self.assertTrue(all(c.args[0]["url"].endswith("Aabcdefgh") for c in send.call_args_list))
-            worker.tick(self.wb)
+            self.assertTrue(worker.tick(self.wb))
             self.assertEqual(send.call_count,10)
             self.assertTrue(all(c.args[0]["url"].endswith("Babcdefgh") for c in send.call_args_list[5:]))
+            self.assertTrue(worker.tick(self.wb))
+            self.assertTrue(worker.tick(self.wb))
+            self.assertFalse(worker.tick(self.wb))
+            self.assertEqual(send.call_count,24)
+            self.assertFalse(worker.tick(self.wb))
 
     def test_automatic_collection_failure_has_structured_safe_diagnostics(self):
         self.inbox.configure(True)

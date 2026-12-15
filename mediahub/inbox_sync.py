@@ -439,10 +439,30 @@ class InboxSync:
                 with self.lock:
                     last=self.results.get(a["id"],{})
                     history_only=(automatic and a["platform"] in SUPPORTED and last.get("platform")==a["platform"] and last.get("state")=="collected" and bool(last.get("history_deferred")))
-                if history_only:
-                    result=self.sync_one(wb,a,automatic=True,history_only=True)
-                else:
-                    result=self.sync_one(wb,a,automatic=automatic)
+                try:
+                    if history_only:
+                        result=self.sync_one(wb,a,automatic=True,history_only=True)
+                    else:
+                        result=self.sync_one(wb,a,automatic=automatic)
+                except Exception as exc:
+                    # One malformed account or failed history read must not
+                    # starve every later account. Preserve any existing
+                    # cooldown and conservatively treat dispatch as uncertain.
+                    # A persistence failure remains a scheduler-wide error.
+                    state="error"
+                    ident,platform=a["id"],a["platform"]
+                    finished=time.time()
+                    with self.lock:
+                        previous=self.results.get(ident,{})
+                        due=max(self.next_due.get(ident,0) if previous.get("platform")==platform else 0,
+                                finished+max(3600 if platform=="shipinhao" else 900,self.minutes*60))
+                        started=previous.get("started",finished) if previous.get("platform")==platform else finished
+                    self.save(ident,platform,{"state":"uncertain","started":started,
+                        "finished":finished,"next_due":due,"error":type(exc).__name__},due)
+                    detail=record(wb.logger,exc,"CreatorHub","单账号私信同步",platform=platform,account=str(ident))
+                    task_detail(wb.logger,"dm_collect","failed",platform=platform,account_id=ident,
+                                incident=detail.get("incident"),state="uncertain",next_due=int(due))
+                    continue
                 if result.get("state")=="unavailable":
                     # Backend disappeared during the account sweep. Leave
                     # unprocessed accounts due, and recheck local readiness

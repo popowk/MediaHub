@@ -824,6 +824,13 @@ class ChannelsGreetingTests(unittest.TestCase):
         self.assertEqual(message_type(unknown),"nontext/type:17")
         self.assertEqual(message_type({**unknown,"msgType":"secret customer text"}),"nontext")
         self.assertEqual(dm.message_content({**greeting,"greetingMsg":{"content":"你好"}}),("你好","greeting"))
+        mixed={**base,"svrMsgId":"mixed","msgType":"greeting","textMsg":{"content":"你好，想咨询"}}
+        self.assertEqual(dm.message_content(mixed),("你好，想咨询","greeting"))
+        self.assertEqual(message_type(mixed),"greeting")
+        self.assertEqual(dm.message_content({**mixed,"greetingMsg":{"content":"问候正文"}}),("问候正文","greeting"))
+        normalized=verified_threads({"msg":[mixed]},"self",{})[0]["messages"][0]
+        self.assertEqual((normalized["text"],normalized["msg_type"]),("你好，想咨询","greeting"))
+        self.assertEqual(dm.message_content({**base,"msgType":17,"textMsg":{"content":"实际文字"}}),("实际文字","text"))
 
     def test_greeting_placeholder_cannot_overwrite_existing_body(self):
         now=int(time.time())-1

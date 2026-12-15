@@ -256,15 +256,19 @@ class Workbench:
         while not self.stop_event.is_set():
             self.comment_notify_wake.clear()
             started=time.monotonic()
+            exhausted=False
             try:
-                self.comment_notifications.tick(self)
+                exhausted=self.comment_notifications.tick(self) is True
             except Exception as exc:
                 detail=log_error(self.logger,exc,"作品评论","评论通知检查")
                 task_detail(self.logger,"comment_delivery","failed",incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started)*1000))
             if self.stop_event.wait(1):
                 break
-            self.comment_notify_wake.wait(29)
+            # A full batch can leave queued comments. Recheck after a bounded
+            # fifteen-second interval rather than delaying every five notices
+            # by thirty seconds. Fresh collection events still wake the scan.
+            self.comment_notify_wake.wait(14 if exhausted else 29)
 
     def notification_loop(self):
         # Serialize external sends, but never block the local scanner.
