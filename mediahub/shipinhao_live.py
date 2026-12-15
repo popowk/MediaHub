@@ -706,7 +706,8 @@ class Observer:
             finally:
                 if _live is self:
                     _live=None
-            LOG.info("video-channel native DM observer stopped")
+            LOG.info("video-channel native DM observer stopped: account=%s reason=%s last_response=%s last_message=%s",
+                     self.identity.account_id,self.reason,self.last_response,self.last_message)
 
 
 def borrow(mgr,identity):
