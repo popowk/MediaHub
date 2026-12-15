@@ -164,3 +164,23 @@ class AccountSyncTest(unittest.TestCase):
         self.assertIn("未返回可识别",failure_reason({"error":"未抓到作品:未拦截到作品数据(可能未登录/被风控/该用户无公开作品)"},"kuaishou"))
         self.assertIn("未返回可识别",failure_reason({"error":"empty_feed:快手主页未返回可识别的作品数据"},"kuaishou"))
         self.assertIn("限流",failure_reason({"error":"rate_limit"},"kuaishou"))
+
+    def test_failed_work_sync_detailed_log_omits_upstream_error_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),
+                logger=Mock(),refresh=Mock())
+            account={"id":1,"platform":"douyin","status":"active"}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]),patch(
+                    "mediahub.account_sync.catalog.sync_account",return_value={"accepted":True}):
+                self.assertTrue(service.submit(wb,1,now=10000,progress={})["accepted"])
+            progress={"works_sync:1":{"started_at":"new","status":"failed",
+                "error":"private-cookie secret-token"}}
+            service.reconcile(progress,10030,wb.logger)
+            details=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list
+                     if call.args and call.args[0]=="detail %s"]
+            failed=next(d for d in details if d.get("task")=="work_sync" and d.get("state")=="failed")
+            self.assertEqual(failed["platform"],"douyin")
+            self.assertEqual(failed["account_id"],1)
+            self.assertNotIn("private-cookie",json.dumps(details))
+            self.assertNotIn("secret-token",json.dumps(details))
