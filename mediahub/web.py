@@ -25,7 +25,7 @@ from .instance import instance_lock
 from .backup import backup, list_backups, BackupSchedule, cleanup_backups
 from .maintenance_handoff import Handoff, TOKEN_ENV
 from .updates import release, stage as stage_update, current_version, UpdatePreferences
-from .diagnostics import record as log_error, display as error_text, service_host
+from .diagnostics import record as log_error, display as error_text, service_host, task_detail
 from .access import Access
 from .network import NetworkSettings, network_servers, local_interfaces
 from .lan_session import Sessions
@@ -259,9 +259,11 @@ class Workbench:
             if locked:
                 try:
                     try:
+                        started=time.monotonic()
                         sent=self.dm_queue.drain_live(self.notifications,source=self.source,stop_event=self.stop_event)
                         if sent:
                             self.logger.info("dm sent=%d",sent)
+                            task_detail(self.logger,"dm_delivery","finished",sent=sent,state="finished",elapsed_ms=round((time.monotonic()-started)*1000))
                     except Exception as exc:
                         log_error(self.logger,exc,"私信通知","处理通知队列",stage="后台任务")
                     if not self.stop_event.is_set() and time.monotonic()>=next_alert:
@@ -602,10 +604,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                                    "maintenance": workbench.handoff.status()})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
                     q = parse_qs(parts.query)
+                    mode=q.get("mode",["all"])[0]
+                    if access.lan and mode=="detail":
+                        self.response({"error":"详细日志仅限本机访问"},403)
+                        return
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
-                                                2000 if parts.path.endswith("/export") else 300)
+                                                2000 if parts.path.endswith("/export") else 300,mode=mode)
                     if parts.path.endswith("/export"):
-                        self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
+                        self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
                         self.response(lines)
                 elif parts.path == "/api/comment-inbox/delivery":
