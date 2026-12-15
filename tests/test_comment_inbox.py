@@ -374,6 +374,10 @@ class CommentInboxTests(unittest.TestCase):
         route="POST /api/account-works/3/comments/sync"
         self.assertEqual(upstream_error_reason(exc("抓评论失败:未拦截到评论响应 secret",route)),
                          "未捕获评论接口响应")
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:视频号评论入口缺少明确作品标识 secret",route)),
+                         "视频号评论按钮缺少明确作品标识")
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:视频号评论入口存在多个候选按钮 secret",route)),
+                         "视频号评论入口存在多个候选按钮")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret",route)),
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
