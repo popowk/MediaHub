@@ -283,7 +283,8 @@ def main(root):
             copy.parent.mkdir(parents=True,exist_ok=True)
             copy.write_bytes((root/relative).read_bytes())
             for repair in repairs:
-                assert repair(base)=="applied",relative
+                expected="already_fixed" if repair is repair_dm_scope else "applied"
+                assert repair(base)==expected,relative
             for repair in repairs:
                 assert repair(base)=="already_fixed",relative
             compile(copy.read_bytes(),str(copy),"exec")

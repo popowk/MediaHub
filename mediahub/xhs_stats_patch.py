@@ -15,7 +15,7 @@ log = logging.getLogger("mediahub.xhs_stats_patch")
 
 PATCHES = {
     "app/browser/xhs_fetcher.py": (
-        "f965b23f242510862f55490eada68e68494ff726",
+        "dadc0345bca8666d0b9892fd07cfc82ad6746d53",
         (
             ('''                            "fans_count", "fansCount", "note_count", "noteCount"):''',
              '''                            "fans_count", "fansCount", "fansNum", "fans",
@@ -34,7 +34,7 @@ PATCHES = {
         ),
     ),
     "app/platforms/xhs/extract.py": (
-        "cc246de24bdd437e4b8a29716d250c9d49c5f537",
+        "8988bf908b52aebde81e3ddc7de307c12a406023",
         (
             ('''    fans = _num(_first(u, "fans", "follower_count", default=0)) or \\
         _interaction(u, "fans", "follower")
@@ -58,61 +58,65 @@ PATCHES = {
         ),
     ),
     "app/services/account_profiles.py": (
-        "67cd8a5660e40c9168827c8d2d54bd5a61969ce2",
+        "530d86cd825bbad44eef4605c3de4038f8161b0e",
         (
             ('''        if prof and (prof.get("nickname") or prof.get("douyin_id")):
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    if prof.get("nickname"):
-                        acc.nickname = prof["nickname"]
-                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                    acc.avatar = prof.get("avatar") or acc.avatar
-                    acc.follower_count = prof.get("follower_count") or acc.follower_count
-                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者登录态有效"
-                    s.add(acc); s.commit()
+                if not acc or acc.login_revision != expected_revision:
+                    return _done("deferred", stale)
+                now_utc = datetime.utcnow()
+                if prof.get("nickname"):
+                    acc.nickname = prof["nickname"]
+                acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                acc.avatar = prof.get("avatar") or acc.avatar
+                acc.follower_count = prof.get("follower_count") or acc.follower_count
+                acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                acc.status = "active"
+                acc.last_active_at = now_utc
+                acc.last_keepalive_at = now_utc
+                acc.keepalive_note = "小红书创作者登录态有效"
+                acc.xhs_creator_expired = False
+                s.add(acc); s.commit()
             return _done("ok")''',
              '''        if prof and (prof.get("nickname") or prof.get("douyin_id")
                      or prof.get("follower_count") or prof.get("aweme_count")):
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    if prof.get("nickname"):
-                        acc.nickname = prof["nickname"]
-                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                    acc.avatar = prof.get("avatar") or acc.avatar
-                    acc.follower_count = prof.get("follower_count") or acc.follower_count
-                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者登录态有效"
-                    s.add(acc)
-                    if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
-                        day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
-                        snap = s.exec(select(AccountStatSnapshot).where(
-                            AccountStatSnapshot.account_id == account_id,
-                            AccountStatSnapshot.date == day,
-                        )).first()
-                        if not snap:
-                            snap = AccountStatSnapshot(platform="xhs", account_id=account_id, date=day)
-                        snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
-                        snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
-                        s.add(snap)
-                    s.commit()
+                if not acc or acc.login_revision != expected_revision:
+                    return _done("deferred", stale)
+                now_utc = datetime.utcnow()
+                if prof.get("nickname"):
+                    acc.nickname = prof["nickname"]
+                acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                acc.avatar = prof.get("avatar") or acc.avatar
+                acc.follower_count = prof.get("follower_count") or acc.follower_count
+                acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                acc.status = "active"
+                acc.last_active_at = now_utc
+                acc.last_keepalive_at = now_utc
+                acc.keepalive_note = "小红书创作者登录态有效"
+                acc.xhs_creator_expired = False
+                s.add(acc)
+                if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
+                    day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
+                    snap = s.exec(select(AccountStatSnapshot).where(
+                        AccountStatSnapshot.account_id == account_id,
+                        AccountStatSnapshot.date == day,
+                    )).first()
+                    if not snap:
+                        snap = AccountStatSnapshot(platform="xhs", account_id=account_id, date=day)
+                    snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
+                    snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
+                    s.add(snap)
+                s.commit()
             return _done("ok")'''),
         ),
     ),
     "app/engine/health_probes.py": (
-        "111dd88600066b0ad31cfe3c7ee36d02a642542a",
+        "18f00eba4e6721874bd72a519014756fbb729210",
         (
             ('''            if items:
                 snap.total_like = sum((w.get("like_count") or 0) for w in items)
@@ -128,7 +132,7 @@ PATCHES = {
         ),
     ),
     "app/api/account_works.py": (
-        "e8979c70a434e53248897361e997320bc2b2d463",
+        "bcf2a5597dd200593a8f3e20290fb355111e2cdc",
         (
             ('''from app.browser import fetch_account_works, fetch_douyin_account_works_api''',
              '''from app.browser import fetch_account_works, fetch_creator_published, fetch_douyin_account_works_api'''),
@@ -432,8 +436,60 @@ PATCHES["app/engine/work_sync.py"] = ("c25446fad2df079c5f9f0ad866d4b1ec44db68b0"
 ))
 
 
-def all_edits(relative):
-    return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ()))
+# Keep the exact v0.12 profile replacement for safe migration recognition.
+PREVIOUS_PROFILE_SHA = "67cd8a5660e40c9168827c8d2d54bd5a61969ce2"
+PREVIOUS_PROFILE_EDITS = (('''        if prof and (prof.get("nickname") or prof.get("douyin_id")):
+            with get_session() as s:
+                acc = s.get(DouyinAccount, account_id)
+                if acc:
+                    now_utc = datetime.utcnow()
+                    if prof.get("nickname"):
+                        acc.nickname = prof["nickname"]
+                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                    acc.avatar = prof.get("avatar") or acc.avatar
+                    acc.follower_count = prof.get("follower_count") or acc.follower_count
+                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                    acc.status = "active"
+                    acc.last_active_at = now_utc
+                    acc.last_keepalive_at = now_utc
+                    acc.keepalive_note = "小红书创作者登录态有效"
+                    s.add(acc); s.commit()
+            return _done("ok")''', '''        if prof and (prof.get("nickname") or prof.get("douyin_id")
+                     or prof.get("follower_count") or prof.get("aweme_count")):
+            with get_session() as s:
+                acc = s.get(DouyinAccount, account_id)
+                if acc:
+                    now_utc = datetime.utcnow()
+                    if prof.get("nickname"):
+                        acc.nickname = prof["nickname"]
+                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                    acc.avatar = prof.get("avatar") or acc.avatar
+                    acc.follower_count = prof.get("follower_count") or acc.follower_count
+                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                    acc.status = "active"
+                    acc.last_active_at = now_utc
+                    acc.last_keepalive_at = now_utc
+                    acc.keepalive_note = "小红书创作者登录态有效"
+                    s.add(acc)
+                    if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
+                        day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
+                        snap = s.exec(select(AccountStatSnapshot).where(
+                            AccountStatSnapshot.account_id == account_id,
+                            AccountStatSnapshot.date == day,
+                        )).first()
+                        if not snap:
+                            snap = AccountStatSnapshot(platform="xhs", account_id=account_id, date=day)
+                        snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
+                        snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
+                        s.add(snap)
+                    s.commit()
+            return _done("ok")'''),)
+
+def all_edits(relative, expected=None):
+    base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ()))
 
 
 
@@ -442,7 +498,7 @@ def transform(relative: str, raw: bytes, *, expected=None):
     if entry is None:
         return None, "unknown_file"
     expected = expected or entry[0]
-    edits = all_edits(relative)
+    edits = all_edits(relative, expected)
     lf = raw.replace(b"\r\n", b"\n")
     canonical = lf
     # Reverse only exact known replacements; verify the original blob before

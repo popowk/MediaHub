@@ -18,18 +18,21 @@ from mediahub.source_patch import blob_sha, source_file, replace_source
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
-# CreatorHub v0.12.0: exact commit behind the annotated release tag.
-REVISION = "32b03213f783374133927a4d0da178322f6ad36e"
-PREVIOUS_REVISION = "9e5d191d6a0f27c9abb6315e248b1c13a536e25a"
-PREVIOUS_DM_SHA = "318ab6dd97b5dd9d02909b63f7bcbe0a43bc4d1a"
-DM_SCOPE_ORIGINAL_SHA = "2bb3a4ea8434a1f6ef397b2e0b0e90cc8d816ca6"
+# CreatorHub v0.13.0: exact commit behind the annotated release tag.
+REVISION = "0d8441e22a23be1274afbbefdaadd40221761fb3"
+PREVIOUS_REVISION = "32b03213f783374133927a4d0da178322f6ad36e"
+PREVIOUS_DM_SHA = "2bb3a4ea8434a1f6ef397b2e0b0e90cc8d816ca6"
+DM_SCOPE_ORIGINAL_SHA = "268a65d0b0c56292ec54999a9cc6e1aca548345f"
 PREVIOUS_STATS_SHA = {
-    "app/api/account_works.py": "3e021ced87293c4727c614d686c474f303055e9e",
-    "app/browser/xhs_fetcher.py": "a1f594e99c0c150a7c498b5ddf4e7cd05e469906",
-    "app/browser/ks_fetcher.py": "4bad89629c9cd3682d51d46af6f6864db1718908",
+    "app/browser/xhs_fetcher.py": "f965b23f242510862f55490eada68e68494ff726",
+    "app/platforms/xhs/extract.py": "cc246de24bdd437e4b8a29716d250c9d49c5f537",
+    "app/services/account_profiles.py": "67cd8a5660e40c9168827c8d2d54bd5a61969ce2",
+    "app/engine/health_probes.py": "111dd88600066b0ad31cfe3c7ee36d02a642542a",
+    "app/api/account_works.py": "e8979c70a434e53248897361e997320bc2b2d463",
+    "app/browser/ks_fetcher.py": "c9c9a15645e5877f945b615dd2b5c2350dd5a25f"
 }
-PREVIOUS_MONITOR_SHA = "b91b608ddd1a715a522991e303e6a1225ee72cea"
-PREVIOUS_DOUYIN_SHA = "1a7d9082d822bf35a10a7bbf397c41b2ca1cbc46"
+PREVIOUS_MONITOR_SHA = "b0bde1c1075fefb666996557c1d1b03ef13b76df"
+PREVIOUS_DOUYIN_SHA = "a06cbfb39ce2bf2f72d84b2f4205f4d8408c9625"
 DM_SCOPE_OLD = b"    async def _fetch_conversations():\n        nonlocal source\n"
 DM_SCOPE_NEW = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
 DM_HISTORY_OLD = (b'        if msgs and platform != "xhs":\n'
@@ -85,6 +88,57 @@ DM_NICKNAME_LOOP_NEW = (b"        for c in convs:\n"
     b"            c['peer_nickname'] = preserve_nickname(c, previous_conversations.get(c.get('conv_id')))\n"
     b"            s.add(DmConversation(platform=platform, account_id=account_id,\n")
 
+
+
+def _indent_dm(raw):
+    return b"".join(b"    "+line if line.strip() else line for line in raw.splitlines(keepends=True))
+
+# v0.13 wraps synchronous and queued execution in a common coroutine.
+# The upstream scope defect is fixed. Retain the local guarded Channels
+# adapter, history and nickname repairs on the new exact source only.
+DM_V013_CHANNEL_GATE_OLD = b'                "douyin", "rednote", "kuaishou", "shipinhao", "tiktok",\n'
+DM_V013_CHANNEL_GATE_NEW = b'                "douyin", "rednote", "kuaishou", "tiktok",\n'
+DM_V013_CHANNELS_OLD = _indent_dm(DM_CHANNELS_OLD)
+DM_V013_CHANNELS_NEW = _indent_dm(DM_CHANNELS_NEW)
+DM_V013_NICKNAME_OLD = _indent_dm(DM_NICKNAME_OLD)
+DM_V013_NICKNAME_NEW = _indent_dm(DM_NICKNAME_NEW)
+DM_V013_NICKNAME_LOOP_OLD = _indent_dm(DM_NICKNAME_LOOP_OLD)
+DM_V013_NICKNAME_LOOP_NEW = _indent_dm(DM_NICKNAME_LOOP_NEW)
+
+def current_dm_edits():
+    return ((DM_V013_CHANNEL_GATE_OLD,DM_V013_CHANNEL_GATE_NEW),
+            (DM_V013_CHANNELS_OLD,DM_V013_CHANNELS_NEW),
+            (DM_HISTORY_OLD,DM_HISTORY_NEW),
+            (DM_V013_NICKNAME_OLD,DM_V013_NICKNAME_NEW),
+            (DM_V013_NICKNAME_LOOP_OLD,DM_V013_NICKNAME_LOOP_NEW))
+
+def canonical_current_dm(raw):
+    canonical=raw.replace(b"\r\n",b"\n")
+    for before,after in reversed(current_dm_edits()):
+        if canonical.count(after)==1:
+            canonical=canonical.replace(after,before,1)
+    return canonical
+
+def repair_current_dm(source, edits):
+    target=source_file(source,"app/api/messages.py")
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    lf=raw.replace(b"\r\n",b"\n")
+    if blob_sha(canonical_current_dm(raw))!=DM_SCOPE_ORIGINAL_SHA:
+        return "skipped_unrecognized_source"
+    changed=lf
+    for old,new in edits:
+        if changed.count(new)==1:
+            continue
+        if changed.count(old)!=1:
+            return "skipped_unrecognized_source"
+        changed=changed.replace(old,new,1)
+    if changed==lf:
+        return "already_fixed"
+    if b"\r\n" in raw:
+        changed=changed.replace(b"\n",b"\r\n")
+    return replace_source(target,raw,changed)
 
 def git(*args: str, cwd: Path = ROOT, capture: bool = False) -> str:
     result = subprocess.run(
@@ -232,38 +286,17 @@ def repair_dm_messages(source: Path, old: bytes, new: bytes) -> str:
 
 
 def repair_dm_scope(source: Path) -> str:
-    return repair_dm_messages(source,DM_SCOPE_OLD,DM_SCOPE_NEW)
-
+    # The upstream v0.13 mode variable fixes the old nonlocal bug.
+    return repair_current_dm(source, ())
 
 def repair_dm_history(source: Path) -> str:
-    return repair_dm_messages(source,DM_HISTORY_OLD,DM_HISTORY_NEW)
-
+    return repair_current_dm(source, ((DM_HISTORY_OLD,DM_HISTORY_NEW),))
 
 def repair_dm_channels(source: Path) -> str:
-    return repair_dm_messages(source,DM_CHANNELS_OLD,DM_CHANNELS_NEW)
-
+    return repair_current_dm(source, current_dm_edits()[:2])
 
 def repair_dm_nickname(source: Path) -> str:
-    target=source_file(source,"app/api/messages.py")
-    if target is None:
-        return "skipped_missing_or_unsafe"
-    raw=target.read_bytes()
-    lf=raw.replace(b"\r\n",b"\n")
-    if blob_sha(canonical_dm_source(raw))!=DM_SCOPE_ORIGINAL_SHA:
-        return "skipped_unrecognized_source"
-    changed=lf
-    for old,new in ((DM_NICKNAME_OLD,DM_NICKNAME_NEW),(DM_NICKNAME_LOOP_OLD,DM_NICKNAME_LOOP_NEW)):
-        if changed.count(new)==1:
-            continue
-        if changed.count(old)!=1:
-            return "skipped_unrecognized_source"
-        changed=changed.replace(old,new,1)
-    if changed==lf:
-        return "already_fixed"
-    if b"\r\n" in raw:
-        changed=changed.replace(b"\n",b"\r\n")
-    return replace_source(target,raw,changed)
-
+    return repair_current_dm(source, current_dm_edits()[-2:])
 
 MAC_WINDOWING_SHA="603ce0b77144d17e09b6b3d21ae50d5681b48bd2"
 MAC_WINDOWING_SUFFIX=b"""
