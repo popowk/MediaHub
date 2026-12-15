@@ -183,7 +183,8 @@ class AccountSync:
                     completed=True
                 self.finish(row["id"],status,detail,now)
                 if logger is not None:
-                    result=extra.get("result") if status=="completed" and isinstance(extra,dict) else {}
+                    extra=task.get("extra") if status=="completed" else None
+                    result=extra.get("result") if isinstance(extra,dict) else {}
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
