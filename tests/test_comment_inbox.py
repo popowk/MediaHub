@@ -301,3 +301,8 @@ class CommentInboxTests(unittest.TestCase):
         for args in ({"offset":-1},{"status":"unknown"}):
             with self.assertRaises(ValueError):
                 self.inbox.list(self.source,**args)
+
+    def test_invalid_upstream_comment_response_is_classified_as_task_failure(self):
+        with patch("mediahub.comment_inbox.catalog.call",side_effect=ValueError("private upstream body")):
+            with self.assertRaisesRegex(RuntimeError,"invalid comment sync response"):
+                self.inbox.sync(self.wb,3)
