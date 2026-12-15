@@ -332,7 +332,7 @@ def transform_logout_wake(raw, original_sha, edits, relative):
 
 # Separate native maintenance from the long-running general monitor loop.
 MONITOR_PATH = "app/engine/monitor.py"
-MONITOR_SHA = "b0bde1c1075fefb666996557c1d1b03ef13b76df"
+MONITOR_SHA = "19d7ab292acf8223617b5160eb8282c87daa0994"
 MONITOR_EDITS = [
   [
     "        self._task: Optional[asyncio.Task] = None\n",
@@ -357,8 +357,17 @@ MONITOR_EDITS = [
 ]
 
 
+# v0.13 uses a tuple of independent maintenance callbacks; keep the
+# dedicated local XHS DM worker and remove only that callback from the tuple.
+MONITOR_V013_EDITS = [*MONITOR_EDITS[:3],
+    ["            self._check_work_health, self._process_xhs_dm_automation, self._process_publish,\n",
+     "            self._check_work_health, self._process_publish,\n"],
+    *MONITOR_EDITS[4:]]
+
 def transform_monitor(raw, *, expected=None):
-    return transform_staged(raw, expected or MONITOR_SHA, (MONITOR_EDITS,), MONITOR_PATH)
+    expected=expected or MONITOR_SHA
+    edits=MONITOR_V013_EDITS if expected==MONITOR_SHA else MONITOR_EDITS
+    return transform_staged(raw, expected, (edits,), MONITOR_PATH)
 
 
 def repair_xhs_realtime(source):

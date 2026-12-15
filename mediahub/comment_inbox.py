@@ -310,11 +310,13 @@ class CommentInbox:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
             metrics=result if isinstance(result,dict) else {}
+            from .native_gateway import safe_dm_defer_reason
+            defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
             added=metrics.get("added")
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
                 wake.set()
-            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),next_due=int(due))
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=metrics.get("partial"),defer_reason=defer_reason,next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
             self.gate.release()

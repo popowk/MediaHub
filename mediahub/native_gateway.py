@@ -39,6 +39,41 @@ def gateway_error(handler,wb,path,status,reason):
     handler.response({"detail":reason,"error":reason},status)
 
 
+# Only these stable guard signals may appear in exported task logs.
+DM_DEFER_REASONS=frozenset(("kind_gap","operation_pacing","network_backoff",
+    "cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing",
+    "auth_required","proxy_unavailable","manual_review_required","busy","already_running"))
+
+def safe_dm_defer_reason(value):
+    if not isinstance(value,str):
+        return "unknown"
+    # Do not persist arbitrary messages, account identifiers or raw payloads.
+    token=value.strip().lower().split(":",1)[0].split(";",1)[0].strip()
+    if token in DM_DEFER_REASONS:
+        return token
+    # v0.13 guarded_read_pair returns human-readable decision.reason rather
+    # than decision.signal. Map its fixed prefixes without retaining suffixes.
+    for prefix,reason in (
+        ("尚未达到该操作最小间隔","kind_gap"),
+        ("账号操作节奏等待中","operation_pacing"),
+        ("账号连续操作后休息中","session_rest"),
+        ("网络异常后等待再尝试","network_backoff"),
+        ("账号处于平台风险冷却期","cooldown"),
+        ("小红书评论 API 冷却中","cooldown"),
+        ("正在抓取中","already_running"),
+        ("账号处于渐进恢复阶段","probe_only"),
+        ("恢复探测间隔未到","probe_gap"),
+        ("当前处于夜间休眠时段","quiet_hours"),
+        ("账号不存在","account_missing"),
+        ("账号登录态已失效","auth_required"),
+        ("账号当前绑定的代理不可用","proxy_unavailable"),
+        ("代理池中该节点已停用","proxy_unavailable"),
+        ("平台要求人工验证","manual_review_required"),
+    ):
+        if value.strip().startswith(prefix):
+            return reason
+    return "unknown"
+
 def dm_sync_result(status, raw):
     """Return only bounded, non-sensitive collection diagnostics."""
     result={"http_status":status}
@@ -79,6 +114,8 @@ def dm_sync_result(status, raw):
         value=data.get(key)
         if isinstance(value,str) and value in ("api","browser","browser_fallback","hybrid"):
             result[key]=value
+    if data.get("skipped") is True:
+        result["defer_reason"]=safe_dm_defer_reason(data.get("reason"))
     result["state"]=("deferred" if data.get("skipped") is True
                      else "error" if data.get("ok") is not True
                      else "empty" if result.get("fetched")==0
