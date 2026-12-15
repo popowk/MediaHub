@@ -46,6 +46,7 @@ from .transport_diagnostics import TransportDiagnostics
 from .workbench_page import render_page
 from .schedules import Schedules
 from .account_sync import AccountSync
+from .native_progress import NativeProgress
 from .alerts import Alerts
 from .work_labels import WorkLabels
 from .notifications import Notifications, report_summary
@@ -96,6 +97,7 @@ class Workbench:
                                             notification_routes=self.notifications.routes)
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
         self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
+        self.native_progress = NativeProgress()
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()
         self.notify_wake = threading.Event()
@@ -200,6 +202,10 @@ class Workbench:
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","定时作品同步")
                 task_detail(self.logger,"work_sync","failed",incident=detail.get("incident"),state="uncertain")
+            try:
+                self.native_progress.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","后台活动任务日志")
             if time.monotonic() >= next_prune:
                 try:
                     self.logs.prune()
