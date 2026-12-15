@@ -170,6 +170,9 @@ async function interactionLoad(){
  }
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,({invalid:"无效响应",rejected:"平台拒绝",unknown:"结构未识别",count_shape:"仅计数",notice_list_v2:"列表结构已识别",notice_list:"列表结构已识别",notices:"列表结构已识别",message_list:"列表结构已识别",messageList:"列表结构已识别"})[x.schema_kind]||"未确认",x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
+  const unread=$("interaction-unread");unread.replaceChildren();
+  for(const x of data.unread_snapshots||[])tr(unread,[x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
+  if(!unread.children.length)tr(unread,["暂无网页未读快照","—","—","—"]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
   $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—");
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
