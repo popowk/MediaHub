@@ -577,7 +577,7 @@ class QueueTest(unittest.TestCase):
         from unittest.mock import Mock
         from mediahub.web import Workbench
         wb=SimpleNamespace(inbox_sync=Mock(),inbox_realtime=Mock(),comment_inbox=Mock(),
-            stop_event=Mock(),logger=Mock())
+            interaction_probe=Mock(),stop_event=Mock(),logger=Mock())
         wb.stop_event.is_set.side_effect=[False,True]
         wb.inbox_sync.tick.side_effect=RuntimeError("synthetic scheduler failure")
         with patch("mediahub.web.log_error") as logged:
@@ -585,6 +585,7 @@ class QueueTest(unittest.TestCase):
         wb.inbox_realtime.tick.assert_called_once_with(wb)
         wb.inbox_sync.tick.assert_called_once_with(wb)
         wb.comment_inbox.tick.assert_called_once_with(wb)
+        wb.interaction_probe.tick.assert_called_once_with(wb.logger)
         wb.stop_event.wait.assert_called_once_with(5)
         logged.assert_called_once()
         # Structural regression: the maintenance loop no longer owns either

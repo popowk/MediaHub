@@ -89,6 +89,8 @@ class Workbench:
         self.channels_login_alerts = ChannelLoginAlerts(destination.parent / "notifications.sqlite")
         self.inbox_sync = InboxSync(destination.parent / "notifications.sqlite")
         self.comment_inbox = CommentInbox(destination.parent / "notifications.sqlite")
+        from .interaction_probe import InteractionProbe
+        self.interaction_probe=InteractionProbe(destination.parent / "notifications.sqlite")
         self.comment_notifications = CommentNotifications(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.notify_scan_status = {"last_ok":None,"error":False}
@@ -188,6 +190,11 @@ class Workbench:
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","作品评论接收")
                 task_detail(self.logger,"comment_collect","failed",incident=detail.get("incident"),state="failed")
+            try:
+                if self.interaction_probe.tick(self.logger) is True:
+                    self.comment_notify_wake.set()
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             self.stop_event.wait(5)
 
     def loop(self):
@@ -271,6 +278,11 @@ class Workbench:
                 detail=log_error(self.logger,exc,"作品评论","评论通知检查")
                 task_detail(self.logger,"comment_delivery","failed",incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started)*1000))
+            try:
+                exhausted=(self.interaction_probe.deliver_optional(self) is True) or exhausted
+            except Exception as exc:
+                detail=log_error(self.logger,exc,"互动通知","互动通知发送检查")
+                task_detail(self.logger,"interaction_delivery","failed",incident=detail.get("incident"),state="uncertain")
             if self.stop_event.wait(1):
                 break
             # A full batch can leave queued comments. Recheck after a bounded
@@ -652,6 +664,13 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
                         self.response(lines)
+                elif parts.path == "/api/interaction-inbox":
+                    if access.lan:
+                        self.response({"error":"互动通知仅限本机访问"},403)
+                    else:
+                        q=parse_qs(parts.query)
+                        self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
+                            q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0])))
                 elif parts.path == "/api/comment-inbox/delivery":
                     if access.lan:
                         self.response({"error":"评论推送记录仅限本机访问"},403)
@@ -800,6 +819,69 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path == "/api/interaction-inbox/draft":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动回复"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.interaction_probe.draft(workbench.source,data.get("platform"),
+                        data.get("account_id"),data.get("event_id"),data.get("content")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存回复草稿")
+                    self.response({"error":error_text(detail)},500)
+                return
+            if parts.path == "/api/interaction-inbox/mark":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动消息"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.interaction_probe.mark(workbench.source,data.get("platform"),
+                        data.get("account_id"),data.get("event_id"),data.get("handled")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存处理状态")
+                    self.response({"error":error_text(detail)},500)
+                return
+            if parts.path == "/api/interaction-inbox/configure":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动接收"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.interaction_probe.configure(data.get("enabled")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存接收设置")
+                    self.response({"error":error_text(detail)},500)
+                return
+            if parts.path == "/api/notifications/interactions":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动推送"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.notifications.configure_interaction(data.get("name"),data.get("category"),data.get("enabled")))
+                    workbench.comment_notify_wake.set()
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存推送设置")
+                    self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/notifications/comments":
                 if access.lan:

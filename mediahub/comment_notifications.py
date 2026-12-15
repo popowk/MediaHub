@@ -71,6 +71,29 @@ class CommentNotifications:
                 if len(tables)!=3:
                     return
                 db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                # Native XHS notices carry the actual comment ID and note ID.
+                # Use the same delivery claim as historical comments, so the
+                # two collection paths cannot send duplicate notifications.
+                native=[]
+                columns={r[1] for r in db.execute("PRAGMA mh.table_info(interaction_event)")}
+                if {"comment_id","handled_at"}<=columns:
+                    enabled=db.execute("SELECT enabled FROM mh.interaction_config WHERE id=1").fetchone()
+                    if enabled and enabled[0]:
+                        native=[dict(r) for r in db.execute("""SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
+                            e.comment_id,e.body AS text,e.actor AS user_nickname,e.event_time AS create_time,e.rowid AS source_id
+                            FROM ("""+WORK_SQL+""" AND a.status='active') w JOIN mh.interaction_event e
+                            ON e.platform=w.platform AND e.account_id=w.account_id AND e.note_id=w.item_id
+                            WHERE e.platform='xhs' AND e.category='mentions' AND e.comment_id<>'' AND e.body<>''
+                            AND e.handled_at IS NULL AND e.event_time>=? AND e.event_time<=?
+                            AND (?='' OR CAST(w.account_id AS TEXT)=?)
+                            AND NOT EXISTS (SELECT 1 FROM mh.comment_notice_delivery d
+                                WHERE d.route_id=? AND d.platform=w.platform AND d.account_id=w.account_id
+                                AND d.item_id=w.item_id AND d.comment_id=e.comment_id)
+                            AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
+                                WHERE h.platform=w.platform AND h.account_id=w.account_id
+                                AND h.item_id=w.item_id AND h.comment_id=e.comment_id)
+                            ORDER BY e.event_time,e.rowid LIMIT 20""",
+                            (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
                 rows=[dict(r) for r in db.execute("""WITH eligible AS (
                     SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
                     c.comment_id,c.text,c.user_nickname,c.create_time,c.id AS source_id,
@@ -89,7 +112,9 @@ class CommentNotifications:
                     ) SELECT * FROM eligible WHERE rn=1
                     ORDER BY create_time,source_id LIMIT 20""",
                     (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
-            for c in rows:
+            # Native rows take priority; claim keys are identical, including
+            # when the same comment has already been fetched historically.
+            for c in native+rows:
                 if not budget or wb.stop_event.is_set():
                     return not budget
                 target=wb.notifications.comment_target(name,route_id)
@@ -97,9 +122,15 @@ class CommentNotifications:
                     break
                 key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
                 with closing(self.connect()) as db,db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
+                        WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
+                        continue
                     claimed=db.execute("""INSERT OR IGNORE INTO comment_notice_delivery
                         (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time)
-                        VALUES(?,?,?,?,?,?,?,?,?)""",(*key,time.time(),"uncertain",name,c["create_time"])).rowcount
+                        SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
+                        (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)""",
+                        (*key,time.time(),"uncertain",name,c["create_time"],*key[1:])).rowcount
                 if not claimed:
                     continue
                 budget-=1

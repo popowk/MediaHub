@@ -381,3 +381,34 @@ class CommentInboxTests(unittest.TestCase):
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret",route)),
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
+
+    def test_native_xhs_comment_push_is_scoped_and_deduped_with_history(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        from mediahub.interaction_probe import InteractionProbe,save_observation,xhs_events
+        import time
+        now=int(time.time())
+        probe=InteractionProbe(self.path)
+        probe.configure(True)
+        notifications=Notifications()
+        notifications.add("xhs","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="xhs",account="2")
+        self.wb.notifications=notifications
+        with patch("mediahub.notifications.time.time",return_value=now-60):
+            notifications.configure_comments("xhs",True)
+        def event(key,comment,note,body):
+            return {"id":key,"time":now-10,"title":"评论了你的笔记","userInfo":{"nickname":"客户"},
+                    "commentInfo":{"id":comment,"content":body},"itemInfo":{"type":"note_info","id":note}}
+        rows=[event("n1","m1","same","来自原生通知"),event("n2","m1","same","重复评论"),
+              event("n3","wrong","unowned","其他作品")]
+        save_observation(self.path,"xhs",2,"mentions",200,"messageList",3,xhs_events("mentions",{"messageList":rows},now))
+        save_observation(self.path,"xhs",1,"mentions",200,"messageList",3,xhs_events("mentions",{"messageList":rows},now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id=3",(now-10,))
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch("mediahub.comment_notifications.deliver") as send:
+            worker=CommentNotifications(self.path)
+            worker.tick(self.wb)
+            worker.tick(self.wb)
+            send.assert_called_once()
+            self.assertIn("来自原生通知",send.call_args.args[1])
+            self.assertIn("小红书号",send.call_args.args[1])
+            self.assertNotIn("其他作品",send.call_args.args[1])
