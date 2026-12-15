@@ -608,6 +608,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub.log")
                     else:
                         self.response(lines)
+                elif parts.path == "/api/comment-inbox/delivery":
+                    if access.lan:
+                        self.response({"error":"评论推送记录仅限本机访问"},403)
+                    else:
+                        self.response(workbench.comment_notifications.history())
                 elif parts.path == "/api/comment-inbox/summary":
                     if access.lan:
                         self.response({"error":"评论通知仅限本机访问"},403)
