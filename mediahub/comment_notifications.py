@@ -124,7 +124,9 @@ class CommentNotifications:
                 with closing(self.connect()) as db,db:
                     claimed=db.execute("""INSERT OR IGNORE INTO comment_notice_delivery
                         (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time)
-                        VALUES(?,?,?,?,?,?,?,?,?)""",(*key,time.time(),"uncertain",name,c["create_time"])).rowcount
+                        SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
+                        (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)""",
+                        (*key,time.time(),"uncertain",name,c["create_time"],*key[1:])).rowcount
                 if not claimed:
                     continue
                 budget-=1
