@@ -304,7 +304,7 @@ class InboxRealtime:
                     receiver_stopped=False
             if rotated and not receiver_stopped and not superseded:
                 delay=60
-        except (OSError,http.client.HTTPException,ValueError) as exc:
+        except Exception as exc:
             diagnostic_state="uncertain"
             detail=record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")
             task_detail(logger,"dm_realtime","failed",**context,incident=detail.get("incident"),state="uncertain",

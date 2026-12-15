@@ -419,3 +419,26 @@ class InboxRealtimeTest(unittest.TestCase):
             task.rotating.clear()
             del task.workers[1]
             self.assertFalse(task.rotation_needed(2,100))
+
+    def test_unexpected_stream_exception_is_logged_with_correlated_stack_trace(self):
+        task=InboxRealtime(self.path)
+        with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.getheader.return_value="text/event-stream"
+            response.readline.side_effect=RuntimeError("private SSE body")
+            task.run(self.wb,1,threading.Event())
+        details=[json.loads(call.args[1]) for call in self.wb.logger.info.call_args_list
+                 if call.args and call.args[0]=="detail %s"]
+        failed=next(d for d in details if d.get("task")=="dm_realtime" and d.get("stage")=="failed")
+        self.assertEqual((failed["platform"],failed["account_id"],failed["state"]),
+                         ("douyin",1,"uncertain"))
+        self.assertRegex(failed["incident"],r"^[a-f0-9]{12}$")
+        failures=[json.loads(call.args[1]) for call in self.wb.logger.error.call_args_list
+                  if call.args and call.args[0]=="failure %s"]
+        self.assertTrue(failures[0]["stack"])
+        self.assertEqual(failures[0]["incident"],failed["incident"])
+        self.assertNotIn("private SSE body",json.dumps(details+failures))
+        final=next(d for d in reversed(details) if d.get("task")=="dm_realtime" and d.get("stage")=="finished")
+        self.assertEqual(final["state"],"uncertain")
+        self.assertIn("elapsed_ms",final)
