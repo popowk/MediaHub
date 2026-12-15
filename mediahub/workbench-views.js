@@ -144,15 +144,16 @@ const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
- const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value;
+ const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value,state=$("interaction-state").value;
  try{
-  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,offset:String(interactionOffset)}));
+  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset)}));
   if(rev!==interactionRevision)return;
   const select=$("interaction-account");
   select.replaceChildren(new Option("全部账号",""));
   for(const a of data.accounts||[])if(!platform||a.platform===platform)select.add(new Option((platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)));
   select.value=account;
   if(account&&select.value!==account){interactionOffset=0;interactionRevision++;return;}
+  if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
   const body=$("interaction-rows"),signature=JSON.stringify(data.rows||[]);
   if(signature!==interactionRowsSignature){
   interactionRowsSignature=signature;body.replaceChildren();
@@ -168,15 +169,16 @@ async function interactionLoad(){
   }
  }
   const observations=$("interaction-observations");observations.replaceChildren();
-  for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
+  for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,({invalid:"无效响应",rejected:"平台拒绝",unknown:"结构未识别",count_shape:"仅计数",notice_list_v2:"列表结构已识别",notice_list:"列表结构已识别",notices:"列表结构已识别",message_list:"列表结构已识别",messageList:"列表结构已识别"})[x.schema_kind]||"未确认",x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
-  $("interaction-status").textContent=!data.enabled?"接收未启用：请开启接收互动":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知 · 待处理 "+(data.pending??"—")+" 条":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
+  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—");
+  $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
  }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
 $("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionOffset=0;interactionRevision++;interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=()=>{interactionOffset=0;interactionRevision++;interactionLoad();};
+$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionOffset=0;interactionRevision++;interactionLoad();};
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
