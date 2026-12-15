@@ -1,9 +1,9 @@
 from pathlib import Path
 import sys
-from mediahub.exact_comment_reply_patch import API,RUNNER,transform,repair
+from mediahub.exact_comment_reply_patch import API,RUNNER,SCHEDULER,transform,repair
 
 root=Path(sys.argv[1])
-for path in (API,RUNNER):
+for path in (API,RUNNER,SCHEDULER):
     raw=(root/path).read_bytes()
     fixed,status=transform(raw,path)
     assert status=="applied",(path,status)
