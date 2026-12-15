@@ -295,6 +295,9 @@ def task_detail(logger,task,stage,**fields):
             data[key]=value
     if type(fields.get("partial")) is bool:
         data["partial"]=fields["partial"]
+    incident=fields.get("incident")
+    if isinstance(incident,str) and re.fullmatch(r"[a-f0-9]{12}",incident):
+        data["incident"]=incident
     for key,allowed in (
         ("platform",("douyin","xhs","shipinhao","kuaishou","tiktok","bilibili","instagram","twitter","facebook","youtube","rednote")),
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
