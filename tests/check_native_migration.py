@@ -85,8 +85,8 @@ def main(old, new):
             assert con.execute("PRAGMA quick_check").fetchone()==("ok",)
             tables={r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert {"workgrowthwatch","workmetricsnapshot","feedcollectiontask","feedwork","feeddiscovery"}<=tables,tables
-        columns={r[1] for r in con.execute("PRAGMA table_info(douyinaccount)")}
-        assert {"login_revision","xhs_creator_expired"}<=columns,columns
+            columns={r[1] for r in con.execute("PRAGMA table_info(douyinaccount)")}
+            assert {"login_revision","xhs_creator_expired"}<=columns,columns
         accounts=catalog.accounts(db,"xhs")
         assert len(accounts)==1 and accounts[0]["nickname"]=="migration-fixture"
         works=catalog.works(db,platform="xhs")
