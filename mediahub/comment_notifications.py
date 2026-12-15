@@ -70,8 +70,11 @@ class CommentNotifications:
                 if len(tables)!=3:
                     return
                 db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
-                rows=[dict(r) for r in db.execute("""SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
-                    c.comment_id,c.text,c.user_nickname,c.create_time
+                rows=[dict(r) for r in db.execute("""WITH eligible AS (
+                    SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
+                    c.comment_id,c.text,c.user_nickname,c.create_time,c.id AS source_id,
+                    ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
+                                       ORDER BY c.create_time DESC,c.id DESC) AS rn
                     FROM ("""+WORK_SQL+""") w JOIN commentrecord c
                     ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
                     WHERE c.comment_id<>'' AND c.create_time>=? AND c.create_time<=?
@@ -82,7 +85,8 @@ class CommentNotifications:
                     AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
                         WHERE h.platform=w.platform AND h.account_id=w.account_id
                         AND h.item_id=w.item_id AND h.comment_id=c.comment_id)
-                    ORDER BY c.create_time,c.id LIMIT 20""",
+                    ) SELECT * FROM eligible WHERE rn=1
+                    ORDER BY create_time,source_id LIMIT 20""",
                     (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
             for c in rows:
                 if not budget or wb.stop_event.is_set():
