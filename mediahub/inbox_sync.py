@@ -349,14 +349,24 @@ class InboxSync:
                 self.save(ident,platform,{"state":"syncing","started":now,"phase":"history"},now+max(900,delay))
                 task_detail(wb.logger,"dm_collect","dispatch",**context,state="history_only")
                 result={"state":"history_only",**self.fill_history(wb,account,True)}
-                finished=time.time()
-                self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
-                task_detail(wb.logger,"dm_collect","finished",**context,state="history_only",
-                    elapsed_ms=round((time.monotonic()-started_mono)*1000),
-                    history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
-                    history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"))
-                wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
-                return result
+                # If every candidate is already covered or still cooling down,
+                # this pass performed no remote request. Do not sacrifice the
+                # normal summary poll to a no-op history turn.
+                attempted=bool(result["history_checked"] or result["history_failed"] or result["history_deferred"])
+                if attempted or wb.stop_event.is_set():
+                    finished=time.time()
+                    self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+                    task_detail(wb.logger,"dm_collect","finished",**context,state="history_only",
+                        elapsed_ms=round((time.monotonic()-started_mono)*1000),
+                        history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
+                        history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"))
+                    wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
+                    return result
+                task_detail(wb.logger,"dm_collect","finished",**context,state="skipped",
+                            history_checked=0,history_fetched=0,history_deferred=0,history_failed=0)
+                with self.lock:
+                    if not self.enabled:
+                        return {"state":"disabled"}
             # Persist before dispatch so an interrupted request is not replayed.
             self.save(ident,platform,{"state":"syncing","started":now},now+max(3600 if preview else 900,delay))
             result={"state":"uncertain"}
