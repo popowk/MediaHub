@@ -124,7 +124,27 @@ async function commentDeliveryLoad(){
 $("comment-delivery-refresh").onclick=commentDeliveryLoad;
 $("comment-delivery-history").addEventListener("toggle",()=>{if($("comment-delivery-history").open)commentDeliveryLoad();});
 setInterval(()=>{if(!document.hidden&&visibleView("view-notify-view")&&notifyPane==="feishu"&&$("comment-delivery-history").open)commentDeliveryLoad();},30000);
-function selectNotifications(pane){notifyPane=pane;$("notify-feishu").hidden=pane!=="feishu";$("notify-alert").hidden=pane!=="alert";$("notify-tab-feishu").setAttribute("aria-pressed",String(pane==="feishu"));$("notify-tab-alert").setAttribute("aria-pressed",String(pane==="alert"));if(pane==="feishu"){loadScopeAccounts("dm").then(targetsLoad);historyLoad();if($("dm-history").open)dmLog();if($("comment-delivery-history").open)commentDeliveryLoad();}else alertsLoad();}
+let interactionDeliveryPending=false;
+async function interactionDeliveryLoad(){
+ if(interactionDeliveryPending||!networkConfigurable)return;
+ interactionDeliveryPending=true;
+ try{
+  const data=await request("/api/interaction-inbox/delivery"),box=$("interaction-delivery-rows");
+  box.replaceChildren();
+  for(const row of data.rows||[]){
+   const state=({sent:"已发送",retry:"等待补发",failed:"已失败",uncertain:"结果待确认"})[row.state]||"未知状态";
+   const delay=row.delay_seconds==null?"—":row.delay_seconds+"秒",elapsed=row.elapsed_ms==null?"—":(row.elapsed_ms/1000).toFixed(2)+"秒";
+   tr(box,[row.target||"历史目标",(platforms[row.platform]||row.platform)+" / "+accountName(String(row.account_id)),({likes:"赞和收藏",connections:"新增关注"})[row.category]||row.category,commentTime(row.event_time),commentTime(row.finished_at||row.stamp),state+" · "+(row.attempts??1)+"次"+(row.state==="retry"&&row.next_attempt?" · 下次 "+commentTime(row.next_attempt):""),delay+" / "+elapsed]);
+  }
+  if(!data.rows?.length)tr(box,["暂无推送记录","—","—","—","—","—","—"]);
+  $("interaction-delivery-status").textContent="近7天：已发送 "+data.sent+" 条 · 等待补发 "+data.retry+" 条 · 已失败 "+data.failed+" 条 · 结果待确认 "+data.uncertain+" 条（最多显示最近100条）";
+ }catch(e){$("interaction-delivery-status").textContent="读取失败："+e.message;}
+ finally{interactionDeliveryPending=false;}
+}
+$("interaction-delivery-refresh").onclick=interactionDeliveryLoad;
+$("interaction-delivery-history").addEventListener("toggle",()=>{if($("interaction-delivery-history").open)interactionDeliveryLoad();});
+setInterval(()=>{if(!document.hidden&&visibleView("view-notify-view")&&notifyPane==="feishu"&&$("interaction-delivery-history").open)interactionDeliveryLoad();},30000);
+function selectNotifications(pane){notifyPane=pane;$("notify-feishu").hidden=pane!=="feishu";$("notify-alert").hidden=pane!=="alert";$("notify-tab-feishu").setAttribute("aria-pressed",String(pane==="feishu"));$("notify-tab-alert").setAttribute("aria-pressed",String(pane==="alert"));if(pane==="feishu"){loadScopeAccounts("dm").then(targetsLoad);historyLoad();if($("dm-history").open)dmLog();if($("comment-delivery-history").open)commentDeliveryLoad();if($("interaction-delivery-history").open)interactionDeliveryLoad();}else alertsLoad();}
 function networkControls(){const enabled=$("network-enabled").checked;for(const id of ["network-interface","network-password","network-native"])$(id).disabled=!networkLoaded||networkBusy||!enabled;const manual=$("network-interface").value==="manual";$("network-manual-field").hidden=!manual;$("network-host").disabled=!networkLoaded||networkBusy||!enabled||!manual;$("network-enabled").disabled=!networkLoaded||networkBusy;$("network-save").disabled=!networkLoaded||networkBusy;}
 let networkInterfaces=[];
 function networkOptions(selected,adapter=""){const select=$("network-interface");select.replaceChildren(new Option("自动选择（跟随网络）",""));for(const n of networkInterfaces){if(n.interface==="默认路由")continue;const option=new Option(n.interface+" · "+n.host+(n.default?"（默认）":"") +"（跟随网卡）","nic:"+n.host);option.dataset.interface=n.interface;select.add(option);}select.add(new Option("手动指定 IP","manual"));if(adapter){const options=[...select.options].filter(o=>o.dataset.interface===adapter);const found=options.find(o=>o.value==="nic:"+selected)||options[0];if(found)select.value=found.value;else{const waiting=new Option(adapter+"（等待网络恢复）","nic:"+selected);waiting.dataset.interface=adapter;select.add(waiting);select.value=waiting.value;}}else if(selected){select.value="manual";$("network-host").value=selected;}else select.value="";}
