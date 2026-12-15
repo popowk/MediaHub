@@ -65,6 +65,40 @@ def main(root):
     assert b"feed = normalize_ks_feed(feed)" in ks
     assert b"empty_feed:" in ks
     assert b"feed = normalize_ks_feed(feed)" in hub
+    # Execute the repaired native Douyin branch without importing the
+    # upstream runtime or making network requests.
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from contextlib import asynccontextmanager
+    work_sync=transform("app/engine/work_sync.py",(root/"app/engine/work_sync.py").read_bytes())[0]
+    tree=ast.parse(work_sync)
+    method=next(n for n in ast.walk(tree) if isinstance(n,ast.AsyncFunctionDef) and n.name=="_sync_work_comments_locked")
+    douyin=next(n for n in ast.walk(method) if isinstance(n,ast.If)
+        and ast.unparse(n.test)=="platform == 'douyin'")
+    assert not any(isinstance(n,ast.Name) and n.id=="cli_used" for stmt in douyin.body for n in ast.walk(stmt))
+    assert work_sync.count(b"CommentRecord.platform == platform")>=2
+    async def exercise(mode,api_error,raw):
+        @asynccontextmanager
+        async def session():
+            yield
+        client=SimpleNamespace(last_error=api_error,fetch_all_comments=AsyncMock(return_value=raw),session_scope=session)
+        browser=AsyncMock(return_value=([{"comment_id":"browser"}],""))
+        ns={"DouyinClient":Mock(return_value=client),"dy_cookie_from_state":lambda state:"cookie",
+            "fetch_comments":browser,"parse_comment":lambda c:c}
+        src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    return fresh, source")
+        src.body[0].body[3:3]=douyin.body
+        ast.fix_missing_locations(src)
+        exec(compile(src,"<own-work-douyin>","exec"),ns)
+        service=SimpleNamespace(browser=object(),cfg=SimpleNamespace(engine=SimpleNamespace(
+            request_timeout_seconds=5,comment_max_scrolls=1,block_media_resources=True)))
+        result=await ns["run"](service,{"configured_mode":mode,"effective_mode":mode},"state","ua","",{},"work",None,set())
+        return result,browser.await_count
+    assert asyncio.run(exercise("api","",[{"comment_id":"api"}]))==(([{"comment_id":"api"}],"api"),0)
+    assert asyncio.run(exercise("hybrid","",[]))==(([],"api"),0)
+    assert asyncio.run(exercise("hybrid","network",[]))==(([{"comment_id":"browser"}],"browser_fallback"),1)
+    assert asyncio.run(exercise("browser","",[]))==(([{"comment_id":"browser"}],"browser"),1)
+
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
         for relative in PATCHES:
