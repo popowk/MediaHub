@@ -104,5 +104,24 @@ class InteractionProbeTest(unittest.TestCase):
                     probe.mark(None,"xhs",6,"n",True)
                 self.assertEqual(probe.mark(None,"xhs",5,"n",True),{"handled":True})
                 self.assertEqual(probe.list(None)["pending"],0)
+                self.assertEqual(probe.mark(None,"xhs",5,"n",False),{"handled":False})
+                self.assertEqual(probe.list(None)["pending"],1)
             with closing(sqlite3.connect(path)) as db:
-                self.assertEqual(db.execute("SELECT platform,account_id,item_id,comment_id FROM comment_inbox_handled").fetchone(),("xhs",5,"work","c"))
+                self.assertEqual(db.execute("SELECT count(*) FROM comment_inbox_handled").fetchone()[0],0)
+
+    def test_new_event_wakes_delivery_even_if_list_length_unchanged(self):
+        import time
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            logger=Mock()
+            for key in ("a","b"):
+                rows=xhs_events("connections",{"messageList":[{"id":key,"time":now,"title":"关注了你"}]},now)
+                save_observation(path,"xhs",5,"connections",200,"messageList",1,rows)
+                probe.next_tick=0
+                self.assertTrue(probe.tick(logger))
+            probe.next_tick=0
+            self.assertFalse(probe.tick(logger))

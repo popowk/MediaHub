@@ -149,8 +149,8 @@ async function interactionLoad(){
   const body=$("interaction-rows");body.replaceChildren();
   for(const x of data.rows||[]){
    tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
-   const td=el("td"),button=el("button",x.handled_at?"已处理":"标记处理");button.type="button";button.disabled=!!x.handled_at||!x.event_id;
-   button.onclick=async()=>{button.disabled=true;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:true});interactionRevision++;interactionLoad();}catch(e){button.disabled=false;$("interaction-status").textContent="处理失败："+e.message;}};
+   const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
+   button.onclick=async()=>{button.disabled=true;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});interactionRevision++;interactionLoad();}catch(e){button.disabled=false;$("interaction-status").textContent="处理失败："+e.message;}};
    td.append(button);body.lastElementChild.append(td);
  }
   const observations=$("interaction-observations");observations.replaceChildren();

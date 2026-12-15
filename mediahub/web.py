@@ -191,7 +191,8 @@ class Workbench:
                 detail=log_error(self.logger,exc,"CreatorHub","作品评论接收")
                 task_detail(self.logger,"comment_collect","failed",incident=detail.get("incident"),state="failed")
             try:
-                self.interaction_probe.tick(self.logger)
+                if self.interaction_probe.tick(self.logger) is True:
+                    self.comment_notify_wake.set()
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             self.stop_event.wait(5)

@@ -122,6 +122,7 @@ class InteractionProbe:
         self.path=Path(path)
         self.seen={}
         self.next_tick=0.0
+        self.event_signature=None
         with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
@@ -164,12 +165,9 @@ class InteractionProbe:
                 raise ValueError("互动消息不存在")
             db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",
                        (int(time.time()) if handled else None,platform,account,event_id))
-            # A local interaction mark never changes the platform's read state.
-            # When an exact comment identity exists, suppress subsequent historical
-            # comment deliveries too. Unmark does not undo a separate history mark.
-            if handled and all(row):
-                db.execute("INSERT OR IGNORE INTO comment_inbox_handled VALUES(?,?,?,?,?)",
-                           (platform,account,row[0],row[1],time.time()))
+            # Local interaction state only. The notification claim separately
+            # checks the exact comment identity; unmark never erases historical
+            # handling state or changes platform read state.
         return {"handled":handled}
 
     def list(self,source,platform="",account="",category="",offset=0):
@@ -207,6 +205,13 @@ class InteractionProbe:
         # observations and keep response bodies out of exported diagnostics.
         with closing(sqlite3.connect(self.path,timeout=.2)) as db:
             rows=db.execute("SELECT platform,account_id,category,http_status,schema_kind,rows_count,stamp FROM interaction_probe WHERE stamp>=? ORDER BY stamp DESC LIMIT 500",(int(time.time())-7*86400,)).fetchall()
+            # Row IDs may be reused after retention deletes, so include newest
+            # event time and count. This is only a wake hint; claims remain
+            # authoritative and periodic reconciliation still runs.
+            signature=tuple(db.execute("SELECT COALESCE(MAX(rowid),0),COALESCE(MAX(event_time),0),COUNT(*) FROM interaction_event").fetchone())
+            enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+        changed=bool(enabled and enabled[0] and signature[2] and signature!=self.event_signature)
+        self.event_signature=signature
         active=set()
         for platform,account,category,status,schema,count,stamp in rows:
             key=(platform,account,category)
@@ -226,6 +231,7 @@ class InteractionProbe:
             logger.info("interaction detail %s",json.dumps({"platform":platform,"account_id":account,"category":category,
                 "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
+        return changed
 
 def save_observation(path,platform,account,category,status,schema,count,events=()):
     try:

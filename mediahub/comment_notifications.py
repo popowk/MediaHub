@@ -122,6 +122,10 @@ class CommentNotifications:
                     break
                 key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
                 with closing(self.connect()) as db,db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
+                        WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
+                        continue
                     claimed=db.execute("""INSERT OR IGNORE INTO comment_notice_delivery
                         (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time)
                         SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
