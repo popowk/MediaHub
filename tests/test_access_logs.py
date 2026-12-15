@@ -72,12 +72,12 @@ class AccessLogsTest(unittest.TestCase):
         logger=Mock()
         task_detail(logger,"comment_collect","finished",platform="douyin",account_id=1,
                     work_id=7,elapsed_ms=123,fetched=2,added=1,source="api",state="collected",
-                    cookie="secret-cookie",token="secret-token",body="customer text",http_status=200)
+                    cookie="secret-cookie",token="secret-token",body="customer text",http_status=200,incident="abcdef123456")
         args=logger.info.call_args.args
         data=json.loads(args[1])
         self.assertEqual(data,{"task":"comment_collect","stage":"finished","account_id":1,
             "work_id":7,"elapsed_ms":123,"fetched":2,"added":1,"http_status":200,
-            "platform":"douyin","source":"api","state":"collected"})
+            "platform":"douyin","source":"api","state":"collected","incident":"abcdef123456"})
         self.assertNotIn("secret",args[1])
         logger.reset_mock()
         task_detail(logger,"comment_collect","finished",source="secret-token",elapsed_ms=True)
