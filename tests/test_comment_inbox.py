@@ -434,3 +434,37 @@ class CommentInboxTests(unittest.TestCase):
             send.assert_called_once()
             self.assertIn("小红书号",send.call_args.args[1])
             self.assertNotIn("抖音号",send.call_args.args[1])
+
+
+    def test_comment_rate_limit_retry_persists_and_preserves_deduplication(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        from urllib.error import HTTPError
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="douyin")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-60):
+            n.configure_comments("all",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2)",(now-10,))
+        rejection=HTTPError("https://example.invalid",429,"rate limited",{"Retry-After":"90"},None)
+        with patch("mediahub.comment_notifications.deliver",side_effect=[rejection,None]) as send:
+            with patch("mediahub.comment_notifications.time.time",return_value=now):
+                worker=CommentNotifications(self.path)
+                worker.tick(self.wb)
+                worker.tick(self.wb)
+                self.assertEqual(worker.history()["retry"],1)
+                self.assertEqual(send.call_count,1)
+            with patch("mediahub.comment_notifications.time.time",return_value=now+89):
+                CommentNotifications(self.path).tick(self.wb)
+                self.assertEqual(send.call_count,1)
+            with patch("mediahub.comment_notifications.time.time",return_value=now+90):
+                worker=CommentNotifications(self.path)
+                worker.tick(self.wb)
+                worker.tick(self.wb)
+                self.assertEqual(send.call_count,2)
+                self.assertEqual(worker.history()["sent"],1)
+                self.assertEqual(worker.history()["retry"],0)
+                self.assertEqual(worker.history()["rows"][0]["attempts"],2)
