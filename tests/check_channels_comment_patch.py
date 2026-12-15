@@ -1,6 +1,8 @@
 from pathlib import Path
 import sys
-from mediahub.channels_comment_patch import PATH,transform
+from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry
+from mediahub.source_patch import transform_staged
+import asyncio
 
 raw=(Path(sys.argv[1])/PATH).read_bytes()
 fixed,status=transform(raw)
@@ -12,3 +14,32 @@ assert transform(raw+b"\n# local change\n")== (None,"skipped_unrecognized_source
 assert b"capture.ingest(resp.url, resp.status, body, payload)" in fixed
 assert b"Do not click an unscoped first comment button" in fixed
 print("Channels native comment response scope, idempotence and syntax verified")
+
+previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
+assert previous_status=="applied"
+assert transform(previous)==(fixed,"applied")
+assert b"await open_scoped_entry(" in fixed
+
+async def check_entry():
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch()
+        page=await browser.new_page()
+        await page.set_content("""<base href="https://channels.weixin.qq.com/">
+            <table><tbody><tr data-object-id="B"><td><button id="wrong">评论</button></td></tr>
+            <tr><td><a href="/platform/post/list?objectId=A">作品A</a></td>
+            <td><button id="right">评论</button></td></tr></tbody></table>""")
+        clicked=[]
+        async def click(loc,**kwargs):
+            clicked.append(await loc.get_attribute("id"))
+            await loc.click()
+        assert await open_scoped_entry(page,"A",click)=="opened"
+        assert clicked==["right"]
+        assert await open_scoped_entry(page,"C",click)=="missing"
+        await page.set_content('<div data-object-id="A"><button>评论</button><button>评论</button></div>')
+        assert await open_scoped_entry(page,"A",click)=="ambiguous"
+        assert clicked==["right"]
+        await page.set_content('<div data-object-id="A"><a href="https://channels.weixin.qq.com/?objectId=B">另一个作品</a><button>评论</button></div>')
+        assert await open_scoped_entry(page,"A",click)=="missing"
+        await browser.close()
+asyncio.run(check_entry())
