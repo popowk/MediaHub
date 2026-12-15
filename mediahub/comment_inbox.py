@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from urllib.error import HTTPError
 
 from . import catalog
 from .diagnostics import task_detail, record
@@ -33,6 +34,9 @@ class CommentInbox:
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
                 due REAL NOT NULL,seen_count INTEGER,state TEXT NOT NULL,
                 PRIMARY KEY(platform,account_id,item_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
+                PRIMARY KEY(platform,account_id))""")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO comment_inbox_config VALUES(1,0)")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_baseline(id INTEGER PRIMARY KEY CHECK(id=1),started REAL NOT NULL)")
@@ -118,6 +122,8 @@ class CommentInbox:
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
                 WHERE (w.comment_count>0 OR s.seen_count>0)
                   AND COALESCE(s.due,0)<=?
+                  AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
+                      WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
                   AND (s.state IS NULL OR s.state<>'collected'
                        OR s.seen_count<>w.comment_count
                        OR (w.create_time>=? AND s.due<=?))
@@ -127,7 +133,7 @@ class CommentInbox:
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+                ("","",now,now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -285,6 +291,17 @@ class CommentInbox:
             task_detail(wb.logger,"comment_collect","dispatch",**context)
             try:
                 result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
+            except HTTPError as exc:
+                if w["platform"]=="shipinhao" and exc.code==400:
+                    # Repeated failures across different works can indicate a
+                    # shared browser or account fault. Pause only automatic
+                    # comment selection for this account; leave DM scheduling
+                    # and the existing manual per-work cooldown unchanged.
+                    with closing(self.connect()) as db,db:
+                        db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                                   "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
+                                   (w["platform"],w["account_id"],time.time()+900))
+                raise
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
