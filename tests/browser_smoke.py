@@ -868,7 +868,7 @@ def main():
                     "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
                         "category":"mentions","body":"测试互动正文","actor":"客户","title":"评论了你的笔记",
-                        "note_title":"作品标题","event_time":1760000000,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False}))
+                        "note_title":"作品标题","event_time":1760000000,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False,"pending":1,"handled":0,"total":1,"offset":0}))
                 page.route("**/api/interaction-inbox/draft",lambda route:route.fulfill(json={
                     "target":{"platform":"xhs","account_id":5,"account_name":"运营账号","work_id":7,"item_id":"fixture-work",
                         "comment_id":"native-comment","event_id":"native-1","text":"测试互动正文","user_nickname":"客户","title":"作品标题"},
@@ -876,6 +876,11 @@ def main():
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
                 expect(page.locator("#interaction-auto")).to_be_checked()
+                expect(page.locator("#interaction-page")).to_have_text("第1页 / 1页 · 1条")
+                with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url and "state=pending" in response.url):
+                    page.locator("#interaction-state").select_option("pending")
+                page.wait_for_function("!interactionPending")
+                expect(page.locator("#interaction-status")).to_contain_text("待处理 1")
                 row=page.locator("#interaction-rows tr").first
                 row.evaluate("(node)=>node.dataset.refreshProbe='retained'")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url):
