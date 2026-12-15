@@ -81,17 +81,46 @@ class CommentInbox:
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            now=time.time()
-            candidates=[w for w in self.list(wb.source)["works"] if w["next_due"]<=now
-                and (w["scan_state"]!="collected" or w["count_changed"])]
-            candidates.sort(key=lambda w:(not w["count_changed"],w["next_due"],-(w["create_time"] or 0)))
-            if candidates and not wb.stop_event.is_set() and self.enabled():
-                self.sync(wb,candidates[0]["work_id"])
+            candidate=self.next_work(wb.source,time.time())
+            if candidate and not wb.stop_event.is_set() and self.enabled():
+                self.sync(wb,candidate["work_id"])
         except Exception as exc:
             wb.logger.warning("Comment inbox collection failed: %s",type(exc).__name__)
         finally:
             with self.worker_lock:
                 self.running=False
+
+    def next_work(self,source,now):
+        """Select from the full local catalog, not the 200 rows displayed in UI."""
+        source=Path(source).resolve()
+        if not source.is_file():
+            return None
+        with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+            db.row_factory=sqlite3.Row
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount')")}
+            if len(tables)!=2:
+                return None
+            db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+            # Prioritize changed counts across all accounts, even on old
+            # works outside the visible list. Periodically reconcile recent
+            # successful works with unchanged counts (e.g. replaced comments).
+            # One scheduled request per turn; preserve the persisted cooldown.
+            row=db.execute("""SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
+                LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
+                    AND s.account_id=w.account_id AND s.item_id=w.item_id
+                WHERE (w.comment_count>0 OR s.seen_count>0)
+                  AND COALESCE(s.due,0)<=?
+                  AND (s.state IS NULL OR s.state<>'collected'
+                       OR s.seen_count<>w.comment_count
+                       OR (w.create_time>=? AND s.due<=?))
+                ORDER BY CASE
+                    WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
+                    WHEN s.state='collected' THEN 2
+                    WHEN w.create_time>=? THEN 1
+                    ELSE 3 END,
+                    COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
+                ("","",now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+            return dict(row) if row else None
 
     @staticmethod
     def scope(platform):
