@@ -114,10 +114,10 @@ async function commentDeliveryLoad(){
   for(const row of data.rows||[]){
    const delay=row.delay_seconds==null?"—":row.delay_seconds+"秒";
    const elapsed=row.elapsed_ms==null?"—":(row.elapsed_ms/1000).toFixed(2)+"秒";
-   tr(box,[row.target||"历史目标",(platforms[row.platform]||row.platform)+" / "+accountName(String(row.account_id)),commentTime(row.event_time),commentTime(row.finished_at||row.stamp),row.state==="sent"?"已发送":"结果待确认",delay+" / "+elapsed]);
+   tr(box,[row.target||"历史目标",(platforms[row.platform]||row.platform)+" / "+accountName(String(row.account_id)),commentTime(row.event_time),commentTime(row.finished_at||row.stamp),({sent:"已发送",retry:"等待补发",failed:"已失败",uncertain:"结果待确认"})[row.state]||"未知状态",delay+" / "+elapsed+" · "+(row.attempts??1)+"次"+(row.state==="retry"&&row.next_attempt?" · 下次 "+commentTime(row.next_attempt):"")]);
   }
   if(!data.rows?.length)tr(box,["暂无推送记录","—","—","—","—","—"]);
-  $("comment-delivery-status").textContent="近7天：已发送 "+data.sent+" 条 · 结果待确认 "+data.uncertain+" 条（最多显示最近100条）";
+  $("comment-delivery-status").textContent="近7天：已发送 "+data.sent+" 条 · 结果待确认 "+data.uncertain+" 条 · 等待补发 "+(data.retry??0)+" 条 · 已失败 "+(data.failed??0)+" 条（最多显示最近100条）";
  }catch(e){$("comment-delivery-status").textContent="读取失败："+e.message;}
  finally{commentDeliveryPending=false;}
 }
