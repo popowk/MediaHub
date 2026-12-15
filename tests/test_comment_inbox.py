@@ -233,3 +233,31 @@ class CommentInboxTests(unittest.TestCase):
             worker.tick(self.wb)
             self.assertEqual(send.call_count,10)
             self.assertTrue(all(c.args[0]["url"].endswith("Babcdefgh") for c in send.call_args_list[5:]))
+
+    def test_older_changed_work_outside_display_limit_has_priority(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,?,?)",
+                [(i,"douyin",1,"new"+str(i),"作品",1,now-i) for i in range(10,260)])
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
+                       ("shipinhao",3,"c",now-1,0,"collected"))
+        self.assertNotIn(3,{w["work_id"] for w in self.inbox.list(self.source)["works"]})
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_scan SET due=? WHERE item_id='c'",(now+300,))
+        self.assertNotEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+
+    def test_recent_unchanged_work_rechecked_without_bypassing_cooldown(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>3")
+            db.execute("UPDATE accountwork SET create_time=? WHERE id=3",(now-100,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
+                       ("shipinhao",3,"c",now-3600,1,"collected"))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+6*3600)["work_id"],3)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id=3")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
