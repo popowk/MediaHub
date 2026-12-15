@@ -187,3 +187,33 @@ class InteractionProbeTest(unittest.TestCase):
             probe.configure(False)
             asyncio.run(sample_resident(context,path,5,lambda:True,seen))
             self.assertFalse(seen)
+
+    def test_native_reply_draft_requires_exact_own_work_and_shares_history_draft(self):
+        import time
+        from unittest.mock import patch
+        from mediahub.comment_inbox import CommentInbox
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            CommentInbox(path)
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            rows=xhs_events("mentions",{"messageList":[{"id":"n","time":now,"title":"评论了你的笔记",
+                "commentInfo":{"id":"c1","content":"你好"},"itemInfo":{"id":"note","type":"note_info"}}]},now)
+            save_observation(path,"xhs",5,"mentions",200,"messageList",1,rows)
+            work={"platform":"xhs","account_id":5,"item_id":"note","work_id":7,"title":"作品","account_name":"账号"}
+            with patch("mediahub.catalog.rows",return_value=[work]) as lookup:
+                result=probe.draft(None,"xhs",5,"n","谢谢")
+                self.assertEqual(result["draft"],"谢谢")
+                self.assertEqual(result["target"]["comment_id"],"c1")
+                self.assertEqual(lookup.call_args.args[-1],("xhs","xhs",5,"note"))
+                self.assertEqual(probe.draft(None,"xhs",5,"n")["draft"],"谢谢")
+                with self.assertRaises(ValueError):
+                    probe.draft(None,"xhs",6,"n","wrong")
+            with patch("mediahub.catalog.rows",return_value=[]):
+                with self.assertRaises(ValueError):
+                    probe.draft(None,"xhs",5,"n","wrong")
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT content FROM comment_reply_draft WHERE platform='xhs' AND account_id=5 AND item_id='note' AND comment_id='c1'").fetchone(),("谢谢",))
+                self.assertIsNone(db.execute("SELECT handled_at FROM interaction_event").fetchone()[0])

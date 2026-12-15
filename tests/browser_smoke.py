@@ -868,10 +868,18 @@ def main():
                     "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
                         "category":"mentions","body":"测试互动正文","actor":"客户","title":"评论了你的笔记",
-                        "note_title":"作品标题","event_time":1760000000}],"observations":[],"has_more":False}))
+                        "note_title":"作品标题","event_time":1760000000,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False}))
+                page.route("**/api/interaction-inbox/draft",lambda route:route.fulfill(json={
+                    "target":{"platform":"xhs","account_id":5,"account_name":"运营账号","work_id":7,"item_id":"fixture-work",
+                        "comment_id":"native-comment","event_id":"native-1","text":"测试互动正文","user_nickname":"客户","title":"作品标题"},
+                    "draft":"本地回复草稿"}))
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
                 expect(page.locator("#interaction-auto")).to_be_checked()
+                page.locator("#interaction-rows").get_by_role("button",name="回复草稿").click()
+                expect(page.locator("#comment-reply-panel")).to_be_visible()
+                expect(page.locator("#comment-draft-content")).to_have_value("本地回复草稿")
+                page.locator("#comment-draft-close").click()
                 # Each MediaHub top-level page must remain navigable at phone width.
                 for tab in ("account-list","work-list","inbox-view","interaction-view","comments-view","notify-view","logs-view","settings-view"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()

@@ -55,14 +55,20 @@ async function commentsLoad(){
 }
 let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
 function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-done"])$(id).disabled=busy;}
+function commentDraftRequest(c,content){
+ const native=!!c.event_id;
+ const payload=native?{platform:c.platform,account_id:c.account_id,event_id:c.event_id}:{work_id:c.work_id,comment_id:c.comment_id};
+ if(content!==undefined)payload.content=content;
+ return postJSON(native?"/api/interaction-inbox/draft":"/api/comment-inbox/draft",payload);
+}
 async function openCommentDraft(c){
  if(commentDraftBusy)return;
  if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("当前草稿有未保存修改，切换评论？"))return;
  const seq=++commentDraftSeq;commentDraftControls(true);
  try{
-  const result=await postJSON("/api/comment-inbox/draft",{work_id:c.work_id,comment_id:c.comment_id});
+  const result=await commentDraftRequest(c);
   if(seq!==commentDraftSeq)return;
-  const t=result.target;commentDraftTarget={...t,saved:result.draft};$("comment-reply-panel").hidden=false;
+  const t=result.target;commentDraftTarget={...t,saved:result.draft};if(c.event_id)go("comments-view");$("comment-reply-panel").hidden=false;
   const target=$("comment-draft-target");
   target.replaceChildren(el("strong",t.text||"非文本评论"),el("span",(t.user_nickname||"未知评论人")+" · "+(platforms[t.platform]||t.platform)+" / "+t.account_name+" · "+(t.title||t.item_id)));
   target.firstElementChild.classList.add("comment-draft-text");
@@ -70,13 +76,13 @@ async function openCommentDraft(c){
   $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
   $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
   $("comment-reply-panel").scrollIntoView({block:"nearest"});
- }catch(e){$("comment-status").textContent="打开回复失败："+e.message;}
+ }catch(e){$(c.event_id?"interaction-status":"comment-status").textContent="打开回复失败："+e.message;}
  finally{commentDraftControls(false);}
 }
 async function saveCommentDraft(){
  if(!commentDraftTarget||commentDraftBusy)return false;
  const t=commentDraftTarget,content=$("comment-draft-content").value;commentDraftControls(true);
- try{const result=await postJSON("/api/comment-inbox/draft",{work_id:t.work_id,comment_id:t.comment_id,content});t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";return true;}
+ try{const result=await commentDraftRequest(t,content);t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";return true;}
  catch(e){$("comment-draft-status").textContent="保存失败："+e.message;return false;}
  finally{commentDraftControls(false);}
 }
@@ -86,7 +92,7 @@ $("comment-draft-copy").onclick=async()=>{const content=$("comment-draft-content
 $("comment-draft-done").onclick=async()=>{
  if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
  const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);
- try{await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";await commentsLoad();commentSummaryRefresh();}
+ try{if(t.event_id)await postJSON("/api/interaction-inbox/mark",{platform:t.platform,account_id:t.account_id,event_id:t.event_id,handled:true});else await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";await commentsLoad();commentSummaryRefresh();}
  catch(e){$("comment-draft-status").textContent="更新状态失败："+e.message;}
  finally{commentDraftControls(false);}
 };
@@ -151,7 +157,11 @@ async function interactionLoad(){
    tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
    button.onclick=async()=>{button.disabled=true;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});interactionRevision++;interactionLoad();}catch(e){button.disabled=false;$("interaction-status").textContent="处理失败："+e.message;}};
-   td.append(button);body.lastElementChild.append(td);
+   td.append(button);
+   if(x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
+    const reply=el("button","回复草稿");reply.type="button";reply.onclick=()=>openCommentDraft(x);td.append(reply);
+   }
+   body.lastElementChild.append(td);
  }
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);

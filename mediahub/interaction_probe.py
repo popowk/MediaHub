@@ -256,6 +256,36 @@ class InteractionProbe:
             # handling state or changes platform read state.
         return {"handled":handled}
 
+    def draft(self,source,platform,account,event_id,content=None):
+        from . import catalog
+        from .comment_inbox import WORK_SQL
+        if platform!="xhs" or type(account) is not int or account<=0 or not isinstance(event_id,str) or not 0<len(event_id)<=160:
+            raise ValueError("无效互动回复目标")
+        if content is not None and (not isinstance(content,str) or len(content)>2000):
+            raise ValueError("回复草稿最多2000字符")
+        with closing(sqlite3.connect(self.path,timeout=2)) as db:
+            db.row_factory=sqlite3.Row
+            event=db.execute("""SELECT * FROM interaction_event WHERE platform=? AND account_id=? AND event_id=?
+                AND category='mentions' AND note_id<>'' AND comment_id<>'' AND body<>''""",(platform,account,event_id)).fetchone()
+        if event is None:
+            raise ValueError("此互动未确认评论与作品标识")
+        works=catalog.rows(source,WORK_SQL+" AND a.status='active' AND w.account_id=? AND w.item_id=?",
+                           (platform,platform,account,event["note_id"]))
+        if len(works)!=1:
+            raise ValueError("作品归属未确认或账号已失效")
+        target={**works[0],"comment_id":event["comment_id"],"text":event["body"],"user_nickname":event["actor"],
+                "comment_time":event["event_time"],"event_id":event_id}
+        key=(platform,account,event["note_id"],event["comment_id"])
+        # Shared local draft with the historical comment workflow. No platform send.
+        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            if content is not None:
+                if content.strip():
+                    db.execute("INSERT OR REPLACE INTO comment_reply_draft VALUES(?,?,?,?,?,?)",(*key,content,time.time()))
+                else:
+                    db.execute("DELETE FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+            row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
+        return {"target":target,"draft":row[0] if row else ""}
+
     def list(self,source,platform="",account="",category="",offset=0):
         from . import catalog
         if platform not in ("","douyin","xhs") or category not in ("","mentions","likes","connections"):
