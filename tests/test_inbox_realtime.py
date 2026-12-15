@@ -444,3 +444,24 @@ class InboxRealtimeTest(unittest.TestCase):
         self.assertEqual(final["state"],"uncertain")
         self.assertEqual(final["exit_reason"],"exception")
         self.assertIn("elapsed_ms",final)
+
+# Native transport status is separate from local SSE heartbeats and message events.
+class NativeStatusTest(unittest.TestCase):
+    def test_native_connection_frames_do_not_wake_message_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task=InboxRealtime(Path(tmp)/"state.db",on_message=Mock())
+            wb=Mock();wb.stop_event.is_set.return_value=False;wb.upstream_port=12345
+            with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connection:
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.getheader.return_value="text/event-stream"
+                response.readline.side_effect=[b': keepalive\n',b'\n',
+                    b'data: {"type":"receiver_status","account_id":1,"status":"connected"}\n',b'\n',
+                    b'data: {"type":"receiver_status","account_id":1,"status":"reconnecting"}\n',b'\n',b'']
+                task.run(wb,1,threading.Event())
+                task.on_message.assert_not_called()
+                details=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list if call.args[0]=="detail %s"]
+                self.assertEqual([x["native_status"] for x in details if x.get("state")=="subscribed" and "native_status" in x],["connected","reconnecting"])
+                self.assertEqual(details[-1]["events"],0)
+                self.assertEqual(details[-1]["heartbeats"],1)
+                self.assertEqual(details[-1]["exit_reason"],"eof")

@@ -197,11 +197,13 @@ class InboxRealtime:
         conn=None
         response=None
         delay=300
-        self.set_state(ident,"connecting")
+        self.set_state(ident,"connecting",native_status="unknown",last_heartbeat=None)
         started=time.monotonic()
         diagnostic_started=time.time()
         context={"platform":"douyin","account_id":ident}
         received_events=0
+        heartbeats=0
+        native_status=None
         diagnostic_state="connecting"
         exit_reason="unknown"
         task_detail(logger,"dm_realtime","dispatch",**context,state="connecting")
@@ -253,6 +255,7 @@ class InboxRealtime:
                         http_status=response.status,elapsed_ms=round((time.time()-diagnostic_started)*1000))
             event=""
             has_data=False
+            receiver_status=None
             receiver_stopped=False
             superseded=False
             rotated=False
@@ -269,6 +272,7 @@ class InboxRealtime:
                     break
                 line=line.rstrip(b"\r\n")
                 if line.startswith(b":"):
+                    heartbeats+=1
                     with self.lock:
                         if ident in self.states:
                             self.states[ident]["last_heartbeat"]=int(time.time())
@@ -279,13 +283,14 @@ class InboxRealtime:
                     # Only inspect the small local lifecycle signal, never
                     # retain message bodies or log transport payloads.
                     payload=line[5:].strip()
-                    if len(payload)<=256 and b"receiver_stopped" in payload:
+                    if len(payload)<=256 and (b"receiver_stopped" in payload or b"receiver_status" in payload):
                         try:
                             control=json.loads(payload)
-                            receiver_stopped=receiver_stopped or (isinstance(control,dict)
-                                and control.get("type")=="receiver_stopped"
-                                and type(control.get("account_id")) is int
-                                and control["account_id"]==ident)
+                            if isinstance(control,dict) and type(control.get("account_id")) is int and control["account_id"]==ident:
+                                if control.get("type")=="receiver_stopped":
+                                    receiver_stopped=True
+                                elif control.get("type")=="receiver_status" and control.get("status") in ("connected","reconnecting"):
+                                    receiver_status=control["status"]
                         except (ValueError,RecursionError):
                             pass
                 elif not line:
@@ -300,7 +305,13 @@ class InboxRealtime:
                         # Upstream owns its stream cap. Do not reconnect in a
                         # tight loop or evict another native client.
                         break
-                    if has_data and event in ("","message"):
+                    if receiver_status is not None:
+                        if receiver_status!=native_status:
+                            native_status=receiver_status
+                            self.set_state(ident,"subscribed",native_status=native_status)
+                            task_detail(logger,"dm_realtime","finished",**context,state="subscribed",
+                                        native_status=native_status,heartbeats=heartbeats,events=received_events)
+                    elif has_data and event in ("","message"):
                         received_events+=1
                         diagnostic_state="receiving"
                         self.set_state(ident,"receiving",last_event=int(time.time()))
@@ -310,6 +321,7 @@ class InboxRealtime:
                             self.on_message()
                     event=""
                     has_data=False
+                    receiver_status=None
                     receiver_stopped=False
             if rotated and not receiver_stopped and not superseded:
                 delay=60
@@ -342,11 +354,12 @@ class InboxRealtime:
                             exit_reason="cancelled"
                         else:
                             self.next_due[ident]=time.monotonic()+delay
-                            self.set_state(ident,"fallback")
+                            self.set_state(ident,"fallback",native_status="unknown")
                             if diagnostic_state not in ("uncertain","unavailable"):
                                 diagnostic_state="fallback"
             task_detail(logger,"dm_realtime","finished",**context,state=diagnostic_state,
-                        events=received_events,exit_reason=exit_reason,elapsed_ms=round((time.time()-diagnostic_started)*1000),
+                        events=received_events,heartbeats=heartbeats,native_status=native_status or "unknown",
+                        exit_reason=exit_reason,elapsed_ms=round((time.time()-diagnostic_started)*1000),
                         next_due=int(time.time()+delay) if diagnostic_state!="cancelled" else 0)
 
 def _utc_stamp(value):
