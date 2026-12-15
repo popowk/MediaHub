@@ -320,6 +320,10 @@ def main():
                 page.route("**/api/inbox/reply-status?*",lambda route: route.fulfill(json=receipts))
                 def inbox_reply(route):
                     replies.append(route.request.post_data_json)
+                    if replies[-1]["account_id"]==4:
+                        # The receipt is confirmed before the read-side cache catches up.
+                        route.fulfill(json={"id":16,"status":"done","sent":True})
+                        return
                     receipts.append({"id":15,"status":"pending"})
                     route.fulfill(json={"id":15,"status":"pending","sent":False})
                 page.route("**/api/inbox/reply",inbox_reply)
@@ -574,7 +578,7 @@ def main():
                 expect(page.locator("#inbox-thread-status")).to_contain_text("已提交发送任务")
                 expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：等待发送")
                 receipts[0]["status"]="done"
-                expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：平台任务已完成",timeout=22000)
+                expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：发送成功",timeout=22000)
                 expect(page.locator("#inbox-text")).to_have_value("")
                 assert len(replies)==1 and replies[0]["conv_id"]=="c:1" and replies[0]["account_id"]==1
                 assert len(replies[0]["key"])==32
