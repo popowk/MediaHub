@@ -301,3 +301,37 @@ class CommentInboxTests(unittest.TestCase):
         for args in ({"offset":-1},{"status":"unknown"}):
             with self.assertRaises(ValueError):
                 self.inbox.list(self.source,**args)
+
+    def test_duplicate_comments_cannot_fill_notification_scan_limit(self):
+        from mediahub.comment_notifications import CommentNotifications
+        from mediahub.notifications import Notifications
+        import time
+        now=int(time.time())+60
+        n=Notifications()
+        n.add("运营群","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="douyin")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-30):
+            n.configure_comments("运营群",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(100+i,"douyin",0,"same","duplicate","重复记录","客户",now-20,"") for i in range(40)])
+            db.execute("INSERT INTO commentrecord VALUES(500,'douyin',0,'same','other','另一条评论','客户',?,'')",(now-10,))
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
+                "mediahub.comment_notifications.deliver") as send:
+            CommentNotifications(self.path).tick(self.wb)
+            self.assertEqual(send.call_count,2)
+            self.assertTrue(any("另一条评论" in c.args[1] for c in send.call_args_list))
+
+    def test_sync_wakes_delivery_only_for_confirmed_new_comments(self):
+        self.wb.comment_notify_wake=threading.Event()
+        with patch("mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0}):
+            self.inbox.sync(self.wb,1)
+        self.assertFalse(self.wb.comment_notify_wake.is_set())
+        with patch("mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":1}):
+            self.inbox.sync(self.wb,2)
+        self.assertTrue(self.wb.comment_notify_wake.is_set())
+        self.wb.comment_notify_wake.clear()
+        with patch("mediahub.comment_inbox.catalog.call",side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                self.inbox.sync(self.wb,3)
+        self.assertFalse(self.wb.comment_notify_wake.is_set())
