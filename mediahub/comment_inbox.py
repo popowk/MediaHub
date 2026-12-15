@@ -266,6 +266,35 @@ class CommentInbox:
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
         return {"target":c,"draft":row[0] if row else ""}
 
+    def send_reply(self,wb,work_id,comment_id,content,submission_id):
+        """Explicit local request; an ambiguous result never marks a comment handled."""
+        import re
+        from .exact_comment_reply import ROUTE,numeric_id
+        if not isinstance(content,str) or not 1<=len(content.strip())<=500:
+            raise ValueError("回复内容须为1至500字符")
+        if not isinstance(submission_id,str) or not re.fullmatch(r"[a-f0-9]{32}",submission_id):
+            raise ValueError("缺少有效的回复提交编号")
+        target=self.target(wb.source,work_id,comment_id)
+        if target["platform"]!="douyin" or not numeric_id(target["item_id"]) or not numeric_id(comment_id):
+            raise ValueError("仅支持已核实数字评论ID的抖音自有作品")
+        if not wb.upstream_status.status().get("ready"):
+            raise ValueError("CreatorHub 尚未就绪")
+        # The upstream persists a receipt before writing. Repeating the same
+        # submission ID can read its result, never repeat the platform write.
+        try:
+            result=catalog.call(wb.upstream_port,ROUTE,{"work_id":work_id,"comment_id":comment_id,
+                "content":content.strip()},timeout=90,idempotency_key=submission_id,reply_token=wb.exact_reply_token)
+        except Exception as exc:
+            record(wb.logger,exc,"CreatorHub","精确评论回复")
+            return {"status":"uncertain","message":"未取得明确发送结果，请在平台核对。勿重复发送。"}
+        if (not isinstance(result,dict) or type(result.get("task_id")) is not int
+                or result["task_id"]<=0 or result.get("status")!="done"
+                or not numeric_id(result.get("reply_id"))):
+            return {"status":"uncertain","message":"未取得明确发送凭证，请在平台核对。勿重复发送。"}
+        with closing(self.connect()) as db,db:
+            set_comment_handled(db,self.key(target),True,time.time())
+        return {"status":"done","task_id":result["task_id"],"reply_id":result["reply_id"]}
+
     def mark(self,source,work_id,comment_id,handled):
         if type(handled) is not bool:
             raise ValueError("无效评论处理参数")
