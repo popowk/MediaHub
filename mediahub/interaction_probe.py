@@ -14,6 +14,8 @@ from pathlib import Path
 import sqlite3
 import time
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from email.utils import parsedate_to_datetime
 import weakref
 
 from .source_patch import source_file, replace_source, transform_staged
@@ -153,6 +155,32 @@ class InteractionProbe:
                 route_id TEXT NOT NULL,platform TEXT NOT NULL,account_id INTEGER NOT NULL,event_id TEXT NOT NULL,
                 category TEXT NOT NULL,target TEXT NOT NULL,stamp INTEGER NOT NULL,state TEXT NOT NULL,
                 PRIMARY KEY(route_id,platform,account_id,event_id))""")
+            columns={r[1] for r in db.execute("PRAGMA table_info(interaction_delivery)")}
+            for name,kind in (("attempts","INTEGER NOT NULL DEFAULT 1"),("next_attempt","INTEGER"),("finished_at","REAL"),("elapsed_ms","INTEGER")):
+                if name not in columns:
+                    db.execute("ALTER TABLE interaction_delivery ADD COLUMN "+name+" "+kind)
+            db.execute("CREATE INDEX IF NOT EXISTS interaction_delivery_stamp ON interaction_delivery(stamp DESC)")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_route_pause(
+                route_id TEXT PRIMARY KEY,due INTEGER NOT NULL)""")
+
+    @staticmethod
+    def retry_due(exc,attempt,now):
+        # Only an explicit HTTP 429 is eligible for automatic replay. A timeout,
+        # connection reset or invalid response could follow successful delivery.
+        if not isinstance(exc,HTTPError) or exc.code!=429:
+            return None
+        delay=60*2**(min(max(attempt,1),3)-1)
+        value=exc.headers.get("Retry-After","") if exc.headers else ""
+        try:
+            if value.isdecimal():
+                delay=max(delay,int(value))
+            elif value:
+                retry=parsedate_to_datetime(value)
+                if retry.tzinfo is not None:
+                    delay=max(delay,int(retry.timestamp()-now)+1)
+        except (ValueError,TypeError,OverflowError):
+            pass
+        return now+min(delay,2**63-1-now)
 
     def deliver_optional(self,wb):
         from . import catalog
@@ -174,6 +202,11 @@ class InteractionProbe:
             if not enabled or not enabled[0]:
                 return False
             db.execute("DELETE FROM interaction_delivery WHERE stamp<?",(now-7*86400,))
+            db.execute("DELETE FROM interaction_route_pause WHERE due<=?",(now,))
+            db.execute("""UPDATE interaction_delivery SET state='failed',next_attempt=NULL
+                WHERE state='retry' AND (stamp<? OR NOT EXISTS (SELECT 1 FROM interaction_event e
+                    WHERE e.platform=interaction_delivery.platform AND e.account_id=interaction_delivery.account_id
+                    AND e.event_id=interaction_delivery.event_id AND e.event_time>? AND e.handled_at IS NULL))""",(now-3600,now-3600))
         for name,category,route,platform,account in routes[start:]+routes[:start]:
             if not budget or wb.stop_event.is_set():
                 break
@@ -183,6 +216,8 @@ class InteractionProbe:
                 continue
             with closing(sqlite3.connect(self.path,timeout=2)) as db:
                 db.row_factory=sqlite3.Row
+                if db.execute("SELECT 1 FROM interaction_route_pause WHERE route_id=? AND due>?",(route_id,now)).fetchone():
+                    continue
                 # Scope before LIMIT: stale accounts must not starve active routes.
                 db.execute("CREATE TEMP TABLE active_interaction_accounts(platform TEXT,account_id INTEGER,PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
                 db.executemany("INSERT OR IGNORE INTO active_interaction_accounts VALUES(?,?)",names)
@@ -191,9 +226,10 @@ class InteractionProbe:
                     WHERE e.category=? AND e.event_time>? AND e.event_time<=? AND e.handled_at IS NULL
                     AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
                     AND NOT EXISTS (SELECT 1 FROM interaction_delivery d WHERE d.route_id=? AND d.platform=e.platform
-                        AND d.account_id=e.account_id AND d.event_id=e.event_id)
+                        AND d.account_id=e.account_id AND d.event_id=e.event_id
+                        AND NOT (d.state='retry' AND d.attempts<3 AND COALESCE(d.next_attempt,0)<=?))
                     ORDER BY e.event_time,e.rowid LIMIT 20""",
-                    (category,max(now-3600,enabled_at),now,platform,platform,account,account,route_id)).fetchall()
+                    (category,max(now-3600,enabled_at),now,platform,platform,account,account,route_id,now)).fetchall()
             for event in rows:
                 if not budget or wb.stop_event.is_set():
                     break
@@ -208,15 +244,23 @@ class InteractionProbe:
                     enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
                     if not enabled or not enabled[0]:
                         return False
-                    claimed=db.execute("""INSERT OR IGNORE INTO interaction_delivery
-                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain' FROM interaction_event
-                        WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL""",
-                        (route_id,name,now,*key,event["event_id"],category)).rowcount
+                    claimed=db.execute("""INSERT INTO interaction_delivery
+                        (route_id,platform,account_id,event_id,category,target,stamp,state,attempts)
+                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1 FROM interaction_event
+                        WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL
+                        ON CONFLICT(route_id,platform,account_id,event_id) DO UPDATE SET
+                        state='uncertain',attempts=interaction_delivery.attempts+1,next_attempt=NULL
+                        WHERE interaction_delivery.state='retry' AND interaction_delivery.attempts<3
+                        AND interaction_delivery.next_attempt<=?""",
+                        (route_id,name,now,*key,event["event_id"],category,now)).rowcount
+                    attempt=db.execute("SELECT attempts FROM interaction_delivery WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
+                        (route_id,*key,event["event_id"])).fetchone()[0] if claimed else 0
                 if not claimed:
                     continue
                 budget-=1
                 state="uncertain"
                 incident=None
+                retry_due=None
                 started=time.monotonic()
                 try:
                     message=("MediaHub 新互动提醒\n平台："+PLATFORM_NAMES[event["platform"]]+
@@ -227,15 +271,23 @@ class InteractionProbe:
                     deliver(target,message)
                     state="sent"
                 except Exception as exc:
-                    incident=record(wb.logger,exc,"互动通知","发送结果未确认",platform=event["platform"],
+                    retry_due=self.retry_due(exc,attempt,int(time.time()))
+                    if retry_due is not None:
+                        state="retry" if attempt<3 and retry_due<event["event_time"]+3600 else "failed"
+                    incident=record(wb.logger,exc,"互动通知","平台限流" if retry_due is not None else "发送结果未确认",platform=event["platform"],
                                     account=str(event["account_id"]),stage="interaction_delivery").get("incident")
                 finally:
+                    elapsed=round((time.monotonic()-started)*1000)
                     with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-                        db.execute("UPDATE interaction_delivery SET state=? WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
-                                   (state,route_id,*key,event["event_id"]))
+                        db.execute("UPDATE interaction_delivery SET state=?,next_attempt=?,finished_at=?,elapsed_ms=? WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
+                                   (state,retry_due if state=="retry" else None,time.time(),elapsed,route_id,*key,event["event_id"]))
+                        if retry_due is not None:
+                            db.execute("INSERT INTO interaction_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
                     task_detail(wb.logger,"interaction_delivery","finished",platform=event["platform"],account_id=event["account_id"],
-                                incident=incident,state=state,elapsed_ms=round((time.monotonic()-started)*1000),
-                                delay_seconds=max(0,int(time.time()-event["event_time"])))
+                                incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,
+                                next_due=retry_due,delay_seconds=max(0,int(time.time()-event["event_time"])))
+                if retry_due is not None:
+                    break
         return budget==0
 
     def configure(self,enabled):
