@@ -205,7 +205,16 @@ class Workbench:
         next_sync = 0.0
         next_prune = 0.0
         next_backup_check = 0.0
+        from .runtime_health import INTERVAL,log_sample
+        started=time.monotonic()
+        next_health=started+INTERVAL
         while not self.stop_event.is_set():
+            if time.monotonic()>=next_health:
+                next_health=time.monotonic()+INTERVAL
+                try:
+                    log_sample(self,started)
+                except Exception as exc:
+                    log_error(self.logger,exc,"系统维护","运行健康采样")
             try:
                 self.shared_ai.tick()
             except Exception as exc:
