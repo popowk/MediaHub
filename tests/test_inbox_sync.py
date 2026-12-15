@@ -685,3 +685,20 @@ class NativeTransportIsolationTest(unittest.TestCase):
             result=task.sync_one(wb,account,experimental=True)
             self.assertEqual(result["defer_reason"],"session_rest")
             self.assertEqual(result["next_due"],13600)
+
+class EmptyHistoryTurnTest(unittest.TestCase):
+    def test_no_remote_history_work_falls_through_to_normal_summary(self):
+        task=InboxSync()
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":2,"platform":"douyin","status":"active"}
+        task.save(2,"douyin",{"state":"collected","history_deferred":1,"finished":10000},10000)
+        with patch("mediahub.inbox_sync.time.time",return_value=10100),patch.object(task,"history_candidates",return_value=[]),patch("mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"fetched":1}'
+            result=task.sync_one(wb,account,automatic=True,history_only=True)
+            self.assertEqual(result["state"],"collected")
+            self.assertEqual(connection.call_count,1)
+            self.assertEqual(task.results[2]["state"],"collected")
