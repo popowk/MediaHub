@@ -439,6 +439,6 @@ class InboxRealtimeTest(unittest.TestCase):
         self.assertTrue(failures[0]["stack"])
         self.assertEqual(failures[0]["incident"],failed["incident"])
         self.assertNotIn("private SSE body",json.dumps(details+failures))
-        final=next(d for d in details if d.get("task")=="dm_realtime" and d.get("stage")=="finished")
+        final=next(d for d in reversed(details) if d.get("task")=="dm_realtime" and d.get("stage")=="finished")
         self.assertEqual(final["state"],"uncertain")
         self.assertIn("elapsed_ms",final)
