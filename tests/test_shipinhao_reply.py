@@ -61,3 +61,17 @@ class ChannelsReplyTest(unittest.TestCase):
         self.assertFalse(ok)
         mgr.new_page.assert_not_awaited()
         mark.assert_not_called()
+
+    def test_explicit_ack_variants_and_conflicting_codes(self):
+        for raw in ({"errcode":"0"},{"baseResp":{"errCode":0}},{"data":{"baseResp":{"errcode":0}}},
+                    {"errCode":0,"data":{"baseResp":{"errcode":"0"}}}):
+            with self.subTest(raw=raw):
+                mgr,page=self.fixture({"status":201,"body":json.dumps(raw)})
+                mark=Mock()
+                self.assertEqual(asyncio.run(reply.send_text(mgr,object(),"thread","customer","hello",mark)),(True,""))
+                mark.assert_called_once_with()
+                self.assertEqual(page.evaluate.await_count,3)
+        for raw in ({"errCode":False},{"errCode":None},{"data":{}},{"errCode":0,"errcode":1},
+                    {"errCode":0,"baseResp":{"errCode":1}},{"errCode":0,"data":{"baseResp":None}}):
+            with self.subTest(raw=raw):
+                self.assertFalse(reply.acknowledged(raw))
