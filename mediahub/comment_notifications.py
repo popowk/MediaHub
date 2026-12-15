@@ -6,6 +6,7 @@ import time
 from .comment_inbox import WORK_SQL
 from .notifications import deliver,beijing_time,PLATFORM_NAMES
 from .diagnostics import record, task_detail
+from .interaction_probe import InteractionProbe
 
 
 class CommentNotifications:
@@ -18,22 +19,23 @@ class CommentNotifications:
                 PRIMARY KEY(route_id,platform,account_id,item_id,comment_id))""")
 
             columns={r[1] for r in db.execute("PRAGMA table_info(comment_notice_delivery)")}
-            for name,kind in (("target","TEXT"),("event_time","REAL"),("finished_at","REAL"),("elapsed_ms","INTEGER")):
+            for name,kind in (("target","TEXT"),("event_time","REAL"),("finished_at","REAL"),("elapsed_ms","INTEGER"),("attempts","INTEGER NOT NULL DEFAULT 1"),("next_attempt","INTEGER")):
                 if name not in columns:
                     db.execute("ALTER TABLE comment_notice_delivery ADD COLUMN "+name+" "+kind)
             db.execute("CREATE INDEX IF NOT EXISTS comment_notice_stamp ON comment_notice_delivery(stamp DESC)")
+            db.execute("CREATE TABLE IF NOT EXISTS comment_notice_route_pause(route_id TEXT PRIMARY KEY,due INTEGER NOT NULL)")
         self.route_offset=0
 
     def history(self):
         with closing(self.connect()) as db:
             db.row_factory=sqlite3.Row
-            rows=[dict(r) for r in db.execute("""SELECT target,platform,account_id,event_time,stamp,finished_at,elapsed_ms,state
+            rows=[dict(r) for r in db.execute("""SELECT target,platform,account_id,event_time,stamp,finished_at,elapsed_ms,state,attempts,next_attempt
                 FROM comment_notice_delivery ORDER BY stamp DESC,rowid DESC LIMIT 100""")]
             totals=dict(db.execute("SELECT state,COUNT(*) FROM comment_notice_delivery GROUP BY state").fetchall())
         for row in rows:
             event=row["event_time"]
             row["delay_seconds"]=max(0,round((row["finished_at"] or row["stamp"])-event)) if event is not None else None
-        return {"rows":rows,"sent":totals.get("sent",0),"uncertain":totals.get("uncertain",0)}
+        return {"rows":rows,"sent":totals.get("sent",0),"uncertain":totals.get("uncertain",0),"retry":totals.get("retry",0),"failed":totals.get("failed",0)}
 
     def connect(self):
         return sqlite3.connect(self.path,timeout=5)
@@ -51,6 +53,8 @@ class CommentNotifications:
             # Only comments newer than the last hour are eligible; retain
             # claims longer than that horizon to prevent replay.
             db.execute("DELETE FROM comment_notice_delivery WHERE stamp<?",(now-7*86400,))
+            db.execute("DELETE FROM comment_notice_route_pause WHERE due<=?",(now,))
+            db.execute("UPDATE comment_notice_delivery SET state='failed',next_attempt=NULL WHERE state='retry' AND event_time<=?",(now-3600,))
         ordered=list(routes.items())
         start=self.route_offset%len(ordered)
         self.route_offset=(start+1)%len(ordered)
@@ -71,6 +75,8 @@ class CommentNotifications:
                 if len(tables)!=3:
                     return
                 db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                if db.execute("SELECT 1 FROM mh.comment_notice_route_pause WHERE route_id=? AND due>?",(route_id,now)).fetchone():
+                    continue
                 # Native XHS notices carry the actual comment ID and note ID.
                 # Use the same delivery claim as historical comments, so the
                 # two collection paths cannot send duplicate notifications.
@@ -88,12 +94,13 @@ class CommentNotifications:
                             AND (?='' OR CAST(w.account_id AS TEXT)=?)
                             AND NOT EXISTS (SELECT 1 FROM mh.comment_notice_delivery d
                                 WHERE d.route_id=? AND d.platform=w.platform AND d.account_id=w.account_id
-                                AND d.item_id=w.item_id AND d.comment_id=e.comment_id)
+                                AND d.item_id=w.item_id AND d.comment_id=e.comment_id
+                                AND NOT (d.state='retry' AND d.attempts<3 AND d.next_attempt<=?))
                             AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
                                 WHERE h.platform=w.platform AND h.account_id=w.account_id
                                 AND h.item_id=w.item_id AND h.comment_id=e.comment_id)
                             ORDER BY e.event_time,e.rowid LIMIT 20""",
-                            (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
+                            (platform,platform,max(now-3600,enabled_at),now,account,account,route_id,now))]
                 rows=[dict(r) for r in db.execute("""WITH eligible AS (
                     SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
                     c.comment_id,c.text,c.user_nickname,c.create_time,c.id AS source_id,
@@ -105,13 +112,14 @@ class CommentNotifications:
                     AND (?='' OR CAST(w.account_id AS TEXT)=?)
                     AND NOT EXISTS (SELECT 1 FROM mh.comment_notice_delivery d
                         WHERE d.route_id=? AND d.platform=w.platform AND d.account_id=w.account_id
-                        AND d.item_id=w.item_id AND d.comment_id=c.comment_id)
+                        AND d.item_id=w.item_id AND d.comment_id=c.comment_id
+                        AND NOT (d.state='retry' AND d.attempts<3 AND d.next_attempt<=?))
                     AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
                         WHERE h.platform=w.platform AND h.account_id=w.account_id
                         AND h.item_id=w.item_id AND h.comment_id=c.comment_id)
                     ) SELECT * FROM eligible WHERE rn=1
                     ORDER BY create_time,source_id LIMIT 20""",
-                    (platform,platform,max(now-3600,enabled_at),now,account,account,route_id))]
+                    (platform,platform,max(now-3600,enabled_at),now,account,account,route_id,now))]
             # Native rows take priority; claim keys are identical, including
             # when the same comment has already been fetched historically.
             for c in native+rows:
@@ -126,11 +134,16 @@ class CommentNotifications:
                     if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
                         WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
                         continue
-                    claimed=db.execute("""INSERT OR IGNORE INTO comment_notice_delivery
-                        (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time)
-                        SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
-                        (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)""",
-                        (*key,time.time(),"uncertain",name,c["create_time"],*key[1:])).rowcount
+                    claimed=db.execute("""INSERT INTO comment_notice_delivery
+                        (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time,attempts)
+                        SELECT ?,?,?,?,?,?,?,?,?,1 WHERE NOT EXISTS
+                        (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)
+                        ON CONFLICT(route_id,platform,account_id,item_id,comment_id) DO UPDATE SET
+                        state='uncertain',attempts=comment_notice_delivery.attempts+1,next_attempt=NULL
+                        WHERE comment_notice_delivery.state='retry' AND comment_notice_delivery.attempts<3
+                        AND comment_notice_delivery.next_attempt<=?""",
+                        (*key,time.time(),"uncertain",name,c["create_time"],*key[1:],now)).rowcount
+                    attempt=db.execute("SELECT attempts FROM comment_notice_delivery WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()[0] if claimed else 0
                 if not claimed:
                     continue
                 budget-=1
@@ -143,20 +156,28 @@ class CommentNotifications:
                 started=time.monotonic()
                 state="uncertain"
                 incident=None
+                retry_due=None
                 try:
                     deliver(target,message)
                     state="sent"
                 except Exception as exc:
-                    detail=record(wb.logger,exc,"作品评论","通知发送结果未确认",
+                    retry_due=InteractionProbe.retry_due(exc,attempt,int(time.time()))
+                    if retry_due is not None:
+                        state="retry" if attempt<3 and retry_due<c["create_time"]+3600 else "failed"
+                    detail=record(wb.logger,exc,"作品评论","平台限流" if retry_due is not None else "通知发送结果未确认",
                                   platform=c["platform"],account=str(c["account_id"]),stage="comment_delivery")
                     incident=detail.get("incident")
                 finally:
                     elapsed=round((time.monotonic()-started)*1000)
                     event_time=c.get("create_time")
                     delay=max(0,round(time.time()-event_time)) if type(event_time) in (int,float) else None
-                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],incident=incident,state=state,elapsed_ms=elapsed,delay_seconds=delay)
+                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,delay_seconds=delay,next_due=retry_due)
                     with closing(self.connect()) as db,db:
-                        db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?
+                        db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?,next_attempt=?
                             WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
-                            (state,time.time(),elapsed,*key))
+                            (state,time.time(),elapsed,retry_due if state=="retry" else None,*key))
+                        if retry_due is not None:
+                            db.execute("INSERT INTO comment_notice_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
+                if retry_due is not None:
+                    break
         return not budget
