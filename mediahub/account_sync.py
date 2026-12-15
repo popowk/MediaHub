@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 from . import catalog
-from .diagnostics import record, display
+from .diagnostics import record, display, task_detail
 
 HOURS=(1,3,6,12,24)
 DEFAULT_HOURS=1
@@ -158,7 +158,7 @@ class AccountSync:
             db.execute("UPDATE account_sync_run SET status=?,detail=?,finished=? WHERE id=?",
                        (status,detail[:1000],now,ident))
 
-    def reconcile(self,progress,now):
+    def reconcile(self,progress,now,logger=None):
         completed=False
         with closing(self.connect()) as db:
             pending=list(db.execute("SELECT * FROM account_sync_run WHERE status IN ('submitting','running')"))
@@ -182,10 +182,19 @@ class AccountSync:
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed=True
                 self.finish(row["id"],status,detail,now)
+                if logger is not None:
+                    result=extra.get("result") if status=="completed" and isinstance(extra,dict) else {}
+                    task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
+                        state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
+                        fetched=result.get("fetched") if isinstance(result,dict) else None,
+                        added=result.get("added") if isinstance(result,dict) else None)
                 if status=="failed":
                     logging.getLogger("mediahub.account_sync").warning("Works sync failed: platform=%s account=%s reason=%s",row["platform"],row["account_id"],detail)
             elif now-row["started"]>3600 and not (fresh and task.get("status") in ACTIVE):
                 self.finish(row["id"],"uncertain","未找到对应的上游终态，任务结果未知；不会立即重试",now)
+                if logger is not None:
+                    task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
+                        state="uncertain",elapsed_ms=max(0,round((now-row["started"])*1000)))
         return completed
 
     def submit(self,wb,account_id,trigger="manual",now=None,progress=None,*,_accounts=None):
@@ -197,7 +206,7 @@ class AccountSync:
             if type(account_id) is not int or account is None:
                 raise ValueError("account missing or inactive")
             progress=tasks(wb.upstream_port) if progress is None else progress
-            if self.reconcile(progress,now):
+            if self.reconcile(progress,now,wb.logger):
                 wb.refresh()
             # A single active works sync across accounts, including upstream UI.
             if any(t.get("status") not in TERMINAL for t in progress.values()):
@@ -215,13 +224,19 @@ class AccountSync:
                 ident=db.execute("INSERT INTO account_sync_run(account_id,platform,trigger,started,status,previous_start) VALUES (?,?,?,?,?,?)",
                     (account_id,account["platform"],trigger,now,"submitting",previous)).lastrowid
                 db.execute("UPDATE account_sync_plan SET due=?+hours*3600 WHERE account_id=?",(now,account_id))
+            sync_started=time.monotonic()
+            task_detail(wb.logger,"work_sync","dispatch",platform=account["platform"],account_id=account_id)
             try:
                 catalog.sync_account(wb.source,wb.upstream_port,account_id)
+                task_detail(wb.logger,"work_sync","finished",platform=account["platform"],account_id=account_id,
+                            state="submitted",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE account_sync_run SET status='running',detail='已提交上游，等待实际完成' WHERE id=?",(ident,))
                 return {"accepted":True,"status":"running","run_id":ident}
             except Exception as exc:
                 detail=record(wb.logger,exc,"CreatorHub","提交作品同步",account=str(account_id),platform=account["platform"])
+                task_detail(wb.logger,"work_sync","failed",platform=account["platform"],account_id=account_id,
+                            state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 self.finish(ident,"uncertain",display(detail),now)
                 raise
 
