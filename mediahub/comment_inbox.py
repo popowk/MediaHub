@@ -22,6 +22,19 @@ WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     AND (?='' OR w.platform=?)"""
 
 
+def set_comment_handled(db,key,handled,stamp):
+    """Share local processing state only for the exact verified comment key."""
+    if handled:
+        db.execute("INSERT OR REPLACE INTO comment_inbox_handled VALUES(?,?,?,?,?)",(*key,stamp))
+    else:
+        db.execute("DELETE FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+    columns={r[1] for r in db.execute("PRAGMA table_info(interaction_event)")}
+    if {"platform","account_id","note_id","comment_id","category","handled_at"}<=columns:
+        db.execute("""UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=?
+            AND note_id=? AND comment_id=? AND category='mentions'""",
+            (int(stamp) if handled else None,*key))
+
+
 class CommentInbox:
     def __init__(self,path):
         self.path=Path(path)
@@ -255,10 +268,7 @@ class CommentInbox:
             raise ValueError("无效评论处理参数")
         key=self.key(self.target(source,work_id,comment_id))
         with closing(self.connect()) as db,db:
-            if handled:
-                db.execute("INSERT OR REPLACE INTO comment_inbox_handled VALUES(?,?,?,?,?)",(*key,time.time()))
-            else:
-                db.execute("DELETE FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+            set_comment_handled(db,key,handled,time.time())
         return {"handled":handled}
 
     def sync(self,wb,work_id):
