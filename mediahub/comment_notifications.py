@@ -7,12 +7,14 @@ from .comment_inbox import WORK_SQL
 from .notifications import deliver,beijing_time,PLATFORM_NAMES
 from .diagnostics import record, task_detail
 from .interaction_probe import InteractionProbe
+from . import webhook_gate
 
 
 class CommentNotifications:
     def __init__(self,path):
         self.path=path
         with closing(self.connect()) as db,db:
+            webhook_gate.initialize(db)
             db.execute("""CREATE TABLE IF NOT EXISTS comment_notice_delivery(
                 route_id TEXT NOT NULL,platform TEXT NOT NULL,account_id INTEGER NOT NULL,
                 item_id TEXT NOT NULL,comment_id TEXT NOT NULL,stamp REAL NOT NULL,state TEXT NOT NULL,
@@ -128,56 +130,60 @@ class CommentNotifications:
                 target=wb.notifications.comment_target(name,route_id)
                 if target is None:
                     break
-                key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
-                with closing(self.connect()) as db,db:
-                    db.execute("BEGIN IMMEDIATE")
-                    if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
-                        WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
-                        continue
-                    claimed=db.execute("""INSERT INTO comment_notice_delivery
-                        (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time,attempts)
-                        SELECT ?,?,?,?,?,?,?,?,?,1 WHERE NOT EXISTS
-                        (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)
-                        ON CONFLICT(route_id,platform,account_id,item_id,comment_id) DO UPDATE SET
-                        state='uncertain',attempts=comment_notice_delivery.attempts+1,next_attempt=NULL
-                        WHERE comment_notice_delivery.state='retry' AND comment_notice_delivery.attempts<3
-                        AND comment_notice_delivery.next_attempt<=?""",
-                        (*key,time.time(),"uncertain",name,c["create_time"],*key[1:],now)).rowcount
-                    attempt=db.execute("SELECT attempts FROM comment_notice_delivery WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()[0] if claimed else 0
-                if not claimed:
-                    continue
-                budget-=1
-                message=("MediaHub 新评论提醒\n平台："+PLATFORM_NAMES[c["platform"]]+
-                         "\n账号："+str(c["account_name"])[:100]+
-                         "\n作品："+str(c["title"] or c["item_id"])[:160]+
-                         "\n评论人："+str(c["user_nickname"] or "未知评论人")[:100]+
-                         "\n时间（北京时间）："+beijing_time(c["create_time"])+
-                         "\n评论内容：\n"+str(c["text"] or "非文本评论")[:1000])
-                started=time.monotonic()
-                state="uncertain"
-                incident=None
-                retry_due=None
-                try:
-                    deliver(target,message)
-                    state="sent"
-                except Exception as exc:
-                    retry_due=InteractionProbe.retry_due(exc,attempt,int(time.time()))
-                    if retry_due is not None:
-                        state="retry" if attempt<3 and retry_due<c["create_time"]+3600 else "failed"
-                    detail=record(wb.logger,exc,"作品评论","平台限流" if retry_due is not None else "通知发送结果未确认",
-                                  platform=c["platform"],account=str(c["account_id"]),stage="comment_delivery")
-                    incident=detail.get("incident")
-                finally:
-                    elapsed=round((time.monotonic()-started)*1000)
-                    event_time=c.get("create_time")
-                    delay=max(0,round(time.time()-event_time)) if type(event_time) in (int,float) else None
-                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,delay_seconds=delay,next_due=retry_due)
+                with webhook_gate.reserve(self.path,target) as allowed:
+                    if not allowed:
+                        break
+                    key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
                     with closing(self.connect()) as db,db:
-                        db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?,next_attempt=?
-                            WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
-                            (state,time.time(),elapsed,retry_due if state=="retry" else None,*key))
+                        db.execute("BEGIN IMMEDIATE")
+                        if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
+                            WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
+                            continue
+                        claimed=db.execute("""INSERT INTO comment_notice_delivery
+                            (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time,attempts)
+                            SELECT ?,?,?,?,?,?,?,?,?,1 WHERE NOT EXISTS
+                            (SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?)
+                            ON CONFLICT(route_id,platform,account_id,item_id,comment_id) DO UPDATE SET
+                            state='uncertain',attempts=comment_notice_delivery.attempts+1,next_attempt=NULL
+                            WHERE comment_notice_delivery.state='retry' AND comment_notice_delivery.attempts<3
+                            AND comment_notice_delivery.next_attempt<=?""",
+                            (*key,time.time(),"uncertain",name,c["create_time"],*key[1:],now)).rowcount
+                        attempt=db.execute("SELECT attempts FROM comment_notice_delivery WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()[0] if claimed else 0
+                    if not claimed:
+                        continue
+                    budget-=1
+                    message=("MediaHub 新评论提醒\n平台："+PLATFORM_NAMES[c["platform"]]+
+                             "\n账号："+str(c["account_name"])[:100]+
+                             "\n作品："+str(c["title"] or c["item_id"])[:160]+
+                             "\n评论人："+str(c["user_nickname"] or "未知评论人")[:100]+
+                             "\n时间（北京时间）："+beijing_time(c["create_time"])+
+                             "\n评论内容：\n"+str(c["text"] or "非文本评论")[:1000])
+                    started=time.monotonic()
+                    state="uncertain"
+                    incident=None
+                    retry_due=None
+                    try:
+                        deliver(target,message)
+                        state="sent"
+                    except Exception as exc:
+                        retry_due=InteractionProbe.retry_due(exc,attempt,int(time.time()))
                         if retry_due is not None:
-                            db.execute("INSERT INTO comment_notice_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
-                if retry_due is not None:
-                    break
+                            state="retry" if attempt<3 and retry_due<c["create_time"]+3600 else "failed"
+                        detail=record(wb.logger,exc,"作品评论","平台限流" if retry_due is not None else "通知发送结果未确认",
+                                      platform=c["platform"],account=str(c["account_id"]),stage="comment_delivery")
+                        incident=detail.get("incident")
+                    finally:
+                        elapsed=round((time.monotonic()-started)*1000)
+                        event_time=c.get("create_time")
+                        delay=max(0,round(time.time()-event_time)) if type(event_time) in (int,float) else None
+                        task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,delay_seconds=delay,next_due=retry_due)
+                        with closing(self.connect()) as db,db:
+                            db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?,next_attempt=?
+                                WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
+                                (state,time.time(),elapsed,retry_due if state=="retry" else None,*key))
+                            if retry_due is not None:
+                                webhook_gate.defer(db,target,retry_due)
+                                db.execute("INSERT INTO comment_notice_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
+                    if retry_due is not None:
+                        break
         return not budget
