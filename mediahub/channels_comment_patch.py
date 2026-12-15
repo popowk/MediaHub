@@ -45,10 +45,10 @@ def request_ids(url, body):
 
 # Locate a read-only comment entry only inside a uniquely identified work.
 # Never infer an ID from visible text, a substring, list position or a title.
-ENTRY_SELECTOR='button, a, [role="button"], [class*="comment-count"], [class*="comment-btn"]'
+ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"]'
 ENTRY_MATCH=r"""(nodes, target) => {
     const keys = ['objectId','exportId','object_id','export_id'];
-    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid'];
+    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
@@ -63,9 +63,10 @@ ENTRY_MATCH=r"""(nodes, target) => {
     const indexes=[];
     if(nodes.length>800)return indexes;
     for(let i=0;i<nodes.length;i++){
-        const node=nodes[i], label=(node.innerText||node.getAttribute('aria-label')||'').trim();
+        const node=nodes[i], label=(node.innerText||'').trim();
         const classes=String(node.getAttribute('class')||'');
-        const knownLabel=/^(评论|评论管理|评论\s*\d+|\d+\s*评论)$/.test(label);
+        const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
+        const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
         const knownClass=/(^|\s)[\w-]*comment-(count|btn)[\w-]*(\s|$)/.test(classes);
         if(!knownLabel && !(knownClass && /^\d*$/.test(label)))continue;
         if(node.matches(':disabled,[aria-disabled="true"]')||!node.getClientRects().length)continue;
@@ -73,7 +74,7 @@ ENTRY_MATCH=r"""(nodes, target) => {
         for(let depth=0;scope&&depth<6;depth++,scope=scope.parentElement){
             if(scope.matches('body,html,main,table,tbody,ul,ol'))break;
             const ids=objectIds(scope);
-            const descendants=scope.querySelectorAll('a[href],[data-object-id],[data-export-id],[data-objectid],[data-exportid]');
+            const descendants=scope.querySelectorAll('a[href],'+attrs.map(a=>'['+a+']').join(','));
             if(descendants.length>60)break;
             for(const child of descendants)for(const v of objectIds(child))ids.add(v);
             if(ids.size){
@@ -82,7 +83,8 @@ ENTRY_MATCH=r"""(nodes, target) => {
             }
         }
     }
-    return indexes;
+    return indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
+        nodes[j].matches('button,a,[role="button"]')));
 }"""
 
 async def open_scoped_entry(page, target, click):

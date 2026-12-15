@@ -36,9 +36,12 @@ async def check_entry():
         assert await open_scoped_entry(page,"A",click)=="opened"
         assert clicked==["right"]
         assert await open_scoped_entry(page,"C",click)=="missing"
+        await page.set_content('<div data-object_id="A"><button id="icon-button" title="查看评论"><span>4</span></button></div>')
+        assert await open_scoped_entry(page,"A",click)=="opened"
+        assert clicked==["right","icon-button"]
         await page.set_content('<div data-object-id="A"><button>评论</button><button>评论</button></div>')
         assert await open_scoped_entry(page,"A",click)=="ambiguous"
-        assert clicked==["right"]
+        assert clicked==["right","icon-button"]
         await page.set_content('<div data-object-id="A"><a href="https://channels.weixin.qq.com/?objectId=B">另一个作品</a><button>评论</button></div>')
         assert await open_scoped_entry(page,"A",click)=="missing"
         await browser.close()
