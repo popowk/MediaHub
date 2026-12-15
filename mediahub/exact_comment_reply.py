@@ -83,7 +83,7 @@ def install(router):
                 s.add(task)
                 s.flush()
                 return {"id":task.id,"work_id":work.id,"account_id":acc.id,"item_id":work.item_id,
-                        "comment_id":body.comment_id}
+                        "comment_id":body.comment_id,"created_at":task.created_at.isoformat()}
             receipt,created=submit_once(s,request=request,scope="mediahub-exact-comment",body=body,create=create)
         task_id=receipt["id"]
         if created:
@@ -96,7 +96,8 @@ def install(router):
             task=s.get(CommentTask,task_id)
             if (not task or task.content_source!=MARKER or task.platform!="douyin"
                     or task.account_id!=receipt["account_id"] or task.aweme_id!=receipt["item_id"]
-                    or task.target_comment_id!=body.comment_id or task.content!=content):
+                    or task.target_comment_id!=body.comment_id or task.content!=content
+                    or task.created_at.isoformat()!=receipt.get("created_at")):
                 raise HTTPException(409,"Original reply task cannot be verified")
             if created and (task.status!="done" or not numeric_id(task.result)):
                 task.status="uncertain"
