@@ -84,7 +84,27 @@ async function commentMark(c,handled){
 }
 async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();$("comment-status").textContent=message;}}
 $("comment-platform").onchange=()=>{$("comment-account").value="";commentsLoad();};$("comment-account").onchange=commentsLoad;$("comment-state").onchange=commentsLoad;$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
-function selectNotifications(pane){notifyPane=pane;$("notify-feishu").hidden=pane!=="feishu";$("notify-alert").hidden=pane!=="alert";$("notify-tab-feishu").setAttribute("aria-pressed",String(pane==="feishu"));$("notify-tab-alert").setAttribute("aria-pressed",String(pane==="alert"));if(pane==="feishu"){loadScopeAccounts("dm").then(targetsLoad);historyLoad();if($("dm-history").open)dmLog();}else alertsLoad();}
+let commentDeliveryPending=false;
+async function commentDeliveryLoad(){
+ if(commentDeliveryPending||!networkConfigurable)return;
+ commentDeliveryPending=true;
+ try{
+  const data=await request("/api/comment-inbox/delivery"),box=$("comment-delivery-rows");
+  box.replaceChildren();
+  for(const row of data.rows||[]){
+   const delay=row.delay_seconds==null?"—":row.delay_seconds+"秒";
+   const elapsed=row.elapsed_ms==null?"—":(row.elapsed_ms/1000).toFixed(2)+"秒";
+   tr(box,[row.target||"历史目标",(platforms[row.platform]||row.platform)+" / "+accountName(String(row.account_id)),commentTime(row.event_time),commentTime(row.finished_at||row.stamp),row.state==="sent"?"已发送":"结果待确认",delay+" / "+elapsed]);
+  }
+  if(!data.rows?.length)tr(box,["暂无推送记录","—","—","—","—","—"]);
+  $("comment-delivery-status").textContent="近7天：已发送 "+data.sent+" 条 · 结果待确认 "+data.uncertain+" 条（最多显示最近100条）";
+ }catch(e){$("comment-delivery-status").textContent="读取失败："+e.message;}
+ finally{commentDeliveryPending=false;}
+}
+$("comment-delivery-refresh").onclick=commentDeliveryLoad;
+$("comment-delivery-history").addEventListener("toggle",()=>{if($("comment-delivery-history").open)commentDeliveryLoad();});
+setInterval(()=>{if(!document.hidden&&visibleView("view-notify-view")&&notifyPane==="feishu"&&$("comment-delivery-history").open)commentDeliveryLoad();},30000);
+function selectNotifications(pane){notifyPane=pane;$("notify-feishu").hidden=pane!=="feishu";$("notify-alert").hidden=pane!=="alert";$("notify-tab-feishu").setAttribute("aria-pressed",String(pane==="feishu"));$("notify-tab-alert").setAttribute("aria-pressed",String(pane==="alert"));if(pane==="feishu"){loadScopeAccounts("dm").then(targetsLoad);historyLoad();if($("dm-history").open)dmLog();if($("comment-delivery-history").open)commentDeliveryLoad();}else alertsLoad();}
 function networkControls(){const enabled=$("network-enabled").checked;for(const id of ["network-interface","network-password","network-native"])$(id).disabled=!networkLoaded||networkBusy||!enabled;const manual=$("network-interface").value==="manual";$("network-manual-field").hidden=!manual;$("network-host").disabled=!networkLoaded||networkBusy||!enabled||!manual;$("network-enabled").disabled=!networkLoaded||networkBusy;$("network-save").disabled=!networkLoaded||networkBusy;}
 let networkInterfaces=[];
 function networkOptions(selected){const select=$("network-interface");select.replaceChildren(new Option("自动选择（跟随网络）",""));for(const n of networkInterfaces)select.add(new Option(n.interface+" · "+n.host+(n.default?"（默认）":""),n.host));select.add(new Option("手动指定 IP","manual"));if(selected&&!networkInterfaces.some(n=>n.host===selected)){select.value="manual";$("network-host").value=selected;}else select.value=selected||"";}
