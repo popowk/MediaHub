@@ -34,6 +34,7 @@ class Logs:
         needle = query[:200].casefold()
         count=min(max(int(limit),1),2000)
         rows = []
+        incidents=set()
         for path in reversed(self.files()):
             try:
                 with path.open("rb") as f:
@@ -55,14 +56,26 @@ class Logs:
                     continue
                 if task:
                     marker=line.find(" INFO detail ")
-                    if marker<0:
-                        continue
-                    try:
-                        event=json.loads(line[marker+13:])
-                    except (ValueError,TypeError):
-                        continue
-                    if not isinstance(event,dict) or event.get("task")!=task:
-                        continue
+                    if marker>=0:
+                        try:
+                            event=json.loads(line[marker+13:])
+                        except (ValueError,TypeError):
+                            continue
+                        if not isinstance(event,dict) or event.get("task")!=task:
+                            continue
+                        incident=event.get("incident")
+                        if isinstance(incident,str) and re.fullmatch(r"[a-f0-9]{12}",incident):
+                            incidents.add(incident)
+                    else:
+                        failure_marker=line.find(" ERROR failure ")
+                        if failure_marker<0:
+                            continue
+                        try:
+                            event=json.loads(line[failure_marker+len(" ERROR failure "):])
+                        except (ValueError,TypeError):
+                            continue
+                        if not isinstance(event,dict) or event.get("incident") not in incidents:
+                            continue
                 if needle and needle not in line.casefold():
                     continue
                 if level and f" {level} " not in line:
