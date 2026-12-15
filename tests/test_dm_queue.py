@@ -684,3 +684,36 @@ class QueueTest(unittest.TestCase):
             result=dm_message(source,queued)
             self.assertIn("original body",result)
             self.assertNotIn("recovered body",result)
+
+
+    def test_http_429_pauses_all_aliases_for_same_robot_across_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"queue.db"
+            queue=DMQueue(path)
+            n=Notifications()
+            url="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+            n.add("a",url,dm_enabled=True)
+            n.add("b",url,dm_enabled=True)
+            n.add("other","https://open.feishu.cn/open-apis/bot/v2/hook/ijklmnop",dm_enabled=True)
+            routes=n.routes()
+            now=int(time.time())
+            with closing(queue.connect()) as db,db:
+                db.executemany("INSERT INTO dm_delivery (route_id,event_id,target,platform,account,event_time) VALUES (?,?,?,?,?,?)",
+                    [(routes[name]["route_id"],name,name,"douyin","1",now-5) for name in routes])
+            def send(target,message):
+                if target["url"]==url:
+                    raise HTTPError(url,429,"rate limited",{"Retry-After":"120"},None)
+            with patch("mediahub.dm_queue.time.time",return_value=now),patch("mediahub.dm_queue.deliver",side_effect=send) as deliver:
+                self.assertEqual(queue.drain(n),1)
+                self.assertEqual(deliver.call_count,2)
+                self.assertEqual(queue.drain(n),0)
+                self.assertEqual(queue.health()["retry_waiting"],2)
+            queue=DMQueue(path)
+            with patch("mediahub.dm_queue.time.time",return_value=now+119),patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n),0)
+                deliver.assert_not_called()
+            with patch("mediahub.dm_queue.time.time",return_value=now+120),patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain(n),2)
+                self.assertEqual(deliver.call_count,2)
+                self.assertEqual(queue.drain(n),0)
+            self.assertTrue(all(row["status"]=="sent" for row in queue.list()))
