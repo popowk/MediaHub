@@ -230,14 +230,14 @@ class AccountSync:
             task_detail(logger,"work_sync","dispatch",platform=account["platform"],account_id=account_id)
             try:
                 catalog.sync_account(wb.source,wb.upstream_port,account_id)
-                task_detail(wb.logger,"work_sync","finished",platform=account["platform"],account_id=account_id,
+                task_detail(logger,"work_sync","finished",platform=account["platform"],account_id=account_id,
                             state="submitted",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE account_sync_run SET status='running',detail='已提交上游，等待实际完成' WHERE id=?",(ident,))
                 return {"accepted":True,"status":"running","run_id":ident}
             except Exception as exc:
                 detail=record(logger,exc,"CreatorHub","提交作品同步",account=str(account_id),platform=account["platform"])
-                task_detail(wb.logger,"work_sync","failed",platform=account["platform"],account_id=account_id,
+                task_detail(logger,"work_sync","failed",platform=account["platform"],account_id=account_id,
                             state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 self.finish(ident,"uncertain",display(detail),now)
                 raise
