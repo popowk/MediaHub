@@ -54,6 +54,7 @@ class InboxRealtimeTest(unittest.TestCase):
             self.assertTrue(any(d.get("task")=="dm_realtime" and d.get("state")=="subscribed" for d in details))
             final=next(d for d in details if d.get("task")=="dm_realtime" and d.get("state")=="fallback")
             self.assertEqual(final["events"],1)
+            self.assertEqual(final["exit_reason"],"eof")
             self.assertIn("elapsed_ms",final)
             self.assertNotIn("private-message",json.dumps(details))
             wake.assert_called_once_with()
@@ -441,4 +442,5 @@ class InboxRealtimeTest(unittest.TestCase):
         self.assertNotIn("private SSE body",json.dumps(details+failures))
         final=next(d for d in reversed(details) if d.get("task")=="dm_realtime" and d.get("stage")=="finished")
         self.assertEqual(final["state"],"uncertain")
+        self.assertEqual(final["exit_reason"],"exception")
         self.assertIn("elapsed_ms",final)

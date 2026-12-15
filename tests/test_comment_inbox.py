@@ -345,3 +345,35 @@ class CommentInboxTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.inbox.sync(self.wb,3)
         self.assertFalse(self.wb.comment_notify_wake.is_set())
+
+    def test_channels_comment_http400_pauses_account_not_other_accounts(self):
+        from urllib.error import HTTPError
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",side_effect=HTTPError(
+                    "http://127.0.0.1",400,"failed",{},None)):
+            with self.assertRaises(HTTPError):
+                self.inbox.sync(self.wb,3)
+        with closing(self.inbox.connect()) as db:
+            self.assertEqual(db.execute("SELECT platform,account_id,due FROM comment_account_pause").fetchone(),
+                             ("shipinhao",3,10900))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO accountwork VALUES(9,'shipinhao',3,'other','新作品',10,9999)")
+        restored=CommentInbox(self.path)
+        self.assertNotEqual(restored.next_work(self.source,10001)["account_id"],3)
+        self.assertEqual(restored.next_work(self.source,10901)["work_id"],9)
+
+    def test_comment_error_reason_is_allowlisted_and_route_scoped(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from mediahub.catalog import upstream_error_reason
+        def exc(reason,route):
+            error=HTTPError("http://127.0.0.1",400,"failed",{},
+                            BytesIO(json.dumps({"detail":reason}).encode()))
+            error.creatorhub_route=route
+            return error
+        route="POST /api/account-works/3/comments/sync"
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:未拦截到评论响应 secret",route)),
+                         "未捕获评论接口响应")
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:secret",route)),
+                         "上游评论采集失败（未识别的原因）")
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")

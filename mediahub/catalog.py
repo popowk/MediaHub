@@ -127,6 +127,23 @@ def upstream_error_reason(exc):
         if isinstance(value,str):
             if value in UPSTREAM_DETAILS:
                 return UPSTREAM_DETAILS[value]
+            if (exc.code==400 and re.fullmatch(r"POST /api/account-works/[0-9]+/comments/sync",
+                                               getattr(exc,"creatorhub_route",""))
+                    and value.startswith("抓评论失败:")):
+                # Preserve only known failure categories, never the raw suffix.
+                reason=value[len("抓评论失败:"):]
+                for prefixes,label in (
+                    (("未拦截到评论响应",),"未捕获评论接口响应"),
+                    (("打开评论页失败:",),"打开评论页失败"),
+                    (("logged_out:","账号登录态已失效"),"账号登录态已失效"),
+                    (("账号代理不可用",),"账号代理不可用"),
+                    (("verification_required:","安全验证"),"需要安全验证"),
+                    (("rate_limited:","risk_","cooldown"),"平台限制或风控暂缓"),
+                    (("尚未连接本机微信视频号通道",),"视频号协议通道未连接"),
+                ):
+                    if reason.startswith(prefixes):
+                        return label
+                return "上游评论采集失败（未识别的原因）"
             # Dynamic suffixes can contain account names, paths or other secrets.
             if value.startswith("浏览器环境不可用："):
                 known={

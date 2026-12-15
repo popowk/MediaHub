@@ -203,6 +203,7 @@ class InboxRealtime:
         context={"platform":"douyin","account_id":ident}
         received_events=0
         diagnostic_state="connecting"
+        exit_reason="unknown"
         task_detail(logger,"dm_realtime","dispatch",**context,state="connecting")
         try:
             if stop.is_set() or wb.stop_event.is_set():
@@ -215,6 +216,7 @@ class InboxRealtime:
                 conn.connect()
             except ConnectionRefusedError:
                 delay=LOCAL_REFUSED_RETRY_SECONDS
+                exit_reason="local_refused"
                 diagnostic_state="unavailable"
                 task_detail(logger,"dm_realtime","unavailable",**context,state="unavailable",
                             elapsed_ms=round((time.time()-diagnostic_started)*1000))
@@ -238,6 +240,7 @@ class InboxRealtime:
             if stop.is_set() or wb.stop_event.is_set():
                 return
             if response.status!=200 or not response.getheader("Content-Type","").lower().startswith("text/event-stream"):
+                exit_reason="invalid_response"
                 diagnostic_state="unavailable"
                 task_detail(logger,"dm_realtime","unavailable",**context,state="unavailable",
                             http_status=response.status,elapsed_ms=round((time.time()-diagnostic_started)*1000))
@@ -256,9 +259,13 @@ class InboxRealtime:
             while not stop.is_set() and not wb.stop_event.is_set():
                 if self.rotation_needed(ident,started):
                     rotated=True
+                    exit_reason="rotation"
                     break
                 line=response.readline(MAX_LINE+1)
-                if stop.is_set() or wb.stop_event.is_set() or not line or len(line)>MAX_LINE:
+                if stop.is_set() or wb.stop_event.is_set():
+                    break
+                if not line or len(line)>MAX_LINE:
+                    exit_reason="eof" if not line else "oversized"
                     break
                 line=line.rstrip(b"\r\n")
                 if line.startswith(b":"):
@@ -283,11 +290,13 @@ class InboxRealtime:
                             pass
                 elif not line:
                     if receiver_stopped:
+                        exit_reason="receiver_stopped"
                         # Keep the existing genuine failure cooldown, including
                         # native guard deferrals; do not immediately reconnect.
                         break
                     if event=="superseded":
                         superseded=True
+                        exit_reason="superseded"
                         # Upstream owns its stream cap. Do not reconnect in a
                         # tight loop or evict another native client.
                         break
@@ -305,6 +314,7 @@ class InboxRealtime:
             if rotated and not receiver_stopped and not superseded:
                 delay=60
         except Exception as exc:
+            exit_reason="exception"
             diagnostic_state="uncertain"
             detail=record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")
             task_detail(logger,"dm_realtime","failed",**context,incident=detail.get("incident"),state="uncertain",
@@ -329,13 +339,14 @@ class InboxRealtime:
                             self.next_due.pop(ident,None)
                             self.states.pop(ident,None)
                             diagnostic_state="cancelled"
+                            exit_reason="cancelled"
                         else:
                             self.next_due[ident]=time.monotonic()+delay
                             self.set_state(ident,"fallback")
                             if diagnostic_state not in ("uncertain","unavailable"):
                                 diagnostic_state="fallback"
             task_detail(logger,"dm_realtime","finished",**context,state=diagnostic_state,
-                        events=received_events,elapsed_ms=round((time.time()-diagnostic_started)*1000),
+                        events=received_events,exit_reason=exit_reason,elapsed_ms=round((time.time()-diagnostic_started)*1000),
                         next_due=int(time.time()+delay) if diagnostic_state!="cancelled" else 0)
 
 def _utc_stamp(value):
