@@ -251,3 +251,53 @@ class CommentInboxTests(unittest.TestCase):
                  if call.args and call.args[0]=="failure %s"]
         self.assertTrue(records[0]["stack"])
         self.assertNotIn("secret customer payload",json.dumps(details+records))
+
+    def test_older_changed_work_outside_display_limit_has_priority(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,?,?)",
+                [(i,"douyin",1,"new"+str(i),"作品",1,now-i) for i in range(10,260)])
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
+                       ("shipinhao",3,"c",now-1,0,"collected"))
+        self.assertNotIn(3,{w["work_id"] for w in self.inbox.list(self.source)["works"]})
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_scan SET due=? WHERE item_id='c'",(now+300,))
+        self.assertNotEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+
+    def test_recent_unchanged_work_rechecked_without_bypassing_cooldown(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>3")
+            db.execute("UPDATE accountwork SET create_time=? WHERE id=3",(now-100,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
+                       ("shipinhao",3,"c",now-3600,1,"collected"))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+6*3600)["work_id"],3)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id=3")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+
+    def test_comment_pagination_deduplicates_before_limit_and_filters_full_history(self):
+        import time
+        now=int(time.time())+10
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(1000+i,"douyin",0,"same","page"+str(i),"正文","客户",now+i,"") for i in range(205)])
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(2000+i,"douyin",0,"same","page204","正文","客户",now+204,"") for i in range(205)])
+        first=self.inbox.list(self.source,platform="douyin",status="pending")
+        self.assertEqual(len(first["comments"]),200)
+        self.assertTrue(first["has_more"])
+        second=self.inbox.list(self.source,platform="douyin",status="pending",offset=200)
+        self.assertEqual(len(second["comments"]),5)
+        self.assertFalse(second["has_more"])
+        self.assertFalse({x["comment_id"] for x in first["comments"]}&{x["comment_id"] for x in second["comments"]})
+        self.inbox.mark(self.source,1,"page0",True)
+        self.assertEqual([x["comment_id"] for x in self.inbox.list(self.source,status="handled")["comments"]],["page0"])
+        self.assertEqual(self.inbox.list(self.source,status="history",platform="douyin")["comments"][0]["comment_id"],"m1")
+        for args in ({"offset":-1},{"status":"unknown"}):
+            with self.assertRaises(ValueError):
+                self.inbox.list(self.source,**args)
