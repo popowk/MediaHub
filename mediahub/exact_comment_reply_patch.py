@@ -5,11 +5,19 @@ API="app/api/comment_rules.py"
 RUNNER="app/engine/comment_task_runner.py"
 SCHEDULER="app/engine/comment_rules_runner.py"
 SCHEDULER_SHA="c660ce01c770cb5d960fdc21dbf5cf086529cae2"
-SCHEDULER_EDITS=[('tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending")).all()', 'tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending", CommentTask.content_source != "mediahub_exact_reply")).all()')]
+SCHEDULER_EDITS=[
+    ('tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending")).all()', 'tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending", CommentTask.content_source != "mediahub_exact_reply")).all()'),
+    ('            if t.status not in ("draft", "pending", "failed"):\n                return {"ok": False, "error": f"任务状态为 {t.status}，不可重写"}',
+     '            if t.content_source=="mediahub_exact_reply":\n                return {"ok":False,"error":"精确回复内容不可重写"}\n            if t.status not in ("draft", "pending", "failed"):\n                return {"ok": False, "error": f"任务状态为 {t.status}，不可重写"}')
+]
 API_SHA="f7f116993f8edbd983fa08d2d9653224e8ed2ff1"
 RUNNER_SHA="995f7ad8ee5e8ed86b09766b23ff757b50eaa451"
 
-API_EDITS=[("router = APIRouter()","router = APIRouter()\nfrom mediahub.exact_comment_reply import install as install_exact_reply\ninstall_exact_reply(router)")]
+API_EDITS=[
+    ("router = APIRouter()","router = APIRouter()\nfrom mediahub.exact_comment_reply import install as install_exact_reply\ninstall_exact_reply(router)"),
+    ('        if t.status not in ("draft", "pending", "failed"):\n            raise HTTPException(400, f"任务状态为 {t.status},不可编辑")',
+     '        if t.content_source=="mediahub_exact_reply":\n            raise HTTPException(409,"精确回复内容不可编辑")\n        if t.status not in ("draft", "pending", "failed"):\n            raise HTTPException(400, f"任务状态为 {t.status},不可编辑")')
+]
 
 RUNNER_EDITS=[
     ("class CommentTaskRunnerMixin:",
