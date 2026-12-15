@@ -235,12 +235,15 @@ class CommentInbox:
         if (type(work_id) is not int or work_id<=0 or not isinstance(comment_id,str)
                 or not 1<=len(comment_id)<=256):
             raise ValueError("无效评论参数")
-        rows=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time FROM ("+
-            WORK_SQL+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
-            "WHERE w.work_id=? AND c.comment_id=? ORDER BY c.id DESC LIMIT 2",("","",work_id,comment_id))
+        # Collapse identical observations before limiting the result. The newest
+        # two rows alone may hide an older conflicting author, body or parent ID.
+        rows=catalog.rows(source,"SELECT DISTINCT w.*,c.comment_id,c.text,c.user_nickname,"
+            "c.create_time AS comment_time,c.reply_to FROM ("+
+            WORK_SQL+" AND a.status='active') w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
+            "WHERE w.work_id=? AND c.comment_id=? LIMIT 2",("","",work_id,comment_id))
         if not rows:
-            raise ValueError("评论不存在或作品归属不明确")
-        if len(rows)>1 and any(rows[0][field]!=rows[1][field] for field in ("text","user_nickname","comment_time")):
+            raise ValueError("评论不存在、账号已失效或作品归属不明确")
+        if len(rows)>1:
             raise ValueError("同一评论的原始记录不一致，请在平台确认")
         return rows[0]
 
