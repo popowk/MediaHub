@@ -645,7 +645,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"评论通知仅限本机访问"},403)
                     else:
                         q=parse_qs(parts.query)
-                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0]))
+                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0],q.get("status",[""])[0],int(q.get("offset",["0"])[0])))
                 elif parts.path.startswith("/api/catalog/"):
                     q = parse_qs(parts.query)
                     def param(key, default=""):
