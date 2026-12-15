@@ -880,7 +880,7 @@ def main():
                 row.evaluate("(node)=>node.dataset.refreshProbe='retained'")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url):
                     page.locator("#interaction-refresh").click()
-                expect(page.locator("#interaction-refresh")).to_be_visible()
+                page.wait_for_function("!interactionPending")
                 expect(row).to_have_attribute("data-refresh-probe","retained")
                 page.locator("#interaction-rows").get_by_role("button",name="回复草稿").click()
                 expect(page.locator("#comment-reply-panel")).to_be_visible()
