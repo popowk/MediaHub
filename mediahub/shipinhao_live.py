@@ -123,7 +123,7 @@ def public_status(database, active, *, now=None):
         if isinstance(types,list):
             result["last_message_types"]=[t for t in types[:8] if valid_message_type(t)]
         reason=data.get("reason")
-        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation","network_error","page_crashed","local_read_error"):
+        if reason in ("disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","rotation","network_error","page_crashed","local_read_error","native_http_error","native_oversized"):
             result["reason"]=reason
         return result
     except (OSError,ValueError,TypeError,RecursionError):
@@ -453,10 +453,17 @@ class Observer:
                 pass
         self.listeners.clear()
 
+    def require_reconciliation(self,reason):
+        """A missed native response invalidates any incremental checkpoint."""
+        self.cursor=None
+        self.last_full_at=None
+        self.reason=reason
+        self.stop.set()
+        self.publish_status("stopped",force=True)
+
     def on_crash(self,*_):
         if not self.stop.is_set():
-            self.reason="page_crashed"
-            self.stop.set()
+            self.require_reconciliation("page_crashed")
 
     def on_close(self,*_):
         if not self.stop.is_set():
@@ -509,9 +516,13 @@ class Observer:
         # the existing guarded scheduled fallback to decide when to retry.
         if response.status not in (200,201):
             if response.status in (401,403,429,461,471):
-                self.reason="platform_error"
-                self.stop.set()
+                self.require_reconciliation("platform_error")
                 record_platform_failure(self.identity,status=response.status)
+            elif name in ("get-new-msg","get-history-msg","get-finder-username","get-session-info"):
+                # A failed response may have contained the next cursor or identity.
+                # Reconcile via the existing guarded scheduler, without treating
+                # ordinary server errors as authentication or risk-control evidence.
+                self.require_reconciliation("native_http_error")
             return
         # Native identity, profile and message responses can overlap while a
         # response body is still arriving. Consume in order instead of losing
@@ -520,8 +531,7 @@ class Observer:
             # Fail closed rather than silently dropping an identity change or
             # claiming complete realtime coverage. Scheduled guarded reads
             # remain responsible for recovering the missed messages.
-            self.reason="response_overflow"
-            self.stop.set()
+            self.require_reconciliation("response_overflow")
             return
         self.responses.append((name,response))
         if self.pending is None or self.pending.done():
@@ -542,6 +552,7 @@ class Observer:
                 return
             raw=await asyncio.wait_for(response.body(),timeout=5)
             if len(raw)>dm.MAX_BYTES:
+                self.require_reconciliation("native_oversized")
                 return
             data=dm.unwrap(json.loads(raw))
             if self.stop.is_set() or self.page.is_closed():
