@@ -42,6 +42,24 @@ def failure_reason(task,platform):
         return "浏览器读取异常，请检查 CreatorHub 浏览器状态"
     return "上游作品同步失败，具体原因未能安全识别，请查看 CreatorHub 对应任务日志"
 
+def work_failure_code(detail):
+    for prefix,code in (
+        ("未取得本人主页 ID","missing_identity"),
+        ("快手主站读取登录态失效","auth_required"),
+        ("平台读取登录态失效","auth_required"),
+        ("平台要求安全验证","verification_required"),
+        ("快手主页未返回","empty_feed"),
+        ("作品接口未返回","empty_feed"),
+        ("平台限流或风控","rate_limited"),
+        ("作品读取超时","timeout"),
+        ("未抓到","empty_feed"),
+        ("账号代理或网络","network_error"),
+        ("浏览器读取异常","browser_error"),
+    ):
+        if detail.startswith(prefix):
+            return code
+    return "unknown"
+
 def xhs_traffic_detail(value):
     if not isinstance(value,dict):
         return ""
@@ -187,6 +205,7 @@ class AccountSync:
                     result=extra.get("result") if isinstance(extra,dict) else {}
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
+                        failure_code=work_failure_code(detail) if status=="failed" else None,
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
                         added=result.get("added") if isinstance(result,dict) else None)
                 if status=="failed":

@@ -1,0 +1,15 @@
+import unittest
+from mediahub.account_sync import failure_reason, work_failure_code
+from mediahub.channels_comment_patch import CommentCapture
+
+class DiagnosticReasonTest(unittest.TestCase):
+    def test_reason_classification(self):
+        for error,expected in [("missing_uid","missing_identity"),("logged_out","auth_required"),("empty_feed","empty_feed"),("timeout","timeout"),("random secret","unknown")]:
+            self.assertEqual(work_failure_code(failure_reason({"error":error},"kuaishou")),expected)
+
+    def test_comment_entry_reason(self):
+        capture=CommentCapture("A")
+        capture.entry_status="opened"
+        self.assertEqual(capture.error(),"视频号已打开目标评论入口但未捕获评论响应")
+        capture.entry_status="ambiguous"
+        self.assertEqual(capture.error(),"视频号评论入口未确认")
