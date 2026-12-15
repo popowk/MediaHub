@@ -16,6 +16,7 @@ from .metrics import PLATFORMS
 from .notifications import deliver, beijing_time, account_display, PLATFORM_NAMES, provider_name
 from .diagnostics import describe, display, service_host
 from .interaction_probe import InteractionProbe
+from . import webhook_gate
 
 
 MERGE_SECONDS=10
@@ -167,6 +168,7 @@ class DMQueue:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
+            webhook_gate.initialize(db)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS dm_delivery (
                     route_id TEXT NOT NULL, event_id TEXT NOT NULL, target TEXT NOT NULL,
@@ -502,84 +504,88 @@ class DMQueue:
                     db.execute("UPDATE dm_delivery SET status='cancelled',reason='RouteDisabled' "
                                "WHERE "+predicate+" AND status='pending'",key)
                 continue
-            with closing(self.connect()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                members=db.execute("SELECT * FROM dm_delivery WHERE "+predicate+
-                                   " AND status='pending' ORDER BY event_time,rowid",key).fetchall()
-                # Never send a partially ready group or a stale worker claim.
-                now=int(time.time())
-                if db.execute("SELECT 1 FROM dm_route_pause WHERE route_id=? AND due>?",(r["route_id"],now)).fetchone():
+            with webhook_gate.reserve(self.path,target) as allowed:
+                if not allowed:
                     continue
-                if not members or any(m["due_at"]>now for m in members):
-                    continue
-                cutoff=now-MAX_NOTICE_AGE
-                # Retain delivery identities as terminal records; do not
-                # delete them or re-notify them after a history rewrite.
-                expired=[m for m in members if m["event_time"]<=cutoff]
-                if expired:
-                    db.execute("UPDATE dm_delivery SET status='expired',reason='历史消息超过15分钟，不再推送',due_at=0 "
-                               "WHERE "+predicate+" AND status='pending' AND event_time<=?",(*key,cutoff))
-                    members=[m for m in members if m["event_time"]>cutoff]
-                    if not members:
-                        continue
-                    # If the old representative expired, promote a surviving
-                    # member so retry selection cannot lose the remaining group.
-                    if batch and not any(m["event_id"]==batch for m in members):
-                        batch=members[0]["event_id"]
-                        db.execute("UPDATE dm_delivery SET batch_id=? WHERE "+predicate+" AND status='pending'",(batch,*key))
-                        key=(r["route_id"],batch)
-                claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
-                                     "WHERE "+predicate+" AND status='pending'",key).rowcount
-            if not claimed:
-                continue
-            attempts = max(m["attempts"] for m in members)+1
-            # Preparing a local message cannot have reached the remote robot.
-            # Retry bounded local failures separately from ambiguous sends.
-            try:
-                message = merged_message(source,members)
-            except Exception as exc:
-                reason = display(describe(exc, "MediaHub", "准备私信提醒", platform=r["platform"], account=r["account"]))
-                status = "pending" if attempts < 4 else "failed"
-                due = int(time.time())+min(3600,60*2**(attempts-1)) if status=="pending" else 0
                 with closing(self.connect()) as db, db:
-                    db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE "+predicate+" AND status='sending'",
-                               (status,reason,due,*key))
-                continue
-            status, reason, due = "sent","",0
-            pause_until=None
-            sent_at=None
-            send_started_at=None
-            send_elapsed_ms=None
-            try:
-                if r["queued_at"] is not None:
-                    message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
-                    message+="\n本次发送时间："+beijing_time(int(time.time()))
-                send_started_at=int(time.time())
-                started=time.monotonic()
+                    db.execute("BEGIN IMMEDIATE")
+                    members=db.execute("SELECT * FROM dm_delivery WHERE "+predicate+
+                                       " AND status='pending' ORDER BY event_time,rowid",key).fetchall()
+                    # Never send a partially ready group or a stale worker claim.
+                    now=int(time.time())
+                    if db.execute("SELECT 1 FROM dm_route_pause WHERE route_id=? AND due>?",(r["route_id"],now)).fetchone():
+                        continue
+                    if not members or any(m["due_at"]>now for m in members):
+                        continue
+                    cutoff=now-MAX_NOTICE_AGE
+                    # Retain delivery identities as terminal records; do not
+                    # delete them or re-notify them after a history rewrite.
+                    expired=[m for m in members if m["event_time"]<=cutoff]
+                    if expired:
+                        db.execute("UPDATE dm_delivery SET status='expired',reason='历史消息超过15分钟，不再推送',due_at=0 "
+                                   "WHERE "+predicate+" AND status='pending' AND event_time<=?",(*key,cutoff))
+                        members=[m for m in members if m["event_time"]>cutoff]
+                        if not members:
+                            continue
+                        # If the old representative expired, promote a surviving
+                        # member so retry selection cannot lose the remaining group.
+                        if batch and not any(m["event_id"]==batch for m in members):
+                            batch=members[0]["event_id"]
+                            db.execute("UPDATE dm_delivery SET batch_id=? WHERE "+predicate+" AND status='pending'",(batch,*key))
+                            key=(r["route_id"],batch)
+                    claimed = db.execute("UPDATE dm_delivery SET status='sending',attempts=attempts+1,send_started_at=NULL,send_elapsed_ms=NULL "
+                                         "WHERE "+predicate+" AND status='pending'",key).rowcount
+                if not claimed:
+                    continue
+                attempts = max(m["attempts"] for m in members)+1
+                # Preparing a local message cannot have reached the remote robot.
+                # Retry bounded local failures separately from ambiguous sends.
                 try:
-                    deliver(target,message)
-                finally:
-                    send_elapsed_ms=max(0,round((time.monotonic()-started)*1000))
-                sent_at=int(time.time())
-                count += len(members)
-            except HTTPError as exc:
-                reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
-                if exc.code == 429:
-                    pause_until=InteractionProbe.retry_due(exc,attempts,int(time.time()))
-                    status,due=("pending",pause_until) if attempts<4 else ("failed",0)
-                else:
-                    status = "uncertain" if exc.code>=500 else "failed"
-            except Exception as exc:
-                status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
-            with closing(self.connect()) as db, db:
-                db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE "+predicate+" AND status='sending'",
-                           (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
+                    message = merged_message(source,members)
+                except Exception as exc:
+                    reason = display(describe(exc, "MediaHub", "准备私信提醒", platform=r["platform"], account=r["account"]))
+                    status = "pending" if attempts < 4 else "failed"
+                    due = int(time.time())+min(3600,60*2**(attempts-1)) if status=="pending" else 0
+                    with closing(self.connect()) as db, db:
+                        db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=? WHERE "+predicate+" AND status='sending'",
+                                   (status,reason,due,*key))
+                    continue
+                status, reason, due = "sent","",0
+                pause_until=None
+                sent_at=None
+                send_started_at=None
+                send_elapsed_ms=None
+                try:
+                    if r["queued_at"] is not None:
+                        message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
+                        message+="\n本次发送时间："+beijing_time(int(time.time()))
+                    send_started_at=int(time.time())
+                    started=time.monotonic()
+                    try:
+                        deliver(target,message)
+                    finally:
+                        send_elapsed_ms=max(0,round((time.monotonic()-started)*1000))
+                    sent_at=int(time.time())
+                    count += len(members)
+                except HTTPError as exc:
+                    reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
+                    if exc.code == 429:
+                        pause_until=InteractionProbe.retry_due(exc,attempts,int(time.time()))
+                        status,due=("pending",pause_until) if attempts<4 else ("failed",0)
+                    else:
+                        status = "uncertain" if exc.code>=500 else "failed"
+                except Exception as exc:
+                    status,reason = "uncertain",display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
+                with closing(self.connect()) as db, db:
+                    db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE "+predicate+" AND status='sending'",
+                               (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
+                    if pause_until is not None:
+                        webhook_gate.defer(db,target,pause_until)
+                        aliases={route["route_id"] for route in notifications.routes().values() if route["url"]==target["url"]}
+                        aliases.add(r["route_id"])
+                        db.execute("DELETE FROM dm_route_pause WHERE due<=?",(int(time.time()),))
+                        db.executemany("INSERT INTO dm_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",[(route,pause_until) for route in aliases])
+                        db.executemany("UPDATE dm_delivery SET due_at=MAX(due_at,?) WHERE route_id=? AND status='pending'",[(pause_until,route) for route in aliases])
                 if pause_until is not None:
-                    aliases={route["route_id"] for route in notifications.routes().values() if route["url"]==target["url"]}
-                    aliases.add(r["route_id"])
-                    db.execute("DELETE FROM dm_route_pause WHERE due<=?",(int(time.time()),))
-                    db.executemany("INSERT INTO dm_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",[(route,pause_until) for route in aliases])
-                    db.executemany("UPDATE dm_delivery SET due_at=MAX(due_at,?) WHERE route_id=? AND status='pending'",[(pause_until,route) for route in aliases])
-            if pause_until is not None:
-                break
+                    break
         return count
