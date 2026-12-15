@@ -306,8 +306,8 @@ class InboxRealtime:
                 delay=60
         except (OSError,http.client.HTTPException,ValueError) as exc:
             diagnostic_state="uncertain"
-            record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")
-            task_detail(logger,"dm_realtime","failed",**context,state="uncertain",
+            detail=record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")
+            task_detail(logger,"dm_realtime","failed",**context,incident=detail.get("incident"),state="uncertain",
                         elapsed_ms=round((time.time()-diagnostic_started)*1000))
         finally:
             with self.lock:
