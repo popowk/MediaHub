@@ -27,7 +27,7 @@ class Logs:
     def read(self, query="", level="", limit=300, mode="all", task=""):
         if mode not in ("all","normal","detail"):
             raise ValueError("invalid log mode")
-        if task not in ("","comment_collect","comment_delivery","dm_collect","dm_realtime","dm_queue_scan","dm_delivery","work_sync") or (task and mode!="detail"):
+        if task not in ("","comment_collect","comment_delivery","dm_collect","dm_realtime","dm_queue_scan","dm_delivery","dm_send","work_sync") or (task and mode!="detail"):
             raise ValueError("invalid log task")
         if level not in ("","INFO","WARNING","ERROR"):
             raise ValueError("invalid log level")
