@@ -147,6 +147,9 @@ class InteractionProbe:
                 db.execute("ALTER TABLE interaction_event ADD COLUMN comment_id TEXT NOT NULL DEFAULT ''")
             if "handled_at" not in columns:
                 db.execute("ALTER TABLE interaction_event ADD COLUMN handled_at INTEGER")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_unread(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
+                count INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(platform,account_id,category))""")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_comment ON interaction_event(platform,account_id,note_id,comment_id)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
@@ -396,7 +399,12 @@ class InteractionProbe:
             status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
                     for row in db.execute("""SELECT p.* FROM interaction_probe p JOIN active_interaction_accounts a
                         ON a.platform=p.platform AND a.account_id=p.account_id ORDER BY p.stamp DESC LIMIT 500""")]
-        return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,
+            unread=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
+                    for row in db.execute("""SELECT u.* FROM interaction_unread u JOIN active_interaction_accounts a
+                        ON a.platform=u.platform AND a.account_id=u.account_id
+                        WHERE u.stamp>=? AND (?='' OR u.platform=?) AND (?='' OR CAST(u.account_id AS TEXT)=?)
+                        ORDER BY u.stamp DESC LIMIT 500""",(int(time.time())-86400,platform,platform,account,account))]
+        return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
@@ -440,15 +448,24 @@ class InteractionProbe:
 # Only read the already loaded native notification page. Never navigate, click,
 # refresh or request a notification endpoint from this observer.
 XHS_STATE_JS=r"""() => {
- if(location.protocol!=="https:"||location.host!=="www.xiaohongshu.com"||location.pathname.replace(/\/$/,"")!=="/notification")return null;
- const map=window.__INITIAL_STATE__?.notification?.notificationMap;
- if(!map||typeof map!=="object")return null;
+ if(location.protocol!=="https:"||location.host!=="www.xiaohongshu.com")return null;
+ const path=location.pathname.replace(/\/$/,"");
+ if(!["/notification","/explore"].includes(path))return null;
+ const notification=window.__INITIAL_STATE__?.notification;
+ const map=path==="/notification"?notification?.notificationMap:null;
+ const counts=notification?.notificationCount;
  const str=(v,n)=>typeof v==="string"?v.slice(0,n):"";
  const ident=v=>typeof v==="string"&&v.length<=160?v:"";
  const status=o=>({illegalStatus:str(o?.illegalInfo?.illegalStatus,40)});
  const out={};
+ if(counts&&typeof counts==="object"){
+  out.counts={};
+  for(const key of ["mentions","likes","connections","unreadCount"]){
+   const n=counts[key];if(Number.isSafeInteger(n)&&n>=0&&n<=1000000)out.counts[key]=n;
+  }
+ }
  for(const tab of ["mentions","likes","connections"]){
-  if(!Array.isArray(map[tab]?.messageList))continue;
+  if(!Array.isArray(map?.[tab]?.messageList))continue;
   out[tab]={messageList:map[tab].messageList.slice(0,100).filter(r=>r&&typeof r==="object").map(r=>{
    const u=r.userInfo||r.user||{},c=r.commentInfo||{},i=r.itemInfo||{};
    return {id:ident(r.id),time:Number.isSafeInteger(r.time)?r.time:null,title:str(r.title,300),
@@ -466,6 +483,33 @@ def notification_page(url):
     except (ValueError,TypeError):
         return False
 
+def count_page(url):
+    try:
+        u=urlsplit(url)
+        return u.scheme=="https" and u.netloc=="www.xiaohongshu.com" and u.path.rstrip("/") in ("/notification","/explore")
+    except (ValueError,TypeError):
+        return False
+
+
+def save_unread(path,account,counts):
+    if not isinstance(counts,dict):
+        return False
+    values=[(k,v) for k,v in counts.items() if k in ("mentions","likes","connections","unreadCount") and type(v) is int and 0<=v<=1000000]
+    if not values:
+        return False
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
+            if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
+                return False
+            now=int(time.time())
+            db.executemany("""INSERT INTO interaction_unread VALUES('xhs',?,?,?,?)
+                ON CONFLICT(platform,account_id,category) DO UPDATE SET count=excluded.count,stamp=excluded.stamp""",
+                [(account,key,value,now) for key,value in values])
+        return True
+    except (OSError,ValueError,sqlite3.Error):
+        return False
+
+
 def capture_enabled(path):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
@@ -477,14 +521,26 @@ async def sample_resident(context,path,account,active,seen):
     if not active() or not capture_enabled(path):
         seen.clear()
         return
-    for page in list(context.pages)[:12]:
+    count_seen=False
+    pages=sorted(list(context.pages)[:12],key=lambda page:not notification_page(page.url))
+    for page in pages:
         if not active():
             return
-        if page.is_closed() or not notification_page(page.url):
+        if page.is_closed() or not count_page(page.url):
             continue
         try:
             state=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=3)
-            if not active() or not notification_page(page.url) or not isinstance(state,dict):
+            if not active() or not count_page(page.url) or not isinstance(state,dict):
+                continue
+            counts=state.get("counts")
+            if not count_seen and isinstance(counts,dict):
+                signature=tuple(sorted((k,v) for k,v in counts.items() if k in ("mentions","likes","connections","unreadCount") and type(v) is int and 0<=v<=1000000))
+                count_seen=bool(signature)
+                previous=seen.get("counts")
+                if signature and (not previous or previous[0]!=signature or time.monotonic()-previous[1]>=300):
+                    if save_unread(path,account,counts):
+                        seen["counts"]=(signature,time.monotonic())
+            if not notification_page(page.url):
                 continue
             for category in ("mentions","likes","connections"):
                 if category not in state:
