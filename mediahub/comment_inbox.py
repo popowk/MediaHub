@@ -128,18 +128,20 @@ class CommentInbox:
             raise ValueError("不支持的评论平台")
         return (platform,platform)
 
-    def list(self,source,platform="",account=""):
+    def list(self,source,platform="",account="",status="",offset=0):
         scope=self.scope(platform)
+        if status not in ("","pending","handled","history") or type(offset) is not int or not 0<=offset<=1000000:
+            raise ValueError("无效评论筛选或分页")
         if not isinstance(account,str) or (account and (not account.isascii() or not account.isdigit() or len(account)>18 or int(account)<=0)):
             raise ValueError("无效账号")
         work_sql=WORK_SQL+" AND (?='' OR CAST(w.account_id AS TEXT)=?)"
         params=(*scope,account,account)
         if not Path(source).is_file():
-            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
+            return {"works":[],"comments":[],"accounts":[],"has_more":False,"available":False,"enabled":self.enabled()}
         tables={row["name"] for row in catalog.rows(source,
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
         if not {"accountwork","douyinaccount"}<=tables:
-            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
+            return {"works":[],"comments":[],"accounts":[],"has_more":False,"available":False,"enabled":self.enabled()}
         with closing(self.connect()) as db:
             attempts={(p,a,i):(due,count,state) for p,a,i,due,count,state in db.execute(
                 "SELECT platform,account_id,item_id,due,seen_count,state FROM comment_inbox_scan")}
@@ -148,24 +150,33 @@ class CommentInbox:
         accounts=catalog.rows(source,"SELECT id,platform,COALESCE(NULLIF(alias,''),NULLIF(nickname,''),'未知账号') AS name FROM douyinaccount WHERE platform IN ('douyin','xhs','shipinhao') AND (?='' OR platform=?) ORDER BY platform,id LIMIT 2000",scope)
         comments=[]
         if "commentrecord" in tables:
-            comments=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to FROM ("+
-                work_sql+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
-                "WHERE c.comment_id<>'' AND c.create_time>0 ORDER BY c.create_time DESC,c.id DESC LIMIT 200",params)
-            # Keep stable identity despite duplicates in the upstream table.
-            unique={}
-            for row in comments:
-                unique.setdefault((row["platform"],row["item_id"],row["comment_id"]),row)
-            comments=list(unique.values())
+            with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+                db.row_factory=sqlite3.Row
+                db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                # Deduplicate and apply processing state before pagination,
+                # so old pending comments are not hidden by recent history.
+                comments=[dict(row) for row in db.execute("""WITH ranked AS (
+                    SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
+                    CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
+                         WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
+                         ELSE 'history' END AS status,
+                    ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
+                                       ORDER BY c.create_time DESC,c.id DESC) AS rn
+                    FROM ("""+work_sql+""") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                    LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
+                        AND h.item_id=w.item_id AND h.comment_id=c.comment_id
+                    WHERE c.comment_id<>'' AND c.create_time>0)
+                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=?)
+                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,status,status,offset))]
+        has_more=len(comments)>200
+        comments=comments[:200]
+        for c in comments:
+            c.pop("source_id",None)
+            c.pop("rn",None)
         for w in works:
             due,count,state=attempts.get((w["platform"],w["account_id"],w["item_id"]),(0,None,"waiting"))
             w.update(scan_state=state,next_due=due,count_changed=count is not None and count!=w["comment_count"])
-        with closing(self.connect()) as db:
-            baseline=db.execute("SELECT started FROM comment_inbox_baseline WHERE id=1").fetchone()[0]
-            for c in comments:
-                key=(c["platform"],c["account_id"],c["item_id"],c["comment_id"])
-                handled=db.execute("SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
-                c["status"]="handled" if handled else "pending" if c["comment_time"]>=baseline else "history"
-        return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled()}
+        return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled(),"has_more":has_more}
 
     def summary(self,source):
         source=Path(source).resolve()
