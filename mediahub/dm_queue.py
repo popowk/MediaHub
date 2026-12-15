@@ -397,7 +397,9 @@ class DMQueue:
             if limit<=0:
                 return {}
             paused={r[0] for r in db.execute("SELECT route_id FROM dm_route_pause WHERE due>?",(now,))}
-            eligible=[route for route in eligible if route not in paused]
+            candidates=[r for r in routes.values() if r["route_id"] in eligible and r["route_id"] not in paused]
+            available=webhook_gate.available_routes(db,self.path,candidates,now)
+            eligible=[route for route in eligible if route in available]
             if not eligible:
                 return {}
             # Each route contributes at most limit rows. A compound SELECT

@@ -482,6 +482,31 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(queue.drain(n),2)
             self.assertEqual(calls,[(threading.get_ident(),"a"),(threading.get_ident(),"b")])
 
+    def test_shared_endpoint_cooldown_cannot_consume_other_robot_batch_slots(self):
+        from mediahub import webhook_gate
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            url="https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh"
+            n.add("a",url,dm_enabled=True)
+            n.add("alias",url,dm_enabled=True)
+            n.add("b","https://open.feishu.cn/open-apis/bot/v2/hook/ijklmnop",dm_enabled=True)
+            routes=n.routes()
+            with closing(queue.connect()) as db,db:
+                for name in ("a","alias","b"):
+                    db.execute("INSERT INTO dm_delivery (route_id,event_id,target,platform,account,event_time) VALUES (?,?,?,?,?,?)",
+                               (routes[name]["route_id"],name,name,"douyin","1",now-(10 if name=="b" else 30)))
+            with webhook_gate.reserve(queue.path,routes["a"]) as allowed:
+                self.assertTrue(allowed)
+                self.assertEqual(set(queue._ready_batches(n,1)),{routes["b"]["url"]})
+                with closing(queue.connect()) as db,db:
+                    webhook_gate.defer(db,routes["a"],now+60)
+            self.assertEqual(set(queue._ready_batches(n,1)),{routes["b"]["url"]})
+            with patch("mediahub.dm_queue.time.time",return_value=now+61):
+                self.assertEqual(set(queue._ready_batches(n,3)),{url,routes["b"]["url"]})
+            self.assertTrue(all(row["attempts"]==0 for row in queue.list()))
+
     def test_fair_batch_leaves_room_for_newer_route(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue=DMQueue(Path(tmp)/"queue.db")
