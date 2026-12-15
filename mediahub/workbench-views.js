@@ -109,7 +109,7 @@ async function commentDeliveryLoad(){
  if(commentDeliveryPending||!networkConfigurable)return;
  commentDeliveryPending=true;
  try{
-  const data=await request("/api/comment-inbox/delivery"),box=$("comment-delivery-rows");
+  const [data]=await Promise.all([request("/api/comment-inbox/delivery"),(!catalogAccountsAt||Date.now()-catalogAccountsAt>=WORK_FILTER_TTL?refreshCatalogAccounts().catch(()=>null):Promise.resolve())]),box=$("comment-delivery-rows");
   box.replaceChildren();
   for(const row of data.rows||[]){
    const delay=row.delay_seconds==null?"—":row.delay_seconds+"秒";
@@ -129,7 +129,7 @@ async function interactionDeliveryLoad(){
  if(interactionDeliveryPending||!networkConfigurable)return;
  interactionDeliveryPending=true;
  try{
-  const data=await request("/api/interaction-inbox/delivery"),box=$("interaction-delivery-rows");
+  const [data]=await Promise.all([request("/api/interaction-inbox/delivery"),(!catalogAccountsAt||Date.now()-catalogAccountsAt>=WORK_FILTER_TTL?refreshCatalogAccounts().catch(()=>null):Promise.resolve())]),box=$("interaction-delivery-rows");
   box.replaceChildren();
   for(const row of data.rows||[]){
    const state=({sent:"已发送",retry:"等待补发",failed:"已失败",uncertain:"结果待确认"})[row.state]||"未知状态";

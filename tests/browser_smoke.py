@@ -774,6 +774,25 @@ def main():
                     await dmLog();
                     if(row!==document.querySelector("#dm-log tr"))throw Error("unchanged push history rebuilt");}""")
                 page.locator("#dm-history summary").click()
+                page.evaluate("""async()=>{const original=request,accounts=catalogAccounts,at=catalogAccountsAt;
+                    catalogAccounts=[];catalogAccountsAt=0;
+                    request=async (...args)=>{
+                        if(args[0]==="/api/catalog/accounts"){
+                            await new Promise(resolve=>setTimeout(resolve,80));
+                            return [{id:1,platform:"douyin",alias:"延迟加载账号",nickname:"原昵称"}];
+                        }
+                        if(args[0]==="/api/comment-inbox/delivery"||args[0]==="/api/interaction-inbox/delivery")
+                            return {sent:1,retry:0,failed:0,uncertain:0,rows:[{target:"测试",platform:"douyin",account_id:1,
+                                category:"likes",state:"sent",stamp:1700000000,event_time:1700000000,attempts:1}]};
+                        return original(...args);
+                    };
+                    try{
+                        await Promise.all([commentDeliveryLoad(),interactionDeliveryLoad()]);
+                        for(const id of ["comment-delivery-rows","interaction-delivery-rows"])
+                            if(!document.getElementById(id).textContent.includes("延迟加载账号"))
+                                throw Error("delivery history rendered before account names");
+                    }finally{request=original;catalogAccounts=accounts;catalogAccountsAt=at;}
+                }""")
                 page.locator("#notify-tab-alert").click()
                 expect(page.locator("#notify-alert")).to_be_visible()
                 expect(page.locator("#notify-feishu")).not_to_be_visible()
