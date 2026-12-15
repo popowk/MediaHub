@@ -93,8 +93,11 @@ def douyin_shape(payload):
     rows=next((obj[schema] for obj in (payload,payload.get("data"))
                if isinstance(obj,dict) and isinstance(obj.get(schema),list)),[])
     shape={}
-    def walk(obj,depth):
-        if depth>2 or not isinstance(obj,dict):
+    def remember(key,kind):
+        if key in shape or len(shape)<96:
+            shape.setdefault(key,set()).add(kind)
+    def walk(obj,depth,prefix=""):
+        if depth>3 or not isinstance(obj,dict):
             return
         for field in DOUYIN_SHAPE_FIELDS:
             if field not in obj:
@@ -103,21 +106,43 @@ def douyin_shape(payload):
             kind=("object" if isinstance(value,dict) else "array" if isinstance(value,list)
                   else "string" if isinstance(value,str) else "boolean" if type(value) is bool
                   else "integer" if type(value) is int else "null" if value is None else "other")
-            shape.setdefault(field,set()).add(kind)
+            path=prefix+field
+            remember(field,kind)
+            if prefix:
+                remember(path,kind)
             if isinstance(value,dict):
-                walk(value,depth+1)
+                walk(value,depth+1,path+".")
+            elif isinstance(value,list) and depth<3:
+                for child in value[:2]:
+                    if isinstance(child,dict):
+                        walk(child,depth+1,path+"[].")
     for row in rows[:10]:
         walk(row,0)
-    return {key:sorted(types) for key,types in sorted(shape.items())}
+    return clean_douyin_shape({key:sorted(types) for key,types in sorted(shape.items())})
 
 
 def clean_douyin_shape(shape):
     if not isinstance(shape,dict):
         return {}
-    return {key:sorted(set(value)) for key,value in shape.items()
-            if key in DOUYIN_SHAPE_FIELDS and isinstance(value,list)
-            and 0<len(value)<=len(DOUYIN_SHAPE_TYPES)
-            and all(isinstance(x,str) and x in DOUYIN_SHAPE_TYPES for x in value)}
+    result={}
+    for key,value in shape.items():
+        if len(result)>=96:
+            break
+        if not isinstance(key,str) or len(key)>100:
+            continue
+        parts=key.split(".")
+        if not 1<=len(parts)<=4 or parts[-1] not in DOUYIN_SHAPE_FIELDS:
+            continue
+        if any(part.removesuffix("[]") not in DOUYIN_SHAPE_FIELDS for part in parts[:-1]):
+            continue
+        if not isinstance(value,list) or not 0<len(value)<=len(DOUYIN_SHAPE_TYPES):
+            continue
+        if not all(isinstance(x,str) and x in DOUYIN_SHAPE_TYPES for x in value):
+            continue
+        candidate={**result,key:sorted(set(value))}
+        if len(json.dumps(candidate,separators=(",",":")))<=8192:
+            result=candidate
+    return result
 
 
 def xhs_events(category,payload,now=None):
