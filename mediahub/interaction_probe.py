@@ -19,6 +19,7 @@ from email.utils import parsedate_to_datetime
 import weakref
 
 from .source_patch import source_file, replace_source, transform_staged
+from . import webhook_gate
 
 PATH="app/browser/manager.py"
 SHA="e4e068395993d2f29009dd953f7420b2a59b3d07"
@@ -181,6 +182,7 @@ class InteractionProbe:
         self.event_signature=None
         self.route_offset=0
         with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
+            webhook_gate.initialize(db)
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
@@ -317,55 +319,59 @@ class InteractionProbe:
                 target=wb.notifications.interaction_target(name,category,route_id)
                 if target is None:
                     break
-                with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-                    db.execute("BEGIN IMMEDIATE")
-                    enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
-                    if not enabled or not enabled[0]:
-                        return False
-                    claimed=db.execute("""INSERT INTO interaction_delivery
-                        (route_id,platform,account_id,event_id,category,target,stamp,state,attempts,event_time)
-                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1,event_time FROM interaction_event
-                        WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL
-                        ON CONFLICT(route_id,platform,account_id,event_id) DO UPDATE SET
-                        state='uncertain',attempts=interaction_delivery.attempts+1,next_attempt=NULL
-                        WHERE interaction_delivery.state='retry' AND interaction_delivery.attempts<3
-                        AND interaction_delivery.next_attempt<=?""",
-                        (route_id,name,now,*key,event["event_id"],category,now)).rowcount
-                    attempt=db.execute("SELECT attempts FROM interaction_delivery WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
-                        (route_id,*key,event["event_id"])).fetchone()[0] if claimed else 0
-                if not claimed:
-                    continue
-                budget-=1
-                state="uncertain"
-                incident=None
-                retry_due=None
-                started=time.monotonic()
-                try:
-                    message=("MediaHub 新互动提醒\n平台："+PLATFORM_NAMES[event["platform"]]+
-                        "\n账号："+str(names[key])[:100]+"\n客户："+(event["actor"] or "未知客户")[:100]+
-                        "\n时间（北京时间）："+beijing_time(event["event_time"])+
-                        "\n互动内容："+event["title"][:300]+
-                        ("\n作品："+event["note_title"][:160] if event["note_title"] else ""))
-                    deliver(target,message)
-                    state="sent"
-                except Exception as exc:
-                    retry_due=self.retry_due(exc,attempt,int(time.time()))
-                    if retry_due is not None:
-                        state="retry" if attempt<3 and retry_due<event["event_time"]+3600 else "failed"
-                    incident=record(wb.logger,exc,"互动通知","平台限流" if retry_due is not None else "发送结果未确认",platform=event["platform"],
-                                    account=str(event["account_id"]),stage="interaction_delivery").get("incident")
-                finally:
-                    elapsed=round((time.monotonic()-started)*1000)
+                with webhook_gate.reserve(self.path,target) as allowed:
+                    if not allowed:
+                        break
                     with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-                        db.execute("UPDATE interaction_delivery SET state=?,next_attempt=?,finished_at=?,elapsed_ms=? WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
-                                   (state,retry_due if state=="retry" else None,time.time(),elapsed,route_id,*key,event["event_id"]))
+                        db.execute("BEGIN IMMEDIATE")
+                        enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+                        if not enabled or not enabled[0]:
+                            return False
+                        claimed=db.execute("""INSERT INTO interaction_delivery
+                            (route_id,platform,account_id,event_id,category,target,stamp,state,attempts,event_time)
+                            SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1,event_time FROM interaction_event
+                            WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL
+                            ON CONFLICT(route_id,platform,account_id,event_id) DO UPDATE SET
+                            state='uncertain',attempts=interaction_delivery.attempts+1,next_attempt=NULL
+                            WHERE interaction_delivery.state='retry' AND interaction_delivery.attempts<3
+                            AND interaction_delivery.next_attempt<=?""",
+                            (route_id,name,now,*key,event["event_id"],category,now)).rowcount
+                        attempt=db.execute("SELECT attempts FROM interaction_delivery WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
+                            (route_id,*key,event["event_id"])).fetchone()[0] if claimed else 0
+                    if not claimed:
+                        continue
+                    budget-=1
+                    state="uncertain"
+                    incident=None
+                    retry_due=None
+                    started=time.monotonic()
+                    try:
+                        message=("MediaHub 新互动提醒\n平台："+PLATFORM_NAMES[event["platform"]]+
+                            "\n账号："+str(names[key])[:100]+"\n客户："+(event["actor"] or "未知客户")[:100]+
+                            "\n时间（北京时间）："+beijing_time(event["event_time"])+
+                            "\n互动内容："+event["title"][:300]+
+                            ("\n作品："+event["note_title"][:160] if event["note_title"] else ""))
+                        deliver(target,message)
+                        state="sent"
+                    except Exception as exc:
+                        retry_due=self.retry_due(exc,attempt,int(time.time()))
                         if retry_due is not None:
-                            db.execute("INSERT INTO interaction_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
-                    task_detail(wb.logger,"interaction_delivery","finished",platform=event["platform"],account_id=event["account_id"],
-                                incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,
-                                next_due=retry_due,delay_seconds=max(0,int(time.time()-event["event_time"])))
-                if retry_due is not None:
-                    break
+                            state="retry" if attempt<3 and retry_due<event["event_time"]+3600 else "failed"
+                        incident=record(wb.logger,exc,"互动通知","平台限流" if retry_due is not None else "发送结果未确认",platform=event["platform"],
+                                        account=str(event["account_id"]),stage="interaction_delivery").get("incident")
+                    finally:
+                        elapsed=round((time.monotonic()-started)*1000)
+                        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+                            db.execute("UPDATE interaction_delivery SET state=?,next_attempt=?,finished_at=?,elapsed_ms=? WHERE route_id=? AND platform=? AND account_id=? AND event_id=?",
+                                       (state,retry_due if state=="retry" else None,time.time(),elapsed,route_id,*key,event["event_id"]))
+                            if retry_due is not None:
+                                webhook_gate.defer(db,target,retry_due)
+                                db.execute("INSERT INTO interaction_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",(route_id,retry_due))
+                        task_detail(wb.logger,"interaction_delivery","finished",platform=event["platform"],account_id=event["account_id"],
+                                    incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,
+                                    next_due=retry_due,delay_seconds=max(0,int(time.time()-event["event_time"])))
+                    if retry_due is not None:
+                        break
         return budget==0
 
     def configure(self,enabled):
