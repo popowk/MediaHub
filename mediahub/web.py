@@ -659,9 +659,12 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     else:
                         self.response(lines)
                 elif parts.path == "/api/interaction-inbox":
-                    q=parse_qs(parts.query)
-                    self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
-                        q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0])))
+                    if access.lan:
+                        self.response({"error":"互动通知仅限本机访问"},403)
+                    else:
+                        q=parse_qs(parts.query)
+                        self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
+                            q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0])))
                 elif parts.path == "/api/comment-inbox/delivery":
                     if access.lan:
                         self.response({"error":"评论推送记录仅限本机访问"},403)
@@ -810,6 +813,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except Exception as exc:
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
+                return
+            if parts.path == "/api/interaction-inbox/configure":
+                if access.lan:
+                    self.response({"error":"仅本机可管理互动接收"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict):
+                        raise ValueError("无效请求")
+                    self.response(workbench.interaction_probe.configure(data.get("enabled")))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception as exc:
+                    detail=log_error(workbench.logger,exc,"互动通知","保存接收设置")
+                    self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/notifications/comments":
                 if access.lan:

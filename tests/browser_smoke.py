@@ -849,7 +849,7 @@ def main():
                 comment_row=page.locator("#comment-rows .comment-entry").first
                 expect(comment_row.locator("td").first).to_have_text(comment_text)
                 expect(comment_row.locator("td").nth(1)).to_have_text("测试评论人")
-                expect(page.locator(".comment-table th").first).to_have_text("评论内容")
+                expect(page.locator("#view-comments-view .comment-table th").first).to_have_text("评论内容")
                 expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")
                 assert comment_row.locator(".comment-content").evaluate("(node)=>node.scrollWidth<=node.clientWidth+1"), "comment text overflows"
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "comment mobile page overflows"
@@ -864,8 +864,16 @@ def main():
                 expect(page.locator("#view-inbox-view")).not_to_be_visible()
                 expect(page.locator("#comment-platform")).to_be_visible()
                 expect(page.locator("#comment-refresh")).to_be_visible()
+                page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
+                    "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"}],
+                    "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
+                        "category":"mentions","body":"测试互动正文","actor":"客户","title":"评论了你的笔记",
+                        "note_title":"作品标题","event_time":1760000000}],"observations":[],"has_more":False}))
+                page.locator('.nav-button[data-tab="interaction-view"]').click()
+                expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
+                expect(page.locator("#interaction-auto")).to_be_checked()
                 # Each MediaHub top-level page must remain navigable at phone width.
-                for tab in ("account-list","work-list","inbox-view","comments-view","notify-view","logs-view","settings-view"):
+                for tab in ("account-list","work-list","inbox-view","interaction-view","comments-view","notify-view","logs-view","settings-view"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator(f"#view-{tab}")).to_be_visible()
                     expect(page.locator(f'.nav-button[data-tab="{tab}"]')).to_have_attribute("aria-current","page")

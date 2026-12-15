@@ -133,10 +133,10 @@ $("lan-logout").onclick=async()=>{try{await postJSON("/api/session/logout",{});l
 $("network-form").onsubmit=async e=>{e.preventDefault();if(networkBusy||!networkLoaded)return;const enabled=$("network-enabled").checked;if(enabled&&!confirm("启用局域网管理员访问？HTTP 不加密，请仅在可信网络使用，不要进行公网端口转发。"))return;const selection=$("network-interface").value,adapter=$("network-interface").selectedOptions[0]?.dataset.interface||"";const payload={enabled,interface:adapter,host:selection==="manual"?$("network-host").value.trim():adapter?selection.slice(4):"",native:$("network-native").checked,password:$("network-password").value};networkBusy=true;networkControls();try{const data=await postJSON("/api/network",payload);$("network-password").value="";showNetwork(data);$("network-message").textContent=!data.live_apply?"配置已保存，重启服务后生效。":data.active?.error?"配置已保存，但监听启动失败："+data.active.error:data.active?.enabled?"配置已保存，局域网访问已生效。":"配置已保存，局域网访问已关闭。";}catch(e){$("network-message").textContent=e.message;}finally{networkBusy=false;networkControls();}};
 $("settings-tab-network").onclick=()=>selectSettings("network");
 $("settings-tab-model").onclick=()=>selectSettings("model");$("settings-tab-maintenance").onclick=()=>selectSettings("maintenance");$("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
-let interactionOffset=0,interactionPending=false,interactionRevision=0;
+let interactionOffset=0,interactionPending=false,interactionRevision=0,interactionSaving=false;
 const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"新增关注",notifications:"通知列表",unread_count:"未读数"};
 async function interactionLoad(){
- if(interactionPending)return;
+ if(interactionPending||interactionSaving)return;
  interactionPending=true;
  const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value;
  try{
@@ -150,9 +150,10 @@ async function interactionLoad(){
   for(const x of data.rows||[])tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
-  $("interaction-status").textContent=!data.enabled?"接收未启用：可在评论管理开启自动收取":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
+  $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
+  $("interaction-status").textContent=!data.enabled?"接收未启用：请开启接收互动":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){$("interaction-status").textContent="读取失败："+e.message;}
+ }catch(e){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
 $("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionOffset=0;interactionRevision++;interactionLoad();};
@@ -160,6 +161,13 @@ $("interaction-account").onchange=$("interaction-category").onchange=()=>{intera
 $("interaction-prev").onclick=()=>{if(!interactionPending){interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending){interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
+$("interaction-auto").onchange=async()=>{
+ if(interactionSaving)return;
+ interactionSaving=true;interactionRevision++;$("interaction-auto").disabled=true;
+ try{await postJSON("/api/interaction-inbox/configure",{enabled:$("interaction-auto").checked});}
+ catch(e){$("interaction-status").textContent="保存失败："+e.message;}
+ finally{interactionSaving=false;interactionLoad();}
+};
 function go(tab){if(tab!=="logs-view")cancelLogRead();const nav=document.querySelector('.nav-button[data-tab="'+tab+'"]');if(nav)$("location-title").textContent=nav.querySelector("span")?.textContent.trim()||nav.textContent.trim();for(const node of document.querySelectorAll(".view"))node.hidden=node.id!=="view-"+tab;for(const b of document.querySelectorAll(".nav-button")){b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false");}if(tab==="report"){reportAccountOptions();refreshReport();}if(tab==="account-list")accountsLoad();if(tab==="work-list")worksPage(true,0,true);if(tab==="inbox-view")inboxLoad();if(tab==="comments-view"){commentsLoad();commentSummaryRefresh();}if(tab==="interaction-view")interactionLoad();if(tab==="notify-view")selectNotifications(notifyPane);if(tab==="logs-view")logLoad();if(tab==="settings-view")selectSettings(settingsPane);window.scrollTo(0,0);}
 for(const b of document.querySelectorAll(".nav-button"))b.onclick=()=>go(b.dataset.tab);
 function accountLabel(a){return a.alias||a.nickname||("#"+a.id);}

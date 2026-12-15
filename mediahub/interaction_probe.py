@@ -132,6 +132,15 @@ class InteractionProbe:
                 title TEXT NOT NULL,body TEXT NOT NULL,note_id TEXT NOT NULL,note_title TEXT NOT NULL,
                 PRIMARY KEY(platform,account_id,event_id))""")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
+            db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
+            db.execute("INSERT OR IGNORE INTO interaction_config VALUES(1,0)")
+
+    def configure(self,enabled):
+        if type(enabled) is not bool:
+            raise ValueError("无效互动接收设置")
+        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            db.execute("UPDATE interaction_config SET enabled=? WHERE id=1",(int(enabled),))
+        return {"enabled":enabled}
 
     def list(self,source,platform="",account="",category="",offset=0):
         from . import catalog
@@ -144,7 +153,7 @@ class InteractionProbe:
         names={(a["platform"],a["id"]):a.get("alias") or a.get("nickname") or str(a["id"]) for a in accounts}
         with closing(sqlite3.connect(self.path,timeout=2)) as db:
             db.row_factory=sqlite3.Row
-            enabled=db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()
+            enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
             rows=db.execute("""SELECT * FROM interaction_event WHERE event_time>=?
                 AND (?='' OR platform=?) AND (?='' OR CAST(account_id AS TEXT)=?)
                 AND (?='' OR category=?) ORDER BY event_time DESC,event_id DESC LIMIT 2000""",
@@ -190,9 +199,8 @@ class InteractionProbe:
 def save_observation(path,platform,account,category,status,schema,count,events=()):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
-            # Recheck existing comment-receive opt-in immediately before
-            # persistence. No additional permissions or configuration writes.
-            enabled=db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()
+            # Recheck independent interaction opt-in immediately before persistence.
+            enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
             if enabled!=(1,):
                 return
             db.execute("""INSERT INTO interaction_probe VALUES(?,?,?,?,?,?,?)
@@ -259,7 +267,7 @@ def attach(context,identity):
                     return
                 # Avoid reading response bodies entirely when disabled.
                 with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
-                    if db.execute("SELECT enabled FROM comment_inbox_config WHERE id=1").fetchone()!=(1,):
+                    if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
                         return
                 task=asyncio.create_task(read(response,category))
                 pending.add(task)

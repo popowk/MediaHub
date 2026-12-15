@@ -27,14 +27,11 @@ class InteractionProbeTest(unittest.TestCase):
             path=Path(tmp)/"state.db"
             probe=InteractionProbe(path)
             logger=Mock()
-            with closing(sqlite3.connect(path)) as db,db:
-                db.execute("CREATE TABLE comment_inbox_config(id INTEGER PRIMARY KEY,enabled INTEGER)")
-                db.execute("INSERT INTO comment_inbox_config VALUES(1,0)")
+            self.assertEqual(probe.configure(False),{"enabled":False})
             save_observation(path,"xhs",5,"mentions",200,"message_list",1)
             probe.tick(logger)
             logger.info.assert_not_called()
-            with closing(sqlite3.connect(path)) as db,db:
-                db.execute("UPDATE comment_inbox_config SET enabled=1")
+            self.assertEqual(probe.configure(True),{"enabled":True})
             save_observation(path,"xhs",5,"mentions",200,"message_list",1)
             probe.next_tick=0
             probe.tick(logger)
@@ -60,10 +57,28 @@ class InteractionProbeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"state.db"
             probe=InteractionProbe(path)
-            with closing(sqlite3.connect(path)) as db,db:
-                db.execute("CREATE TABLE comment_inbox_config(id INTEGER PRIMARY KEY,enabled INTEGER)")
-                db.execute("INSERT INTO comment_inbox_config VALUES(1,1)")
+            probe.configure(True)
             for account in (5,5,6):
                 save_observation(path,"xhs",account,"mentions",200,"messageList",1,events)
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM interaction_event").fetchone()[0],2)
+
+    def test_interaction_config_independent_of_history_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("CREATE TABLE comment_inbox_config(id INTEGER PRIMARY KEY,enabled INTEGER)")
+                db.execute("INSERT INTO comment_inbox_config VALUES(1,1)")
+            save_observation(path,"xhs",5,"mentions",200,"messageList",1)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM interaction_probe").fetchone()[0],0)
+            probe.configure(True)
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("UPDATE comment_inbox_config SET enabled=0")
+            save_observation(path,"xhs",5,"mentions",200,"messageList",1)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM interaction_probe").fetchone()[0],1)
+            self.assertEqual(InteractionProbe(path).configure(False),{"enabled":False})
+            with self.assertRaises(ValueError):
+                probe.configure("true")
