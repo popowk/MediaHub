@@ -258,3 +258,23 @@ class NetworkTest(unittest.TestCase):
         from mediahub.network import local_interfaces
         with patch("mediahub.network.subprocess.run",side_effect=OSError("unavailable")),patch("mediahub.network.detect_host",return_value="192.168.1.5"),patch("mediahub.network.verify_local_host"):
             self.assertEqual(local_interfaces(),[{"host":"192.168.1.5","interface":"默认路由","default":True}])
+
+    def test_named_adapter_follows_dhcp_without_switching_to_other_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings=NetworkSettings(Path(tmp))
+            inventory=[{"interface":"en0","host":"192.168.1.5","default":True},
+                       {"interface":"en1","host":"172.16.1.5","default":False}]
+            with patch("mediahub.network.local_interfaces",side_effect=lambda:list(inventory)),patch("mediahub.network.verify_local_host"):
+                settings.save({"enabled":True,"native":False,"interface":"en0","host":"192.168.1.5","password":"1"},8001)
+                self.assertEqual(settings.public(8001)["interface"],"en0")
+                self.assertEqual(settings.access().host,"192.168.1.5")
+                inventory[0]={"interface":"en0","host":"192.168.1.9","default":False}
+                self.assertEqual(NetworkSettings(Path(tmp)).access().host,"192.168.1.9")
+                inventory.pop(0)
+                with self.assertRaisesRegex(ValueError,"指定网卡"):
+                    settings.access()
+                inventory.append({"interface":"en0","host":"192.168.1.10","default":False})
+                self.assertEqual(settings.access().host,"192.168.1.10")
+                inventory.append({"interface":"en0","host":"192.168.1.11","default":False})
+                with self.assertRaisesRegex(ValueError,"指定网卡"):
+                    settings.access()

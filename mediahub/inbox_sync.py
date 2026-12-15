@@ -359,8 +359,8 @@ class InboxSync:
                     task_detail(wb.logger,"dm_collect","finished",**context,state="history_only",
                         elapsed_ms=round((time.monotonic()-started_mono)*1000),
                         history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
-                        history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"))
-                    wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
+                        history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"),
+                        next_due=int(finished+delay))
                     return result
                 task_detail(wb.logger,"dm_collect","finished",**context,state="skipped",
                             history_checked=0,history_fetched=0,history_deferred=0,history_failed=0)
@@ -448,7 +448,6 @@ class InboxSync:
                 history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
                 history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"),
                 next_due=int(finished+delay))
-            wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
             return {**result,"next_due":self.manual_due(platform,{**result,"platform":platform,"finished":finished},finished+delay) if not automatic else finished+delay}
         finally:
             self.gate.release()

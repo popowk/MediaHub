@@ -114,6 +114,8 @@ class Workbench:
                                           backupCount=20, encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             self.logger.addHandler(handler)
+        from .diagnostics import runtime_detail
+        runtime_detail(self.logger,version=current_version())
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.inbox_worker = threading.Thread(target=self.inbox_loop, daemon=True)
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
@@ -642,6 +644,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
                                                 2000 if parts.path.endswith("/export") else 300,mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
+                        if mode=="detail":
+                            # The export version describes the exporting runtime,
+                            # not every historical entry in the rotating log.
+                            lines=["# Exporting MediaHub version: "+current_version(),
+                                   "# Entries may include earlier versions. Runtime markers indicate actual startup versions.",*lines]
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
                         self.response(lines)

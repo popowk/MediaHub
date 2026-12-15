@@ -49,7 +49,7 @@ class Logs:
             except OSError:
                 continue
             for line in reversed(lines):
-                diagnostic = bool(re.search(r" (?:INFO|WARNING|ERROR) (?:detail |failure |HTTP trace |CreatorHub inbox sync )",line))
+                diagnostic = bool(re.search(r" (?:INFO|WARNING|ERROR) (?:detail |runtime detail |failure |HTTP trace |CreatorHub inbox sync )",line))
                 if mode == "detail" and not diagnostic:
                     continue
                 if mode == "normal" and re.search(r" (?:INFO|WARNING|ERROR) detail ",line):
