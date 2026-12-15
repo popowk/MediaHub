@@ -294,6 +294,12 @@ class CommentInbox:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
             metrics=result if isinstance(result,dict) else {}
+            # Native synchronization has committed the comments before returning.
+            # Wake delivery even on a partial result with confirmed additions.
+            added=metrics.get("added")
+            wake=getattr(wb,"comment_notify_wake",None)
+            if type(added) is int and added>0 and wake is not None:
+                wake.set()
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
