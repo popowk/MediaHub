@@ -283,11 +283,7 @@ class CommentInbox:
                 task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
                 return {"state":"unavailable"}
             task_detail(wb.logger,"comment_collect","dispatch",**context)
-            try:
-                result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
-            except Exception as exc:
-                task_detail(wb.logger,"comment_collect","failed",**context,state="failed",elapsed_ms=round((time.monotonic()-started)*1000))
-                raise
+            result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
             due=time.time()+(300 if state=="collected" else 3600)
             with closing(self.connect()) as db,db:
