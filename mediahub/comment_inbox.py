@@ -84,12 +84,8 @@ class CommentInbox:
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            now=time.time()
-            candidates=[w for w in self.list(wb.source)["works"] if w["next_due"]<=now
-                and (w["scan_state"]!="collected" or w["count_changed"])]
-            candidates.sort(key=lambda w:(not w["count_changed"],w["next_due"],-(w["create_time"] or 0)))
-            if candidates and not wb.stop_event.is_set() and self.enabled():
-                candidate=candidates[0]
+            candidate=self.next_work(wb.source,time.time())
+            if candidate and not wb.stop_event.is_set() and self.enabled():
                 self.sync(wb,candidate["work_id"])
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
@@ -102,24 +98,58 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
+    def next_work(self,source,now):
+        """Select from the full local catalog, not the 200 rows displayed in UI."""
+        source=Path(source).resolve()
+        if not source.is_file():
+            return None
+        with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+            db.row_factory=sqlite3.Row
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount')")}
+            if len(tables)!=2:
+                return None
+            db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+            # Prioritize changed counts across all accounts, even on old
+            # works outside the visible list. Periodically reconcile recent
+            # successful works with unchanged counts (e.g. replaced comments).
+            # One scheduled request per turn; preserve the persisted cooldown.
+            row=db.execute("""SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
+                LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
+                    AND s.account_id=w.account_id AND s.item_id=w.item_id
+                WHERE (w.comment_count>0 OR s.seen_count>0)
+                  AND COALESCE(s.due,0)<=?
+                  AND (s.state IS NULL OR s.state<>'collected'
+                       OR s.seen_count<>w.comment_count
+                       OR (w.create_time>=? AND s.due<=?))
+                ORDER BY CASE
+                    WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
+                    WHEN s.state='collected' THEN 2
+                    WHEN w.create_time>=? THEN 1
+                    ELSE 3 END,
+                    COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
+                ("","",now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+            return dict(row) if row else None
+
     @staticmethod
     def scope(platform):
         if platform not in ("",*PLATFORMS):
             raise ValueError("不支持的评论平台")
         return (platform,platform)
 
-    def list(self,source,platform="",account=""):
+    def list(self,source,platform="",account="",status="",offset=0):
         scope=self.scope(platform)
+        if status not in ("","pending","handled","history") or type(offset) is not int or not 0<=offset<=1000000:
+            raise ValueError("无效评论筛选或分页")
         if not isinstance(account,str) or (account and (not account.isascii() or not account.isdigit() or len(account)>18 or int(account)<=0)):
             raise ValueError("无效账号")
         work_sql=WORK_SQL+" AND (?='' OR CAST(w.account_id AS TEXT)=?)"
         params=(*scope,account,account)
         if not Path(source).is_file():
-            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
+            return {"works":[],"comments":[],"accounts":[],"has_more":False,"available":False,"enabled":self.enabled()}
         tables={row["name"] for row in catalog.rows(source,
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accountwork','douyinaccount','commentrecord')")}
         if not {"accountwork","douyinaccount"}<=tables:
-            return {"works":[],"comments":[],"accounts":[],"available":False,"enabled":self.enabled()}
+            return {"works":[],"comments":[],"accounts":[],"has_more":False,"available":False,"enabled":self.enabled()}
         with closing(self.connect()) as db:
             attempts={(p,a,i):(due,count,state) for p,a,i,due,count,state in db.execute(
                 "SELECT platform,account_id,item_id,due,seen_count,state FROM comment_inbox_scan")}
@@ -128,24 +158,33 @@ class CommentInbox:
         accounts=catalog.rows(source,"SELECT id,platform,COALESCE(NULLIF(alias,''),NULLIF(nickname,''),'未知账号') AS name FROM douyinaccount WHERE platform IN ('douyin','xhs','shipinhao') AND (?='' OR platform=?) ORDER BY platform,id LIMIT 2000",scope)
         comments=[]
         if "commentrecord" in tables:
-            comments=catalog.rows(source,"SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to FROM ("+
-                work_sql+") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id "
-                "WHERE c.comment_id<>'' AND c.create_time>0 ORDER BY c.create_time DESC,c.id DESC LIMIT 200",params)
-            # Keep stable identity despite duplicates in the upstream table.
-            unique={}
-            for row in comments:
-                unique.setdefault((row["platform"],row["item_id"],row["comment_id"]),row)
-            comments=list(unique.values())
+            with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+                db.row_factory=sqlite3.Row
+                db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                # Deduplicate and apply processing state before pagination,
+                # so old pending comments are not hidden by recent history.
+                comments=[dict(row) for row in db.execute("""WITH ranked AS (
+                    SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
+                    CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
+                         WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
+                         ELSE 'history' END AS status,
+                    ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
+                                       ORDER BY c.create_time DESC,c.id DESC) AS rn
+                    FROM ("""+work_sql+""") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                    LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
+                        AND h.item_id=w.item_id AND h.comment_id=c.comment_id
+                    WHERE c.comment_id<>'' AND c.create_time>0)
+                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=?)
+                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,status,status,offset))]
+        has_more=len(comments)>200
+        comments=comments[:200]
+        for c in comments:
+            c.pop("source_id",None)
+            c.pop("rn",None)
         for w in works:
             due,count,state=attempts.get((w["platform"],w["account_id"],w["item_id"]),(0,None,"waiting"))
             w.update(scan_state=state,next_due=due,count_changed=count is not None and count!=w["comment_count"])
-        with closing(self.connect()) as db:
-            baseline=db.execute("SELECT started FROM comment_inbox_baseline WHERE id=1").fetchone()[0]
-            for c in comments:
-                key=(c["platform"],c["account_id"],c["item_id"],c["comment_id"])
-                handled=db.execute("SELECT 1 FROM comment_inbox_handled WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
-                c["status"]="handled" if handled else "pending" if c["comment_time"]>=baseline else "history"
-        return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled()}
+        return {"works":works,"comments":comments,"accounts":accounts,"available":True,"enabled":self.enabled(),"has_more":has_more}
 
     def summary(self,source):
         source=Path(source).resolve()
