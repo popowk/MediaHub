@@ -298,18 +298,25 @@ class InteractionProbe:
         with closing(sqlite3.connect(self.path,timeout=2)) as db:
             db.row_factory=sqlite3.Row
             enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
-            rows=db.execute("""SELECT * FROM interaction_event WHERE event_time>=?
-                AND (?='' OR platform=?) AND (?='' OR CAST(account_id AS TEXT)=?)
-                AND (?='' OR category=?) ORDER BY event_time DESC,event_id DESC LIMIT 2000""",
-                (int(time.time())-30*86400,platform,platform,account,account,category,category)).fetchall()
-            rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
-                  for row in rows if (row["platform"],row["account_id"]) in names]
+            # Filter active account identities before counting or paginating.
+            # The per-account retention cap is enforced at ingestion, not here.
+            db.execute("CREATE TEMP TABLE active_interaction_accounts(platform TEXT,account_id INTEGER,PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
+            db.executemany("INSERT OR IGNORE INTO active_interaction_accounts VALUES(?,?)",names)
+            scope=""" FROM interaction_event e JOIN active_interaction_accounts a
+                ON a.platform=e.platform AND a.account_id=e.account_id WHERE e.event_time>=?
+                AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
+                AND (?='' OR e.category=?)"""
+            params=(int(time.time())-30*86400,platform,platform,account,account,category,category)
+            offset=max(0,min(2**63-1,int(offset)))
+            pending=db.execute("SELECT COUNT(*)"+scope+" AND e.handled_at IS NULL",params).fetchone()[0]
+            rows=db.execute("SELECT e.*"+scope+
+                " ORDER BY e.event_time DESC,e.event_id DESC,e.platform,e.account_id LIMIT 101 OFFSET ?",(*params,offset)).fetchall()
+            rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]} for row in rows]
             status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
-                    for row in db.execute("SELECT * FROM interaction_probe ORDER BY stamp DESC LIMIT 500")
-                    if (row["platform"],row["account_id"]) in names]
-        offset=max(0,min(2000,int(offset)))
-        return {"enabled":bool(enabled and enabled[0]),"rows":rows[offset:offset+100],"has_more":len(rows)>offset+100,
-                "pending":sum(row["handled_at"] is None for row in rows),
+                    for row in db.execute("""SELECT p.* FROM interaction_probe p JOIN active_interaction_accounts a
+                        ON a.platform=p.platform AND a.account_id=p.account_id ORDER BY p.stamp DESC LIMIT 500""")]
+        return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,
+                "pending":pending,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
 
