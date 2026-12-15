@@ -37,8 +37,44 @@ def verified_empty_incoming(message):
     )
 
 
+WS_PATH="app/browser/douyin_im_ws.py"
+WS_SHA="a38076ef109a831e8926e604808642164992f6cd"
+
+WS_EDITS=(
+    ('    strict_proxy: bool = False,\n) -> str:',
+     '    strict_proxy: bool = False,\n    on_status: Optional[Callable[[str], None]] = None,\n) -> str:'),
+    ('    failures = 0\n\n    def _stopping()',
+     '    failures = 0\n\n    def notify_status(status):\n        if on_status is not None:\n            try:\n                on_status(status)\n            except Exception:\n                pass\n\n    def _stopping()'),
+    ('                    last_ping = _t.monotonic()\n                    while not _stopping():',
+     '                    notify_status("connected")\n                    last_ping = _t.monotonic()\n                    while not _stopping():'),
+    ('            delay = min(60.0, 3.0 * (2 ** min(failures, 4)))',
+     '            notify_status("reconnecting")\n            delay = min(60.0, 3.0 * (2 ** min(failures, 4)))'),
+)
+
+RECEIVER_STATUS_EDITS=(
+    ('        try:\n            await receive_messages(\n                cookie, uid, on_msg, self_uid=uid,',
+     '        def on_status(status):\n            if status in ("connected", "reconnecting"):\n                self.publish(account_id, {"type": "receiver_status", "account_id": account_id, "status": status})\n\n        try:\n            await receive_messages(\n                cookie, uid, on_msg, self_uid=uid,'),
+    ('                proxy=proxy, user_agent=ua, strict_proxy=False,\n',
+     '                proxy=proxy, user_agent=ua, strict_proxy=False, on_status=on_status,\n'),
+    ('            _im_log.warning("实时私信入库失败(account=%s): %r", account_id, e)\n        # 推给 SSE 订阅者',
+     '            _im_log.warning("实时私信入库失败(account=%s): %r", account_id, e)\n            return\n        # 推给 SSE 订阅者'),
+)
+
+def transform_ws(raw):
+    return transform_staged(raw,WS_SHA,(WS_EDITS,),WS_PATH)
+
+def repair_ws(source):
+    target=source_file(source,WS_PATH)
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    changed,status=transform_ws(raw)
+    return replace_source(target,raw,changed) if status=="applied" else status
+
 def transform(raw, *, expected=None):
-    return transform_staged(raw,expected or SHA,(EDITS,),PATH)
+    # Keep migration validation for the older upstream revision intact.
+    stages=(EDITS,RECEIVER_STATUS_EDITS) if expected in (None,SHA) else (EDITS,)
+    return transform_staged(raw,expected or SHA,stages,PATH)
 
 
 def repair_douyin_realtime(source):

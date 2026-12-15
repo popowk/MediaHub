@@ -235,7 +235,15 @@ def main(root):
     asyncio.run(independent())
     assert b"await self._process_xhs_dm_automation()" in monitor
     assert monitor.count(b"await self._process_xhs_dm_automation()")==1
-    from mediahub.douyin_realtime_patch import PATH as DOUYIN_PATH,transform as transform_douyin
+    from mediahub.douyin_realtime_patch import PATH as DOUYIN_PATH,transform as transform_douyin,WS_PATH,transform_ws,EDITS,SHA
+    from mediahub.source_patch import transform_staged
+    ws_raw=(root/WS_PATH).read_bytes()
+    ws_fixed,ws_status=transform_ws(ws_raw)
+    assert ws_status=="applied"
+    assert b'notify_status("connected")' in ws_fixed
+    assert b'notify_status("reconnecting")' in ws_fixed
+    assert transform_ws(ws_fixed)==(None,"already_fixed")
+    assert transform_ws(ws_raw+b"\n# unknown edit")== (None,"skipped_unrecognized_source")
     raw=(root/DOUYIN_PATH).read_bytes()
     repaired,state=transform_douyin(raw)
     assert state=="applied"
@@ -259,6 +267,11 @@ def main(root):
         assert len(signals)==1
     asyncio.run(stopped())
     assert b"verified_empty_incoming(m)" in repaired
+    previous,previous_status=transform_staged(raw,SHA,(EDITS,),DOUYIN_PATH)
+    assert previous_status=="applied"
+    assert transform_douyin(previous)==(repaired,"applied")
+    assert b'"type": "receiver_status"' in repaired
+    assert b"on_status=on_status" in repaired
     import tempfile
     from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
     target=root/"app/engine/action_jobs.py"
