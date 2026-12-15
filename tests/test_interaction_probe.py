@@ -18,6 +18,7 @@ class InteractionProbeTest(unittest.TestCase):
 
     def test_schema_distinguishes_missing_and_empty(self):
         self.assertEqual(describe({"status_code":0,"notice_list":[]}),("notice_list",0))
+        self.assertEqual(describe({"status_code":0,"notice_list":[],"notice_list_v2":[{"unknown":"private"}]}),("notice_list_v2",1))
         self.assertEqual(describe({"success":True,"data":{"message_list":[{"content":"private"}]}}),("message_list",1))
         self.assertEqual(describe({"code":0,"data":{}}),("unknown",None))
         self.assertEqual(describe({"status_code":5,"notice_list":[]}),("rejected",None))

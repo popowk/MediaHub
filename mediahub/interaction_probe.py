@@ -57,7 +57,7 @@ def describe(data):
     for obj in (data,data.get("data")):
         if not isinstance(obj,dict):
             continue
-        for key in ("notice_list","notices","message_list","messageList"):
+        for key in ("notice_list_v2","notice_list","notices","message_list","messageList"):
             if isinstance(obj.get(key),list):
                 return key,min(len(obj[key]),100000)
         if any(type(obj.get(k)) is int for k in ("unread_count","unreadCount","count")) or isinstance(obj.get("interactive_group"),list):
@@ -297,7 +297,7 @@ class InteractionProbe:
             key=(platform,account,category)
             if platform not in ENDPOINTS or category not in ENDPOINTS[platform].values() or type(account) is not int or account<=0:
                 continue
-            if schema not in ("invalid","rejected","unknown","notice_list","notices","message_list","messageList","count_shape"):
+            if schema not in ("invalid","rejected","unknown","notice_list_v2","notice_list","notices","message_list","messageList","count_shape"):
                 continue
             if type(status) is not int or not 100<=status<=599 or (count is not None and (type(count) is not int or not 0<=count<=100000)):
                 continue
