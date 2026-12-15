@@ -392,6 +392,9 @@ def main() -> int:
                                 from mediahub.xhs_stats_patch import repair_xhs_stats
                                 xhs_stats_result=repair_xhs_stats(source)
                                 workbench.logger.info("CreatorHub XHS/KS account statistics repair: %s",xhs_stats_result)
+                                from mediahub.channels_comment_patch import repair as repair_channels_comments
+                                comment_result=repair_channels_comments(source)
+                                workbench.logger.info("CreatorHub video-channel comment scope repair: %s",comment_result)
                                 reply_result=repair_dm_channels_reply(source)
                                 workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
                                 if sys.platform=="darwin":
