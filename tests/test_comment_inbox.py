@@ -261,3 +261,25 @@ class CommentInboxTests(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=0 WHERE id=3")
         self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+
+    def test_comment_pagination_deduplicates_before_limit_and_filters_full_history(self):
+        import time
+        now=int(time.time())+10
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(1000+i,"douyin",0,"same","page"+str(i),"正文","客户",now+i,"") for i in range(205)])
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(2000+i,"douyin",0,"same","page204","正文","客户",now+204,"") for i in range(205)])
+        first=self.inbox.list(self.source,platform="douyin",status="pending")
+        self.assertEqual(len(first["comments"]),200)
+        self.assertTrue(first["has_more"])
+        second=self.inbox.list(self.source,platform="douyin",status="pending",offset=200)
+        self.assertEqual(len(second["comments"]),5)
+        self.assertFalse(second["has_more"])
+        self.assertFalse({x["comment_id"] for x in first["comments"]}&{x["comment_id"] for x in second["comments"]})
+        self.inbox.mark(self.source,1,"page0",True)
+        self.assertEqual([x["comment_id"] for x in self.inbox.list(self.source,status="handled")["comments"]],["page0"])
+        self.assertEqual(self.inbox.list(self.source,status="history",platform="douyin")["comments"][0]["comment_id"],"m1")
+        for args in ({"offset":-1},{"status":"unknown"}):
+            with self.assertRaises(ValueError):
+                self.inbox.list(self.source,**args)
