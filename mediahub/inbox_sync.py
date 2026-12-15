@@ -369,8 +369,8 @@ class InboxSync:
                             response.close()
             except (OSError,http.client.HTTPException,ValueError) as exc:
                 result={"state":"uncertain","error":type(exc).__name__}
-                record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
-                task_detail(wb.logger,"dm_collect","failed",**context,state="uncertain",
+                detail=record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
+                task_detail(wb.logger,"dm_collect","failed",**context,incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started_mono)*1000))
             finally:
                 if conn is not None:
