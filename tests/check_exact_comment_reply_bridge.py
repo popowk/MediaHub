@@ -1,0 +1,93 @@
+"""Run the bridge against pinned native models and receipts, with a fake sender."""
+import os
+import sys
+import tempfile
+import types
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import APIRouter,FastAPI
+from fastapi.testclient import TestClient
+from sqlmodel import SQLModel,Session,create_engine,select
+
+from mediahub.exact_comment_reply import install,ROUTE,TOKEN_ENV,TOKEN_HEADER,MARKER
+
+sys.path.insert(0,str(Path(sys.argv[1]).resolve()))
+import app
+from app.models import AccountWork,CommentRecord,CommentTask,DouyinAccount,TaskSubmission
+
+with tempfile.TemporaryDirectory() as tmp:
+    db=create_engine("sqlite:///"+str(Path(tmp)/"native.sqlite"),connect_args={"check_same_thread":False})
+    SQLModel.metadata.create_all(db,tables=[m.__table__ for m in (AccountWork,CommentRecord,CommentTask,DouyinAccount,TaskSubmission)])
+    @contextmanager
+    def get_session():
+        with Session(db) as session:
+            yield session
+    db_module=types.ModuleType("app.db")
+    db_module.get_session=get_session
+    runtime=types.ModuleType("app.runtime")
+    class Engine:
+        mediahub_exact_reply_supported=True
+        mode="api"
+        calls=[]
+        result="98765"
+        def _douyin_write_mode(self):
+            return self.mode
+        async def execute_comment_task(self,task_id,*,exact_manual=False):
+            assert exact_manual
+            self.calls.append(task_id)
+            with get_session() as s:
+                task=s.get(CommentTask,task_id)
+                assert task.content_source==MARKER and task.status=="pending"
+                task.status="done"
+                task.result=self.result
+                s.add(task)
+                s.commit()
+    engine=Engine()
+    runtime.engine=engine
+    with get_session() as s:
+        s.add(DouyinAccount(id=1,platform="douyin",status="active"))
+        s.add(AccountWork(id=1,platform="douyin",account_id=1,item_id="12345"))
+        for cid in ("23456","34567","45678"):
+            s.add(CommentRecord(platform="douyin",watch_id=0,aweme_id="12345",
+                                comment_id=cid,text="fixture",create_time=1234))
+        s.commit()
+    with patch.dict(sys.modules,{"app.db":db_module,"app.runtime":runtime}),patch.object(app,"runtime",runtime,create=True),patch.dict(os.environ,{TOKEN_ENV:"a"*64}):
+        router=APIRouter()
+        install(router)
+        api=FastAPI()
+        api.include_router(router)
+        with TestClient(api) as client:
+            payload={"work_id":1,"comment_id":"23456","content":"reply"}
+            headers={TOKEN_HEADER:"a"*64,"Idempotency-Key":"b"*32}
+            assert client.post(ROUTE,json=payload).status_code==403
+            engine.mode="hybrid"
+            assert client.post(ROUTE,json=payload,headers=headers).status_code==409
+            assert not engine.calls
+            engine.mode="api"
+            first=client.post(ROUTE,json=payload,headers=headers)
+            assert first.status_code==200,first.text
+            assert first.json()["status"]=="done",first.text
+            assert len(engine.calls)==1
+            replay=client.post(ROUTE,json=payload,headers=headers)
+            assert replay.json()["replayed"] and len(engine.calls)==1
+            assert client.post(ROUTE,json={**payload,"content":"different"},headers=headers).status_code==409
+            assert client.post(ROUTE,json=payload,headers={**headers,"Idempotency-Key":"c"*32}).status_code==409
+            assert len(engine.calls)==1
+            engine.result="ok"
+            uncertain=client.post(ROUTE,json={**payload,"comment_id":"34567"},headers={**headers,"Idempotency-Key":"d"*32})
+            assert uncertain.json()["status"]=="uncertain",uncertain.text
+            assert len(engine.calls)==2
+            assert client.post(ROUTE,json={**payload,"comment_id":"34567"},headers={**headers,"Idempotency-Key":"e"*32}).status_code==409
+            with get_session() as s:
+                task=s.get(CommentTask,engine.calls[-1])
+                assert task.status=="uncertain" and task.content_source==MARKER
+                account=s.get(DouyinAccount,1)
+                account.status="invalid"
+                s.add(account)
+                s.commit()
+            assert client.post(ROUTE,json={**payload,"comment_id":"45678"},headers={**headers,"Idempotency-Key":"f"*32}).status_code==409
+            assert len(engine.calls)==2
+    db.dispose()
+print("Exact reply bridge: token, API mode, own-work identity, durable receipts and ambiguous result verified")
