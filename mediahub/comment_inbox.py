@@ -8,6 +8,7 @@ import threading
 import time
 
 from . import catalog
+from .diagnostics import task_detail
 
 PLATFORMS=("douyin","xhs","shipinhao")
 WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
@@ -216,11 +217,15 @@ class CommentInbox:
             w=rows[0]
             key=(w["platform"],w["account_id"],w["item_id"])
             now=time.time()
+            context={"platform":w["platform"],"account_id":w["account_id"],"work_id":work_id}
+            started=time.monotonic()
             with closing(self.connect()) as db,db:
                 row=db.execute("SELECT due,seen_count FROM comment_inbox_scan WHERE platform=? AND account_id=? AND item_id=?",key).fetchone()
                 if row and row[0]>now:
+                    task_detail(wb.logger,"comment_collect","deferred",**context,next_due=int(row[0]),state="deferred")
                     return {"state":"deferred","next_due":row[0]}
                 if not wb.upstream_status.status(max_age=2)["ready"]:
+                    task_detail(wb.logger,"comment_collect","unavailable",**context,state="unavailable")
                     return {"state":"unavailable"}
                 # Persist admission before dispatch; an interrupted request is
                 # uncertain and must not cause immediate duplicate reads.
@@ -228,12 +233,19 @@ class CommentInbox:
                            (*key,now+3600,row[1] if row else None,"uncertain"))
             if wb.stop_event.is_set():
                 return {"state":"unavailable"}
-            result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
+            task_detail(wb.logger,"comment_collect","dispatch",**context)
+            try:
+                result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
+            except Exception as exc:
+                task_detail(wb.logger,"comment_collect","failed",**context,state="failed",elapsed_ms=round((time.monotonic()-started)*1000))
+                raise
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
             due=time.time()+(300 if state=="collected" else 3600)
             with closing(self.connect()) as db,db:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
+            metrics=result if isinstance(result,dict) else {}
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
             self.gate.release()
