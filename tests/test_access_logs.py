@@ -104,3 +104,19 @@ class AccessLogsTest(unittest.TestCase):
                 logs.read(mode="detail",task="unknown")
             with self.assertRaises(ValueError):
                 logs.read(mode="normal",task="comment_collect")
+
+    def test_runtime_markers_are_visible_in_detailed_logs_without_secrets(self):
+        import json
+        from unittest.mock import Mock
+        from mediahub.diagnostics import runtime_detail
+        logger=Mock()
+        runtime_detail(logger,version="0.1.644-dev",revision="a"*40,
+                       patches={"channels_comments":"applied","douyin_ws":"secret-cookie","bad_key":"private"})
+        data=json.loads(logger.info.call_args.args[1])
+        self.assertEqual(data["mediahub_version"],"0.1.644-dev")
+        self.assertEqual(data["patches"],{"channels_comments":"applied","douyin_ws":"unknown"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            line="2026 INFO runtime detail "+logger.info.call_args.args[1]
+            (root/"workbench.log").write_text(line+"\n",encoding="utf-8")
+            self.assertEqual(Logs(root).read(mode="detail"),[line])

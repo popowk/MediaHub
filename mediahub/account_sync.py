@@ -182,7 +182,9 @@ class AccountSync:
             pending=list(db.execute("SELECT * FROM account_sync_run WHERE status IN ('submitting','running')"))
         for row in pending:
             task=progress.get(f"works_sync:{row['account_id']}")
-            fresh=task and task.get("started_at") and task["started_at"]!=row["previous_start"]
+            fresh=(task and task.get("started_at") and task["started_at"]!=row["previous_start"]
+                   and task.get("platform",row["platform"])==row["platform"]
+                   and task.get("account_id",row["account_id"])==row["account_id"])
             if fresh and task.get("status") in TERMINAL:
                 status=task["status"]
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
@@ -203,11 +205,18 @@ class AccountSync:
                 if logger is not None:
                     extra=task.get("extra") if status=="completed" else None
                     result=extra.get("result") if isinstance(extra,dict) else {}
+                    traffic=result.get("xhs_traffic") if isinstance(result,dict) and row["platform"]=="xhs" else None
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
                         failure_code=work_failure_code(detail) if status=="failed" else None,
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
                         added=result.get("added") if isinstance(result,dict) else None)
+                    if isinstance(traffic,dict):
+                        # Reuse existing fixed diagnostic descriptions, never
+                        # print raw traffic payloads or claim missing metrics are zero.
+                        summary=xhs_traffic_detail(traffic)
+                        if summary:
+                            logger.info("XHS traffic coverage account=%s%s",row["account_id"],summary)
                 if status=="failed":
                     logging.getLogger("mediahub.account_sync").warning("Works sync failed: platform=%s account=%s reason=%s",row["platform"],row["account_id"],detail)
             elif now-row["started"]>3600 and not (fresh and task.get("status") in ACTIVE):

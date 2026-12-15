@@ -314,3 +314,18 @@ def task_detail(logger,task,stage,**fields):
         if isinstance(value,str) and value in allowed:
             data[key]=value
     logger.info("detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))
+
+def runtime_detail(logger, *, version=None, revision=None, patches=None):
+    """Record only version and fixed patch outcomes, never local paths or payloads."""
+    data={}
+    if isinstance(version,str) and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.-]{0,79}",version):
+        data["mediahub_version"]=version
+    if isinstance(revision,str) and re.fullmatch(r"[a-f0-9]{40}",revision):
+        data["creatorhub_revision"]=revision
+    if isinstance(patches,dict):
+        allowed=("applied","already_fixed","skipped_missing_or_unsafe","skipped_unrecognized_source","skipped_changed_source","failed","unknown")
+        data["patches"]={key: value if isinstance(value,str) and value in allowed else "unknown"
+                         for key,value in patches.items()
+                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws")}
+    if data:
+        logger.info("runtime detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))

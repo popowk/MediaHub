@@ -109,6 +109,29 @@ def local_interfaces():
     return sorted(found.values(),key=lambda item:(not item["default"],item["interface"],item["host"]))
 
 
+def interface_value(value):
+    if not isinstance(value,str) or len(value)>100 or any(not c.isprintable() for c in value):
+        raise ValueError("无效局域网网卡")
+    if value=="默认路由":
+        raise ValueError("请选择自动跟随网络，而不是默认路由占位项")
+    return value
+
+def interface_host(name,preferred=""):
+    # A selected interface is an explicit trust boundary. If it disappears,
+    # never silently bind another adapter. Prefer the original IP while it
+    # still belongs to that adapter, otherwise use an unambiguous new IP.
+    name=interface_value(name)
+    rows=[r for r in local_interfaces() if r["interface"]==name]
+    hosts=list(dict.fromkeys(private_ipv4(r["host"]) for r in rows))
+    if preferred in hosts:
+        return preferred
+    if len(hosts)==1:
+        return hosts[0]
+    defaults=[r["host"] for r in rows if r.get("default") is True]
+    if len(defaults)==1:
+        return defaults[0]
+    raise ValueError("指定网卡暂无唯一可用局域网地址，等待网络恢复")
+
 def verify_local_host(host):
     host=private_ipv4(host)
     try:
@@ -158,7 +181,10 @@ class NetworkSettings:
                 return Access.from_env()
             if not cfg["enabled"]:
                 return Access()
-            host=(private_ipv4(cfg["host"]) if cfg.get("host") else detect_host()) if cfg.get("mode")=="http" else private_ipv4(cfg.get("host",""))
+            if cfg.get("mode")=="http" and cfg.get("interface"):
+                host=interface_host(cfg["interface"],cfg.get("host",""))
+            else:
+                host=(private_ipv4(cfg["host"]) if cfg.get("host") else detect_host()) if cfg.get("mode")=="http" else private_ipv4(cfg.get("host",""))
             if type(cfg.get("native")) is not bool:
                 raise ValueError("invalid LAN settings")
             saved=cfg.get("verifier","")
@@ -181,6 +207,7 @@ class NetworkSettings:
                     has_password=bool(cfg.get("verifier"))
                 public={"enabled":cfg["enabled"],"native":cfg.get("native",False),"mode":cfg.get("mode","https" if cfg["enabled"] else "http")}
                 public["host"]=cfg.get("host","") if cfg.get("mode")=="http" else ""
+                public["interface"]=interface_value(cfg.get("interface","")) if cfg.get("mode")=="http" else ""
                 public["has_password"]=has_password
                 public["config_error"]=""
             except (OSError,ValueError,TypeError):
@@ -205,7 +232,8 @@ class NetworkSettings:
             if not isinstance(requested,str):
                 raise ValueError("无效局域网 IP")
             requested=requested.strip()
-            host=private_ipv4(requested) if requested else detect_host()
+            selected=interface_value(payload.get("interface",previous.get("interface","") if "host" not in payload else ""))
+            host=interface_host(selected,requested) if selected else private_ipv4(requested) if requested else detect_host()
             password=payload.get("password","")
             if not isinstance(password,str):
                 raise ValueError("invalid LAN password")
@@ -216,8 +244,8 @@ class NetworkSettings:
             # Verify the selected address belongs to this computer, without
             # competing with an already active listener on the real port.
             verify_local_host(host)
-            atomic(self.path,{"enabled":True,"mode":"http","host":requested,
-                              "native":payload["native"],"verifier":stored})
+            atomic(self.path,{"enabled":True,"mode":"http","host":host if selected else requested,
+                              "interface":selected,"native":payload["native"],"verifier":stored})
             return self.public(port)
 
     def reconcile(self):
