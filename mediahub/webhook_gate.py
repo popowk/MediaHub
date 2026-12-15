@@ -21,6 +21,21 @@ def endpoint_key(target):
     return hashlib.sha256(target["url"].encode("utf-8")).hexdigest()
 
 
+def available_routes(db,path,routes,now):
+    """Advisory batch admission; reserve still performs the definitive check."""
+    base=str(Path(path).resolve())
+    keys={route["route_id"]:endpoint_key(route) for route in routes}
+    if not keys:
+        return set()
+    digests=sorted(set(keys.values()))
+    with _lock:
+        busy={digest for digest in digests if (base,digest) in _active}
+    paused={row[0] for row in db.execute(
+        "SELECT endpoint_hash FROM webhook_endpoint_pause WHERE due>? AND endpoint_hash IN ("+
+        ",".join("?" for _ in digests)+")",(now,*digests))}
+    return {route for route,digest in keys.items() if digest not in busy and digest not in paused}
+
+
 @contextmanager
 def reserve(path,target):
     """Check cooldown before claiming any delivery; never wait for another send."""
