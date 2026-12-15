@@ -324,3 +324,22 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(rows[-1]["state"],"uncertain")
         self.assertRegex(rows[-1]["incident"],r"^[a-f0-9]{12}$")
         self.assertNotIn("private reply",str(rows))
+
+
+    def test_explicit_contact_history_is_inbound_scoped_and_independent_of_window(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?,?)",[
+                (100,"douyin",1,"c:1","old-phone","in","电话13800138000","text",1),
+                (101,"douyin",1,"c:1","new-phone","in","电话13800138000","text",2),
+                (102,"douyin",1,"c:1","out-phone","out","13900139000","text",3),
+                (103,"douyin",1,"c:1","last:c:1","in","13700137000","text",4),
+                (104,"xhs",2,"c:1","other-phone","in","13600136000","text",5),
+                (105,"xhs",2,"c:1","emoji","in",'{"emojiKey":"[谢谢]","subType":"greeting","image":"https://example.invalid/13500135000"}',"text",6)])
+        self.assertEqual(inbox.messages(self.source,1,"c:1",10)["contact_phones"],[])
+        result=inbox.contact_history(self.source,1,"c:1")
+        self.assertEqual([(p["number"],p["last_seen"]) for p in result["phones"]],[("13800138000",2)])
+        self.assertFalse(result["truncated"])
+        self.assertEqual([p["number"] for p in inbox.contact_history(self.source,2,"c:1")["phones"]],["13600136000"])
+        self.assertEqual(inbox.aggregate_conversations(self.source,2,search="13500135000"),[])
+        with self.assertRaises(ValueError):
+            inbox.contact_history(self.source,1,"missing")
