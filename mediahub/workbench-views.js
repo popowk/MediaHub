@@ -99,7 +99,7 @@ $("comment-draft-send").onclick=async()=>{
  if(!content||content.length>500){$("comment-draft-status").textContent="请输入1至500字符。";return;}
  let receipt=commentReplyKeys.get(key);
  if(receipt&&receipt.content!==content){$("comment-draft-status").textContent="此评论已有提交，请先核对平台，不要更换内容重复发送。";return;}
- if(!confirm(receipt?"查询原提交结果？不会再次发送。":"确认使用 "+t.account_name+" 回复该条抖音评论？"))return;
+ if(!confirm(receipt?"重新提交相同编号？若原任务尚未创建，可能首次发送；已创建任务不会重复发送。":"确认使用 "+t.account_name+" 回复该条抖音评论？"))return;
  if(!receipt){receipt={content,id:crypto.randomUUID().replaceAll("-","")};commentReplyKeys.set(key,receipt);}
  commentDraftControls(true);
  $("comment-draft-status").textContent="正在提交并核对结果…";
