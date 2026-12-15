@@ -238,7 +238,7 @@ class CommentInboxTests(unittest.TestCase):
     def test_automatic_collection_failure_has_structured_safe_diagnostics(self):
         self.inbox.configure(True)
         candidate={"work_id":1,"platform":"douyin","account_id":1,"next_due":0,"scan_state":"waiting","count_changed":False}
-        with patch.object(self.inbox,"list",return_value={"works":[candidate]}),patch.object(
+        with patch.object(self.inbox,"next_work",return_value=candidate),patch.object(
                 self.inbox,"sync",side_effect=RuntimeError("secret customer payload")):
             self.inbox.run(self.wb)
         details=[json.loads(call.args[1]) for call in self.wb.logger.info.call_args_list
