@@ -314,7 +314,7 @@ class CommentInbox:
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
                 wake.set()
-            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),next_due=int(due))
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=metrics.get("partial"),next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
             self.gate.release()

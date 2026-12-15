@@ -167,7 +167,14 @@ class VideoChannelPatchTest(unittest.TestCase):
 class V013DmRepairTest(unittest.TestCase):
     def test_exact_replacements_preserve_new_scope_and_explicit_channels_gate(self):
         import bootstrap
-        fixture=b"\n".join(before for before,_ in current_dm_edits())
+        signature,gate,channels,history,nickname,loop=(before for before,_ in current_dm_edits())
+        # A syntactically valid miniature of the v0.13 coroutine layout.
+        fixture=(signature+b"\n    with get_session() as s:\n        dm_transport = (\n            resolve_transport()\n"
+                 +gate+b"\n        )\n    async def execute():\n"+channels
+                 +b"        with get_session() as s:\n"+nickname+loop
+                 +b"                                     fetched_at=None, **c))\n"
+                 +b"    return await execute()\n\ndef history():\n    if True:\n"+history)
+        compile(fixture,"v013-fixture","exec")
         sha=bootstrap.blob_sha(fixture)
         for ending in (b"\n",b"\r\n"):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as tmp:

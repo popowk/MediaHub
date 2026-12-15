@@ -78,6 +78,8 @@ def main(root):
         and ast.unparse(n.test)=="platform == 'douyin'")
     assert not any(isinstance(n,ast.Name) and n.id=="cli_used" for stmt in douyin.body for n in ast.walk(stmt))
     assert work_sync.count(b"CommentRecord.platform == platform")>=2
+    assert b"await read_own_comments(" in work_sync
+    assert b"hard_categories={RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}" in work_sync
     async def exercise(mode,api_error,raw):
         @asynccontextmanager
         async def session():

@@ -436,6 +436,41 @@ PATCHES["app/engine/work_sync.py"] = ("c25446fad2df079c5f9f0ad866d4b1ec44db68b0"
 ))
 
 
+# v0.13 own-work reads use the same configured transport as public comments.
+# Keep this staged so existing locally patched v0.12/v0.13 files remain recognizable.
+OWN_COMMENT_EDITS = {
+    "app/engine/work_sync.py": (
+        ('''            elif platform == "xhs":
+                source = "api"
+                configured_mode = "api"
+                client = self._xhs_client(identity, state, proxy)
+                if client is None:
+                    return {"ok": False, "fetched": 0, "added": 0,
+                            "error": "小红书账号缺 a1 Cookie,无法抓评论",
+                            "source": source, "configured_mode": configured_mode}
+                fresh = await self._xhs_fetch_comments(client, item_id, xsec_token, known)''', '''            elif platform == "xhs":
+                from mediahub.xhs_comment_read import read_own_comments
+                from app.browser import fetch_xhs_comments
+                from app.platforms.xhs import flatten_comments, parse_comment as parse_xhs_comment
+                fresh, error, source, configured_mode, partial = await read_own_comments(
+                    self, account_id, identity, state, proxy, item_id, xsec_token, known,
+                    fetch_browser=fetch_xhs_comments, flatten=flatten_comments,
+                    parse=parse_xhs_comment, classify=classify_platform_error,
+                    hard_categories={RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK})'''),
+        ('''        fresh: list = []
+        error = ""
+        source = "browser"
+        configured_mode = "browser"''', '''        fresh: list = []
+        error = ""
+        source = "browser"
+        configured_mode = "browser"
+        partial = False'''),
+        ('''                "added": added, "error": error, "source": source,
+                "configured_mode": configured_mode}''', '''                "added": added, "error": error, "source": source,
+                "configured_mode": configured_mode, "partial": partial}'''),
+    ),
+}
+
 # Keep the exact v0.12 profile replacement for safe migration recognition.
 PREVIOUS_PROFILE_SHA = "67cd8a5660e40c9168827c8d2d54bd5a61969ce2"
 PREVIOUS_PROFILE_EDITS = (('''        if prof and (prof.get("nickname") or prof.get("douyin_id")):
@@ -489,7 +524,7 @@ PREVIOUS_PROFILE_EDITS = (('''        if prof and (prof.get("nickname") or prof.
 
 def all_edits(relative, expected=None):
     base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ()))
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ()))
 
 
 
