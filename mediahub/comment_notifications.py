@@ -113,7 +113,9 @@ class CommentNotifications:
                     record(wb.logger,exc,"作品评论","通知发送结果未确认")
                 finally:
                     elapsed=round((time.monotonic()-started)*1000)
-                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],state=state,elapsed_ms=elapsed,delay_seconds=max(0,round(time.time()-c["create_time"])))
+                    event_time=c.get("create_time")
+                    delay=max(0,round(time.time()-event_time)) if type(event_time) in (int,float) else None
+                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],state=state,elapsed_ms=elapsed,delay_seconds=delay)
                     with closing(self.connect()) as db,db:
                         db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?
                             WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",

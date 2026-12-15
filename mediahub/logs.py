@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import json
 import time
 
 
@@ -13,7 +14,7 @@ class Logs:
     def files(self):
         found=[]
         for p in self.directory.glob("workbench.log*"):
-            if not re.fullmatch(r"workbench\.log(?:\.[1-5])?",p.name):
+            if not re.fullmatch(r"workbench\.log(?:\.(?:[1-9]|1[0-9]|20))?",p.name):
                 continue
             try:
                 if p.is_file() and not p.is_symlink():
@@ -23,9 +24,11 @@ class Logs:
                 continue
         return [p for _,p in sorted(found,key=lambda item:item[0])]
 
-    def read(self, query="", level="", limit=300, mode="all"):
+    def read(self, query="", level="", limit=300, mode="all", task=""):
         if mode not in ("all","normal","detail"):
             raise ValueError("invalid log mode")
+        if task not in ("","comment_collect","comment_delivery","dm_collect","dm_realtime","dm_queue_scan","dm_delivery","work_sync") or (task and mode!="detail"):
+            raise ValueError("invalid log task")
         if level not in ("","INFO","WARNING","ERROR"):
             raise ValueError("invalid log level")
         needle = query[:200].casefold()
@@ -50,6 +53,16 @@ class Logs:
                     continue
                 if mode == "normal" and re.search(r" (?:INFO|WARNING|ERROR) detail ",line):
                     continue
+                if task:
+                    marker=line.find(" INFO detail ")
+                    if marker<0:
+                        continue
+                    try:
+                        event=json.loads(line[marker+13:])
+                    except (ValueError,TypeError):
+                        continue
+                    if not isinstance(event,dict) or event.get("task")!=task:
+                        continue
                 if needle and needle not in line.casefold():
                     continue
                 if level and f" {level} " not in line:

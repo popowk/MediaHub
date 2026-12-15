@@ -7,12 +7,14 @@ from contextlib import closing
 from datetime import datetime, timezone
 import http.client
 import json
+import logging
 import socket
 import sqlite3
 import threading
 import time
 
 from . import catalog
+from .diagnostics import record, task_detail
 
 MAX_STREAMS=2
 RENEW_SECONDS=600
@@ -191,11 +193,17 @@ class InboxRealtime:
             return waiting
 
     def run(self,wb,ident,stop):
+        logger=getattr(wb,"logger",None) or logging.getLogger("mediahub.workbench")
         conn=None
         response=None
         delay=300
         self.set_state(ident,"connecting")
         started=time.monotonic()
+        diagnostic_started=time.time()
+        context={"platform":"douyin","account_id":ident}
+        received_events=0
+        diagnostic_state="connecting"
+        task_detail(logger,"dm_realtime","dispatch",**context,state="connecting")
         try:
             if stop.is_set() or wb.stop_event.is_set():
                 return
@@ -207,6 +215,9 @@ class InboxRealtime:
                 conn.connect()
             except ConnectionRefusedError:
                 delay=LOCAL_REFUSED_RETRY_SECONDS
+                diagnostic_state="unavailable"
+                task_detail(logger,"dm_realtime","unavailable",**context,state="unavailable",
+                            elapsed_ms=round((time.time()-diagnostic_started)*1000))
                 return
             # Register the connected socket before submitting the request.
             # Cancellation during TCP connect must not start a subscription;
@@ -227,10 +238,16 @@ class InboxRealtime:
             if stop.is_set() or wb.stop_event.is_set():
                 return
             if response.status!=200 or not response.getheader("Content-Type","").lower().startswith("text/event-stream"):
+                diagnostic_state="unavailable"
+                task_detail(logger,"dm_realtime","unavailable",**context,state="unavailable",
+                            http_status=response.status,elapsed_ms=round((time.time()-diagnostic_started)*1000))
                 return
             # A ready event only acknowledges the local SSE subscription. It
             # does not prove that the platform WS is connected.
             self.set_state(ident,"subscribed")
+            diagnostic_state="subscribed"
+            task_detail(logger,"dm_realtime","finished",**context,state="subscribed",
+                        http_status=response.status,elapsed_ms=round((time.time()-diagnostic_started)*1000))
             event=""
             has_data=False
             receiver_stopped=False
@@ -275,6 +292,8 @@ class InboxRealtime:
                         # tight loop or evict another native client.
                         break
                     if has_data and event in ("","message"):
+                        received_events+=1
+                        diagnostic_state="receiving"
                         self.set_state(ident,"receiving",last_event=int(time.time()))
                         # Signal only; notifications still require committed
                         # incoming rows with real IDs in the local database.
@@ -285,8 +304,11 @@ class InboxRealtime:
                     receiver_stopped=False
             if rotated and not receiver_stopped and not superseded:
                 delay=60
-        except (OSError,http.client.HTTPException,ValueError):
-            pass
+        except (OSError,http.client.HTTPException,ValueError) as exc:
+            diagnostic_state="uncertain"
+            detail=record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")
+            task_detail(logger,"dm_realtime","failed",**context,incident=detail.get("incident"),state="uncertain",
+                        elapsed_ms=round((time.time()-diagnostic_started)*1000))
         finally:
             with self.lock:
                 current=self.stream_sockets.get(ident)
@@ -306,9 +328,15 @@ class InboxRealtime:
                         if cancelled:
                             self.next_due.pop(ident,None)
                             self.states.pop(ident,None)
+                            diagnostic_state="cancelled"
                         else:
                             self.next_due[ident]=time.monotonic()+delay
                             self.set_state(ident,"fallback")
+                            if diagnostic_state not in ("uncertain","unavailable"):
+                                diagnostic_state="fallback"
+            task_detail(logger,"dm_realtime","finished",**context,state=diagnostic_state,
+                        events=received_events,elapsed_ms=round((time.time()-diagnostic_started)*1000),
+                        next_due=int(time.time()+delay) if diagnostic_state!="cancelled" else 0)
 
 def _utc_stamp(value):
     # Upstream stores naive UTC timestamps. Return only a bounded numeric

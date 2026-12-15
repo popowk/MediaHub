@@ -1,4 +1,5 @@
 import sqlite3
+import json
 from contextlib import closing
 import tempfile
 import threading
@@ -233,6 +234,23 @@ class CommentInboxTests(unittest.TestCase):
             worker.tick(self.wb)
             self.assertEqual(send.call_count,10)
             self.assertTrue(all(c.args[0]["url"].endswith("Babcdefgh") for c in send.call_args_list[5:]))
+
+    def test_automatic_collection_failure_has_structured_safe_diagnostics(self):
+        self.inbox.configure(True)
+        candidate={"work_id":1,"platform":"douyin","account_id":1,"next_due":0,"scan_state":"waiting","count_changed":False}
+        with patch.object(self.inbox,"next_work",return_value=candidate),patch.object(
+                self.inbox,"sync",side_effect=RuntimeError("secret customer payload")):
+            self.inbox.run(self.wb)
+        details=[json.loads(call.args[1]) for call in self.wb.logger.info.call_args_list
+                 if call.args and call.args[0]=="detail %s"]
+        failure=next(d for d in details if d.get("task")=="comment_collect" and d.get("stage")=="failed")
+        self.assertEqual((failure["platform"],failure["account_id"],failure["work_id"]),
+                         ("douyin",1,1))
+        self.assertIn("elapsed_ms",failure)
+        records=[json.loads(call.args[1]) for call in self.wb.logger.error.call_args_list
+                 if call.args and call.args[0]=="failure %s"]
+        self.assertTrue(records[0]["stack"])
+        self.assertNotIn("secret customer payload",json.dumps(details+records))
 
     def test_older_changed_work_outside_display_limit_has_priority(self):
         now=2000000

@@ -12,7 +12,7 @@ import time
 
 from . import catalog
 from .native_gateway import dm_sync_result
-from .diagnostics import record
+from .diagnostics import record, task_detail
 
 SUPPORTED=("douyin","xhs")
 INTERVALS=(5,10,15,30,60)
@@ -286,12 +286,16 @@ class InboxSync:
             raise ValueError("账号未登录或平台暂不支持私信")
         # Manual, aggregate and scheduled reads share the same admission gate.
         if not self.gate.acquire(blocking=False):
+            task_detail(wb.logger,"dm_collect","deferred",platform=platform,account_id=ident,state="busy")
             return {"state":"busy"}
+        started_mono=time.monotonic()
+        context={"platform":platform,"account_id":ident}
         try:
             now=time.time()
             with self.lock:
                 previous=self.results.get(ident,{})
                 if automatic and (not self.enabled or (platform=="shipinhao" and not self.channels_enabled)):
+                    task_detail(wb.logger,"dm_collect","deferred",**context,state="disabled")
                     return {"state":"disabled"}
                 if previous.get("platform")==platform:
                     due=self.next_due.get(ident,0)
@@ -302,6 +306,7 @@ class InboxSync:
                     if force_retry_at is not None and not confirmed:
                         raise ValueError("上次采集状态已变化，请重新同步")
                     if due>now and not confirmed:
+                        task_detail(wb.logger,"dm_collect","deferred",**context,state="deferred",next_due=int(due))
                         return {"state":"deferred","cooldown_scope":"local","next_due":due,
                                 "previous_state":previous.get("state","unknown"),
                                 **({"force_retry_at":retry_at} if retry_at is not None else {}),
@@ -310,14 +315,20 @@ class InboxSync:
                     raise ValueError("上次采集状态已变化，请重新同步")
                 delay=self.minutes*60
             if not wb.upstream_status.status(max_age=2)["ready"]:
+                task_detail(wb.logger,"dm_collect","unavailable",**context,state="unavailable")
                 return {"state":"unavailable"}
             if history_only and platform in SUPPORTED and automatic:
                 # Run a deferred history pass on its own scheduler turn,
                 # rather than consuming the summary read allowance first.
                 self.save(ident,platform,{"state":"syncing","started":now,"phase":"history"},now+max(900,delay))
+                task_detail(wb.logger,"dm_collect","dispatch",**context,state="history_only")
                 result={"state":"history_only",**self.fill_history(wb,account,True)}
                 finished=time.time()
                 self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+                task_detail(wb.logger,"dm_collect","finished",**context,state="history_only",
+                    elapsed_ms=round((time.monotonic()-started_mono)*1000),
+                    history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
+                    history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"))
                 wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
                 return result
             # Persist before dispatch so an interrupted request is not replayed.
@@ -335,10 +346,14 @@ class InboxSync:
                     # failure or an ambiguous dispatch.
                     local_refused=True
                     result={"state":"unavailable","error":"ConnectionRefusedError"}
+                    task_detail(wb.logger,"dm_collect","unavailable",**context,state="unavailable",
+                                elapsed_ms=round((time.monotonic()-started_mono)*1000))
                 else:
                     if wb.stop_event.is_set():
                         result={"state":"unavailable","error":"ShutdownBeforeDispatch"}
+                        task_detail(wb.logger,"dm_collect","unavailable",**context,state="cancelled")
                     else:
+                        task_detail(wb.logger,"dm_collect","dispatch",**context)
                         conn.request("POST",f"/api/accounts/{ident}/dm/sync",
                                      headers={"Accept":"application/json","Connection":"close",
                                               "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
@@ -354,7 +369,9 @@ class InboxSync:
                             response.close()
             except (OSError,http.client.HTTPException,ValueError) as exc:
                 result={"state":"uncertain","error":type(exc).__name__}
-                record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
+                detail=record(wb.logger,exc,"CreatorHub","定时私信同步",platform=platform,account=str(ident))
+                task_detail(wb.logger,"dm_collect","failed",**context,incident=detail.get("incident"),state="uncertain",
+                            elapsed_ms=round((time.monotonic()-started_mono)*1000))
             finally:
                 if conn is not None:
                     conn.close()
@@ -377,6 +394,16 @@ class InboxSync:
             elif result["state"]=="deferred":
                 delay=max(delay,900)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
+            task_detail(wb.logger,"dm_collect","finished",**context,state=result.get("state","unknown"),
+                elapsed_ms=round((time.monotonic()-started_mono)*1000),
+                fetched=result.get("fetched"),added=result.get("added"),messages=result.get("messages"),
+                under_ten=result.get("under_ten"),http_status=result.get("http_status"),
+                remote_http=result.get("remote_http"),business_code=result.get("business_code"),
+                remote_stage=result.get("stage"),source=result.get("source"),
+                configured_mode=result.get("configured_mode"),partial=result.get("partial"),
+                history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
+                history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"),
+                next_due=int(finished+delay))
             wb.logger.info("CreatorHub inbox sync %s",json.dumps({"account_id":ident,"platform":platform,**result},ensure_ascii=False))
             return {**result,"next_due":self.manual_due(platform,{**result,"platform":platform,"finished":finished},finished+delay) if not automatic else finished+delay}
         finally:

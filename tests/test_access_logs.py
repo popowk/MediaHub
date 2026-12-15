@@ -33,9 +33,15 @@ class AccessLogsTest(unittest.TestCase):
             old=root/"workbench.log.1"
             old.write_text("old",encoding="utf-8")
             os.utime(old,(1,1))
+            deep=root/"workbench.log.12"
+            deep.write_text("2026 ERROR deep rotation",encoding="utf-8")
+            ignored=root/"workbench.log.21"
+            ignored.write_text("must not be read",encoding="utf-8")
             (root/"secret.txt").write_text("secret",encoding="utf-8")
             logs=Logs(root)
             self.assertEqual(logs.read("abc","ERROR"),["2026 ERROR incident=abc"])
+            self.assertEqual(logs.read("deep","ERROR"),["2026 ERROR deep rotation"])
+            self.assertNotIn(ignored,logs.files())
             self.assertEqual(logs.prune(),1)
             self.assertTrue(active.exists())
             self.assertTrue((root/"secret.txt").exists())
@@ -66,12 +72,12 @@ class AccessLogsTest(unittest.TestCase):
         logger=Mock()
         task_detail(logger,"comment_collect","finished",platform="douyin",account_id=1,
                     work_id=7,elapsed_ms=123,fetched=2,added=1,source="api",state="collected",
-                    cookie="secret-cookie",token="secret-token",body="customer text",http_status=200)
+                    cookie="secret-cookie",token="secret-token",body="customer text",http_status=200,incident="abcdef123456")
         args=logger.info.call_args.args
         data=json.loads(args[1])
         self.assertEqual(data,{"task":"comment_collect","stage":"finished","account_id":1,
             "work_id":7,"elapsed_ms":123,"fetched":2,"added":1,"http_status":200,
-            "platform":"douyin","source":"api","state":"collected"})
+            "platform":"douyin","source":"api","state":"collected","incident":"abcdef123456"})
         self.assertNotIn("secret",args[1])
         logger.reset_mock()
         task_detail(logger,"comment_collect","finished",source="secret-token",elapsed_ms=True)
@@ -87,6 +93,12 @@ class AccessLogsTest(unittest.TestCase):
             self.assertEqual(logs.read(mode="normal"),[trace,failure,normal])
             self.assertEqual(logs.read(mode="detail"),[trace,failure,detail])
             self.assertEqual(logs.read("douyin","INFO",mode="detail"),[detail])
+            self.assertEqual(logs.read(mode="detail",task="comment_collect"),[detail])
+            self.assertEqual(logs.read(mode="detail",task="dm_collect"),[])
             self.assertEqual(logs.read(mode="all"),[trace,failure,detail,normal])
             with self.assertRaises(ValueError):
                 logs.read(mode="invalid")
+            with self.assertRaises(ValueError):
+                logs.read(mode="detail",task="unknown")
+            with self.assertRaises(ValueError):
+                logs.read(mode="normal",task="comment_collect")
