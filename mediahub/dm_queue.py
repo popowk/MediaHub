@@ -362,9 +362,9 @@ class DMQueue:
             WHERE route_id=? AND conversation_key=? AND platform=? AND account=?
             AND status='pending' AND attempts=0 AND batch_id IS NOT NULL AND due_at>?
             GROUP BY batch_id
-            HAVING COUNT(*)<?
+            HAVING COUNT(*)<? AND MIN(queued_at)>?
             ORDER BY due,batch_id LIMIT 1""",
-            (route,conv,platform,account,now,MAX_MERGED_MESSAGES)).fetchone()
+            (route,conv,platform,account,now,MAX_MERGED_MESSAGES,now-window)).fetchone()
         batch,due=(group["batch_id"],group["due"]) if group else (event,now+window)
         return db.execute("""INSERT OR IGNORE INTO dm_delivery
             (route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key,batch_id,due_at)
