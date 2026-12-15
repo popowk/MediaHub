@@ -246,24 +246,39 @@ class InteractionProbe:
         return {"enabled":enabled}
 
     def mark(self,source,platform,account,event_id,handled):
+        self.mark_batch(source,[{"platform":platform,"account_id":account,"event_id":event_id}],handled)
+        return {"handled":handled}
+
+    def mark_batch(self,source,events,handled):
+        """Atomic local-only operation on explicitly selected event identities."""
         from . import catalog
-        if (platform not in ENDPOINTS or type(account) is not int or account<=0 or
-                not isinstance(event_id,str) or not 0<len(event_id)<=160 or type(handled) is not bool):
-            raise ValueError("无效互动处理设置")
-        if not any(a["id"]==account and a["platform"]==platform and a["status"]=="active" for a in catalog.accounts(source)):
-            raise ValueError("账号不可用")
+        if type(handled) is not bool or not isinstance(events,list) or not 1<=len(events)<=100:
+            raise ValueError("每次请选择1至100条互动消息")
+        keys=set()
+        for event in events:
+            if not isinstance(event,dict):
+                raise ValueError("无效互动消息")
+            platform,account,event_id=event.get("platform"),event.get("account_id"),event.get("event_id")
+            if (not isinstance(platform,str) or platform not in ENDPOINTS or
+                    type(account) is not int or not 0<account<=2**63-1 or
+                    not isinstance(event_id,str) or not 0<len(event_id)<=160):
+                raise ValueError("无效互动处理设置")
+            keys.add((platform,account,event_id))
+        active={(a["platform"],a["id"]) for a in catalog.accounts(source) if a["status"]=="active"}
+        if any((platform,account) not in active for platform,account,_ in keys):
+            raise ValueError("账号不可用，请刷新后重试")
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            row=db.execute("SELECT note_id,comment_id FROM interaction_event WHERE platform=? AND account_id=? AND event_id=?",
-                           (platform,account,event_id)).fetchone()
-            if row is None:
-                raise ValueError("互动消息不存在")
-            db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",
-                       (int(time.time()) if handled else None,platform,account,event_id))
-            # Local interaction state only. The notification claim separately
-            # checks the exact comment identity; unmark never erases historical
-            # handling state or changes platform read state.
-        return {"handled":handled}
+            changed=0
+            stamp=int(time.time()) if handled else None
+            for key in sorted(keys):
+                row=db.execute("SELECT handled_at FROM interaction_event WHERE platform=? AND account_id=? AND event_id=?",key).fetchone()
+                if row is None:
+                    raise ValueError("互动消息不存在，请刷新后重试")
+                if (row[0] is not None)==handled:
+                    continue
+                changed+=db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",(stamp,*key)).rowcount
+        return {"handled":handled,"selected":len(keys),"changed":changed}
 
     def draft(self,source,platform,account,event_id,content=None):
         from . import catalog

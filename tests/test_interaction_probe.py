@@ -294,3 +294,36 @@ class InteractionProbeTest(unittest.TestCase):
                 self.assertNotIn("旧账号",send.call_args.args[1])
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT account_id,state FROM interaction_delivery").fetchall(),[(5,"sent")])
+
+
+    def test_batch_mark_is_atomic_scoped_and_idempotent(self):
+        import time
+        from unittest.mock import patch
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            rows=xhs_events("likes",{"messageList":[{"id":"a","time":now,"title":"点赞"},
+                {"id":"b","time":now,"title":"收藏"}]},now)
+            for account in (5,6):
+                save_observation(path,"xhs",account,"likes",200,"messageList",2,rows)
+            a={"platform":"xhs","account_id":5,"event_id":"a"}
+            b={**a,"event_id":"b"}
+            active=[{"id":5,"platform":"xhs","status":"active"}]
+            with patch("mediahub.catalog.accounts",return_value=active):
+                with self.assertRaises(ValueError):
+                    probe.mark_batch(None,[a,{**a,"event_id":"z"}],True)
+                self.assertEqual(probe.list(None)["pending"],2)
+                with self.assertRaises(ValueError):
+                    probe.mark_batch(None,[a,{**a,"account_id":6}],True)
+                self.assertEqual(probe.mark_batch(None,[a,b,a],True),{"handled":True,"selected":2,"changed":2})
+                self.assertEqual(probe.mark_batch(None,[a,b],True)["changed"],0)
+                self.assertEqual(probe.list(None)["pending"],0)
+                self.assertEqual(probe.mark_batch(None,[a],False)["changed"],1)
+                self.assertEqual(probe.list(None)["pending"],1)
+                with self.assertRaises(ValueError):
+                    probe.mark_batch(None,[a]*101,True)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_event WHERE account_id=6 AND handled_at IS NOT NULL").fetchone()[0],0)
