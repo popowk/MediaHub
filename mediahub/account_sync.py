@@ -238,7 +238,7 @@ class AccountSync:
             except Exception as exc:
                 detail=record(logger,exc,"CreatorHub","提交作品同步",account=str(account_id),platform=account["platform"])
                 task_detail(logger,"work_sync","failed",platform=account["platform"],account_id=account_id,
-                            state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
+                            incident=detail.get("incident"),state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 self.finish(ident,"uncertain",display(detail),now)
                 raise
 
