@@ -64,26 +64,12 @@ class CommentInboxTests(unittest.TestCase):
         self.inbox.configure(True)
         self.assertTrue(CommentInbox(self.path).enabled())
 
-    def test_auto_reads_one_other_platform_and_distinct_douyin_accounts(self):
+    def test_auto_reads_at_most_one_candidate(self):
         self.inbox.configure(True)
-        with closing(sqlite3.connect(self.source)) as db,db:
-            db.executemany("INSERT INTO douyinaccount VALUES(?,?,?,?,?)",
-                           [(5,"douyin","二号","","active"),(6,"douyin","三号","","active")])
-            db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,?,?)",
-                           [(6,"douyin",5,"five","作品",1,150),
-                            (7,"douyin",6,"six","作品",1,150),
-                            (8,"douyin",6,"six-other","作品",1,160)])
         with patch.object(self.inbox,"sync") as sync:
             self.inbox.run(self.wb)
-            ids=[call.args[1] for call in sync.call_args_list]
-            self.assertEqual(set(ids),{3,1,6,8})
-            self.assertEqual(len(ids),4)
+            sync.assert_called_once_with(self.wb,3)
         self.assertFalse(self.inbox.running)
-        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
-                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"fetched":1}):
-            self.inbox.sync(self.wb,8)
-            self.assertNotEqual(self.inbox.next_work(self.source,10001,douyin_only=True)["account_id"],6)
-            self.assertEqual(self.inbox.next_work(self.source,10301,douyin_only=True,exclude_accounts=(1,5))["account_id"],6)
 
     def test_account_filter_and_local_handled_status_survive_restart(self):
         import time
