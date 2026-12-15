@@ -208,6 +208,31 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(probe.list(self.source)["pending"],0)
         self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
 
+    def test_reply_target_rejects_conflict_hidden_by_newer_identical_rows(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET reply_to='different-parent' WHERE id=1")
+            db.execute("""INSERT INTO commentrecord VALUES
+                (8,'douyin',0,'same','m1','评论1','客户1',1000,'')""")
+        with self.assertRaisesRegex(ValueError,"原始记录不一致"):
+            self.inbox.draft(self.source,1,"m1","reply")
+        with self.assertRaisesRegex(ValueError,"原始记录不一致"):
+            self.inbox.mark(self.source,1,"m1",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET reply_to='' WHERE id=1")
+        self.assertEqual(self.inbox.draft(self.source,1,"m1","reply")["draft"],"reply")
+
+    def test_reply_target_rejects_inactive_account(self):
+        self.inbox.draft(self.source,1,"m1","existing")
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE douyinaccount SET status='invalid' WHERE id=1")
+        with self.assertRaisesRegex(ValueError,"账号已失效"):
+            self.inbox.draft(self.source,1,"m1","replacement")
+        with self.assertRaisesRegex(ValueError,"账号已失效"):
+            self.inbox.mark(self.source,1,"m1",True)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT content FROM comment_reply_draft").fetchone(),("existing",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM comment_inbox_handled").fetchone()[0],0)
+
     def test_reply_target_rejects_conflicting_duplicate_rows(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
