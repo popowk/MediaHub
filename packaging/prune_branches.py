@@ -4,11 +4,14 @@ import os
 from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
+# Legacy feature branches are eligible for cleanup only, not automatic merge.
+CLEANUP_PREFIXES=PREFIXES+("feature/",)
+
 # Reviewed exact historical heads, including #26 (reapplied in #27),
 # #32 (superseded by #38 and the indexed batch lookup in #75), and #19's
 # later commit (WAL change detection and both regressions now on main).
 # Require the reviewed main snapshot to remain an ancestor.
-INTEGRATION_SHA="9d5536c4e82d2d9c4e09907ed4001e61da675525"
+INTEGRATION_SHA="14d0298651e4fd9eb2ddd0c5bfc2c7eeb63c85b2"
 ADVANCED_MERGED={
     19:("fix/realtime-inbox-notification-latency",
         "020c525703480ecfde8d93860cadfcd6a77ae158",
@@ -16,6 +19,10 @@ ADVANCED_MERGED={
         "40f35b02db81d66b642081b0f2553418686f9387"),
 }
 SUPERSEDED={
+    # #9 and #153 are covered by #159; #149 is covered by #151.
+    9:("feat/inbox-historical-contacts","41b5a7724abdc780a57eb5f2fa149192e50118a3"),
+    149:("feat/xhs-passive-notification-counts","8ad7de5ce0c31e3b73c31ccd6ccfbdcccdaa09d0"),
+    153:("feat/local-contact-history-current","f92399b855c17a0eac016bf9dc7712eaeb2e4dce"),
     26:("chore/notification-log-render-efficiency","ad768f18cd4ce333f5f860673e678b05d8d0c1b7"),
     32:("fix/batch-metric-observation-lookups","1dfc56049668d9aa93baac8e30bd5cbe9fa7c3b9"),
     28:("fix/recover-interrupted-pr-ci","fab9e4c3a5613a2851681e2980348d88df8d8ce6"),
@@ -70,7 +77,7 @@ def plan(branches,closed,opened,allow_superseded=False):
     if allow_superseded:
         merged.update(verified_superseded(closed))
     return [(b["name"],b["commit"]["sha"]) for b in branches
-            if b["name"].startswith(PREFIXES) and b.get("protected") is False and b["name"] not in active
+            if b["name"].startswith(CLEANUP_PREFIXES) and b.get("protected") is False and b["name"] not in active
             and (b["name"],b["commit"]["sha"]) in merged]
 
 def main():
