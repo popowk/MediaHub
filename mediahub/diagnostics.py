@@ -300,7 +300,7 @@ def task_detail(logger,task,stage,**fields):
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
         ("configured_mode",("api","browser","hybrid")),
         ("remote_stage",("navigate","get-finder-username","get-history-msg","get-new-msg","get-session-info","normalize")),
-        ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled")),
+        ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled")),
     ):
         value=fields.get(key)
         if isinstance(value,str) and value in allowed:
