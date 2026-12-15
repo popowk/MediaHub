@@ -227,7 +227,7 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertTrue(task.public()["channels_enabled"])
                 task.run(wb,automatic=True)
                 self.assertEqual(connection.call_count,1)
-                self.assertEqual(connection.return_value.request.call_args.args[1],"/api/accounts/5/dm/sync")
+                self.assertEqual(connection.return_value.request.call_args.args[1],"/api/accounts/5/dm/sync?mediahub_channels=true")
                 result=task.public()["accounts"][0]
                 self.assertTrue(result["experimental"])
                 self.assertTrue(result["partial"])
@@ -602,3 +602,26 @@ class InboxSyncTest(unittest.TestCase):
                  if c.args[0]=="detail %s"]
         self.assertEqual(details[-1]["account_id"],1)
         self.assertNotIn("private response body",json.dumps(details))
+
+    def test_native_deferral_reason_is_safe_and_logged_without_shortening_cooldown(self):
+        from mediahub.native_gateway import dm_sync_result
+        self.assertEqual(dm_sync_result(200,b'{"ok":true,"skipped":true,"reason":"kind_gap:private"}')["defer_reason"],"kind_gap")
+        self.assertEqual(dm_sync_result(200,b'{"ok":true,"skipped":true,"reason":"private customer body"}')["defer_reason"],"unknown")
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        task=InboxSync()
+        task.configure(True,5,True)
+        account={"id":5,"platform":"shipinhao","status":"active"}
+        with patch("mediahub.inbox_sync.time.time",return_value=10000),patch(
+                "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"skipped":true,"reason":"session_rest:private body"}'
+            result=task.sync_one(wb,account,automatic=True)
+            self.assertEqual(result["next_due"],13600)
+            self.assertEqual(result["defer_reason"],"session_rest")
+        details=[json.loads(c.args[1]) for c in wb.logger.info.call_args_list
+                 if c.args[0]=="detail %s"]
+        self.assertEqual(details[-1]["defer_reason"],"session_rest")
+        self.assertNotIn("private body",json.dumps(details))

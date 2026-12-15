@@ -303,6 +303,7 @@ def task_detail(logger,task,stage,**fields):
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
         ("configured_mode",("api","browser","hybrid","auto","protocol","native","direct")),
         ("remote_stage",("navigate","get-finder-username","get-history-msg","get-new-msg","get-session-info","normalize")),
+        ("defer_reason",("kind_gap","operation_pacing","network_backoff","cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing","auth_required","proxy_unavailable","manual_review_required","busy","already_running","unknown")),
         ("exit_reason",("rotation","receiver_stopped","superseded","eof","oversized","exception","cancelled","local_refused","invalid_response","unknown")),
         ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled","running","pending","stopped","no_active_accounts","draft","doing","done")),
     ):

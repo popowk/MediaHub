@@ -96,17 +96,25 @@ def _indent_dm(raw):
 # v0.13 wraps synchronous and queued execution in a common coroutine.
 # The upstream scope defect is fixed. Retain the local guarded Channels
 # adapter, history and nickname repairs on the new exact source only.
-DM_V013_CHANNEL_GATE_OLD = b'                "douyin", "rednote", "kuaishou", "shipinhao", "tiktok",\n'
-DM_V013_CHANNEL_GATE_NEW = b'                "douyin", "rednote", "kuaishou", "tiktok",\n'
+DM_V013_SIGNATURE_OLD = b"async def sync_dm(account_id: int, async_mode: bool = False):"
+DM_V013_SIGNATURE_NEW = b"async def sync_dm(account_id: int, async_mode: bool = False, mediahub_channels: bool = False):"
+DM_V013_CHANNEL_GATE_OLD = (b'            if platform in {\n'
+    b'                "douyin", "rednote", "kuaishou", "shipinhao", "tiktok",\n'
+    b'                "instagram", "twitter", "facebook", "youtube",\n'
+    b'            }\n            else None')
+DM_V013_CHANNEL_GATE_NEW = DM_V013_CHANNEL_GATE_OLD.replace(
+    b'}\n            else None', b'} and not (platform == "shipinhao" and mediahub_channels)\n            else None')
 DM_V013_CHANNELS_OLD = _indent_dm(DM_CHANNELS_OLD)
-DM_V013_CHANNELS_NEW = _indent_dm(DM_CHANNELS_NEW)
+DM_V013_CHANNELS_NEW = _indent_dm(DM_CHANNELS_NEW).replace(
+    b'if platform == "shipinhao":', b'if platform == "shipinhao" and mediahub_channels:',1)
 DM_V013_NICKNAME_OLD = _indent_dm(DM_NICKNAME_OLD)
 DM_V013_NICKNAME_NEW = _indent_dm(DM_NICKNAME_NEW)
 DM_V013_NICKNAME_LOOP_OLD = _indent_dm(DM_NICKNAME_LOOP_OLD)
 DM_V013_NICKNAME_LOOP_NEW = _indent_dm(DM_NICKNAME_LOOP_NEW)
 
 def current_dm_edits():
-    return ((DM_V013_CHANNEL_GATE_OLD,DM_V013_CHANNEL_GATE_NEW),
+    return ((DM_V013_SIGNATURE_OLD,DM_V013_SIGNATURE_NEW),
+            (DM_V013_CHANNEL_GATE_OLD,DM_V013_CHANNEL_GATE_NEW),
             (DM_V013_CHANNELS_OLD,DM_V013_CHANNELS_NEW),
             (DM_HISTORY_OLD,DM_HISTORY_NEW),
             (DM_V013_NICKNAME_OLD,DM_V013_NICKNAME_NEW),
@@ -293,7 +301,7 @@ def repair_dm_history(source: Path) -> str:
     return repair_current_dm(source, ((DM_HISTORY_OLD,DM_HISTORY_NEW),))
 
 def repair_dm_channels(source: Path) -> str:
-    return repair_current_dm(source, current_dm_edits()[:2])
+    return repair_current_dm(source, current_dm_edits()[:3])
 
 def repair_dm_nickname(source: Path) -> str:
     return repair_current_dm(source, current_dm_edits()[-2:])

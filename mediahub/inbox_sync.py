@@ -354,7 +354,10 @@ class InboxSync:
                         task_detail(wb.logger,"dm_collect","unavailable",**context,state="cancelled")
                     else:
                         task_detail(wb.logger,"dm_collect","dispatch",**context)
-                        conn.request("POST",f"/api/accounts/{ident}/dm/sync",
+                        route=f"/api/accounts/{ident}/dm/sync"
+                        if preview:
+                            route+="?mediahub_channels=true"
+                        conn.request("POST",route,
                                      headers={"Accept":"application/json","Connection":"close",
                                               "Origin":f"http://127.0.0.1:{wb.upstream_port}"})
                         response=conn.getresponse()
@@ -400,6 +403,7 @@ class InboxSync:
                 under_ten=result.get("under_ten"),http_status=result.get("http_status"),
                 remote_http=result.get("remote_http"),business_code=result.get("business_code"),
                 remote_stage=result.get("stage"),source=result.get("source"),
+                defer_reason=result.get("defer_reason"),
                 configured_mode=result.get("configured_mode"),partial=result.get("partial"),
                 history_checked=result.get("history_checked"),history_fetched=result.get("history_fetched"),
                 history_deferred=result.get("history_deferred"),history_failed=result.get("history_failed"),

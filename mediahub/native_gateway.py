@@ -39,6 +39,18 @@ def gateway_error(handler,wb,path,status,reason):
     handler.response({"detail":reason,"error":reason},status)
 
 
+# Only these stable guard signals may appear in exported task logs.
+DM_DEFER_REASONS=frozenset(("kind_gap","operation_pacing","network_backoff",
+    "cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing",
+    "auth_required","proxy_unavailable","manual_review_required","busy","already_running"))
+
+def safe_dm_defer_reason(value):
+    if not isinstance(value,str):
+        return "unknown"
+    # Do not persist arbitrary messages, account identifiers or raw payloads.
+    token=value.strip().lower().split(":",1)[0].split(";",1)[0].strip()
+    return token if token in DM_DEFER_REASONS else "unknown"
+
 def dm_sync_result(status, raw):
     """Return only bounded, non-sensitive collection diagnostics."""
     result={"http_status":status}
@@ -79,6 +91,8 @@ def dm_sync_result(status, raw):
         value=data.get(key)
         if isinstance(value,str) and value in ("api","browser","browser_fallback","hybrid"):
             result[key]=value
+    if data.get("skipped") is True:
+        result["defer_reason"]=safe_dm_defer_reason(data.get("reason"))
     result["state"]=("deferred" if data.get("skipped") is True
                      else "error" if data.get("ok") is not True
                      else "empty" if result.get("fetched")==0
