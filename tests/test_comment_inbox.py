@@ -412,3 +412,25 @@ class CommentInboxTests(unittest.TestCase):
             self.assertIn("来自原生通知",send.call_args.args[1])
             self.assertIn("小红书号",send.call_args.args[1])
             self.assertNotIn("其他作品",send.call_args.args[1])
+
+
+    def test_historical_comment_webhook_excludes_inactive_accounts(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-60):
+            n.configure_comments("all",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE douyinaccount SET status='inactive' WHERE id=1")
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (1,2,3)",(now-10,))
+        worker=CommentNotifications(self.path)
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch("mediahub.comment_notifications.deliver") as send:
+            worker.tick(self.wb)
+            worker.tick(self.wb)
+            send.assert_called_once()
+            self.assertIn("小红书号",send.call_args.args[1])
+            self.assertNotIn("抖音号",send.call_args.args[1])
