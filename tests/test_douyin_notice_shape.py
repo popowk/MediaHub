@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
-from mediahub.interaction_probe import InteractionProbe, douyin_shape, save_observation
+from mediahub.interaction_probe import InteractionProbe, douyin_shape, clean_douyin_shape, save_observation
 
 
 class DouyinNoticeShapeTest(unittest.TestCase):
@@ -20,6 +20,18 @@ class DouyinNoticeShapeTest(unittest.TestCase):
         self.assertEqual(shape["type"],["integer"])
         self.assertEqual(shape["comment_notice"],["object"])
         self.assertEqual(shape["text"],["string"])
+        self.assertEqual(shape["comment_notice.comment.text"],["string"])
+        self.assertEqual(shape["comment_notice.from_user.uid"],["string"])
+        array=douyin_shape({"notice_list_v2":[{"digg_notice":{"user":[
+            {"nickname":"private-name","uid":123},{"uid":"private-id"},
+            {"content":"uninspected"}]}}]})
+        self.assertEqual(array["digg_notice.user[].uid"],["integer","string"])
+        self.assertNotIn("digg_notice.user[].content",array)
+        self.assertNotIn("private",json.dumps(array))
+        self.assertEqual(clean_douyin_shape({"comment_notice.private.text":["string"],
+            "user[].uid":["integer"],"user.uid":["private-value"]}),{"user[].uid":["integer"]})
+        self.assertEqual(douyin_shape({"notice_list_v2":[{"comment":{"comment":{"comment":{
+            "comment":{"text":"outside-depth"}}}}}]}).get("text"),None)
         self.assertNotIn("private",json.dumps(shape))
         self.assertEqual(douyin_shape({"status_code":5,**{"notice_list_v2":payload["notice_list_v2"]}}),{})
         self.assertEqual(douyin_shape({"notice_list_v2":[]}),{})
@@ -39,6 +51,7 @@ class DouyinNoticeShapeTest(unittest.TestCase):
             self.assertIn("row_shape",report)
             self.assertNotIn("private",json.dumps(report))
             self.assertEqual(report["row_shape"]["nid"],["string"])
+            self.assertEqual(report["row_shape"]["comment_notice.comment.text"],["string"])
             save_observation(path,"douyin",5,"notifications",200,"notice_list_v2",1,shape={"nid":["integer"]})
             probe.next_tick=0
             probe.tick(logger)
