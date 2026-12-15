@@ -208,6 +208,30 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(probe.list(self.source)["pending"],0)
         self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
 
+    def test_explicit_douyin_reply_requires_confirmed_receipt_before_handling(self):
+        from mediahub.exact_comment_reply import ROUTE
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET item_id='1234' WHERE id=1")
+            db.execute("UPDATE commentrecord SET aweme_id='1234',comment_id='5678' WHERE id IN (1,2)")
+        self.wb.exact_reply_token="a"*64
+        key="b"*32
+        with patch("mediahub.comment_inbox.catalog.call",return_value={"task_id":1,"status":"done","reply_id":"ok"}) as call:
+            self.assertEqual(self.inbox.send_reply(self.wb,1,"5678","reply",key)["status"],"uncertain")
+            self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
+            call.assert_called_once_with(12345,ROUTE,{"work_id":1,"comment_id":"5678","content":"reply"},
+                                         timeout=90,idempotency_key=key,reply_token="a"*64)
+        with patch("mediahub.comment_inbox.catalog.call",side_effect=TimeoutError) as call:
+            self.assertEqual(self.inbox.send_reply(self.wb,1,"5678","reply",key)["status"],"uncertain")
+            self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
+        with patch("mediahub.comment_inbox.catalog.call",return_value={"task_id":1,"status":"done","reply_id":"9012"}) as call:
+            self.assertEqual(self.inbox.send_reply(self.wb,1,"5678","reply",key)["status"],"done")
+            self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"handled")
+            with self.assertRaises(ValueError):
+                self.inbox.send_reply(self.wb,2,"m1","reply",key)
+            with self.assertRaises(ValueError):
+                self.inbox.send_reply(self.wb,1,"5678","reply","invalid")
+            self.assertEqual(call.call_count,1)
+
     def test_reply_target_rejects_conflict_hidden_by_newer_identical_rows(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET reply_to='different-parent' WHERE id=1")
