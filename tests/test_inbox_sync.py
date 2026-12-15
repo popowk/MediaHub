@@ -653,3 +653,35 @@ class InboxSyncTest(unittest.TestCase):
                              ("shipinhao","observing",2))
             self.assertEqual((rows[1]["state"],rows[1]["exit_reason"]),("stopped","response_idle"))
             self.assertNotIn("private customer body",json.dumps(rows))
+
+class NativeTransportIsolationTest(unittest.TestCase):
+    def test_account_409_does_not_stop_other_accounts(self):
+        task=InboxSync()
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        accounts=[{"id":1,"platform":"douyin","status":"active"},
+                  {"id":2,"platform":"xhs","status":"active"}]
+        with patch("mediahub.inbox_sync.catalog.accounts",return_value=accounts),patch.object(
+                task,"sync_one",side_effect=[{"state":"unavailable","http_status":409},{"state":"collected"}]) as sync:
+            task.run(wb,automatic=True)
+            self.assertEqual([c.args[1]["id"] for c in sync.call_args_list],[1,2])
+            self.assertEqual(task.state,"finished")
+
+    def test_async_submission_is_not_empty(self):
+        from mediahub.native_gateway import dm_sync_result
+        raw=lambda **kwargs:json.dumps({"ok":True,"queued":True,"fetched":0,**kwargs}).encode()
+        self.assertEqual(dm_sync_result(200,raw(task_key="dm_sync:1"))["state"],"submitted")
+        self.assertEqual(dm_sync_result(200,raw(task_key="dm_sync:1",already_running=True))["defer_reason"],"already_running")
+        self.assertEqual(dm_sync_result(200,raw(task_key="other"))["state"],"invalid_response")
+
+    def test_local_cooldown_keeps_safe_guard_reason(self):
+        task=InboxSync()
+        wb=Mock()
+        wb.stop_event=threading.Event()
+        account={"id":1,"platform":"shipinhao","status":"active"}
+        task.save(1,"shipinhao",{"state":"deferred","defer_reason":"session_rest","http_status":200,"finished":10000},13600)
+        with patch("mediahub.inbox_sync.time.time",return_value=10001):
+            result=task.sync_one(wb,account,experimental=True)
+            self.assertEqual(result["defer_reason"],"session_rest")
+            self.assertEqual(result["next_due"],13600)

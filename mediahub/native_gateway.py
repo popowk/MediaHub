@@ -116,6 +116,15 @@ def dm_sync_result(status, raw):
             result[key]=value
     if data.get("skipped") is True:
         result["defer_reason"]=safe_dm_defer_reason(data.get("reason"))
+    if data.get("ok") is True and data.get("queued") is True:
+        # Native async submission is not a completed collection; neither
+        # zero counters nor acceptance prove an empty inbox.
+        key=data.get("task_key")
+        if isinstance(key,str) and re.fullmatch(r"dm_sync:[1-9][0-9]{0,17}",key):
+            if data.get("already_running") is True:
+                return {"http_status":status,"state":"deferred","defer_reason":"already_running"}
+            return {"http_status":status,"state":"submitted"}
+        return {"http_status":status,"state":"invalid_response"}
     result["state"]=("deferred" if data.get("skipped") is True
                      else "error" if data.get("ok") is not True
                      else "empty" if result.get("fetched")==0

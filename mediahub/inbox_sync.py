@@ -336,7 +336,7 @@ class InboxSync:
                         return {"state":"deferred","cooldown_scope":"local","next_due":due,
                                 "previous_state":previous.get("state","unknown"),
                                 **({"force_retry_at":retry_at} if retry_at is not None else {}),
-                                **{k:previous[k] for k in ("stage","remote_http","business_code") if k in previous}}
+                                **{k:previous[k] for k in ("stage","remote_http","business_code","defer_reason","http_status") if k in previous}}
                 elif force_retry_at is not None:
                     raise ValueError("上次采集状态已变化，请重新同步")
                 delay=self.minutes*60
@@ -418,8 +418,12 @@ class InboxSync:
                 delay=LOCAL_RECONNECT_SECONDS
             elif platform=="shipinhao" and result["state"] in ("collected","empty"):
                 delay=CHANNELS_AUTO_INTERVAL
-            elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain"):
+            elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain","submitted"):
                 delay=max(delay,3600)
+            elif result["state"]=="unavailable" and result.get("http_status")==409:
+                # Account-specific native transport restriction is not a local
+                # outage. Preserve a bounded cooldown and process other accounts.
+                delay=max(delay,900)
             elif result["state"]=="deferred":
                 delay=max(delay,900)
             self.save(ident,platform,{**result,"started":now,"finished":finished,"next_due":finished+delay},finished+delay)
@@ -494,6 +498,10 @@ class InboxSync:
                                 incident=detail.get("incident"),state="uncertain",next_due=int(due))
                     continue
                 if result.get("state")=="unavailable":
+                    if result.get("http_status")==409:
+                        # The API explicitly rejected this account's current
+                        # transport. Do not starve independent accounts.
+                        continue
                     # Backend disappeared during the account sweep. Leave
                     # unprocessed accounts due, and recheck local readiness
                     # before dispatching another read.
