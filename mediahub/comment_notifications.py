@@ -17,6 +17,24 @@ class CommentNotifications:
                 item_id TEXT NOT NULL,comment_id TEXT NOT NULL,stamp REAL NOT NULL,state TEXT NOT NULL,
                 PRIMARY KEY(route_id,platform,account_id,item_id,comment_id))""")
 
+            columns={r[1] for r in db.execute("PRAGMA table_info(comment_notice_delivery)")}
+            for name,kind in (("target","TEXT"),("event_time","REAL"),("finished_at","REAL"),("elapsed_ms","INTEGER")):
+                if name not in columns:
+                    db.execute("ALTER TABLE comment_notice_delivery ADD COLUMN "+name+" "+kind)
+            db.execute("CREATE INDEX IF NOT EXISTS comment_notice_stamp ON comment_notice_delivery(stamp DESC)")
+        self.route_offset=0
+
+    def history(self):
+        with closing(self.connect()) as db:
+            db.row_factory=sqlite3.Row
+            rows=[dict(r) for r in db.execute("""SELECT target,platform,account_id,event_time,stamp,finished_at,elapsed_ms,state
+                FROM comment_notice_delivery ORDER BY stamp DESC,rowid DESC LIMIT 100""")]
+            totals=dict(db.execute("SELECT state,COUNT(*) FROM comment_notice_delivery GROUP BY state").fetchall())
+        for row in rows:
+            event=row["event_time"]
+            row["delay_seconds"]=max(0,round((row["finished_at"] or row["stamp"])-event)) if event is not None else None
+        return {"rows":rows,"sent":totals.get("sent",0),"uncertain":totals.get("uncertain",0)}
+
     def connect(self):
         return sqlite3.connect(self.path,timeout=5)
 
@@ -32,7 +50,10 @@ class CommentNotifications:
             # Only comments newer than the last hour are eligible; retain
             # claims longer than that horizon to prevent replay.
             db.execute("DELETE FROM comment_notice_delivery WHERE stamp<?",(now-7*86400,))
-        for name,route in routes.items():
+        ordered=list(routes.items())
+        start=self.route_offset%len(ordered)
+        self.route_offset=(start+1)%len(ordered)
+        for name,route in ordered[start:]+ordered[:start]:
             if not budget or wb.stop_event.is_set():
                 return
             route_id=route.get("comment_route_id")
@@ -71,8 +92,9 @@ class CommentNotifications:
                     break
                 key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
                 with closing(self.connect()) as db,db:
-                    claimed=db.execute("INSERT OR IGNORE INTO comment_notice_delivery VALUES(?,?,?,?,?,?,?)",
-                                       (*key,now,"uncertain")).rowcount
+                    claimed=db.execute("""INSERT OR IGNORE INTO comment_notice_delivery
+                        (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time)
+                        VALUES(?,?,?,?,?,?,?,?,?)""",(*key,time.time(),"uncertain",name,c["create_time"])).rowcount
                 if not claimed:
                     continue
                 budget-=1
@@ -82,10 +104,16 @@ class CommentNotifications:
                          "\n评论人："+str(c["user_nickname"] or "未知评论人")[:100]+
                          "\n时间（北京时间）："+beijing_time(c["create_time"])+
                          "\n评论内容：\n"+str(c["text"] or "非文本评论")[:1000])
+                started=time.monotonic()
+                state="uncertain"
                 try:
                     deliver(target,message)
+                    state="sent"
                 except Exception as exc:
                     record(wb.logger,exc,"作品评论","通知发送结果未确认")
-                else:
+                finally:
+                    elapsed=round((time.monotonic()-started)*1000)
                     with closing(self.connect()) as db,db:
-                        db.execute("UPDATE comment_notice_delivery SET state='sent' WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
+                        db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?
+                            WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
+                            (state,time.time(),elapsed,*key))
