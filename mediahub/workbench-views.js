@@ -54,7 +54,9 @@ async function commentsLoad(){
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
 }
 let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
-function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-done"])$(id).disabled=busy;}
+const commentReplyKeys=new Map();
+function canSendExactComment(t){return !!t&&t.platform==="douyin"&&!t.event_id&&/^[1-9][0-9]{0,31}$/.test(t.item_id)&&/^[1-9][0-9]{0,31}$/.test(t.comment_id);}
+function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-send","comment-draft-done"])$(id).disabled=busy;}
 function commentDraftRequest(c,content){
  const native=!!c.event_id;
  const payload=native?{platform:c.platform,account_id:c.account_id,event_id:c.event_id}:{work_id:c.work_id,comment_id:c.comment_id};
@@ -74,7 +76,8 @@ async function openCommentDraft(c){
   target.firstElementChild.classList.add("comment-draft-text");
   target.lastElementChild.classList.add("comment-draft-meta");
   $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
-  $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
+  $("comment-draft-send").hidden=!canSendExactComment(t);
+  $("comment-draft-status").textContent=canSendExactComment(t)?"抖音精确回复仅支持已配置 API 通道，请核对账号及评论。":"请核对平台登录账号及对应评论，再手动发送回复。";
   $("comment-reply-panel").scrollIntoView({block:"nearest"});
  }catch(e){$(c.event_id?"interaction-status":"comment-status").textContent="打开回复失败："+e.message;}
  finally{commentDraftControls(false);}
@@ -89,6 +92,24 @@ async function saveCommentDraft(){
 $("comment-draft-close").onclick=()=>{if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("关闭未保存的草稿？"))return;commentDraftTarget=null;$("comment-reply-panel").hidden=true;};
 $("comment-draft-save").onclick=saveCommentDraft;
 $("comment-draft-copy").onclick=async()=>{const content=$("comment-draft-content").value;if(!content.trim())return;try{await navigator.clipboard.writeText(content);$("comment-draft-status").textContent="已复制，请到平台粘贴回复。";}catch(_){$("comment-draft-content").focus();$("comment-draft-content").select();$("comment-draft-status").textContent="请使用系统复制快捷键。";}};
+$("comment-draft-send").onclick=async()=>{
+ const t=commentDraftTarget;
+ if(commentDraftBusy||!canSendExactComment(t))return;
+ const content=$("comment-draft-content").value.trim(),key=t.work_id+":"+t.comment_id;
+ if(!content||content.length>500){$("comment-draft-status").textContent="请输入1至500字符。";return;}
+ let receipt=commentReplyKeys.get(key);
+ if(receipt&&receipt.content!==content){$("comment-draft-status").textContent="此评论已有提交，请先核对平台，不要更换内容重复发送。";return;}
+ if(!confirm(receipt?"查询原提交结果？不会再次发送。":"确认使用 "+t.account_name+" 回复该条抖音评论？"))return;
+ if(!receipt){receipt={content,id:crypto.randomUUID().replaceAll("-","")};commentReplyKeys.set(key,receipt);}
+ commentDraftControls(true);
+ $("comment-draft-status").textContent="正在提交并核对结果…";
+ try{
+  const result=await postJSON("/api/comment-inbox/send",{work_id:t.work_id,comment_id:t.comment_id,content,submission_id:receipt.id});
+  if(result.status==="done"){$("comment-draft-status").textContent="发送成功，已标记处理。";await commentsLoad();commentSummaryRefresh();}
+  else $("comment-draft-status").textContent=result.message||"发送结果未确认，请在平台核对，勿重复发送。";
+ }catch(e){$("comment-draft-status").textContent="未确认发送结果："+e.message+"；请在平台核对。";}
+ finally{commentDraftControls(false);}
+};
 $("comment-draft-done").onclick=async()=>{
  if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
  const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);
