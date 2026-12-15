@@ -607,6 +607,10 @@ class InboxSyncTest(unittest.TestCase):
         from mediahub.native_gateway import dm_sync_result
         self.assertEqual(dm_sync_result(200,b'{"ok":true,"skipped":true,"reason":"kind_gap:private"}')["defer_reason"],"kind_gap")
         self.assertEqual(dm_sync_result(200,b'{"ok":true,"skipped":true,"reason":"private customer body"}')["defer_reason"],"unknown")
+        raw=json.dumps({"ok":True,"skipped":True,"reason":"尚未达到该操作最小间隔"}).encode()
+        self.assertEqual(dm_sync_result(200,raw)["defer_reason"],"kind_gap")
+        raw=json.dumps({"ok":True,"skipped":True,"reason":"平台要求人工验证；原记录：private body"}).encode()
+        self.assertEqual(dm_sync_result(200,raw)["defer_reason"],"manual_review_required")
         wb=Mock(upstream_port=53271)
         wb.stop_event=threading.Event()
         wb.upstream_status.status.return_value={"ready":True}
@@ -625,3 +629,27 @@ class InboxSyncTest(unittest.TestCase):
                  if c.args[0]=="detail %s"]
         self.assertEqual(details[-1]["defer_reason"],"session_rest")
         self.assertNotIn("private body",json.dumps(details))
+
+    def test_channels_health_logs_state_changes_not_heartbeats_or_raw_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task=InboxSync(Path(tmp)/"notifications.sqlite")
+            task.configure(True,5,True)
+            wb=Mock()
+            health={"state":"observing","account_id":5,"heartbeat":100,
+                    "last_response":99,"native_schema":"valid_msg_list",
+                    "last_native_row_count":3,"last_native_verified_count":2,
+                    "secret":"private customer body"}
+            with patch("mediahub.shipinhao_live.public_status",return_value=health) as status:
+                task.log_channels_health(wb)
+                health["heartbeat"]=110
+                health["last_response"]=109
+                task.log_channels_health(wb)
+                health.update(state="stopped",reason="response_idle")
+                task.log_channels_health(wb)
+            rows=[json.loads(c.args[1]) for c in wb.logger.info.call_args_list
+                  if c.args[0]=="detail %s"]
+            self.assertEqual(len(rows),2)
+            self.assertEqual((rows[0]["platform"],rows[0]["state"],rows[0]["verified_rows"]),
+                             ("shipinhao","observing",2))
+            self.assertEqual((rows[1]["state"],rows[1]["exit_reason"]),("stopped","response_idle"))
+            self.assertNotIn("private customer body",json.dumps(rows))

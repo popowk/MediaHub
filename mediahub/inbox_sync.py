@@ -36,6 +36,7 @@ class InboxSync:
         self.channels_enabled=False
         self.minutes=15
         self.next_tick=0.0
+        self._last_channels_health=None
         if path is not None:
             with closing(self.connect()) as db,db:
                 db.execute("CREATE TABLE IF NOT EXISTS inbox_poll_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,minutes INTEGER NOT NULL)")
@@ -161,7 +162,32 @@ class InboxSync:
             self.results[ident]=entry
             self.next_due[ident]=due
 
+    def log_channels_health(self,wb):
+        # The observer lives in the CreatorHub process. Its atomic status
+        # file is already allowlisted; log transitions, not every heartbeat.
+        if self.path is None:
+            return
+        from .shipinhao_live import public_status
+        with self.lock:
+            active=bool(self.enabled and self.channels_enabled)
+        if not active and self._last_channels_health is None:
+            return
+        health=public_status(self.path,active)
+        signature=tuple(health.get(k) for k in ("state","account_id","reason","last_message",
+                    "native_schema","last_native_row_count","last_native_verified_count","last_identity_pending"))
+        if signature==self._last_channels_health:
+            return
+        self._last_channels_health=signature
+        task_detail(wb.logger,"dm_realtime","finished",platform="shipinhao",
+            account_id=health.get("account_id"),state=health.get("state"),
+            exit_reason=health.get("reason"),source="browser",
+            heartbeat=health.get("heartbeat"),last_response=health.get("last_response"),
+            last_message=health.get("last_message"),native_schema=health.get("native_schema"),
+            native_rows=health.get("last_native_row_count"),verified_rows=health.get("last_native_verified_count"),
+            identity_pending=health.get("last_identity_pending"))
+
     def tick(self,wb):
+        self.log_channels_health(wb)
         # One scheduler worker, independent of page visibility.
         with self.lock:
             if not self.enabled or self.running or time.monotonic()<self.next_tick:

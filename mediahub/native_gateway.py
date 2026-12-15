@@ -49,7 +49,28 @@ def safe_dm_defer_reason(value):
         return "unknown"
     # Do not persist arbitrary messages, account identifiers or raw payloads.
     token=value.strip().lower().split(":",1)[0].split(";",1)[0].strip()
-    return token if token in DM_DEFER_REASONS else "unknown"
+    if token in DM_DEFER_REASONS:
+        return token
+    # v0.13 guarded_read_pair returns human-readable decision.reason rather
+    # than decision.signal. Map its fixed prefixes without retaining suffixes.
+    for prefix,reason in (
+        ("尚未达到该操作最小间隔","kind_gap"),
+        ("账号操作节奏等待中","operation_pacing"),
+        ("账号连续操作后休息中","session_rest"),
+        ("网络异常后等待再尝试","network_backoff"),
+        ("账号处于平台风险冷却期","cooldown"),
+        ("账号处于渐进恢复阶段","probe_only"),
+        ("恢复探测间隔未到","probe_gap"),
+        ("当前处于夜间休眠时段","quiet_hours"),
+        ("账号不存在","account_missing"),
+        ("账号登录态已失效","auth_required"),
+        ("账号当前绑定的代理不可用","proxy_unavailable"),
+        ("代理池中该节点已停用","proxy_unavailable"),
+        ("平台要求人工验证","manual_review_required"),
+    ):
+        if value.strip().startswith(prefix):
+            return reason
+    return "unknown"
 
 def dm_sync_result(status, raw):
     """Return only bounded, non-sensitive collection diagnostics."""
