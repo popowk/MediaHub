@@ -280,3 +280,25 @@ def display(detail):
         f = detail["stack"][-1]
         suffix.append(f"{f['file']}:{f['line']}")
     return detail["message"] + " · " + " · ".join(suffix)
+
+
+def task_detail(logger,task,stage,**fields):
+    """Low-volume allowlisted task telemetry; never accept raw request text."""
+    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_collect","work_sync"):
+        return
+    if stage not in ("dispatch","finished","deferred","failed","unavailable"):
+        return
+    data={"task":task,"stage":stage}
+    for key in ("account_id","work_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due"):
+        value=fields.get(key)
+        if type(value) is int and 0<=value<=10**15:
+            data[key]=value
+    for key,allowed in (
+        ("platform",("douyin","xhs","shipinhao","kuaishou","tiktok")),
+        ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
+        ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished")),
+    ):
+        value=fields.get(key)
+        if isinstance(value,str) and value in allowed:
+            data[key]=value
+    logger.info("detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))
