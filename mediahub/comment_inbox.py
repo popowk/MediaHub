@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import catalog
-from .diagnostics import task_detail
+from .diagnostics import task_detail, record
 
 PLATFORMS=("douyin","xhs","shipinhao")
 WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
@@ -79,17 +79,21 @@ class CommentInbox:
                 raise
 
     def run(self,wb):
+        candidate=None
+        started=time.monotonic()
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            now=time.time()
-            candidates=[w for w in self.list(wb.source)["works"] if w["next_due"]<=now
-                and (w["scan_state"]!="collected" or w["count_changed"])]
-            candidates.sort(key=lambda w:(not w["count_changed"],w["next_due"],-(w["create_time"] or 0)))
-            if candidates and not wb.stop_event.is_set() and self.enabled():
-                self.sync(wb,candidates[0]["work_id"])
+            candidate=self.next_work(wb.source,time.time())
+            if candidate and not wb.stop_event.is_set() and self.enabled():
+                self.sync(wb,candidate["work_id"])
         except Exception as exc:
-            wb.logger.warning("Comment inbox collection failed: %s",type(exc).__name__)
+            context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
+                     "work_id":candidate.get("work_id")} if isinstance(candidate,dict) else {}
+            record(wb.logger,exc,"CreatorHub","作品评论接收",
+                   platform=context.get("platform"),account=str(context.get("account_id") or ""),stage="comment_scheduler")
+            task_detail(wb.logger,"comment_collect","failed",**context,state="failed",
+                        elapsed_ms=round((time.monotonic()-started)*1000))
         finally:
             with self.worker_lock:
                 self.running=False
