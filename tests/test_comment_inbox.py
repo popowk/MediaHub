@@ -171,3 +171,65 @@ class CommentInboxTests(unittest.TestCase):
             db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")
         with self.assertRaises(ValueError):
             self.inbox.draft(self.source,1,"m1","reply")
+
+    def test_comment_delivery_history_migrates_old_claims_and_records_latency(self):
+        from mediahub.comment_notifications import CommentNotifications
+        from mediahub.notifications import Notifications
+        import time
+        now=int(time.time())+10
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("""CREATE TABLE comment_notice_delivery(
+                route_id TEXT NOT NULL,platform TEXT NOT NULL,account_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,comment_id TEXT NOT NULL,stamp REAL NOT NULL,state TEXT NOT NULL,
+                PRIMARY KEY(route_id,platform,account_id,item_id,comment_id))""")
+            db.execute("INSERT INTO comment_notice_delivery VALUES(?,?,?,?,?,?,?)",
+                       ("old","douyin",1,"same","old",now-100,"sent"))
+        worker=CommentNotifications(self.path)
+        old=worker.history()["rows"][0]
+        self.assertIsNone(old["delay_seconds"])
+        self.assertIsNone(old["target"])
+        n=Notifications()
+        n.add("运营群","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="shipinhao")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-10):
+            n.configure_comments("运营群",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id=4",(now-5,))
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
+                "mediahub.comment_notifications.deliver") as send:
+            worker.tick(self.wb)
+            send.assert_called_once()
+        history=worker.history()
+        self.assertEqual(history["sent"],2)
+        row=history["rows"][0]
+        self.assertEqual(row["target"],"运营群")
+        self.assertEqual(row["delay_seconds"],5)
+        self.assertEqual(row["state"],"sent")
+        self.assertGreaterEqual(row["elapsed_ms"],0)
+        self.assertNotIn("abcdefgh",str(history))
+        self.assertNotIn("评论3",str(history))
+
+    def test_comment_delivery_rotates_busy_destinations(self):
+        from mediahub.comment_notifications import CommentNotifications
+        from mediahub.notifications import Notifications
+        import time
+        now=int(time.time())+10
+        n=Notifications()
+        for name in ("A","B"):
+            n.add(name,"https://open.feishu.cn/open-apis/bot/v2/hook/"+name+"abcdefgh",platform="douyin")
+        self.wb.notifications=n
+        with patch("mediahub.notifications.time.time",return_value=now-10):
+            for name in ("A","B"):
+                n.configure_comments(name,True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",
+                [(100+i,"douyin",0,"same","new"+str(i),"正文","客户",now-5,"") for i in range(12)])
+        worker=CommentNotifications(self.path)
+        with patch("mediahub.comment_notifications.time.time",return_value=now),patch(
+                "mediahub.comment_notifications.deliver") as send:
+            worker.tick(self.wb)
+            self.assertEqual(send.call_count,5)
+            self.assertTrue(all(c.args[0]["url"].endswith("Aabcdefgh") for c in send.call_args_list))
+            worker.tick(self.wb)
+            self.assertEqual(send.call_count,10)
+            self.assertTrue(all(c.args[0]["url"].endswith("Babcdefgh") for c in send.call_args_list[5:]))
