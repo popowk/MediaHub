@@ -167,6 +167,21 @@ class CommentInboxTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restored.draft(self.source,work,comment,content)
 
+    def test_pending_draft_filter_is_scoped_and_excludes_handled(self):
+        self.inbox.draft(self.source,1,"m1","reply draft")
+        self.inbox.draft(self.source,2,"m1","another draft")
+        data=self.inbox.list(self.source,"douyin",status="draft")
+        self.assertEqual([(r["comment_id"],r["has_draft"],r["status"]) for r in data["comments"]],[("m1",1,"history")])
+        self.assertNotIn("reply draft",str(data))
+        self.assertEqual(len(self.inbox.list(self.source,status="draft")["comments"]),2)
+        self.inbox.mark(self.source,1,"m1",True)
+        self.assertEqual(self.inbox.list(self.source,"douyin",status="draft")["comments"],[])
+        self.inbox.mark(self.source,1,"m1",False)
+        self.assertEqual(len(self.inbox.list(self.source,"douyin",status="draft")["comments"]),1)
+        self.inbox.draft(self.source,1,"m1","")
+        self.assertEqual(self.inbox.list(self.source,"douyin",status="draft")["comments"],[])
+        self.assertEqual(len(self.inbox.list(self.source,"xhs",status="draft")["comments"]),1)
+
     def test_reply_target_rejects_conflicting_duplicate_rows(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET user_nickname='另一个客户' WHERE id=2")

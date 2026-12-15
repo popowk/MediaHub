@@ -32,7 +32,7 @@ async function commentsLoad(){
   $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
   $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
   for(const c of rows){
-   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),commentHandling[c.status]||"历史",""]);
+   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
    row.classList.add("comment-entry");
    row.children[0].classList.add("comment-content");
    row.children[1].classList.add("comment-author");
@@ -41,7 +41,7 @@ async function commentsLoad(){
    row.children[4].classList.add("comment-time");
    row.children[5].classList.add("comment-status-cell");
    row.children[6].classList.add("comment-actions");
-   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button","回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
+   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
   }
   if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
   for(const w of data.works||[]){
@@ -82,7 +82,7 @@ async function openCommentDraft(c){
 async function saveCommentDraft(){
  if(!commentDraftTarget||commentDraftBusy)return false;
  const t=commentDraftTarget,content=$("comment-draft-content").value;commentDraftControls(true);
- try{const result=await commentDraftRequest(t,content);t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";return true;}
+ try{const result=await commentDraftRequest(t,content);t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";await commentsLoad();return true;}
  catch(e){$("comment-draft-status").textContent="保存失败："+e.message;return false;}
  finally{commentDraftControls(false);}
 }

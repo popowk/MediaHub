@@ -144,7 +144,7 @@ class CommentInbox:
 
     def list(self,source,platform="",account="",status="",offset=0):
         scope=self.scope(platform)
-        if status not in ("","pending","handled","history") or type(offset) is not int or not 0<=offset<=1000000:
+        if status not in ("","pending","handled","history","draft") or type(offset) is not int or not 0<=offset<=1000000:
             raise ValueError("无效评论筛选或分页")
         if not isinstance(account,str) or (account and (not account.isascii() or not account.isdigit() or len(account)>18 or int(account)<=0)):
             raise ValueError("无效账号")
@@ -174,14 +174,17 @@ class CommentInbox:
                     CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
                          WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
                          ELSE 'history' END AS status,
+                    CASE WHEN d.comment_id IS NULL THEN 0 ELSE 1 END AS has_draft,
                     ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
                                        ORDER BY c.create_time DESC,c.id DESC) AS rn
                     FROM ("""+work_sql+""") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
                     LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
                         AND h.item_id=w.item_id AND h.comment_id=c.comment_id
+                    LEFT JOIN mh.comment_reply_draft d ON d.platform=w.platform AND d.account_id=w.account_id
+                        AND d.item_id=w.item_id AND d.comment_id=c.comment_id
                     WHERE c.comment_id<>'' AND c.create_time>0)
-                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=?)
-                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,status,status,offset))]
+                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=? OR (?='draft' AND has_draft=1 AND status<>'handled'))
+                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,status,status,status,offset))]
         has_more=len(comments)>200
         comments=comments[:200]
         for c in comments:
