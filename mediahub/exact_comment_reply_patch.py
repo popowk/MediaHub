@@ -3,6 +3,9 @@ from .source_patch import source_file,transform_staged,replace_source
 
 API="app/api/comment_rules.py"
 RUNNER="app/engine/comment_task_runner.py"
+SCHEDULER="app/engine/comment_rules_runner.py"
+SCHEDULER_SHA="c660ce01c770cb5d960fdc21dbf5cf086529cae2"
+SCHEDULER_EDITS=[('tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending")).all()', 'tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending", CommentTask.content_source != "mediahub_exact_reply")).all()')]
 API_SHA="f7f116993f8edbd983fa08d2d9653224e8ed2ff1"
 RUNNER_SHA="995f7ad8ee5e8ed86b09766b23ff757b50eaa451"
 
@@ -46,14 +49,14 @@ RUNNER_EDITS=[
 ]
 
 def transform(raw,path):
-    sha,edits={API:(API_SHA,API_EDITS),RUNNER:(RUNNER_SHA,RUNNER_EDITS)}[path]
+    sha,edits={API:(API_SHA,API_EDITS),RUNNER:(RUNNER_SHA,RUNNER_EDITS),SCHEDULER:(SCHEDULER_SHA,SCHEDULER_EDITS)}[path]
     return transform_staged(raw,sha,(edits,),path)
 
 def repair(source):
     # Validate both source files before enabling the adapter. The route also
     # checks runner capability, so a partial write cannot enable sending.
     prepared=[]
-    for path in (RUNNER,API):
+    for path in (SCHEDULER,RUNNER,API):
         target=source_file(source,path)
         if target is None:
             return "skipped_missing_or_unsafe"
