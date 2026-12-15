@@ -15,6 +15,8 @@ class AutomationTest(unittest.TestCase):
     def test_trusted_and_held(self):
         self.assertTrue(a.eligible(pr()))
         self.assertTrue(a.eligible(pr(head="refactor/tested")))
+        self.assertTrue(a.eligible(pr(head="perf/tested")))
+        self.assertFalse(a.eligible(pr(head="feature/legacy")))
         self.assertFalse(a.eligible(pr(head="refactor/tested",draft=True)))
         self.assertFalse(a.eligible(pr(head="unknown/tested")))
         self.assertFalse(a.eligible(pr(labels=[{"name":"hold"}])))
@@ -68,6 +70,25 @@ class AutomationTest(unittest.TestCase):
         closed=[pr(1,merged_at="yes"),pr(2,"fix/b","old",merged_at="yes")]
         self.assertEqual(b.plan(branches,closed,[]),[("fix/a","a")])
         self.assertEqual(b.plan(branches,closed,[pr()]),[])
+    def test_cleanup_legacy_performance_and_reviewed_superseded_heads(self):
+        branches=[{"name":name,"commit":{"sha":sha},"protected":False}
+                  for name,sha in (("perf/tested","perf"),("feature/legacy","legacy"),
+                                   ("feat/inbox-historical-contacts",b.SUPERSEDED[9][1]),
+                                   ("feat/xhs-passive-notification-counts","changed"),
+                                   ("feature/unreviewed","unmerged"))]
+        closed=[pr(1,"perf/tested","perf",state="closed",merged_at="yes"),
+                pr(2,"feature/legacy","legacy",state="closed",merged_at="yes"),
+                pr(9,*b.SUPERSEDED[9],state="closed"),
+                pr(149,*b.SUPERSEDED[149],state="closed"),
+                pr(3,"feature/unreviewed","unmerged",state="closed")]
+        self.assertEqual(b.plan(branches,closed,[]),
+                         [("perf/tested","perf"),("feature/legacy","legacy")])
+        self.assertEqual(b.plan(branches,closed,[],allow_superseded=True),
+                         [("perf/tested","perf"),("feature/legacy","legacy"),b.SUPERSEDED[9]])
+        branches[0]["protected"]=True
+        self.assertEqual(b.plan(branches,closed,[pr(10,"feature/legacy","legacy")],allow_superseded=True),
+                         [b.SUPERSEDED[9]])
+
     def test_main_dispatch_recovery_state(self):
         self.assertEqual(a.main_ci_state([]),"missing")
         self.assertEqual(a.main_ci_state([{"head_branch":"main","event":"workflow_dispatch","status":"completed","conclusion":"success"}]),"success")
