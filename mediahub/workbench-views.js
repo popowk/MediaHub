@@ -139,10 +139,10 @@ $("lan-logout").onclick=async()=>{try{await postJSON("/api/session/logout",{});l
 $("network-form").onsubmit=async e=>{e.preventDefault();if(networkBusy||!networkLoaded)return;const enabled=$("network-enabled").checked;if(enabled&&!confirm("启用局域网管理员访问？HTTP 不加密，请仅在可信网络使用，不要进行公网端口转发。"))return;const selection=$("network-interface").value,adapter=$("network-interface").selectedOptions[0]?.dataset.interface||"";const payload={enabled,interface:adapter,host:selection==="manual"?$("network-host").value.trim():adapter?selection.slice(4):"",native:$("network-native").checked,password:$("network-password").value};networkBusy=true;networkControls();try{const data=await postJSON("/api/network",payload);$("network-password").value="";showNetwork(data);$("network-message").textContent=!data.live_apply?"配置已保存，重启服务后生效。":data.active?.error?"配置已保存，但监听启动失败："+data.active.error:data.active?.enabled?"配置已保存，局域网访问已生效。":"配置已保存，局域网访问已关闭。";}catch(e){$("network-message").textContent=e.message;}finally{networkBusy=false;networkControls();}};
 $("settings-tab-network").onclick=()=>selectSettings("network");
 $("settings-tab-model").onclick=()=>selectSettings("model");$("settings-tab-maintenance").onclick=()=>selectSettings("maintenance");$("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
-let interactionOffset=0,interactionPending=false,interactionRevision=0,interactionSaving=false;
+let interactionOffset=0,interactionPending=false,interactionRevision=0,interactionSaving=false,interactionRowsSignature=null,interactionMarkPending=false;
 const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"新增关注",notifications:"通知列表",unread_count:"未读数"};
 async function interactionLoad(){
- if(interactionPending||interactionSaving)return;
+ if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
  const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value;
  try{
@@ -152,29 +152,33 @@ async function interactionLoad(){
   select.replaceChildren(new Option("全部账号",""));
   for(const a of data.accounts||[])if(!platform||a.platform===platform)select.add(new Option((platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)));
   select.value=account;
-  const body=$("interaction-rows");body.replaceChildren();
+  if(account&&select.value!==account){interactionOffset=0;interactionRevision++;return;}
+  const body=$("interaction-rows"),signature=JSON.stringify(data.rows||[]);
+  if(signature!==interactionRowsSignature){
+  interactionRowsSignature=signature;body.replaceChildren();
   for(const x of data.rows||[]){
    tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
-   button.onclick=async()=>{button.disabled=true;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});interactionRevision++;interactionLoad();}catch(e){button.disabled=false;$("interaction-status").textContent="处理失败："+e.message;}};
+   button.onclick=async()=>{if(interactionMarkPending)return;interactionMarkPending=true;button.disabled=true;interactionRevision++;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});}catch(e){$("interaction-status").textContent="处理失败："+e.message;}finally{interactionMarkPending=false;button.disabled=false;interactionRevision++;interactionLoad();}};
    td.append(button);
    if(x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
     const reply=el("button","回复草稿");reply.type="button";reply.onclick=()=>openCommentDraft(x);td.append(reply);
    }
    body.lastElementChild.append(td);
+  }
  }
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
   $("interaction-status").textContent=!data.enabled?"接收未启用：请开启接收互动":(data.rows||[]).length?"已接收本页 "+data.rows.length+" 条原生互动通知 · 待处理 "+(data.pending??"—")+" 条":"暂无已识别的通知（被动监听，不代表平台没有新消息）";
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}
+ }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
 $("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionOffset=0;interactionRevision++;interactionLoad();};
 $("interaction-account").onchange=$("interaction-category").onchange=()=>{interactionOffset=0;interactionRevision++;interactionLoad();};
-$("interaction-prev").onclick=()=>{if(!interactionPending){interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
-$("interaction-next").onclick=()=>{if(!interactionPending){interactionOffset+=100;interactionLoad();}};
+$("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
+$("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;

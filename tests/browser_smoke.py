@@ -876,6 +876,12 @@ def main():
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
                 expect(page.locator("#interaction-auto")).to_be_checked()
+                row=page.locator("#interaction-rows tr").first
+                row.evaluate("(node)=>node.dataset.refreshProbe='retained'")
+                with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url):
+                    page.locator("#interaction-refresh").click()
+                page.wait_for_function("!interactionPending")
+                expect(row).to_have_attribute("data-refresh-probe","retained")
                 page.locator("#interaction-rows").get_by_role("button",name="回复草稿").click()
                 expect(page.locator("#comment-reply-panel")).to_be_visible()
                 expect(page.locator("#comment-draft-content")).to_have_value("本地回复草稿")

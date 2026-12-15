@@ -253,3 +253,34 @@ class InteractionProbeTest(unittest.TestCase):
             with patch("mediahub.catalog.accounts",return_value=[]):
                 self.assertEqual(probe.list(None)["pending"],0)
                 self.assertEqual(probe.list(None)["rows"],[])
+
+
+    def test_archived_accounts_cannot_starve_active_webhook_route(self):
+        import time,threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from mediahub.notifications import Notifications
+        from mediahub.interaction_probe import xhs_events
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            n=Notifications()
+            n.add("bot","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",platform="xhs")
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.configure_interaction("bot","likes",True)
+            wb=SimpleNamespace(notifications=n,source=None,stop_event=threading.Event(),logger=Mock())
+            old=xhs_events("likes",{"messageList":[{"id":str(i),"time":now-30,"title":"旧账号"} for i in range(25)]},now)
+            new=xhs_events("likes",{"messageList":[{"id":"new","time":now-1,"title":"新互动"}]},now)
+            save_observation(path,"xhs",99,"likes",200,"messageList",len(old),old)
+            save_observation(path,"xhs",5,"likes",200,"messageList",1,new)
+            with patch("mediahub.catalog.accounts",return_value=[{"id":5,"platform":"xhs","status":"active","nickname":"有效账号"}]),patch("mediahub.notifications.deliver") as send:
+                probe.deliver_optional(wb)
+                probe.deliver_optional(wb)
+                send.assert_called_once()
+                self.assertIn("有效账号",send.call_args.args[1])
+                self.assertIn("新互动",send.call_args.args[1])
+                self.assertNotIn("旧账号",send.call_args.args[1])
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT account_id,state FROM interaction_delivery").fetchall(),[(5,"sent")])
