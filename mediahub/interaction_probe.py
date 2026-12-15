@@ -307,7 +307,7 @@ class InteractionProbe:
                 AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
                 AND (?='' OR e.category=?)"""
             params=(int(time.time())-30*86400,platform,platform,account,account,category,category)
-            offset=max(0,int(offset))
+            offset=max(0,min(2**63-1,int(offset)))
             pending=db.execute("SELECT COUNT(*)"+scope+" AND e.handled_at IS NULL",params).fetchone()[0]
             rows=db.execute("SELECT e.*"+scope+
                 " ORDER BY e.event_time DESC,e.event_id DESC,e.platform,e.account_id LIMIT 101 OFFSET ?",(*params,offset)).fetchall()
