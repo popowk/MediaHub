@@ -249,7 +249,17 @@ class InteractionProbeTest(unittest.TestCase):
                 self.assertEqual(tail["pending"],2198)
                 self.assertEqual(probe.list(None,account="5")["pending"],1099)
                 self.assertEqual(probe.list(None,category="mentions")["pending"],0)
-                self.assertEqual(probe.list(None,offset=10**30)["rows"],[])
+                self.assertEqual(probe.list(None,offset=10**30)["offset"],2100)
+                pending=probe.list(None,state="pending")
+                self.assertEqual((pending["total"],pending["pending"],pending["handled"]),(2198,2198,2))
+                self.assertTrue(all(row["handled_at"] is None for row in pending["rows"]))
+                handled=probe.list(None,state="handled",offset=100)
+                self.assertEqual((handled["total"],handled["offset"],len(handled["rows"])),(2,0,2))
+                self.assertTrue(all(row["handled_at"] is not None for row in handled["rows"]))
+                self.assertEqual(probe.list(None,account="5",state="handled")["total"],1)
+                self.assertEqual(probe.list(None,category="mentions",state="pending",offset=100)["offset"],0)
+                with self.assertRaises(ValueError):
+                    probe.list(None,state="invalid")
             with patch("mediahub.catalog.accounts",return_value=[]):
                 self.assertEqual(probe.list(None)["pending"],0)
                 self.assertEqual(probe.list(None)["rows"],[])
