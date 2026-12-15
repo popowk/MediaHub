@@ -377,6 +377,7 @@ async def collect(mgr,identity):
             # results; historical reconciliation remains the safe fallback.
             owner=checkpoint_owner(mgr,identity,page,self_uid)
             if (owner is not None and success and not limited and checkpoint
+                    and not getattr(owner,"network_failures",0)
                     and all(m["direction"] in ("in","out") for c in result for m in c["messages"])):
                 return CollectionBatch(result,owner,checkpoint,full_at),""
             return result,""

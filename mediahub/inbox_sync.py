@@ -174,7 +174,7 @@ class InboxSync:
             return
         health=public_status(self.path,active)
         signature=tuple(health.get(k) for k in ("state","account_id","reason","last_message",
-                    "native_schema","last_native_row_count","last_native_verified_count","last_identity_pending"))
+                    "native_schema","last_native_row_count","last_native_verified_count","last_identity_pending","network_failures"))
         if signature==self._last_channels_health:
             return
         self._last_channels_health=signature
@@ -184,7 +184,7 @@ class InboxSync:
             heartbeat=health.get("heartbeat"),last_response=health.get("last_response"),
             last_message=health.get("last_message"),native_schema=health.get("native_schema"),
             native_rows=health.get("last_native_row_count"),verified_rows=health.get("last_native_verified_count"),
-            identity_pending=health.get("last_identity_pending"))
+            identity_pending=health.get("last_identity_pending"),network_failures=health.get("network_failures"))
 
     def tick(self,wb):
         self.log_channels_health(wb)
