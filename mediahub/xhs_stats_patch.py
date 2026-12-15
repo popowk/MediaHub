@@ -417,6 +417,21 @@ DETAIL_CREATOR_EDITS = {
 }
 
 
+# Own-work collection repair for the exact pinned CreatorHub revision.
+PATCHES["app/engine/work_sync.py"] = ("c25446fad2df079c5f9f0ad866d4b1ec44db68b0", (
+    ("                if not cli_used and (mode == \"browser\" or (mode == \"hybrid\" and api_error)):",
+     "                if mode == \"browser\" or (mode == \"hybrid\" and api_error):"),
+    ("                if not cli_used:\n                    fresh = [c for c in (parse_comment(rc) for rc in raw)\n                             if c and c[\"comment_id\"] not in known]",
+     "                fresh = [c for c in (parse_comment(rc) for rc in raw)\n                         if c and c[\"comment_id\"] not in known]"),
+    ("                CommentRecord.watch_id == 0,\n                CommentRecord.aweme_id == item_id)).all())",
+     "                CommentRecord.watch_id == 0,\n                CommentRecord.platform == platform,\n                CommentRecord.aweme_id == item_id)).all())"),
+    ("                    CommentRecord.watch_id == 0,\n                    CommentRecord.aweme_id == item_id,\n                    CommentRecord.comment_id == cid)).first()",
+     "                    CommentRecord.watch_id == 0,\n                    CommentRecord.platform == platform,\n                    CommentRecord.aweme_id == item_id,\n                    CommentRecord.comment_id == cid)).first()"),
+    ("            if acc.status == \"invalid\":\n                return {\"ok\": False, \"error\": \"账号登录态已失效\"}",
+     "            if acc.platform != platform:\n                return {\"ok\": False, \"error\": \"作品与登录账号平台不一致\"}\n            if acc.status == \"invalid\":\n                return {\"ok\": False, \"error\": \"账号登录态已失效\"}"),
+))
+
+
 def all_edits(relative):
     return PATCHES[relative][1] + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ()))
 
