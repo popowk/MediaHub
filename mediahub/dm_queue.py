@@ -15,6 +15,7 @@ from .contact_details import clean_nickname, nickname_sql, phone_details
 from .metrics import PLATFORMS
 from .notifications import deliver, beijing_time, account_display, PLATFORM_NAMES, provider_name
 from .diagnostics import describe, display, service_host
+from .interaction_probe import InteractionProbe
 
 
 MERGE_SECONDS=10
@@ -178,6 +179,7 @@ class DMQueue:
                 CREATE INDEX IF NOT EXISTS dm_event_fifo ON dm_delivery(event_time);
                 DROP INDEX IF EXISTS dm_event_time;
                 CREATE INDEX IF NOT EXISTS dm_pending_route_order ON dm_delivery(route_id,event_time) WHERE status='pending';
+                CREATE TABLE IF NOT EXISTS dm_route_pause (route_id TEXT PRIMARY KEY,due INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS dm_cursor (
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
@@ -337,6 +339,9 @@ class DMQueue:
                                     "INSERT OR IGNORE INTO dm_delivery "
                                     "(route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key) VALUES (?,?,?,?,?,?,?,?,?)",
                                     new).rowcount
+                    if new_pause:=db.execute("SELECT due FROM dm_route_pause WHERE route_id=? AND due>?",(route_id,now)).fetchone():
+                        if db.execute("SELECT 1 FROM dm_delivery WHERE route_id=? AND status='pending' AND due_at<? LIMIT 1",(route_id,new_pause[0])).fetchone():
+                            db.execute("UPDATE dm_delivery SET due_at=? WHERE route_id=? AND status='pending' AND due_at<?",(new_pause[0],route_id,new_pause[0]))
                     if cursor is None or last_id!=previous_id:
                         db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
                                    "DO UPDATE SET last_id=max(last_id,excluded.last_id)", (route_id,last_id))
@@ -388,6 +393,10 @@ class DMQueue:
             if not eligible:
                 return {}
             if limit<=0:
+                return {}
+            paused={r[0] for r in db.execute("SELECT route_id FROM dm_route_pause WHERE due>?",(now,))}
+            eligible=[route for route in eligible if route not in paused]
+            if not eligible:
                 return {}
             # Each route contributes at most limit rows. A compound SELECT
             # shares one read snapshot without an explicit idle transaction.
@@ -499,6 +508,8 @@ class DMQueue:
                                    " AND status='pending' ORDER BY event_time,rowid",key).fetchall()
                 # Never send a partially ready group or a stale worker claim.
                 now=int(time.time())
+                if db.execute("SELECT 1 FROM dm_route_pause WHERE route_id=? AND due>?",(r["route_id"],now)).fetchone():
+                    continue
                 if not members or any(m["due_at"]>now for m in members):
                     continue
                 cutoff=now-MAX_NOTICE_AGE
@@ -535,6 +546,7 @@ class DMQueue:
                                (status,reason,due,*key))
                 continue
             status, reason, due = "sent","",0
+            pause_until=None
             sent_at=None
             send_started_at=None
             send_elapsed_ms=None
@@ -552,8 +564,9 @@ class DMQueue:
                 count += len(members)
             except HTTPError as exc:
                 reason = display(describe(exc, provider_name(target), "发送私信提醒", host=service_host(target["url"]), platform=r["platform"], account=r["account"]))
-                if exc.code == 429 and attempts < 4:
-                    status,due = "pending",int(time.time())+min(3600,60*2**(attempts-1))
+                if exc.code == 429:
+                    pause_until=InteractionProbe.retry_due(exc,attempts,int(time.time()))
+                    status,due=("pending",pause_until) if attempts<4 else ("failed",0)
                 else:
                     status = "uncertain" if exc.code>=500 else "failed"
             except Exception as exc:
@@ -561,4 +574,12 @@ class DMQueue:
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE dm_delivery SET status=?,reason=?,due_at=?,sent_at=?,send_started_at=?,send_elapsed_ms=? WHERE "+predicate+" AND status='sending'",
                            (status,reason,due,sent_at,send_started_at,send_elapsed_ms,*key))
+                if pause_until is not None:
+                    aliases={route["route_id"] for route in notifications.routes().values() if route["url"]==target["url"]}
+                    aliases.add(r["route_id"])
+                    db.execute("DELETE FROM dm_route_pause WHERE due<=?",(int(time.time()),))
+                    db.executemany("INSERT INTO dm_route_pause VALUES(?,?) ON CONFLICT(route_id) DO UPDATE SET due=MAX(due,excluded.due)",[(route,pause_until) for route in aliases])
+                    db.executemany("UPDATE dm_delivery SET due_at=MAX(due_at,?) WHERE route_id=? AND status='pending'",[(pause_until,route) for route in aliases])
+            if pause_until is not None:
+                break
         return count
