@@ -62,6 +62,8 @@ class Workbench:
     def __init__(self, source: Path, destination: Path, upstream_port: int, interval: int = 900):
         self.source, self.destination = source, destination
         self.upstream_port = upstream_port
+        import secrets
+        self.exact_reply_token=secrets.token_hex(32)
         self.upstream_status = UpstreamStatus(upstream_port)
         self.interval = interval
         self.store = Store(destination)
@@ -926,7 +928,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"作品评论","保存评论通知设置")
                     self.response({"error":error_text(detail)},500)
                 return
-            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark","/api/comment-inbox/draft"):
+            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark","/api/comment-inbox/draft","/api/comment-inbox/send"):
                 if access.lan:
                     self.response({"error":"评论通知仅限本机访问"},403)
                     return
@@ -941,6 +943,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         result=workbench.comment_inbox.mark(workbench.source,data.get("work_id"),data.get("comment_id"),data.get("handled"))
                     elif parts.path.endswith("/draft"):
                         result=workbench.comment_inbox.draft(workbench.source,data.get("work_id"),data.get("comment_id"),data.get("content"))
+                    elif parts.path.endswith("/send"):
+                        result=workbench.comment_inbox.send_reply(workbench,data.get("work_id"),data.get("comment_id"),data.get("content"),data.get("submission_id"))
                     else:
                         result=workbench.comment_inbox.sync(workbench,data.get("work_id"))
                     self.response(result)
