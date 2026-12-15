@@ -140,6 +140,29 @@ $("network-form").onsubmit=async e=>{e.preventDefault();if(networkBusy||!network
 $("settings-tab-network").onclick=()=>selectSettings("network");
 $("settings-tab-model").onclick=()=>selectSettings("model");$("settings-tab-maintenance").onclick=()=>selectSettings("maintenance");$("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
 let interactionOffset=0,interactionPending=false,interactionRevision=0,interactionSaving=false,interactionRowsSignature=null,interactionMarkPending=false;
+let interactionPageRows=[],interactionSelected=new Set(),interactionBatchError="";
+const interactionKey=x=>JSON.stringify([x.platform,x.account_id,x.event_id]);
+function interactionSelection(){
+ const boxes=[...$("interaction-rows").querySelectorAll("input[data-interaction-key]")];
+ for(const box of boxes){box.checked=interactionSelected.has(box.dataset.interactionKey);box.disabled=interactionMarkPending;}
+ const count=interactionSelected.size,all=$("interaction-select-page");
+ all.checked=boxes.length>0&&count===boxes.length;all.indeterminate=count>0&&count<boxes.length;all.disabled=!boxes.length||interactionMarkPending;
+ $("interaction-selection").textContent="已选"+count+"条";
+ $("interaction-batch-done").disabled=!count||interactionMarkPending;
+ $("interaction-batch-undo").disabled=!count||interactionMarkPending;
+}
+async function interactionBatch(handled){
+ if(interactionMarkPending||interactionPending||interactionSaving)return;
+ const events=interactionPageRows.filter(x=>interactionSelected.has(interactionKey(x))).map(x=>({platform:x.platform,account_id:x.account_id,event_id:x.event_id}));
+ if(!events.length||!confirm((handled?"标记处理":"撤销处理")+"选中的"+events.length+"条互动消息？仅影响本地状态。"))return;
+ interactionMarkPending=true;interactionRevision++;interactionBatchError="";interactionSelection();
+ try{await postJSON("/api/interaction-inbox/mark-batch",{events,handled});interactionSelected.clear();}
+ catch(e){interactionBatchError="批量处理失败："+e.message;}
+ finally{interactionMarkPending=false;interactionRevision++;interactionSelection();interactionLoad();}
+}
+$("interaction-select-page").onchange=()=>{interactionSelected=new Set($("interaction-select-page").checked?interactionPageRows.filter(x=>x.event_id).map(interactionKey):[]);interactionSelection();};
+$("interaction-batch-done").onclick=()=>interactionBatch(true);
+$("interaction-batch-undo").onclick=()=>interactionBatch(false);
 const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"新增关注",notifications:"通知列表",unread_count:"未读数"};
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
@@ -154,11 +177,16 @@ async function interactionLoad(){
   select.value=account;
   if(account&&select.value!==account){interactionOffset=0;interactionRevision++;return;}
   if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
-  const body=$("interaction-rows"),signature=JSON.stringify(data.rows||[]);
+  interactionPageRows=data.rows||[];
+  const currentKeys=new Set(interactionPageRows.map(interactionKey));
+  interactionSelected=new Set([...interactionSelected].filter(k=>currentKeys.has(k)));
+  const body=$("interaction-rows"),signature=JSON.stringify(interactionPageRows);
   if(signature!==interactionRowsSignature){
   interactionRowsSignature=signature;body.replaceChildren();
   for(const x of data.rows||[]){
    tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+   const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);check.setAttribute("aria-label","选择互动消息 "+(x.actor||x.title||""));check.disabled=!x.event_id;check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
+   if(x.event_id){body.lastElementChild.firstElementChild.prepend(check,document.createTextNode(" "));}
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
    button.onclick=async()=>{if(interactionMarkPending)return;interactionMarkPending=true;button.disabled=true;interactionRevision++;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});}catch(e){$("interaction-status").textContent="处理失败："+e.message;}finally{interactionMarkPending=false;button.disabled=false;interactionRevision++;interactionLoad();}};
    td.append(button);
@@ -168,19 +196,20 @@ async function interactionLoad(){
    body.lastElementChild.append(td);
   }
  }
+  interactionSelection();
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,({invalid:"无效响应",rejected:"平台拒绝",unknown:"结构未识别",count_shape:"仅计数",notice_list_v2:"列表结构已识别",notice_list:"列表结构已识别",notices:"列表结构已识别",message_list:"列表结构已识别",messageList:"列表结构已识别"})[x.schema_kind]||"未确认",x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
-  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—");
+  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
  }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
-$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionOffset=0;interactionRevision++;interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionOffset=0;interactionRevision++;interactionLoad();};
-$("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
-$("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionOffset+=100;interactionLoad();}};
+$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;interactionLoad();};
+$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;interactionLoad();};
+$("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
+$("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
