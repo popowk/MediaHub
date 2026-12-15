@@ -39,10 +39,10 @@ async def read_own_comments(service, account_id, identity, state, proxy, item_id
                     max_requests=max(2,min(18,max_scrolls+2)),
                     include_replies=True,stop_cids=known,
                     request_interval=max(1.2,float(getattr(cfg,"xhs_item_gap_seconds",2.0) or 2.0)*0.72))
-                raw=page.get("comments")
+                raw=page.get("comments") if isinstance(page,dict) else None
                 if not isinstance(raw,list) or any(not isinstance(row,dict) for row in raw):
                     # Malformed or ambiguous data is not a valid zero result.
-                    return [],"risk_deferred:小红书评论响应结构异常",source,mode,False
+                    return [],"risk_ambiguous_response:小红书评论响应结构异常",source,mode,False
                 partial=page.get("has_more") is not False
                 fresh=normalized(raw)
                 # Respect genuine empty results and incremental known rows.

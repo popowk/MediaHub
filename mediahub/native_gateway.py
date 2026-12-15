@@ -59,6 +59,8 @@ def safe_dm_defer_reason(value):
         ("账号连续操作后休息中","session_rest"),
         ("网络异常后等待再尝试","network_backoff"),
         ("账号处于平台风险冷却期","cooldown"),
+        ("小红书评论 API 冷却中","cooldown"),
+        ("正在抓取中","already_running"),
         ("账号处于渐进恢复阶段","probe_only"),
         ("恢复探测间隔未到","probe_gap"),
         ("当前处于夜间休眠时段","quiet_hours"),

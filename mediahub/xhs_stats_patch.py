@@ -456,7 +456,11 @@ OWN_COMMENT_EDITS = {
                     self, account_id, identity, state, proxy, item_id, xsec_token, known,
                     fetch_browser=fetch_xhs_comments, flatten=flatten_comments,
                     parse=parse_xhs_comment, classify=classify_platform_error,
-                    hard_categories={RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK})'''),
+                    hard_categories={RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK})
+                if isinstance(error, str) and error.startswith("risk_deferred:"):
+                    return {"ok": True, "skipped": True, "fetched": 0, "added": 0,
+                            "reason": error.split(":", 1)[-1], "source": source,
+                            "configured_mode": configured_mode}'''),
         ('''        fresh: list = []
         error = ""
         source = "browser"

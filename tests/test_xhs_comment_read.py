@@ -45,3 +45,9 @@ class XhsCommentReadTest(unittest.IsolatedAsyncioTestCase):
     async def test_known_frontier_and_partial(self):
         result,api,browser,_=await self.exercise("hybrid",raw={"comments":[{"comment_id":"known"}],"has_more":True},known=["known"])
         self.assertEqual((result,api,browser),(([],"","api","hybrid",True),1,0))
+
+    async def test_malformed_response_is_not_empty_or_browser_fallback(self):
+        for page in ([],{"comments":None},{"comments":["invalid"]}):
+            result,api,browser,_=await self.exercise("hybrid",raw=page)
+            self.assertEqual((api,browser),(1,0))
+            self.assertTrue(result[1].startswith("risk_ambiguous_response:"))
