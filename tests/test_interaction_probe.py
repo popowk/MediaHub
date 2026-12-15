@@ -217,3 +217,39 @@ class InteractionProbeTest(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT content FROM comment_reply_draft WHERE platform='xhs' AND account_id=5 AND item_id='note' AND comment_id='c1'").fetchone(),("谢谢",))
                 self.assertIsNone(db.execute("SELECT handled_at FROM interaction_event").fetchone()[0])
+
+
+    def test_pagination_and_pending_use_active_account_scope_before_limit(self):
+        import time
+        from unittest.mock import patch
+        now=int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            # Inactive accounts have newer events than active ones. The two
+            # active accounts also exceed the old global 2000-row limit.
+            with closing(sqlite3.connect(path)) as db,db:
+                rows=[]
+                for account,count,stamp in ((5,1100,now-100),(6,1100,now-100),(99,2000,now-1)):
+                    rows.extend(("xhs",account,str(i),"likes",stamp,"","liked","","","",stamp if i==0 else None)
+                                for i in range(count))
+                db.executemany("""INSERT INTO interaction_event
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,handled_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",rows)
+            active=[{"id":i,"platform":"xhs","status":"active"} for i in (5,6)]
+            with patch("mediahub.catalog.accounts",return_value=active):
+                first=probe.list(None)
+                self.assertEqual(len(first["rows"]),100)
+                self.assertEqual(first["pending"],2198)
+                self.assertTrue(first["has_more"])
+                self.assertNotIn(99,[r["account_id"] for r in first["rows"]])
+                tail=probe.list(None,offset=2100)
+                self.assertEqual(len(tail["rows"]),100)
+                self.assertFalse(tail["has_more"])
+                self.assertEqual(tail["pending"],2198)
+                self.assertEqual(probe.list(None,account="5")["pending"],1099)
+                self.assertEqual(probe.list(None,category="mentions")["pending"],0)
+                self.assertEqual(probe.list(None,offset=10**30)["rows"],[])
+            with patch("mediahub.catalog.accounts",return_value=[]):
+                self.assertEqual(probe.list(None)["pending"],0)
+                self.assertEqual(probe.list(None)["rows"],[])
