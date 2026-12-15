@@ -837,8 +837,28 @@ def main():
                 page.set_viewport_size({"width":390,"height":844})
                 page.screenshot(path=str(out/"overview-mobile.png"),full_page=True)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "mobile page overflows"
+                comment_text="请问这款摄像头支持4G吗？\n"+"长评论测试"*35
+                page.route("**/api/comment-inbox?*",lambda route:route.fulfill(json={
+                    "available":True,"enabled":False,"accounts":[{"id":1,"platform":"douyin","name":"运营账号 A"}],
+                    "comments":[{"work_id":1,"comment_id":"fixture-comment","item_id":"fixture-work",
+                        "title":"作品标题","account_name":"运营账号 A","platform":"douyin",
+                        "user_nickname":"测试评论人","text":comment_text,"comment_time":1760000000,"status":"pending"}],
+                    "works":[],"has_more":False}))
                 page.locator('.nav-button[data-tab="comments-view"]').click()
                 expect(page.locator("#view-comments-view")).to_be_visible()
+                comment_row=page.locator("#comment-rows .comment-entry").first
+                expect(comment_row.locator("td").first).to_have_text(comment_text)
+                expect(comment_row.locator("td").nth(1)).to_have_text("测试评论人")
+                expect(page.locator(".comment-table th").first).to_have_text("评论内容")
+                expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")
+                assert comment_row.locator(".comment-content").evaluate("(node)=>node.scrollWidth<=node.clientWidth+1"), "comment text overflows"
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "comment mobile page overflows"
+                page.screenshot(path=str(out/"comments-content-first-mobile.png"),full_page=True)
+                page.set_viewport_size({"width":1280,"height":900})
+                expect(comment_row.locator(".comment-content")).to_be_visible()
+                assert comment_row.locator(".comment-content").bounding_box()["x"] < comment_row.locator(".comment-work").bounding_box()["x"]
+                page.screenshot(path=str(out/"comments-content-first-desktop.png"),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
                 expect(page.locator("#location-title")).to_have_text("评论管理")
                 expect(page.locator("#view-notify-view")).not_to_be_visible()
                 expect(page.locator("#view-inbox-view")).not_to_be_visible()
