@@ -289,7 +289,7 @@ def task_detail(logger,task,stage,**fields):
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return
     data={"task":task,"stage":stage}
-    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures"):
+    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes"):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
@@ -306,6 +306,8 @@ def task_detail(logger,task,stage,**fields):
         ("defer_reason",("kind_gap","operation_pacing","network_backoff","cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing","auth_required","proxy_unavailable","manual_review_required","busy","already_running","unknown")),
         ("exit_reason",("rotation","receiver_stopped","superseded","eof","oversized","exception","cancelled","local_refused","invalid_response","unknown","disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","network_error","page_crashed","local_read_error")),
         ("native_schema",("missing_msg_list","valid_msg_list")),
+        ("traffic_save_status",("saved","failed")),
+        ("traffic_reason",("play_observed","read_observed","exposure_only","no_read_fields","creator_not_authorized","creator_fetch_error","creator_no_notes","not_attempted")),
         ("native_status",("connected","reconnecting","unknown")),
         ("failure_code",("missing_identity","auth_required","verification_required","empty_feed","rate_limited","timeout","network_error","browser_error","unknown")),
         ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled","running","pending","stopped","observing","waiting","stale","no_active_accounts","draft","doing","done")),
@@ -326,6 +328,6 @@ def runtime_detail(logger, *, version=None, revision=None, patches=None):
         allowed=("applied","already_fixed","skipped_missing_or_unsafe","skipped_unrecognized_source","skipped_changed_source","failed","unknown")
         data["patches"]={key: value if isinstance(value,str) and value in allowed else "unknown"
                          for key,value in patches.items()
-                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws")}
+                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws","xhs_creator_fetcher","xhs_account_works")}
     if data:
         logger.info("runtime detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))
