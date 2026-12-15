@@ -260,7 +260,7 @@ class AccountSync:
             if not pending and not due:
                 return
             progress=tasks(wb.upstream_port)
-            if pending and self.reconcile(progress,now):
+            if pending and self.reconcile(progress,now,wb.logger):
                 wb.refresh()
             if due:
                 account=next((a for a in accounts if a["id"]==due["account_id"]),None)
