@@ -23,7 +23,9 @@ class Logs:
                 continue
         return [p for _,p in sorted(found,key=lambda item:item[0])]
 
-    def read(self, query="", level="", limit=300):
+    def read(self, query="", level="", limit=300, mode="all"):
+        if mode not in ("all","normal","detail"):
+            raise ValueError("invalid log mode")
         if level not in ("","INFO","WARNING","ERROR"):
             raise ValueError("invalid log level")
         needle = query[:200].casefold()
@@ -43,6 +45,11 @@ class Logs:
             except OSError:
                 continue
             for line in reversed(lines):
+                diagnostic = bool(re.search(r" (?:INFO|WARNING|ERROR) (?:detail |failure |HTTP trace |CreatorHub inbox sync )",line))
+                if mode == "detail" and not diagnostic:
+                    continue
+                if mode == "normal" and re.search(r" (?:INFO|WARNING|ERROR) detail ",line):
+                    continue
                 if needle and needle not in line.casefold():
                     continue
                 if level and f" {level} " not in line:
