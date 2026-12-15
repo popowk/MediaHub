@@ -104,6 +104,7 @@ class Workbench:
         self.notify_lock = threading.Lock()
         self.notify_wake = threading.Event()
         self.comment_notify_wake = threading.Event()
+        self.interaction_notify_wake = threading.Event()
         self.stop_event = threading.Event()
         self.state = {"status": "waiting", "time": None}
         self.logger = logging.getLogger("mediahub.workbench")
@@ -122,12 +123,13 @@ class Workbench:
         self.inbox_worker = threading.Thread(target=self.inbox_loop, daemon=True)
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
-        self.comment_notify_worker = threading.Thread(target=self.comment_notification_loop,daemon=True)
+        self.comment_notify_worker = threading.Thread(target=self.comment_notification_loop,daemon=True,name="comment-webhook")
+        self.interaction_notify_worker = threading.Thread(target=self.interaction_notification_loop,daemon=True,name="interaction-webhook")
         self.notify_scan_worker = threading.Thread(target=self.notification_scan_loop, daemon=True)
 
     def start_workers(self):
         """Start every background service for both desktop and standalone entrypoints."""
-        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
             worker.start()
 
     def stop_workers(self):
@@ -136,10 +138,11 @@ class Workbench:
         self.notify_wake.set()
         self.notify_scan_wake.set()
         self.comment_notify_wake.set()
+        self.interaction_notify_wake.set()
         self.inbox_realtime.shutdown()
 
     def join_workers(self):
-        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
             worker.join(timeout=3)
 
     def refresh(self):
@@ -193,6 +196,7 @@ class Workbench:
             try:
                 if self.interaction_probe.tick(self.logger) is True:
                     self.comment_notify_wake.set()
+                    self.interaction_notify_wake.set()
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             self.stop_event.wait(5)
@@ -268,27 +272,30 @@ class Workbench:
             self.notify_scan_wake.wait(0.75)
 
     def comment_notification_loop(self):
+        self._event_delivery_loop(self.comment_notify_wake,self.comment_notifications.tick,
+                                  "作品评论","评论通知检查","comment_delivery")
+
+    def interaction_notification_loop(self):
+        self._event_delivery_loop(self.interaction_notify_wake,self.interaction_probe.deliver_optional,
+                                  "互动通知","互动通知发送检查","interaction_delivery")
+
+    def _event_delivery_loop(self,wake,deliver_batch,component,operation,task):
+        """Separate wake events and bounded batches keep slow sends isolated."""
         while not self.stop_event.is_set():
-            self.comment_notify_wake.clear()
+            wake.clear()
             started=time.monotonic()
             exhausted=False
             try:
-                exhausted=self.comment_notifications.tick(self) is True
+                exhausted=deliver_batch(self) is True
             except Exception as exc:
-                detail=log_error(self.logger,exc,"作品评论","评论通知检查")
-                task_detail(self.logger,"comment_delivery","failed",incident=detail.get("incident"),state="uncertain",
+                detail=log_error(self.logger,exc,component,operation)
+                task_detail(self.logger,task,"failed",incident=detail.get("incident"),state="uncertain",
                             elapsed_ms=round((time.monotonic()-started)*1000))
-            try:
-                exhausted=(self.interaction_probe.deliver_optional(self) is True) or exhausted
-            except Exception as exc:
-                detail=log_error(self.logger,exc,"互动通知","互动通知发送检查")
-                task_detail(self.logger,"interaction_delivery","failed",incident=detail.get("incident"),state="uncertain")
             if self.stop_event.wait(1):
                 break
-            # A full batch can leave queued comments. Recheck after a bounded
-            # fifteen-second interval rather than delaying every five notices
-            # by thirty seconds. Fresh collection events still wake the scan.
-            self.comment_notify_wake.wait(14 if exhausted else 29)
+            # A full batch can leave queued events. Fresh collection also wakes
+            # each relevant worker independently, including native comments.
+            wake.wait(14 if exhausted else 29)
 
     def notification_loop(self):
         # Serialize external sends, but never block the local scanner.
@@ -869,6 +876,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
                     self.response(workbench.interaction_probe.configure(data.get("enabled")))
+                    workbench.interaction_notify_wake.set()
+                    workbench.comment_notify_wake.set()
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
@@ -884,7 +893,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
                     self.response(workbench.notifications.configure_interaction(data.get("name"),data.get("category"),data.get("enabled")))
-                    workbench.comment_notify_wake.set()
+                    workbench.interaction_notify_wake.set()
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
