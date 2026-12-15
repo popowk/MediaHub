@@ -798,6 +798,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 if access.lan:
                     self.response({"error":"评论通知仅限本机访问"},403)
                     return
+                data=None
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
