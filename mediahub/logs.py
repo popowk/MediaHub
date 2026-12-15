@@ -74,7 +74,8 @@ class Logs:
                             event=json.loads(line[failure_marker+len(" ERROR failure "):])
                         except (ValueError,TypeError):
                             continue
-                        if not isinstance(event,dict) or event.get("incident") not in incidents:
+                        incident=event.get("incident") if isinstance(event,dict) else None
+                        if not isinstance(incident,str) or incident not in incidents:
                             continue
                 if needle and needle not in line.casefold():
                     continue
