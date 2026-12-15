@@ -273,7 +273,7 @@ def main(root):
     assert b'"type": "receiver_status"' in repaired
     assert b"on_status=on_status" in repaired
     import tempfile
-    from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing
+    from bootstrap import repair_dm_channels_reply,repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_mac_windowing,repair_dm_stream_limit
     target=root/"app/engine/action_jobs.py"
     with tempfile.TemporaryDirectory() as tmp:
         copy=Path(tmp)/"app/engine/action_jobs.py"
@@ -290,7 +290,7 @@ def main(root):
         assert repair_dm_channels_reply(Path(tmp))=="skipped_unrecognized_source"
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)
-        for relative,repairs in (("app/api/messages.py",(repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname)),
+        for relative,repairs in (("app/api/messages.py",(repair_dm_scope,repair_dm_history,repair_dm_channels,repair_dm_nickname,repair_dm_stream_limit)),
                                  ("app/windowing.py",(repair_mac_windowing,))):
             copy=base/relative
             copy.parent.mkdir(parents=True,exist_ok=True)
@@ -307,6 +307,16 @@ def main(root):
                 assert b'platform == "shipinhao" and mediahub_channels' in source
                 assert b"async def _execute_dm_sync()" in source
                 assert b"mode = effective_mode" in source
+                cls=ast.parse(source)
+                register=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="_register_dm_stream")
+                ns={"asyncio":asyncio,"_ACTIVE_DM_STREAMS":{},"_MAX_DM_STREAMS_PER_CLIENT":2}
+                exec(compile(ast.Module(body=[register],type_ignores=[]),"<stream-limit>","exec"),ns)
+                for key,count in (("127.0.0.1|MediaHub-Background-DM/1",3),("127.0.0.1|browser",2)):
+                    events=[ns["_register_dm_stream"](key,i) for i in (2,4,6)]
+                    assert sum(not e.is_set() for e in events)==count
+                    fourth=ns["_register_dm_stream"](key,8)
+                    assert not fourth.is_set()
+                    assert events[0].is_set()
     print("Native XHS, message API, macOS and video-channel compatibility verified")
 
 

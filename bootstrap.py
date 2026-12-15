@@ -114,11 +114,17 @@ DM_V013_NICKNAME_NEW = _indent_dm(DM_NICKNAME_NEW)
 DM_V013_NICKNAME_LOOP_OLD = _indent_dm(DM_NICKNAME_LOOP_OLD)
 DM_V013_NICKNAME_LOOP_NEW = _indent_dm(DM_NICKNAME_LOOP_NEW)
 
+DM_STREAM_LIMIT_OLD = b"    while len(kept) > _MAX_DM_STREAMS_PER_CLIENT:\n"
+DM_STREAM_LIMIT_NEW = (b'    # MediaHub has three bounded background slots; preserve the default browser cap.\n'
+    b'    limit = 3 if client_key == "127.0.0.1|MediaHub-Background-DM/1" else _MAX_DM_STREAMS_PER_CLIENT\n'
+    b'    while len(kept) > limit:\n')
+
 def current_dm_edits():
     return ((DM_V013_SIGNATURE_OLD,DM_V013_SIGNATURE_NEW),
             (DM_V013_CHANNEL_GATE_OLD,DM_V013_CHANNEL_GATE_NEW),
             (DM_V013_CHANNELS_OLD,DM_V013_CHANNELS_NEW),
             (DM_HISTORY_OLD,DM_HISTORY_NEW),
+            (DM_STREAM_LIMIT_OLD,DM_STREAM_LIMIT_NEW),
             (DM_V013_NICKNAME_OLD,DM_V013_NICKNAME_NEW),
             (DM_V013_NICKNAME_LOOP_OLD,DM_V013_NICKNAME_LOOP_NEW))
 
@@ -305,6 +311,9 @@ def repair_dm_history(source: Path) -> str:
 def repair_dm_channels(source: Path) -> str:
     return repair_current_dm(source, current_dm_edits()[:3])
 
+def repair_dm_stream_limit(source: Path) -> str:
+    return repair_current_dm(source, ((DM_STREAM_LIMIT_OLD,DM_STREAM_LIMIT_NEW),))
+
 def repair_dm_nickname(source: Path) -> str:
     return repair_current_dm(source, current_dm_edits()[-2:])
 
@@ -424,6 +433,8 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
                                 channels_result=repair_dm_channels(source)
                                 workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
+                                stream_limit_result=repair_dm_stream_limit(source)
+                                workbench.logger.info("CreatorHub background DM stream limit repair: %s",stream_limit_result)
                                 nickname_result=repair_dm_nickname(source)
                                 workbench.logger.info("CreatorHub DM nickname retention: %s",nickname_result)
                                 from mediahub.xhs_realtime_patch import repair_xhs_realtime
