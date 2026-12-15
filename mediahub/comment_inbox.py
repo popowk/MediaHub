@@ -256,6 +256,7 @@ class CommentInbox:
         if type(work_id) is not int or work_id<=0:
             raise ValueError("无效作品")
         if not self.gate.acquire(blocking=False):
+            task_detail(wb.logger,"comment_collect","deferred",work_id=work_id,state="busy")
             return {"state":"busy"}
         try:
             rows=catalog.rows(wb.source,WORK_SQL+" AND w.id=? AND a.status='active'",("", "",work_id))
@@ -279,6 +280,7 @@ class CommentInbox:
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
                            (*key,now+3600,row[1] if row else None,"uncertain"))
             if wb.stop_event.is_set():
+                task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
                 return {"state":"unavailable"}
             task_detail(wb.logger,"comment_collect","dispatch",**context)
             try:
