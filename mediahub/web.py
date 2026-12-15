@@ -614,7 +614,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if access.lan and mode=="all":
                         mode="normal"
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
-                                                2000 if parts.path.endswith("/export") else 300,mode=mode)
+                                                2000 if parts.path.endswith("/export") else 300,mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
