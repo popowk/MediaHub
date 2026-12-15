@@ -130,6 +130,7 @@ class InteractionProbe:
         self.path=Path(path)
         self.seen={}
         self.next_tick=0.0
+        self.next_maintenance=0.0
         self.event_signature=None
         self.route_offset=0
         with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
@@ -151,6 +152,14 @@ class InteractionProbe:
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 count INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(platform,account_id,category))""")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
+            db.execute("CREATE INDEX IF NOT EXISTS interaction_account_recent ON interaction_event(platform,account_id,event_time DESC)")
+            db.execute("CREATE TABLE IF NOT EXISTS interaction_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO interaction_revision SELECT 1,CASE WHEN EXISTS(SELECT 1 FROM interaction_event) THEN 1 ELSE 0 END")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS interaction_revision_insert AFTER INSERT ON interaction_event
+                BEGIN UPDATE interaction_revision SET revision=revision+1 WHERE id=1; END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS interaction_revision_enrich AFTER UPDATE OF comment_id ON interaction_event
+                WHEN OLD.comment_id<>NEW.comment_id
+                BEGIN UPDATE interaction_revision SET revision=revision+1 WHERE id=1; END""")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_comment ON interaction_event(platform,account_id,note_id,comment_id)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
             db.execute("INSERT OR IGNORE INTO interaction_config VALUES(1,0)")
@@ -409,21 +418,31 @@ class InteractionProbe:
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
 
+    def maintain(self):
+        """Age out idle stores as well as busy accounts, at most hourly."""
+        now=int(time.time())
+        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
+                if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
+                    db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
+
     def tick(self,logger):
         if time.monotonic()<self.next_tick:
             return
         self.next_tick=time.monotonic()+15
+        if time.monotonic()>=self.next_maintenance:
+            self.maintain()
+            self.next_maintenance=time.monotonic()+3600
         # Only the Workbench process owns its rotating log. Log changed
         # observations and keep response bodies out of exported diagnostics.
         with closing(sqlite3.connect(self.path,timeout=.2)) as db:
             rows=db.execute("SELECT platform,account_id,category,http_status,schema_kind,rows_count,stamp FROM interaction_probe WHERE stamp>=? ORDER BY stamp DESC LIMIT 500",(int(time.time())-7*86400,)).fetchall()
-            # Row IDs may be reused after retention deletes, so include newest
-            # event time and count. This is only a wake hint; claims remain
-            # authoritative and periodic reconciliation still runs.
-            signature=tuple(db.execute("SELECT COALESCE(MAX(rowid),0),COALESCE(MAX(event_time),0),COUNT(*) FROM interaction_event").fetchone())
+            # A transactionally maintained revision avoids a full-table scan
+            # on every idle tick and also notices newly verified comment IDs.
+            signature=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
             enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
-        changed=bool(enabled and enabled[0] and signature[2] and signature!=self.event_signature)
-        self.event_signature=signature
+        changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
+        self.event_signature=signature if enabled and enabled[0] else None
         active=set()
         for platform,account,category,status,schema,count,stamp in rows:
             key=(platform,account,category)
@@ -569,15 +588,16 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                     rows_count=excluded.rows_count,stamp=excluded.stamp""",
                     (platform,account,category,status,schema,count,int(time.time())))
             if platform=="xhs" and status in (None,200) and events:
+                before=db.total_changes
                 db.executemany("""INSERT INTO interaction_event
                     (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
                     comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''""",
                                [(platform,account,*event) for event in events[:500]])
-                db.execute("DELETE FROM interaction_event WHERE event_time<?",(int(time.time())-30*86400,))
-                db.execute("""DELETE FROM interaction_event WHERE rowid IN (
-                    SELECT rowid FROM interaction_event WHERE platform=? AND account_id=?
-                    ORDER BY event_time DESC,rowid DESC LIMIT -1 OFFSET 2000)""",(platform,account))
+                if db.total_changes!=before:
+                    db.execute("""DELETE FROM interaction_event WHERE rowid IN (
+                        SELECT rowid FROM interaction_event WHERE platform=? AND account_id=?
+                        ORDER BY event_time DESC,rowid DESC LIMIT -1 OFFSET 2000)""",(platform,account))
         return True
     except (OSError,ValueError,sqlite3.Error):
         return False
