@@ -320,6 +320,27 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
             self.assertEqual(result["totals"]["impressions"]["end"],29)
             self.assertIsNone(result["totals"]["plays"]["end"])
 
+    def test_sparse_duplicate_rows_keep_observed_traffic_and_engagement(self):
+        from mediahub.xhs_stats_patch import creator_detail_note,creator_work
+        ident="a"*24
+        url="https://creator.xiaohongshu.com/api/galaxy/creator/datacenter/note/base?note_id="+ident
+        detail=creator_detail_note(url,{"success":True,"code":0,"data":{
+            "note_info":{"id":ident},"like_count":7,"comment_count":0,
+            "viewData":[],"fansData":[]}},ident)
+        self.assertEqual(creator_work(detail)["like_count"],7)
+        self.assertEqual(creator_work({"noteId":ident,"likes":"暂无",
+                                      "stats":{"like_count":9}})["like_count"],9)
+        async def fetcher(*args,**kwargs):
+            return [{"noteId":ident,"videoPlayCount":12,"viewCount":18},detail,
+                    {"noteId":ident,"title":"sparse"}],""
+        seen={}
+        rows=asyncio.run(enrich_xhs_work_metrics([{"item_id":ident}],fetcher,object(),object(),
+            creator_login=True,observations=seen))
+        self.assertEqual(seen[ident][1],{"plays":12,"reads":18})
+        self.assertEqual(rows[0]["like_count"],7)
+        self.assertEqual(rows[0]["comment_count"],0)
+        self.assertEqual(rows[0]["play_count"],12)
+
     def test_next_note_selected_after_prior_observation(self):
         from mediahub.xhs_stats_patch import detail_candidates
         a,b="a"*24,"b"*24

@@ -575,11 +575,14 @@ def creator_work(note):
         value=first(*keys)
         if isinstance(value,str) and value.strip():
             work[field]=value[:500]
-    for field,keys in (("like_count",("likes","likeCount","liked_count")),
+    for field,keys in (("like_count",("likes","likeCount","liked_count","like_count")),
                        ("comment_count",("comments_count","commentCount","comment_count")),
                        ("collect_count",("collected_count","collectCount","collect_count")),
                        ("share_count",("shared_count","shareCount","share_count"))):
-        value=_xhs_metric_count(first(*keys))
+        # An unavailable placeholder at the outer scope must not mask
+        # an explicit count in the authenticated nested note/stat scope.
+        value=next((count for scope in scopes for key in keys
+                    if (count:=_xhs_metric_count(scope.get(key))) is not None),None)
         if value is not None:
             work[field]=value
     stamp=_xhs_metric_count(first("createTime","create_time","publishTime","postTime","post_time","time"))
@@ -955,7 +958,7 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
             continue
         ident = note_id(note)
         if ident:
-            by_id[ident] = note
+            by_id[ident] = merge_creator_note(by_id.get(ident),note)
     if allow_creator_only:
         existing={str(work.get("item_id") or "") for work in items}
         items=list(items)
@@ -974,7 +977,9 @@ async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,
         if not note:
             continue
         values = note_metrics(note)
-        if note.get("_mediahub_detail_status")=="explicit_counts":
+        # A verified detail response can contain engagement totals even
+        # when traffic totals are absent. Do not discard those observations.
+        if note.get("_mediahub_detail_status") in ("explicit_counts","empty_series","unmapped_series"):
             for field in ("like_count","comment_count","collect_count","share_count"):
                 count=_xhs_metric_count(note.get(field))
                 if count is not None:
