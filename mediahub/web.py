@@ -608,6 +608,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if access.lan and mode=="detail":
                         self.response({"error":"详细日志仅限本机访问"},403)
                         return
+                    if access.lan and mode=="all":
+                        mode="normal"
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
                                                 2000 if parts.path.endswith("/export") else 300,mode=mode)
                     if parts.path.endswith("/export"):
