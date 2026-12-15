@@ -5,7 +5,7 @@ import time
 
 from .comment_inbox import WORK_SQL
 from .notifications import deliver,beijing_time,PLATFORM_NAMES
-from .diagnostics import record
+from .diagnostics import record, task_detail
 
 
 class CommentNotifications:
@@ -113,6 +113,7 @@ class CommentNotifications:
                     record(wb.logger,exc,"作品评论","通知发送结果未确认")
                 finally:
                     elapsed=round((time.monotonic()-started)*1000)
+                    task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],state=state,elapsed_ms=elapsed,delay_seconds=max(0,round(time.time()-c["create_time"])))
                     with closing(self.connect()) as db,db:
                         db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?
                             WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
