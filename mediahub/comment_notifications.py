@@ -99,7 +99,7 @@ class CommentNotifications:
                     c.comment_id,c.text,c.user_nickname,c.create_time,c.id AS source_id,
                     ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
                                        ORDER BY c.create_time DESC,c.id DESC) AS rn
-                    FROM ("""+WORK_SQL+""") w JOIN commentrecord c
+                    FROM ("""+WORK_SQL+""" AND a.status='active') w JOIN commentrecord c
                     ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
                     WHERE c.comment_id<>'' AND c.create_time>=? AND c.create_time<=?
                     AND (?='' OR CAST(w.account_id AS TEXT)=?)
