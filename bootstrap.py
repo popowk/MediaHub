@@ -402,6 +402,8 @@ def main() -> int:
                 if upstream_port==args.analytics_port:
                     raise RuntimeError("internal port conflicts with workbench")
             workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, upstream_port)
+            from mediahub.exact_comment_reply import TOKEN_ENV
+            env[TOKEN_ENV]=workbench.exact_reply_token
             workbench.upstream_status.managed = True
             with network_servers(workbench,args.analytics_port) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -461,6 +463,9 @@ def main() -> int:
                                              "xhs_creator_fetcher":xhs_stats_result.get("app/browser/xhs_fetcher.py"),
                                              "xhs_account_works":xhs_stats_result.get("app/api/account_works.py"),
                                              "interaction_probe":interaction_result})
+                                from mediahub.exact_comment_reply_patch import repair as repair_exact_reply
+                                exact_reply_result=repair_exact_reply(source)
+                                workbench.logger.info("CreatorHub exact comment reply adapter: %s",exact_reply_result)
                                 reply_result=repair_dm_channels_reply(source)
                                 workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
                                 if sys.platform=="darwin":
