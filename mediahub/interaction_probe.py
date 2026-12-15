@@ -603,6 +603,7 @@ def attach(context,identity):
             return
         detach(context)
         pending=set()
+        last_overflow={}
         active=True
         resident_task=None
         def is_active():
@@ -670,9 +671,12 @@ def attach(context,identity):
                 if not capture_enabled(path):
                     return
                 if len(pending)>=MAX_PENDING:
+                    # Bound diagnostic writes under a burst of responses.
+                    now=time.monotonic()
                     status=response.status
-                    if type(status) is int and 100<=status<=599:
-                        save_observation(path,platform,account,category,status,"backlog",None)
+                    if type(status) is int and 100<=status<=599 and now-last_overflow.get(category,-60)>=30:
+                        if save_observation(path,platform,account,category,status,"backlog",None):
+                            last_overflow[category]=now
                     return
                 task=asyncio.create_task(read(response,category))
                 pending.add(task)
