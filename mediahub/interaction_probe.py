@@ -429,7 +429,7 @@ class InteractionProbe:
             key=(platform,account,category)
             if platform not in ENDPOINTS or category not in ENDPOINTS[platform].values() or type(account) is not int or account<=0:
                 continue
-            if schema not in ("invalid","rejected","unknown","notice_list_v2","notice_list","notices","message_list","messageList","count_shape"):
+            if schema not in ("invalid","rejected","unknown","notice_list_v2","notice_list","notices","message_list","messageList","count_shape","oversized","read_timeout","read_error","backlog"):
                 continue
             if type(status) is not int or not 100<=status<=599 or (count is not None and (type(count) is not int or not 0<=count<=100000)):
                 continue
@@ -618,31 +618,44 @@ def attach(context,identity):
         # Restrict the source to native top-level first-party pages in this
         # account-owned context. Do not inspect arbitrary third-party responses.
         async def read(response,category):
+            status=None
             try:
                 status=response.status
                 events=[]
+                if type(status) is not int or not 100<=status<=599:
+                    return
                 if status!=200:
                     schema,count="rejected",None
                 else:
-                    size=await response.header_value("content-length")
-                    if size and int(size)>MAX_BYTES:
-                        return
-                    raw=await asyncio.wait_for(response.body(),timeout=4)
-                    if len(raw)>MAX_BYTES:
-                        return
-                    payload=json.loads(raw)
-                    schema,count=describe(payload)
-                    if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
-                        events=xhs_events(category,payload)
+                    size=await asyncio.wait_for(response.header_value("content-length"),timeout=2)
+                    if size and size.isdecimal() and int(size)>MAX_BYTES:
+                        schema,count="oversized",None
+                    else:
+                        raw=await asyncio.wait_for(response.body(),timeout=4)
+                        if len(raw)>MAX_BYTES:
+                            schema,count="oversized",None
+                        else:
+                            try:
+                                payload=json.loads(raw)
+                            except (ValueError,UnicodeError,RecursionError):
+                                schema,count="invalid",None
+                            else:
+                                schema,count=describe(payload)
+                                if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
+                                    events=xhs_events(category,payload)
                 if active:
                     save_observation(path,platform,account,category,status,schema,count,events)
-            except (Exception,):
-                return
+            except asyncio.TimeoutError:
+                if active and type(status) is int and 100<=status<=599:
+                    save_observation(path,platform,account,category,status,"read_timeout",None)
+            except Exception:
+                if active and type(status) is int and 100<=status<=599:
+                    save_observation(path,platform,account,category,status,"read_error",None)
 
         def receive(response):
             try:
                 category=classify(platform,response.url)
-                if not active or category is None or len(pending)>=MAX_PENDING:
+                if not active or category is None:
                     return
                 req=response.request
                 if req.method!="GET" or req.resource_type not in ("fetch","xhr"):
@@ -655,6 +668,11 @@ def attach(context,identity):
                     return
                 # Avoid reading response bodies entirely when disabled.
                 if not capture_enabled(path):
+                    return
+                if len(pending)>=MAX_PENDING:
+                    status=response.status
+                    if type(status) is int and 100<=status<=599:
+                        save_observation(path,platform,account,category,status,"backlog",None)
                     return
                 task=asyncio.create_task(read(response,category))
                 pending.add(task)
