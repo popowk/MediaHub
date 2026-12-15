@@ -159,12 +159,27 @@ class InteractionProbe:
                 category TEXT NOT NULL,target TEXT NOT NULL,stamp INTEGER NOT NULL,state TEXT NOT NULL,
                 PRIMARY KEY(route_id,platform,account_id,event_id))""")
             columns={r[1] for r in db.execute("PRAGMA table_info(interaction_delivery)")}
-            for name,kind in (("attempts","INTEGER NOT NULL DEFAULT 1"),("next_attempt","INTEGER"),("finished_at","REAL"),("elapsed_ms","INTEGER")):
+            for name,kind in (("attempts","INTEGER NOT NULL DEFAULT 1"),("next_attempt","INTEGER"),("finished_at","REAL"),("elapsed_ms","INTEGER"),("event_time","INTEGER")):
                 if name not in columns:
                     db.execute("ALTER TABLE interaction_delivery ADD COLUMN "+name+" "+kind)
             db.execute("CREATE INDEX IF NOT EXISTS interaction_delivery_stamp ON interaction_delivery(stamp DESC)")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_route_pause(
                 route_id TEXT PRIMARY KEY,due INTEGER NOT NULL)""")
+
+    def delivery_history(self):
+        """Bounded metadata-only history, independent of current account status."""
+        cutoff=int(time.time())-7*86400
+        with closing(sqlite3.connect(self.path,timeout=2)) as db:
+            db.row_factory=sqlite3.Row
+            rows=[dict(r) for r in db.execute("""SELECT d.target,d.platform,d.account_id,d.category,d.state,d.stamp,d.finished_at,
+                d.attempts,d.next_attempt,d.elapsed_ms,COALESCE(d.event_time,e.event_time) AS event_time
+                FROM interaction_delivery d LEFT JOIN interaction_event e ON e.platform=d.platform
+                AND e.account_id=d.account_id AND e.event_id=d.event_id
+                WHERE d.stamp>=? ORDER BY d.stamp DESC,d.rowid DESC LIMIT 100""",(cutoff,))]
+            counts=dict(db.execute("SELECT state,COUNT(*) FROM interaction_delivery WHERE stamp>=? GROUP BY state",(cutoff,)).fetchall())
+        for row in rows:
+            row["delay_seconds"]=max(0,round((row["finished_at"] or row["stamp"])-row["event_time"])) if row["event_time"] is not None else None
+        return {"rows":rows,**{state:counts.get(state,0) for state in ("sent","retry","failed","uncertain")}}
 
     @staticmethod
     def retry_due(exc,attempt,now):
@@ -248,8 +263,8 @@ class InteractionProbe:
                     if not enabled or not enabled[0]:
                         return False
                     claimed=db.execute("""INSERT INTO interaction_delivery
-                        (route_id,platform,account_id,event_id,category,target,stamp,state,attempts)
-                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1 FROM interaction_event
+                        (route_id,platform,account_id,event_id,category,target,stamp,state,attempts,event_time)
+                        SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1,event_time FROM interaction_event
                         WHERE platform=? AND account_id=? AND event_id=? AND category=? AND handled_at IS NULL
                         ON CONFLICT(route_id,platform,account_id,event_id) DO UPDATE SET
                         state='uncertain',attempts=interaction_delivery.attempts+1,next_attempt=NULL
