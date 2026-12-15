@@ -58,3 +58,35 @@ class AccessLogsTest(unittest.TestCase):
         p=launch_plist(root,"python3")
         self.assertEqual(p["ProgramArguments"],["python3",str(root/"launch.py"),"--tray","--no-open"])
         self.assertTrue(p["RunAtLoad"])
+
+    def test_detailed_log_filter_and_redacted_fields(self):
+        import json
+        from unittest.mock import Mock
+        from mediahub.diagnostics import task_detail
+        logger=Mock()
+        task_detail(logger,"comment_collect","finished",platform="douyin",account_id=1,
+                    work_id=7,elapsed_ms=123,fetched=2,added=1,source="api",state="collected",
+                    cookie="secret-cookie",token="secret-token",body="customer text",http_status=200)
+        args=logger.info.call_args.args
+        data=json.loads(args[1])
+        self.assertEqual(data,{"task":"comment_collect","stage":"finished","account_id":1,
+            "work_id":7,"elapsed_ms":123,"fetched":2,"added":1,"http_status":200,
+            "platform":"douyin","source":"api","state":"collected"})
+        self.assertNotIn("secret",args[1])
+        logger.reset_mock()
+        task_detail(logger,"comment_collect","finished",source="secret-token",elapsed_ms=True)
+        self.assertEqual(json.loads(logger.info.call_args.args[1]),{"task":"comment_collect","stage":"finished"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            normal="2026 INFO sync done"
+            detail="2026 INFO detail "+args[1]
+            failure='2026 ERROR failure {"incident":"abc"}'
+            trace='2026 WARNING HTTP trace {"status":502}'
+            (root/"workbench.log").write_text("\n".join((normal,detail,failure,trace))+"\n",encoding="utf-8")
+            logs=Logs(root)
+            self.assertEqual(logs.read(mode="normal"),[trace,failure,normal])
+            self.assertEqual(logs.read(mode="detail"),[trace,failure,detail])
+            self.assertEqual(logs.read("douyin","INFO",mode="detail"),[detail])
+            self.assertEqual(logs.read(mode="all"),[trace,failure,detail,normal])
+            with self.assertRaises(ValueError):
+                logs.read(mode="invalid")
