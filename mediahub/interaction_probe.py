@@ -407,13 +407,29 @@ class InteractionProbe:
             db.execute("BEGIN IMMEDIATE")
             changed=0
             stamp=int(time.time()) if handled else None
+            from .comment_inbox import WORK_SQL,set_comment_handled
+            selected=[]
             for key in sorted(keys):
-                row=db.execute("SELECT handled_at FROM interaction_event WHERE platform=? AND account_id=? AND event_id=?",key).fetchone()
+                row=db.execute("""SELECT handled_at,category,note_id,comment_id,body FROM interaction_event
+                    WHERE platform=? AND account_id=? AND event_id=?""",key).fetchone()
                 if row is None:
                     raise ValueError("互动消息不存在，请刷新后重试")
-                if (row[0] is not None)==handled:
-                    continue
-                changed+=db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",(stamp,*key)).rowcount
+                selected.append((key,row))
+            shared=set()
+            has_history=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_inbox_handled'").fetchone())
+            for key,row in selected:
+                platform,account,_=key
+                if (has_history and source is not None and platform=="xhs" and row[1]=="mentions"
+                        and row[2] and row[3] and row[4]):
+                    works=catalog.rows(source,WORK_SQL+" AND a.status='active' AND w.account_id=? AND w.item_id=?",
+                                       (platform,platform,account,row[2]))
+                    if len(works)==1:
+                        shared.add((platform,account,row[2],row[3]))
+                if (row[0] is not None)!=handled:
+                    db.execute("UPDATE interaction_event SET handled_at=? WHERE platform=? AND account_id=? AND event_id=?",(stamp,*key))
+                    changed+=1
+            for comment_key in sorted(shared):
+                set_comment_handled(db,comment_key,handled,stamp if handled else int(time.time()))
         return {"handled":handled,"selected":len(keys),"changed":changed}
 
     def draft(self,source,platform,account,event_id,content=None):
@@ -682,6 +698,16 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                     comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''""",
                                [(platform,account,*event) for event in events[:500]])
                 if db.total_changes!=before:
+                    # Later native observations of an already handled own-work
+                    # comment inherit its verified local handling state.
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_inbox_handled'").fetchone():
+                        db.execute("""UPDATE interaction_event AS e SET handled_at=(
+                            SELECT CAST(h.handled_at AS INTEGER) FROM comment_inbox_handled h
+                            WHERE h.platform=e.platform AND h.account_id=e.account_id AND h.item_id=e.note_id AND h.comment_id=e.comment_id)
+                            WHERE e.platform=? AND e.account_id=? AND e.category='mentions'
+                            AND e.comment_id<>'' AND e.note_id<>'' AND e.handled_at IS NULL
+                            AND EXISTS(SELECT 1 FROM comment_inbox_handled h WHERE h.platform=e.platform
+                            AND h.account_id=e.account_id AND h.item_id=e.note_id AND h.comment_id=e.comment_id)""",(platform,account))
                     db.execute("""DELETE FROM interaction_event WHERE rowid IN (
                         SELECT rowid FROM interaction_event WHERE platform=? AND account_id=?
                         ORDER BY event_time DESC,rowid DESC LIMIT -1 OFFSET 2000)""",(platform,account))
