@@ -171,14 +171,17 @@ class Workbench:
                 self.inbox_realtime.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","私信实时监听")
+                task_detail(self.logger,"dm_realtime","failed",state="uncertain")
             try:
                 self.inbox_sync.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时私信同步")
+                task_detail(self.logger,"dm_collect","failed",state="uncertain")
             try:
                 self.comment_inbox.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","作品评论接收")
+                task_detail(self.logger,"comment_collect","failed",state="failed")
             self.stop_event.wait(5)
 
     def loop(self):
@@ -194,6 +197,7 @@ class Workbench:
                 self.account_sync.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","定时作品同步")
+                task_detail(self.logger,"work_sync","failed",state="uncertain")
             if time.monotonic() >= next_prune:
                 try:
                     self.logs.prune()
@@ -226,14 +230,19 @@ class Workbench:
         while not self.stop_event.is_set():
             self.notify_scan_wake.clear()
             try:
+                scan_started=time.monotonic()
                 added=self.dm_queue.scan(self.source,self.notifications,skip_unchanged=True,merge_window=MERGE_SECONDS)
                 self.notify_scan_status={"last_ok":int(time.time()),"error":False}
+                if added:
+                    task_detail(self.logger,"dm_queue_scan","finished",state="collected",
+                                queued=added,elapsed_ms=round((time.monotonic()-scan_started)*1000))
                 if added:
                     self.logger.info("dm queued=%d",added)
                     self.notify_wake.set()
             except Exception as exc:
                 self.notify_scan_status={**self.notify_scan_status,"error":True}
                 log_error(self.logger,exc,"私信通知","扫描通知队列",stage="后台任务")
+                task_detail(self.logger,"dm_queue_scan","failed",state="uncertain")
             # Bound bursts to four scans/second. An event arriving during a
             # scan is retained until the next pass. Otherwise check local
             # file changes every second, including with the browser closed.
@@ -243,10 +252,13 @@ class Workbench:
 
     def comment_notification_loop(self):
         while not self.stop_event.is_set():
+            started=time.monotonic()
             try:
                 self.comment_notifications.tick(self)
             except Exception as exc:
                 log_error(self.logger,exc,"作品评论","评论通知检查")
+                task_detail(self.logger,"comment_delivery","failed",state="uncertain",
+                            elapsed_ms=round((time.monotonic()-started)*1000))
             self.stop_event.wait(30)
 
     def notification_loop(self):
@@ -266,6 +278,8 @@ class Workbench:
                             task_detail(self.logger,"dm_delivery","finished",sent=sent,state="finished",elapsed_ms=round((time.monotonic()-started)*1000))
                     except Exception as exc:
                         log_error(self.logger,exc,"私信通知","处理通知队列",stage="后台任务")
+                        task_detail(self.logger,"dm_delivery","failed",state="uncertain",
+                                    elapsed_ms=round((time.monotonic()-started)*1000))
                     if not self.stop_event.is_set() and time.monotonic()>=next_alert:
                         next_alert=time.monotonic()+30
                         try:
@@ -611,7 +625,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if access.lan and mode=="all":
                         mode="normal"
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
-                                                2000 if parts.path.endswith("/export") else 300,mode=mode)
+                                                2000 if parts.path.endswith("/export") else 300,mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
                     else:
