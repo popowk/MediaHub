@@ -33,9 +33,15 @@ class AccessLogsTest(unittest.TestCase):
             old=root/"workbench.log.1"
             old.write_text("old",encoding="utf-8")
             os.utime(old,(1,1))
+            deep=root/"workbench.log.12"
+            deep.write_text("2026 ERROR deep rotation",encoding="utf-8")
+            ignored=root/"workbench.log.21"
+            ignored.write_text("must not be read",encoding="utf-8")
             (root/"secret.txt").write_text("secret",encoding="utf-8")
             logs=Logs(root)
             self.assertEqual(logs.read("abc","ERROR"),["2026 ERROR incident=abc"])
+            self.assertEqual(logs.read("deep","ERROR"),["2026 ERROR deep rotation"])
+            self.assertNotIn(ignored,logs.files())
             self.assertEqual(logs.prune(),1)
             self.assertTrue(active.exists())
             self.assertTrue((root/"secret.txt").exists())
