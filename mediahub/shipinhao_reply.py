@@ -14,6 +14,24 @@ SEND_URL=ORIGIN+"/cgi-bin/mmfinderassistant-bin/private-msg/send-private-msg"
 UNCERTAIN="write_uncertain:视频号发送结果未确认，请先核对原版会话，勿重复发送"
 
 
+def acknowledged(raw):
+    """Recognize explicit zero business codes, never HTTP-only success."""
+    if not isinstance(raw,dict):
+        return False
+    containers=[raw]
+    data=raw.get("data")
+    if isinstance(data,dict):
+        containers.append(data)
+    for envelope in tuple(containers):
+        if "baseResp" in envelope:
+            base=envelope["baseResp"]
+            if not isinstance(base,dict):
+                return False
+            containers.append(base)
+    codes=[obj[key] for obj in containers for key in ("errCode","errcode") if key in obj]
+    return bool(codes) and all((type(code) is int and code==0) or (type(code) is str and code=="0") for code in codes)
+
+
 async def send_text(mgr, identity, session_id, peer_uid, text, on_submit):
     if not identifier(session_id) or not identifier(peer_uid) or not isinstance(text,str) or not 1<=len(text.strip())<=500:
         return False,"invalid_target:视频号会话或回复内容无效"
@@ -63,11 +81,7 @@ async def send_text(mgr, identity, session_id, peer_uid, text, on_submit):
             if not isinstance(raw,dict):
                 return False,UNCERTAIN
             # Require explicit business success, not merely an HTTP 2xx.
-            code=raw.get("errCode")
-            data=raw.get("data")
-            base=data.get("baseResp",{}) if isinstance(data,dict) else {}
-            if (type(code) is int and code==0 and isinstance(base,dict)
-                    and base.get("errcode",base.get("errCode",0)) in (0,"0",None)):
+            if acknowledged(raw):
                 return True,""
             return False,UNCERTAIN
     except ReadError as exc:
