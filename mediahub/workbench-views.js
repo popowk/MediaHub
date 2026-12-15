@@ -4,7 +4,7 @@ function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform
 function commentLink(w){const a=el("a","打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
-let commentSummaryPending=false;
+let commentSummaryPending=false,commentOffset=0;
 async function commentSummaryRefresh(){
  if(!networkConfigurable||commentSummaryPending)return;commentSummaryPending=true;
  try{const data=await request("/api/comment-inbox/summary");const badge=$("comment-nav-pending");const n=data.available&&Number.isInteger(data.pending)?Math.max(0,data.pending):0;setChanged(badge,"textContent",n>999?"999+":String(n));setChanged(badge,"hidden",n===0);}
@@ -15,19 +15,22 @@ window.addEventListener("online",commentSummaryRefresh);
 
 async function commentsLoad(){
  if(commentsPending||commentsBusy)return;
- const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,seq=++commentsGeneration;
+ const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,offset=commentOffset,seq=++commentsGeneration;
  commentsPending=true;
- const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value;
+ const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&offset===commentOffset;
  try{
   if(!networkConfigurable){$("comment-status").textContent="仅本机可管理评论通知";return;}
-  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account}));
+  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,offset:String(offset)}));
   if(seq!==commentsGeneration||!current())return;
   const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
   if(account!==$("comment-account").value)return;
   $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
   const box=$("comment-rows"),works=$("comment-works");box.replaceChildren();works.replaceChildren();
-  const rows=(data.comments||[]).filter(c=>!filter||c.status===filter);
+  const rows=data.comments||[];
+  if(!rows.length&&offset>0){commentOffset=Math.max(0,offset-200);return;}
+  $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
+  $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
   for(const c of rows){
    const row=tr(box,[commentTime(c.comment_time),(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),c.user_nickname||"未知评论人",c.text||"非文本评论",commentHandling[c.status]||"历史",""]);
    const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button","回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
@@ -38,7 +41,7 @@ async function commentsLoad(){
    const sync=el("button","同步评论");sync.type="button";sync.disabled=w.next_due>Date.now()/1000;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
   }
   const pending=(data.comments||[]).filter(c=>c.status==="pending").length;
-  $("comment-status").textContent=data.available?"近期 "+data.comments.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
+  $("comment-status").textContent=data.available?"本页 "+rows.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
  }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
 }
@@ -83,7 +86,7 @@ async function commentMark(c,handled){
  finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
 }
 async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();$("comment-status").textContent=message;}}
-$("comment-platform").onchange=()=>{$("comment-account").value="";commentsLoad();};$("comment-account").onchange=commentsLoad;$("comment-state").onchange=commentsLoad;$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
+$("comment-platform").onchange=()=>{$("comment-account").value="";commentOffset=0;commentsLoad();};$("comment-account").onchange=$("comment-state").onchange=()=>{commentOffset=0;commentsLoad();};$("comment-prev").onclick=()=>{if(commentsPending||commentsBusy)return;commentOffset=Math.max(0,commentOffset-200);commentsLoad();};$("comment-next").onclick=()=>{if(commentsPending||commentsBusy)return;commentOffset+=200;commentsLoad();};$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
 let commentDeliveryPending=false;
 async function commentDeliveryLoad(){
  if(commentDeliveryPending||!networkConfigurable)return;
