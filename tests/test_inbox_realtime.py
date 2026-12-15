@@ -1,4 +1,5 @@
 import tempfile
+import json
 import threading
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ class InboxRealtimeTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path=Path(tmp.name)/"notifications.sqlite"
         self.wb=SimpleNamespace(upstream_port=12345,source=Path(tmp.name)/"upstream.sqlite",
-                                stop_event=threading.Event(),upstream_status=Mock())
+                                stop_event=threading.Event(),upstream_status=Mock(),logger=Mock())
         self.wb.upstream_status.status.return_value={"ready":True}
 
     def test_settings_persist_and_disabled_stops_worker(self):
@@ -47,6 +48,14 @@ class InboxRealtimeTest(unittest.TestCase):
                 task.run(self.wb,1,threading.Event())
                 self.assertEqual([c.args[1] for c in states.call_args_list],
                                  ["connecting","subscribed","receiving","fallback"])
+            details=[json.loads(call.args[1]) for call in self.wb.logger.info.call_args_list
+                     if call.args and call.args[0]=="detail %s"]
+            self.assertTrue(any(d.get("task")=="dm_realtime" and d.get("stage")=="dispatch" for d in details))
+            self.assertTrue(any(d.get("task")=="dm_realtime" and d.get("state")=="subscribed" for d in details))
+            final=next(d for d in details if d.get("task")=="dm_realtime" and d.get("state")=="fallback")
+            self.assertEqual(final["events"],1)
+            self.assertIn("elapsed_ms",final)
+            self.assertNotIn("private-message",json.dumps(details))
             wake.assert_called_once_with()
             self.assertNotIn("private-message",str(task.public()))
             self.assertIn("last_event",task.public()["accounts"][0])
