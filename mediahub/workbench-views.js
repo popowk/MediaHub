@@ -257,8 +257,8 @@ async function openXhsNotificationPage(account,button){
  interactionOpenNotice={account,message:"正在打开小红书账号浏览器…"};
  try{
   const r=await postJSON("/api/interaction-inbox/open-xhs-notifications",{account_id:account});
-  const messages={logged_out:"账号浏览器已打开，请在小红书主站确认登录后点通知分类。",verification:"请在打开的账号浏览器完成平台验证，再点通知分类。"};
-  interactionOpenNotice={account,message:messages[r.login_state]||"已打开账号浏览器，请点要接收的通知分类，并保持页面打开。"};
+  const messages={logged_out:"账号浏览器已打开，请在小红书主站确认登录后点通知分类。",verification:"请在打开的账号浏览器完成平台验证，再点通知分类。",unconfirmed:"打开请求已发出，但未确认登录或到达通知页。请检查运行 MediaHub 的电脑上的账号浏览器。"};
+  interactionOpenNotice={account,message:messages[r.login_state]||"账号浏览器已响应，正等采集器确认通知页。可在该浏览器选择通知分类。"};
  }catch(e){interactionOpenNotice={account,message:e.message};}
  finally{interactionOpenBusy=false;button.disabled=false;interactionLoad();}
 }
@@ -280,6 +280,7 @@ async function interactionLoad(){
    if(!x||(x.platform!=="douyin"&&x.platform!=="xhs")||(platform&&x.platform!==platform))return [];
    const li=document.createElement("li");
    li.textContent=(platforms[x.platform]||x.platform)+" · "+interactionSourceHint(x.platform,x.state);
+   if(x.platform==="xhs"&&data.enabled&&!networkConfigurable&&["resident_page_missing","not_observed","count_only"].includes(x.state))li.append(" 当前是局域网页面，请在运行 MediaHub 的电脑上打开通知页。");
    if(x.platform==="xhs"&&data.enabled&&networkConfigurable){
     const target=xhsNotificationAccount(data.accounts,account);
     if(["resident_page_missing","not_observed","count_only"].includes(x.state)){

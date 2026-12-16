@@ -781,6 +781,18 @@ def notification_socket(url):
         return False
 
 
+def resident_pages(context):
+    """Prioritize exact notification tabs before limiting first-party work."""
+    eligible=[]
+    for page in reversed(context.pages):
+        try:
+            if not page.is_closed() and count_page(page.url):
+                eligible.append(page)
+        except Exception:
+            continue
+    return sorted(eligible,key=lambda page:not notification_page(page.url))[:12]
+
+
 class ResidentSignal:
     """Observe only already-open first-party connections; never send frames."""
     def __init__(self,path,active):
@@ -822,6 +834,14 @@ class ResidentSignal:
         page.on("close",closed)
         self.pages[page]=(socket_seen,closed)
 
+    def refresh_pages(self,pages):
+        desired=set(pages)
+        for page in list(self.pages):
+            if page not in desired:
+                self.remove_page(page)
+        for page in pages:
+            self.attach_page(page)
+
     @staticmethod
     def remove(target,name,handler):
         try:
@@ -861,7 +881,7 @@ async def sample_resident(context,path,account,active,seen):
     notification_nonempty=False
     total_rows=0
     explore_seen=False
-    pages=sorted(list(context.pages)[:12],key=lambda page:not notification_page(page.url))
+    pages=resident_pages(context)
     for page in pages:
         if not active():
             return
@@ -988,6 +1008,7 @@ def attach(context,identity):
             reason="poll"
             while active:
                 try:
+                    signal.refresh_pages(resident_pages(context))
                     result=await sample_resident(context,path,account,is_active,seen)
                     if active and result is not None:
                         save_resident_status(path,account,result[0],reason,result[1],signal.signals,len(signal.sockets))
@@ -1100,8 +1121,7 @@ def attach(context,identity):
         if platform=="xhs":
             signal=ResidentSignal(path,is_active)
             context.on("page",signal.attach_page)
-            for page in list(context.pages)[:12]:
-                signal.attach_page(page)
+            signal.refresh_pages(resident_pages(context))
             resident_task=asyncio.create_task(resident_loop())
     except Exception:
         # Diagnostic observer failure never affects the platform workflow.
