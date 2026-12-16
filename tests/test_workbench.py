@@ -80,6 +80,9 @@ assert.equal(catalogTraffic({platform:"xhs",media_type:"video",observed_reads:42
 assert.equal(catalogTraffic({platform:"xhs",observed_plays:0,observed_reads:42}),"0 播放 / 42 阅读");
 assert.equal(catalogTraffic({platform:"douyin",play_count:10}),"10");
 assert.equal(reportTraffic({platform:"xhs",metrics:{plays:{end:10}}},true)[0],"10 播放");
-assert.equal(reportTraffic({platform:"xhs",metrics:{plays:{end:0},reads:{end:42}}},true)[0],"0 播放 / 42 阅读");
+assert.deepEqual(reportTraffic({platform:"xhs",metrics:{plays:{end:0},reads:{end:42},impressions:{end:100}}},true),["0 播放 / 42 观看/阅读 / 100 曝光","— 播放 / — 观看/阅读 / — 曝光","播放：已观测 / 观看/阅读：已观测 / 曝光：已观测"]);
+assert.deepEqual(reportTraffic({platform:"xhs",metrics:{impressions:{end:100,delta:20,status:"observed"}}},false),["100 曝光","20 曝光","播放：未提供 / 曝光：已观测"]);
+assert.deepEqual(reportTraffic({platform:"xhs",metrics:{reads:{end:42},plays:{end:null}}},true),["42 观看/阅读","— 观看/阅读","播放：未提供 / 观看/阅读：已观测"]);
+assert.deepEqual(reportTraffic({platform:"douyin",metrics:{plays:{end:0}}},true),["0","—","已观测"]);
 '''
         subprocess.run([node,"-e",script],check=True)
