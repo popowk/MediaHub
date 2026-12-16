@@ -54,7 +54,21 @@ async function commentsLoad(){
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
 }
 let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
-function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-done"])$(id).disabled=busy;}
+const commentReplyKeys=new Set();
+function replyTargetKey(t){return JSON.stringify([t.platform,t.account_id,t.item_id,t.comment_id]);}
+function displayReplyStatus(t,status){
+ const button=$("comment-draft-send"),key=replyTargetKey(t);
+ if(status==="done"||status==="uncertain")commentReplyKeys.add(key);
+ button.hidden=!canSendExactComment(t)||status==="done";
+ button.textContent=commentReplyKeys.has(key)?"查询发送结果":"发送回复";
+ $("comment-draft-status").textContent=status==="done"?"已确认发送成功。":commentReplyKeys.has(key)?"暂未确认发送结果，请核对平台。查询不会重新发送。":canSendExactComment(t)?"精确回复仅支持已配置 API 通道，请核对账号及评论。":"请核对平台登录账号及对应评论，再手动发送回复。";
+}
+function canSendExactComment(t){
+ if(!t||t.event_id)return false;
+ const pattern=t.platform==="douyin"?/^[1-9][0-9]{0,31}$/:t.platform==="xhs"?/^[a-f0-9]{24}$/:null;
+ return !!pattern&&pattern.test(t.item_id)&&pattern.test(t.comment_id);
+}
+function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-send","comment-draft-done"])$(id).disabled=busy;}
 function commentDraftRequest(c,content){
  const native=!!c.event_id;
  const payload=native?{platform:c.platform,account_id:c.account_id,event_id:c.event_id}:{work_id:c.work_id,comment_id:c.comment_id};
@@ -74,7 +88,7 @@ async function openCommentDraft(c){
   target.firstElementChild.classList.add("comment-draft-text");
   target.lastElementChild.classList.add("comment-draft-meta");
   $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
-  $("comment-draft-status").textContent="请核对平台登录账号及对应评论，再手动发送回复。";
+  displayReplyStatus(t,result.reply_status);
   $("comment-reply-panel").scrollIntoView({block:"nearest"});
  }catch(e){$(c.event_id?"interaction-status":"comment-status").textContent="打开回复失败："+e.message;}
  finally{commentDraftControls(false);}
@@ -89,6 +103,35 @@ async function saveCommentDraft(){
 $("comment-draft-close").onclick=()=>{if(commentDraftTarget&&$("comment-draft-content").value!==commentDraftTarget.saved&&!confirm("关闭未保存的草稿？"))return;commentDraftTarget=null;$("comment-reply-panel").hidden=true;};
 $("comment-draft-save").onclick=saveCommentDraft;
 $("comment-draft-copy").onclick=async()=>{const content=$("comment-draft-content").value;if(!content.trim())return;try{await navigator.clipboard.writeText(content);$("comment-draft-status").textContent="已复制，请到平台粘贴回复。";}catch(_){$("comment-draft-content").focus();$("comment-draft-content").select();$("comment-draft-status").textContent="请使用系统复制快捷键。";}};
+$("comment-draft-send").onclick=async()=>{
+ const t=commentDraftTarget;
+ if(commentDraftBusy||!canSendExactComment(t))return;
+ const key=replyTargetKey(t);
+ if(commentReplyKeys.has(key)){
+  commentDraftControls(true);
+  try{
+   const check=await commentDraftRequest(t);
+   if(replyTargetKey(check.target)!==key)throw Error("评论归属已变化");
+   displayReplyStatus(t,check.reply_status);
+  }catch(e){$("comment-draft-status").textContent="查询失败："+e.message;}
+  finally{commentDraftControls(false);}
+  return;
+ }
+ const content=$("comment-draft-content").value.trim();
+ if(!content||Array.from(content).length>500){$("comment-draft-status").textContent="请输入1至500字符。";return;}
+ if(!confirm("确认使用 "+t.account_name+" 回复该条"+platforms[t.platform]+"评论？"))return;
+ const receipt={id:crypto.randomUUID().replaceAll("-","")};
+ commentReplyKeys.add(key);
+ displayReplyStatus(t,"uncertain");
+ commentDraftControls(true);
+ $("comment-draft-status").textContent="正在提交并核对结果…";
+ try{
+  const result=await postJSON("/api/comment-inbox/send",{work_id:t.work_id,comment_id:t.comment_id,content,submission_id:receipt.id});
+  if(result.status==="done"){displayReplyStatus(t,"done");$("comment-draft-status").textContent="发送成功，已标记处理。";await commentsLoad();commentSummaryRefresh();}
+  else $("comment-draft-status").textContent=result.message||"发送结果未确认，请在平台核对，勿重复发送。";
+ }catch(e){$("comment-draft-status").textContent="未确认发送结果："+e.message+"；请在平台核对。";}
+ finally{commentDraftControls(false);}
+};
 $("comment-draft-done").onclick=async()=>{
  if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
  const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);

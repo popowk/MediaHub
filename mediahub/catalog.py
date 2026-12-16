@@ -176,13 +176,18 @@ def upstream_error_reason(exc):
         pass
     return ""
 
-def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key=None):
+def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key=None, reply_token=None):
     # No arbitrary URLs, external requests, redirects, or inherited proxy settings.
     headers={"Accept":"application/json"}
     if idempotency_key is not None:
         if not re.fullmatch(r"[a-f0-9]{32}",idempotency_key):
             raise ValueError("invalid submission key")
         headers["Idempotency-Key"]=idempotency_key
+    if reply_token is not None:
+        from .exact_comment_reply import ROUTE,TOKEN_HEADER
+        if path!=ROUTE or method!="POST" or not isinstance(reply_token,str) or not re.fullmatch(r"[a-f0-9]{64}",reply_token):
+            raise ValueError("invalid private reply bridge")
+        headers[TOKEN_HEADER]=reply_token
     if payload is not None:
         headers["Content-Type"]="application/json"
     req=Request(f"http://127.0.0.1:{int(port)}"+path,

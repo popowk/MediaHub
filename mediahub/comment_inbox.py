@@ -264,7 +264,71 @@ class CommentInbox:
                 else:
                     db.execute("DELETE FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
-        return {"target":c,"draft":row[0] if row else ""}
+        result={"target":c,"draft":row[0] if row else ""}
+        if content is None and c["platform"] in ("douyin","xhs"):
+            result["reply_status"]=self.reply_status(source,c)
+        return result
+
+    @staticmethod
+    def reply_status(source,c):
+        """Read the native reservation only. Never create or execute a task."""
+        import json
+        from datetime import datetime
+        from .exact_comment_reply import MARKER,platform_id,reservation_key,digest_value
+        platform=c.get("platform","douyin")
+        if not platform_id(platform,c["item_id"]) or not platform_id(platform,c["comment_id"]):
+            return "unsupported"
+        try:
+            rows=catalog.rows(source,"SELECT response_json FROM tasksubmission WHERE digest=? AND scope=?",
+                (reservation_key(c["item_id"],c["comment_id"],platform),"mediahub-exact-target-v1"))
+            if not rows:
+                return "none"
+            receipt=json.loads(rows[0]["response_json"])
+            if not isinstance(receipt,dict) or receipt.get("platform","douyin")!=platform or any(receipt.get(k)!=c[k] for k in
+                    ("account_id","work_id","item_id","comment_id")):
+                return "uncertain"
+            tasks=catalog.rows(source,"SELECT content,created_at,status,result FROM commenttask "
+                "WHERE id=? AND platform=? AND content_source=? AND account_id=? "
+                "AND aweme_id=? AND target_comment_id=?",
+                (receipt["id"],platform,MARKER,c["account_id"],c["item_id"],c["comment_id"]))
+            if tasks:
+                t=tasks[0]
+                if (t["status"]=="done" and platform_id(platform,t["result"])
+                        and datetime.fromisoformat(t["created_at"]).isoformat()==receipt["created_at"]
+                        and digest_value(t["content"])==receipt["content_hash"]):
+                    return "done"
+        except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError):
+            pass
+        return "uncertain"
+
+    def send_reply(self,wb,work_id,comment_id,content,submission_id):
+        """Explicit local request; an ambiguous result never marks a comment handled."""
+        import re
+        from .exact_comment_reply import ROUTE,platform_id
+        if not isinstance(content,str) or not 1<=len(content.strip())<=500:
+            raise ValueError("回复内容须为1至500字符")
+        if not isinstance(submission_id,str) or not re.fullmatch(r"[a-f0-9]{32}",submission_id):
+            raise ValueError("缺少有效的回复提交编号")
+        target=self.target(wb.source,work_id,comment_id)
+        if not platform_id(target["platform"],target["item_id"]) or not platform_id(target["platform"],comment_id):
+            raise ValueError("仅支持已核实评论 ID 的抖音或小红书自有作品")
+        if not wb.upstream_status.status().get("ready"):
+            raise ValueError("CreatorHub 尚未就绪")
+        # The upstream persists a receipt before writing. Repeating the same
+        # submission ID can read its result, never repeat the platform write.
+        try:
+            result=catalog.call(wb.upstream_port,ROUTE,{"work_id":work_id,"comment_id":comment_id,
+                "content":content.strip()},timeout=90,idempotency_key=submission_id,reply_token=wb.exact_reply_token)
+        except Exception as exc:
+            record(wb.logger,exc,"CreatorHub","精确评论回复")
+            return {"status":"uncertain","message":"未取得明确发送结果，请在平台核对。勿重复发送。"}
+        if (not isinstance(result,dict) or type(result.get("task_id")) is not int
+                or result["task_id"]<=0 or result.get("status")!="done"
+                or not platform_id(target["platform"],result.get("reply_id"))):
+            return {"status":"uncertain","message":"未取得明确发送凭证，请在平台核对。勿重复发送。"}
+        with closing(self.connect()) as db,db:
+            set_comment_handled(db,self.key(target),True,time.time())
+        return {"status":"done","task_id":result["task_id"],"reply_id":result["reply_id"]}
 
     def mark(self,source,work_id,comment_id,handled):
         if type(handled) is not bool:
