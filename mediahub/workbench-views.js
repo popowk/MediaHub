@@ -245,6 +245,23 @@ function interactionSourceHint(platform,state){
  };
  return types[state]||"尚未确认来源状态。";
 }
+let interactionOpenBusy=false,interactionOpenNotice=null;
+function xhsNotificationAccount(accounts,selected){
+ const candidates=(Array.isArray(accounts)?accounts:[]).filter(a=>a?.platform==="xhs"&&Number.isSafeInteger(a.id)&&a.id>0);
+ const matches=selected?candidates.filter(a=>String(a.id)===selected):candidates;
+ return matches.length===1?matches[0].id:null;
+}
+async function openXhsNotificationPage(account,button){
+ if(interactionOpenBusy||!networkConfigurable||!upstreamReady)return;
+ interactionOpenBusy=true;button.disabled=true;
+ interactionOpenNotice={account,message:"正在打开小红书账号浏览器…"};
+ try{
+  const r=await postJSON("/api/interaction-inbox/open-xhs-notifications",{account_id:account});
+  const messages={logged_out:"账号浏览器已打开，请在小红书主站确认登录后点通知分类。",verification:"请在打开的账号浏览器完成平台验证，再点通知分类。"};
+  interactionOpenNotice={account,message:messages[r.login_state]||"已打开账号浏览器，请点要接收的通知分类，并保持页面打开。"};
+ }catch(e){interactionOpenNotice={account,message:e.message};}
+ finally{interactionOpenBusy=false;button.disabled=false;interactionLoad();}
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
@@ -263,6 +280,18 @@ async function interactionLoad(){
    if(!x||(x.platform!=="douyin"&&x.platform!=="xhs")||(platform&&x.platform!==platform))return [];
    const li=document.createElement("li");
    li.textContent=(platforms[x.platform]||x.platform)+" · "+interactionSourceHint(x.platform,x.state);
+   if(x.platform==="xhs"&&data.enabled&&networkConfigurable){
+    const target=xhsNotificationAccount(data.accounts,account);
+    if(["resident_page_missing","not_observed","count_only"].includes(x.state)){
+     if(target){
+      const button=el("button","打开小红书通知");
+      button.type="button";button.disabled=interactionOpenBusy||!upstreamReady;
+      button.onclick=()=>openXhsNotificationPage(target,button);
+      li.append(" ",button);
+     }else if(!account)li.append(" 有多个账号时，请先选择一个小红书账号。");
+    }
+    if(target&&interactionOpenNotice?.account===target)li.append(" ",el("span",interactionOpenNotice.message,"muted"));
+   }
    return [li];
   }));
   if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
