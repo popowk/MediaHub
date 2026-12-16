@@ -201,7 +201,16 @@ def main(root):
             assert transform_logout_wake(guarded,sha,edits,relative)==(None,"already_fixed")
             assert transform_logout_wake(guarded+b"\n# changed\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
             assert transform_logout_wake(priority.replace(b"\n",b"\r\n"),sha,edits,relative)==(guarded.replace(b"\n",b"\r\n"),"applied")
-            asyncio.run(test_logout_suspends_pending_wake(guarded))
+            from mediahub.xhs_realtime_patch import transform_chat_badge_wake
+            badge,state=transform_chat_badge_wake(guarded,sha,edits,relative)
+            assert state=="applied",state
+            assert transform_chat_badge_wake(raw,sha,edits,relative)==(badge,"applied")
+            assert transform_chat_badge_wake(badge,sha,edits,relative)==(None,"already_fixed")
+            assert transform_chat_badge_wake(guarded.replace(b"\n",b"\r\n"),sha,edits,relative)==(badge.replace(b"\n",b"\r\n"),"applied")
+            compile(badge,relative,"exec")
+            assert b"if unread_increased or frontier_advanced:" in badge
+            assert b"unread_increased = native_chat_unread_edge(cache, rows)" in badge
+            asyncio.run(test_logout_suspends_pending_wake(badge))
             asyncio.run(test_push_interrupts_idle_reconnect(guarded))
             asyncio.run(test_coalescing(guarded))
         else:

@@ -306,11 +306,22 @@ LOGOUT_WAKE_EDITS = [
 ]
 
 
+CHAT_BADGE_WAKE_EDITS = [
+    [
+        '                    if old is not None and any(v > old.get(k, 0) for k, v in frontier.items()):\n',
+        '                    from mediahub.xhs_unread import native_chat_unread_edge\n'
+        '                    unread_increased = native_chat_unread_edge(cache, rows)\n'
+        '                    frontier_advanced = old is not None and any(v > old.get(k, 0) for k, v in frontier.items())\n'
+        '                    if unread_increased or frontier_advanced:\n',
+    ],
+]
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else (), CHAT_BADGE_WAKE_EDITS if engine else ())
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
@@ -328,6 +339,10 @@ def transform_wake_priority(raw, original_sha, edits, relative):
 
 def transform_logout_wake(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 9)
+
+
+def transform_chat_badge_wake(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 10)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -378,7 +393,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_logout_wake(raw, original_sha, edits, relative)
+        changed, status = transform_chat_badge_wake(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:

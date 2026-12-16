@@ -118,3 +118,26 @@ class PartialHistoryTest(__import__("unittest").TestCase):
         assert verified_partial_history(variants,100,105,"peer","self")==[valid]
         assert verified_partial_history(variants,100,105,"peer","")==[]
         assert verified_partial_history(variants,100,105,"peer","peer")==[]
+
+class NativeChatUnreadEdgeTest(unittest.TestCase):
+    def test_stale_or_absent_frontier_still_wakes_exactly_once(self):
+        from mediahub.xhs_unread import native_chat_unread_edge
+        cache={}
+        self.assertFalse(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":0,"max_store_id":7}]))
+        self.assertTrue(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":"1","max_store_id":7}]))
+        self.assertFalse(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":1}]))
+        self.assertFalse(native_chat_unread_edge(cache,[{"chat_id":"A","max_store_id":7}]))
+        self.assertFalse(native_chat_unread_edge(cache,[]))
+        self.assertFalse(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":1}]))
+        self.assertFalse(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":0}]))
+        self.assertTrue(native_chat_unread_edge(cache,[{"chat_id":"A","unread_count":1}]))
+
+    def test_rejects_ambiguous_invalid_group_and_identityless_counts(self):
+        from mediahub.xhs_unread import native_chat_unread_edge
+        cache={}
+        self.assertFalse(native_chat_unread_edge(cache,[
+            {"chat_id":"A","unread_count":1},{"chat_id":"A","unread_count":2},
+            {"unread_count":5},{"chat_id":"B","unread_count":True},
+            {"chat_id":"G","unread_count":1,"is_group_chat":True},
+        ]))
+        self.assertEqual(cache["native_chat_unread"],{})
