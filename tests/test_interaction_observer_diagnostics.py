@@ -175,3 +175,47 @@ class InteractionObserverDiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(logger.info.call_count,1)
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_event").fetchone()[0],0)
+
+    async def test_notification_page_not_dropped_after_twelve_unrelated_tabs(self):
+        from mediahub.interaction_probe import ResidentSignal, resident_pages, sample_resident
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            probe=InteractionProbe(path)
+            probe.configure(True)
+            def open_page(url,data=None):
+                page=Context()
+                page.url=url
+                page.is_closed=lambda: False
+                page.evaluate=AsyncMock(return_value=data or {})
+                return page
+            foreign=[open_page("https://www.xiaohongshu.com.invalid/notification") for _ in range(18)]
+            explore=[open_page("https://www.xiaohongshu.com/explore") for _ in range(15)]
+            actual=open_page("https://www.xiaohongshu.com/notification",{"likes":{"messageList":[]}})
+            context=Context()
+            context.pages=foreign+explore+[actual]
+            chosen=resident_pages(context)
+            self.assertEqual(len(chosen),12)
+            self.assertIs(chosen[0],actual)
+            signal=ResidentSignal(path,lambda:True)
+            for page in foreign[:12]:
+                signal.attach_page(page)
+            signal.refresh_pages(chosen)
+            self.assertIn(actual,signal.pages)
+            self.assertTrue(all(not p.handlers for p in foreign))
+            try:
+                self.assertEqual(await sample_resident(context,path,6,lambda:True,{}),("notification_list_empty",0))
+                actual.evaluate.assert_awaited_once()
+                self.assertTrue(all(page.evaluate.await_count==0 for page in foreign))
+            finally:
+                signal.close()
+
+    def test_launch_diagnostic_records_only_fixed_fields(self):
+        import json
+        from unittest.mock import Mock
+        from mediahub.diagnostics import task_detail
+        logger=Mock()
+        task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=5,
+                    interaction_open="authenticated",url="SHOULD_NOT_STORE",cookie="SHOULD_NOT_STORE")
+        result=json.loads(logger.info.call_args.args[1])
+        self.assertEqual(result,{"task":"interaction_collect","stage":"finished","account_id":5,
+                                 "platform":"xhs","interaction_open":"authenticated"})

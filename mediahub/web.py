@@ -847,23 +847,35 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
             if parts.path == "/api/interaction-inbox/open-xhs-notifications":
+                def trace(stage,state,account=None):
+                    task_detail(workbench.logger,"interaction_collect",stage,platform="xhs",
+                                source="browser",account_id=account,interaction_open=state)
                 if access.lan:
+                    trace("deferred","local_required")
                     self.response({"error":"请在运行 MediaHub 的电脑上打开账号浏览器"},403)
                     return
+                account_id=None
                 try:
                     payload=self.json_body()
                     if not isinstance(payload,dict) or set(payload)!={"account_id"}:
                         raise ValueError("请选择一个小红书账号")
+                    account_id=payload["account_id"]
                     from .interaction_probe import capture_enabled
                     if not capture_enabled(workbench.interaction_probe.path):
                         raise ValueError("请先开启接收互动")
                     workbench.upstream_status.require()
-                    self.response(catalog.open_xhs_notifications(workbench.source,workbench.upstream_port,payload["account_id"]))
+                    trace("dispatch","requested",account_id)
+                    result=catalog.open_xhs_notifications(workbench.source,workbench.upstream_port,account_id)
+                    trace("finished",result["login_state"],account_id)
+                    self.response(result)
                 except ValueError as exc:
+                    trace("deferred","invalid_request",account_id)
                     self.response({"error":str(exc)},400)
                 except UpstreamUnavailable as exc:
+                    trace("unavailable","upstream_unavailable",account_id)
                     self.response({"error":str(exc),"upstream":exc.state},503)
                 except Exception as exc:
+                    trace("failed","launch_failed",account_id)
                     log_error(workbench.logger,exc,"CreatorHub","打开小红书通知页",platform="xhs")
                     self.response({"error":"未能确认打开，请先查看本机账号浏览器或稍后重试"},502)
                 return
