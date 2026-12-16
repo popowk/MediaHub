@@ -29,7 +29,7 @@ from .diagnostics import record as log_error, display as error_text, service_hos
 from .access import Access
 from .network import NetworkSettings, network_servers, local_interfaces
 from .lan_session import Sessions
-from .logs import Logs
+from .logs import Logs, page_limit, LOG_PAGE_MAX
 from .vault import Vault
 from .dm_queue import DMQueue, MERGE_SECONDS
 from .channels_login_alerts import ChannelLoginAlerts
@@ -675,7 +675,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         mode="normal"
                         q.pop("task", None)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
-                                                2000 if parts.path.endswith("/export") else 300,mode=mode,task=q.get("task",[""])[0])
+                                                LOG_PAGE_MAX if parts.path.endswith("/export") else page_limit(q.get("limit",[""])[0]),mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
                         if mode in ("detail","all"):
                             # The export version describes the exporting runtime,

@@ -121,3 +121,18 @@ class AccessLogsTest(unittest.TestCase):
             line="2026 INFO runtime detail "+logger.info.call_args.args[1]
             (root/"workbench.log").write_text(line+"\n",encoding="utf-8")
             self.assertEqual(Logs(root).read(mode="detail"),[line])
+
+
+class LogLimitTest(unittest.TestCase):
+    def test_web_default_and_custom_windows_are_bounded_without_pruning(self):
+        from mediahub.logs import Logs, page_limit
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"workbench.log"
+            path.write_text("".join(f"2026 INFO entry-{i}\n" for i in range(2100)),encoding="utf-8")
+            logs=Logs(Path(tmp))
+            self.assertEqual(len(logs.read()),1000)
+            self.assertEqual(len(logs.read(limit=page_limit("300"))),300)
+            self.assertEqual(len(logs.read(limit=page_limit("999999"))),2000)
+            self.assertEqual(page_limit("garbage"),1000)
+            self.assertEqual(logs.read(limit=page_limit("1")),["2026 INFO entry-2099"])
+            self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()),2100)

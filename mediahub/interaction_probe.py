@@ -20,6 +20,7 @@ import weakref
 
 from .source_patch import source_file, replace_source, transform_staged
 from . import webhook_gate
+from .diagnostics import task_detail
 
 PATH="app/browser/manager.py"
 SHA="e4e068395993d2f29009dd953f7420b2a59b3d07"
@@ -145,6 +146,41 @@ def clean_douyin_shape(shape):
     return result
 
 
+def douyin_unread(payload):
+    """Only render an explicitly named unread total; groups are not totals."""
+    schema,_=describe(payload)
+    if schema!="count_shape":
+        return {}
+    values=[]
+    for obj in (payload,payload.get("data")):
+        if isinstance(obj,dict):
+            for key in ("unread_count","unreadCount"):
+                if key not in obj:
+                    continue
+                count=obj[key]
+                if type(count) is not int or not 0<=count<=1000000:
+                    return {}
+                values.append(count)
+    return {"unreadCount":values[0]} if values and len(set(values))==1 else {}
+
+
+def interaction_source_state(platform, enabled, observations, unread):
+    """Turn scoped metadata into source status without pretending to fetch."""
+    if not enabled:
+        return "off"
+    feed=[o for o in observations if o["category"] in (("notifications",) if platform=="douyin" else ("mentions","likes","connections"))]
+    list_shapes={"notice_list_v2","notice_list","notices","message_list","messageList"}
+    if any(o["http_status"]==200 and o["schema_kind"] in list_shapes for o in feed):
+        if platform=="douyin":
+            return "douyin_preview"
+        return "list_seen" if any(o["rows_count"] for o in feed if o["http_status"]==200 and o["schema_kind"] in list_shapes) else "list_empty"
+    if feed:
+        return "list_unverified"
+    if unread or any(o["category"]=="unread_count" and o["http_status"]==200 for o in observations):
+        return "count_only"
+    return "not_observed"
+
+
 def xhs_events(category,payload,now=None):
     """Recognize the documented XHS notification state shape, with explicit
     snake-case API aliases. Do not guess identities, dates or notice types."""
@@ -202,6 +238,7 @@ class InteractionProbe:
     def __init__(self,path):
         self.path=Path(path)
         self.seen={}
+        self.resident_seen={}
         self.next_tick=0.0
         self.next_maintenance=0.0
         self.event_signature=None
@@ -229,6 +266,9 @@ class InteractionProbe:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_unread(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 count INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(platform,account_id,category))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_resident_status(
+                account_id INTEGER PRIMARY KEY,page_state TEXT NOT NULL,wake_reason TEXT NOT NULL,
+                page_rows INTEGER NOT NULL,socket_signals INTEGER NOT NULL,sockets_observed INTEGER NOT NULL,stamp INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_account_recent ON interaction_event(platform,account_id,event_time DESC)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL)")
@@ -526,7 +566,17 @@ class InteractionProbe:
                         ON a.platform=u.platform AND a.account_id=u.account_id
                         WHERE u.stamp>=? AND (?='' OR u.platform=?) AND (?='' OR CAST(u.account_id AS TEXT)=?)
                         ORDER BY u.stamp DESC LIMIT 500""",(int(time.time())-86400,platform,platform,account,account))]
-        return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,
+        receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
+        source_status=[]
+        for name in ("douyin","xhs"):
+            if platform and name!=platform:
+                continue
+            candidates=[a for a in accounts if a["platform"]==name and (not account or str(a["id"])==account)]
+            scoped=[o for o in status if o["platform"]==name and o["stamp"]>=cutoff and (not account or str(o["account_id"])==account)]
+            snapshots=[u for u in unread if u["platform"]==name]
+            if candidates:
+                source_status.append({"platform":name,"state":interaction_source_state(name,receiving,scoped,snapshots)})
+        return {"enabled":receiving,"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
@@ -535,7 +585,7 @@ class InteractionProbe:
         """Age out idle stores as well as busy accounts, at most hourly."""
         now=int(time.time())
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
+            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
                 if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
                     db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
 
@@ -556,6 +606,9 @@ class InteractionProbe:
             # on every idle tick and also notices newly verified comment IDs.
             signature=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
             enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+            resident=db.execute("""SELECT account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp
+                FROM interaction_resident_status WHERE stamp>=? ORDER BY stamp DESC LIMIT 300""",
+                (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
         changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
         self.event_signature=signature if enabled and enabled[0] else None
         active=set()
@@ -581,6 +634,21 @@ class InteractionProbe:
             logger.info("interaction detail %s",json.dumps({"platform":platform,"account_id":account,"category":category,
                 "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
+        seen=set()
+        for account,state,wake,page_rows,signals,sockets,stamp in resident:
+            if type(account) is not int or account<=0 or state not in RESIDENT_STATES or wake not in RESIDENT_WAKES:
+                continue
+            if type(stamp) is not int or not 0<stamp<=time.time()+5:
+                continue
+            seen.add(account)
+            previous=self.resident_seen.get(account)
+            if previous and (stamp<=previous[0] or (state==previous[1] and stamp-previous[0]<30)):
+                continue
+            self.resident_seen[account]=(stamp,state)
+            task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=account,
+                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets,
+                        last_response=stamp,source="browser")
+        self.resident_seen={k:v for k,v in self.resident_seen.items() if k in seen}
         return changed
 
 # Only read the already loaded native notification page. Never navigate, click,
@@ -629,10 +697,11 @@ def count_page(url):
         return False
 
 
-def save_unread(path,account,counts):
-    if not isinstance(counts,dict):
+def save_unread(path,account,counts,platform="xhs"):
+    if not isinstance(counts,dict) or platform not in ("xhs","douyin") or type(account) is not int or account<=0:
         return False
-    values=[(k,v) for k,v in counts.items() if k in ("mentions","likes","connections","unreadCount") and type(v) is int and 0<=v<=1000000]
+    allowed=("mentions","likes","connections","unreadCount") if platform=="xhs" else ("unreadCount",)
+    values=[(k,v) for k,v in counts.items() if k in allowed and type(v) is int and 0<=v<=1000000]
     if not values:
         return False
     try:
@@ -640,9 +709,9 @@ def save_unread(path,account,counts):
             if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
                 return False
             now=int(time.time())
-            db.executemany("""INSERT INTO interaction_unread VALUES('xhs',?,?,?,?)
+            db.executemany("""INSERT INTO interaction_unread VALUES(?,?,?,?,?)
                 ON CONFLICT(platform,account_id,category) DO UPDATE SET count=excluded.count,stamp=excluded.stamp""",
-                [(account,key,value,now) for key,value in values])
+                [(platform,account,key,value,now) for key,value in values])
         return True
     except (OSError,ValueError,sqlite3.Error):
         return False
@@ -655,17 +724,124 @@ def capture_enabled(path):
     except (OSError,ValueError,sqlite3.Error):
         return False
 
+RESIDENT_STATES={"no_notification_page","count_page_only","notification_state_unavailable",
+                 "notification_list_empty","notification_rows_seen"}
+RESIDENT_WAKES={"poll","socket_signal"}
+
+
+def save_resident_status(path,account,state,reason,rows,signals,sockets):
+    if state not in RESIDENT_STATES or reason not in RESIDENT_WAKES:
+        return
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
+            if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
+                return
+            db.execute("""INSERT INTO interaction_resident_status VALUES(?,?,?,?,?,?,?)
+              ON CONFLICT(account_id) DO UPDATE SET page_state=excluded.page_state,wake_reason=excluded.wake_reason,
+              page_rows=excluded.page_rows,socket_signals=excluded.socket_signals,sockets_observed=excluded.sockets_observed,stamp=excluded.stamp""",
+                (account,state,reason,rows,signals,sockets,int(time.time())))
+    except (OSError,ValueError,sqlite3.Error):
+        return
+
+
+def notification_socket(url):
+    # A first-party WSS frame is only a local sampling hint, not proof of a
+    # notification. Neither this URL nor frame contents are stored or logged.
+    try:
+        u=urlsplit(url)
+        return (u.scheme=="wss" and u.port in (None,443) and u.username is None and u.password is None
+                and bool(u.hostname and (u.hostname=="xiaohongshu.com" or u.hostname.endswith(".xiaohongshu.com"))))
+    except (ValueError,TypeError):
+        return False
+
+
+class ResidentSignal:
+    """Observe only already-open first-party connections; never send frames."""
+    def __init__(self,path,active):
+        self.path=path
+        self.active=active
+        self.event=asyncio.Event()
+        self.last_hint=-float("inf")
+        self.signals=0
+        self.pages={}
+        self.sockets={}
+
+    def attach_page(self,page):
+        if page in self.pages or len(self.pages)>=12:
+            return
+        def socket_seen(socket):
+            if not self.active() or not notification_page(page.url) or not notification_socket(getattr(socket,"url",None)):
+                return
+            if socket in self.sockets or len(self.sockets)>=24:
+                return
+            def frame(*_):
+                now=time.monotonic()
+                if not self.active() or not notification_page(page.url) or now-self.last_hint<5:
+                    return
+                if not capture_enabled(self.path):
+                    return
+                self.last_hint=now
+                self.signals=min(1000000,self.signals+1)
+                self.event.set()
+            def closed(*_):
+                self.remove_socket(socket)
+            socket.on("framereceived",frame)
+            socket.on("close",closed)
+            self.sockets[socket]=(page,frame,closed)
+        def closed(*_):
+            self.remove_page(page)
+        page.on("websocket",socket_seen)
+        page.on("close",closed)
+        self.pages[page]=(socket_seen,closed)
+
+    @staticmethod
+    def remove(target,name,handler):
+        try:
+            target.remove_listener(name,handler)
+        except Exception:
+            pass
+
+    def remove_socket(self,socket):
+        handlers=self.sockets.pop(socket,None)
+        if handlers:
+            _,frame,closed=handlers
+            self.remove(socket,"framereceived",frame)
+            self.remove(socket,"close",closed)
+
+    def remove_page(self,page):
+        handlers=self.pages.pop(page,None)
+        if handlers:
+            self.remove(page,"websocket",handlers[0])
+            self.remove(page,"close",handlers[1])
+        for socket,values in list(self.sockets.items()):
+            if values[0] is page:
+                self.remove_socket(socket)
+
+    def close(self):
+        for page in list(self.pages):
+            self.remove_page(page)
+        self.event.clear()
+
+
 async def sample_resident(context,path,account,active,seen):
     if not active() or not capture_enabled(path):
         seen.clear()
         return
     count_seen=False
+    notification_seen=False
+    notification_lists=False
+    total_rows=0
+    explore_seen=False
     pages=sorted(list(context.pages)[:12],key=lambda page:not notification_page(page.url))
     for page in pages:
         if not active():
             return
         if page.is_closed() or not count_page(page.url):
             continue
+        if notification_page(page.url):
+            notification_seen=True
+        else:
+            explore_seen=True
         try:
             state=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=3)
             if not active() or not count_page(page.url) or not isinstance(state,dict):
@@ -683,13 +859,20 @@ async def sample_resident(context,path,account,active,seen):
             for category in ("mentions","likes","connections"):
                 if category not in state:
                     continue
+                if isinstance(state[category],dict) and isinstance(state[category].get("messageList"),list):
+                    notification_lists=True
                 events=xhs_events(category,state[category])
+                total_rows+=len(events)
                 signature=tuple(events)
                 if events and seen.get(category)!=signature:
                     if save_observation(path,"xhs",account,category,None,None,None,events) is True:
                         seen[category]=signature
         except (Exception,):
             continue
+    stage=("notification_rows_seen" if total_rows else "notification_list_empty" if notification_lists else
+           "notification_state_unavailable" if notification_seen else "count_page_only" if explore_seen else "no_notification_page")
+    return stage,total_rows
+
 
 def save_observation(path,platform,account,category,status,schema,count,events=(),shape=None):
     try:
@@ -764,16 +947,28 @@ def attach(context,identity):
         last_overflow={}
         active=True
         resident_task=None
+        signal=None
         def is_active():
             return active
         async def resident_loop():
             seen={}
+            reason="poll"
             while active:
                 try:
-                    await sample_resident(context,path,account,is_active,seen)
+                    result=await sample_resident(context,path,account,is_active,seen)
+                    if active and result is not None:
+                        save_resident_status(path,account,result[0],reason,result[1],signal.signals,len(signal.sockets))
                 except Exception:
                     pass
-                await asyncio.sleep(30)
+                try:
+                    await asyncio.wait_for(signal.event.wait(),timeout=30)
+                except asyncio.TimeoutError:
+                    reason="poll"
+                else:
+                    signal.event.clear()
+                    reason="socket_signal"
+                    # Page state often updates shortly after its own frame.
+                    await asyncio.sleep(.6)
         # Restrict the source to native top-level first-party pages in this
         # account-owned context. Do not inspect arbitrary third-party responses.
         async def read(response,category):
@@ -782,6 +977,7 @@ def attach(context,identity):
                 status=response.status
                 events=[]
                 shape={}
+                unread={}
                 if type(status) is not int or not 100<=status<=599:
                     return
                 if status!=200:
@@ -805,8 +1001,12 @@ def attach(context,identity):
                                     events=xhs_events(category,payload)
                                 elif platform=="douyin":
                                     shape=douyin_shape(payload)
+                                    if category=="unread_count":
+                                        unread=douyin_unread(payload)
                 if active:
                     save_observation(path,platform,account,category,status,schema,count,events,shape)
+                    if unread:
+                        save_unread(path,account,unread,platform)
             except asyncio.TimeoutError:
                 if active and type(status) is int and 100<=status<=599:
                     save_observation(path,platform,account,category,status,"read_timeout",None)
@@ -853,6 +1053,9 @@ def attach(context,identity):
             pending.clear()
             if resident_task is not None:
                 resident_task.cancel()
+            if signal is not None:
+                signal.remove(context,"page",signal.attach_page)
+                signal.close()
             for event,handler in (("response",receive),("close",close)):
                 try:
                     context.remove_listener(event,handler)
@@ -862,6 +1065,10 @@ def attach(context,identity):
         context.on("close",close)
         _contexts[context]=(identity_key,close)
         if platform=="xhs":
+            signal=ResidentSignal(path,is_active)
+            context.on("page",signal.attach_page)
+            for page in list(context.pages)[:12]:
+                signal.attach_page(page)
             resident_task=asyncio.create_task(resident_loop())
     except Exception:
         # Diagnostic observer failure never affects the platform workflow.
