@@ -1,6 +1,6 @@
 from pathlib import Path
 import sys
-from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready
+from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready,open_management_work,MANAGEMENT_ROUTE
 from mediahub.source_patch import transform_staged
 import asyncio
 from types import SimpleNamespace
@@ -15,12 +15,13 @@ assert transform(raw.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"app
 assert transform(raw+b"\n# local change\n")== (None,"skipped_unrecognized_source")
 assert b"capture.ingest(resp.url, resp.status, body, payload)" in fixed
 assert b"Do not click an unscoped first comment button" in fixed
+assert b"for route in (MANAGEMENT_ROUTE, *POST_LIST_URLS):" in fixed
 print("Channels native comment response scope, idempotence and syntax verified")
 
 previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
 assert previous_status=="applied"
 assert transform(previous)==(fixed,"applied")
-assert b"capture.record_entry(await open_scoped_entry_when_ready(" in fixed
+assert b"capture.record_entry(await open_comment_work_when_ready(" in fixed
 assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))" in fixed
 
 async def check_entry():
@@ -75,5 +76,23 @@ async def check_entry():
             assert await open_scoped_entry_when_ready(page,"A",click)=="unscoped"
             assert waits==[0.6]
             assert clicked==["right","icon-button","late-right"]
+        route_page=SimpleNamespace(url=MANAGEMENT_ROUTE,locator=page.locator)
+        await page.set_content("""<h1>评论管理</h1><div role="listbox">
+            <div id="wrong-work" role="option" data-object-id="B">另一作品 · 1</div>
+            <div id="right-work" role="option" data-object-id="A">测试作品 · 1</div>
+            </div><aside>全部评论</aside>""")
+        assert await open_management_work(route_page,"A",click)=="opened"
+        assert clicked[-1]=="right-work"
+        await page.set_content("""<h1>评论管理</h1><div role="listbox">
+            <div role="option" data-object-id="A">作品一</div>
+            <div role="option" data-object-id="A">作品二</div></div>""")
+        assert await open_management_work(route_page,"A",click)=="ambiguous"
+        await page.set_content("""<h1>评论管理</h1><div role="listbox">
+            <div role="option">无可靠标识</div>
+            <div role="option" data-object-id="A"><button>删除</button></div></div>""")
+        assert await open_management_work(route_page,"A",click)=="no_control"
+        route_page.url="https://channels.weixin.qq.com/platform/post/list"
+        assert await open_management_work(route_page,"A",click)=="missing"
+        assert clicked.count("right-work")==1
         await browser.close()
 asyncio.run(check_entry())
