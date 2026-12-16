@@ -284,12 +284,12 @@ def display(detail):
 
 def task_detail(logger,task,stage,**fields):
     """Low-volume allowlisted task telemetry; never accept raw request text."""
-    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_send","dm_collect","dm_realtime","dm_queue_scan","work_sync","interaction_delivery"):
+    if task not in ("comment_collect","comment_delivery","dm_delivery","dm_send","dm_collect","dm_realtime","dm_queue_scan","work_sync","interaction_delivery","interaction_collect"):
         return
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return
     data={"task":task,"stage":stage}
-    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes"):
+    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed"):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
@@ -309,6 +309,8 @@ def task_detail(logger,task,stage,**fields):
         ("traffic_save_status",("saved","failed")),
         ("traffic_reason",("play_observed","read_observed","exposure_only","no_read_fields","creator_not_authorized","creator_fetch_error","creator_no_notes","not_attempted")),
         ("native_status",("connected","reconnecting","unknown")),
+        ("page_state",("no_notification_page","count_page_only","notification_state_unavailable","notification_list_empty","notification_rows_seen")),
+        ("interaction_wake",("poll","socket_signal")),
         ("failure_code",("missing_identity","auth_required","verification_required","empty_feed","rate_limited","timeout","network_error","browser_error","unknown")),
         ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled","running","pending","stopped","observing","waiting","stale","no_active_accounts","draft","doing","done")),
     ):

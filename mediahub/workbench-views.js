@@ -227,6 +227,19 @@ $("interaction-select-page").onchange=()=>{interactionSelected=new Set($("intera
 $("interaction-batch-done").onclick=()=>interactionBatch(true);
 $("interaction-batch-undo").onclick=()=>interactionBatch(false);
 const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"新增关注",notifications:"通知列表",unread_count:"未读数"};
+function interactionSourceHint(platform,state){
+ const douyin=platform==="douyin";
+ const types={
+  off:"接收互动未开启。开启后只监听本机已登录的账号浏览器。",
+  count_only:douyin?"已收到未读计数响应，尚未见到通知明细。可在抖音账号浏览器中打开消息通知面板；计数不计入待处理。":"仅看到未读计数。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
+  not_observed:douyin?"最近没有观察到通知响应。可在抖音账号浏览器中打开消息通知面板。":"最近没有观察到通知响应。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
+  douyin_preview:"已见到平台返回的通知列表，但明细格式尚未核对，暂不写入正文。",
+  list_unverified:"收到通知接口响应，但没有可确认的列表；展开「原生接收状态」查看原因。",
+  list_empty:"已看到平台返回空列表，不代表其他通知分类为空。",
+  list_seen:"已见到平台返回通知列表。没有明细时，可检查当前账号、分类和处理状态。"
+ };
+ return types[state]||"尚未确认来源状态。";
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
@@ -263,13 +276,13 @@ async function interactionLoad(){
   const observations=$("interaction-observations");observations.replaceChildren();
   for(const x of data.observations||[])if((!platform||x.platform===platform)&&(!account||String(x.account_id)===account))tr(observations,[(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.http_status,({invalid:"无效响应",rejected:"平台拒绝",unknown:"结构未识别",oversized:"响应过大",read_timeout:"读取超时",read_error:"读取失败",backlog:"接收积压",count_shape:"仅计数",notice_list_v2:"列表结构已识别",notice_list:"列表结构已识别",notices:"列表结构已识别",message_list:"列表结构已识别",messageList:"列表结构已识别"})[x.schema_kind]||"未确认",x.rows_count==null?"未确认":x.rows_count,stamp(x.stamp)]);
   const unread=$("interaction-unread");unread.replaceChildren();
-  for(const x of data.unread_snapshots||[])tr(unread,[x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
+  for(const x of data.unread_snapshots||[])tr(unread,[(platforms[x.platform]||x.platform)+" · "+x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
   if(!unread.children.length)tr(unread,["暂无网页未读快照","—","—","—"]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
   $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;}}
+ }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
 $("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;interactionLoad();};

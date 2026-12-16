@@ -210,7 +210,18 @@ def main(root):
             compile(badge,relative,"exec")
             assert b"if unread_increased or frontier_advanced:" in badge
             assert b"unread_increased = native_chat_unread_edge(cache, rows)" in badge
-            asyncio.run(test_logout_suspends_pending_wake(badge))
+            from mediahub.xhs_realtime_patch import transform_traced
+            traced,state=transform_traced(badge,sha,edits,relative)
+            assert state=="applied",state
+            assert transform_traced(raw,sha,edits,relative)==(traced,"applied")
+            assert transform_traced(traced,sha,edits,relative)==(None,"already_fixed")
+            assert transform_traced(badge.replace(b"\n",b"\r\n"),sha,edits,relative)==(traced.replace(b"\n",b"\r\n"),"applied")
+            compile(traced,relative,"exec")
+            for signal in (b"websocket_message",b"unread_map_rise",b"chat_badge_rise",b"socket_connected",b"socket_disconnected"):
+                assert signal in traced,signal
+            asyncio.run(test_logout_suspends_pending_wake(traced))
+            asyncio.run(test_push_interrupts_idle_reconnect(traced))
+            asyncio.run(test_coalescing(traced))
             asyncio.run(test_push_interrupts_idle_reconnect(guarded))
             asyncio.run(test_coalescing(guarded))
         else:
@@ -227,7 +238,15 @@ def main(root):
     assert transform_monitor(monitor)==(None,"already_fixed")
     assert transform_monitor(raw+b"\n# changed\n")== (None,"skipped_unrecognized_source")
     assert transform_monitor(raw.replace(b"\n",b"\r\n"))==(monitor.replace(b"\n",b"\r\n"),"applied")
-    cls=next(n for n in ast.parse(monitor).body if isinstance(n,ast.ClassDef) and n.name=="MonitorEngine")
+    from mediahub.xhs_realtime_patch import transform_monitor_traced
+    traced,state=transform_monitor_traced(monitor)
+    assert state=="applied",state
+    assert transform_monitor_traced(raw)==(traced,"applied")
+    assert transform_monitor_traced(traced)==(None,"already_fixed")
+    assert transform_monitor_traced(monitor.replace(b"\n",b"\r\n"))==(traced.replace(b"\n",b"\r\n"),"applied")
+    assert b"emit_result(account_id, trigger, deferred_reason=reason)" in traced
+    assert b"emit_result(account_id, trigger, result, error=error)" in traced
+    cls=next(n for n in ast.parse(traced).body if isinstance(n,ast.ClassDef) and n.name=="MonitorEngine")
     method=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="_xhs_dm_loop")
     ns={"asyncio":asyncio}
     exec(compile(ast.Module(body=[method],type_ignores=[]),"<dm-loop>","exec"),ns)

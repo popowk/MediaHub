@@ -7,6 +7,16 @@ import json
 import time
 
 
+LOG_PAGE_DEFAULT=1000
+LOG_PAGE_MAX=2000
+
+
+def page_limit(value):
+    if not isinstance(value,str) or not re.fullmatch(r"[0-9]{1,6}",value):
+        return LOG_PAGE_DEFAULT
+    return min(LOG_PAGE_MAX,max(1,int(value)))
+
+
 class Logs:
     def __init__(self, directory: Path):
         self.directory = Path(directory)
@@ -24,15 +34,15 @@ class Logs:
                 continue
         return [p for _,p in sorted(found,key=lambda item:item[0])]
 
-    def read(self, query="", level="", limit=300, mode="all", task=""):
+    def read(self, query="", level="", limit=LOG_PAGE_DEFAULT, mode="all", task=""):
         if mode not in ("all","normal","detail"):
             raise ValueError("invalid log mode")
-        if task not in ("","comment_collect","comment_delivery","dm_collect","dm_realtime","dm_queue_scan","dm_delivery","dm_send","work_sync","interaction_delivery") or (task and mode=="normal"):
+        if task not in ("","comment_collect","comment_delivery","dm_collect","dm_realtime","dm_queue_scan","dm_delivery","dm_send","work_sync","interaction_delivery","interaction_collect") or (task and mode=="normal"):
             raise ValueError("invalid log task")
         if level not in ("","INFO","WARNING","ERROR"):
             raise ValueError("invalid log level")
         needle = query[:200].casefold()
-        count=min(max(int(limit),1),2000)
+        count=min(max(int(limit),1),LOG_PAGE_MAX)
         rows = []
         incidents=set()
         for path in reversed(self.files()):
