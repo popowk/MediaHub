@@ -236,7 +236,12 @@ function interactionSourceHint(platform,state){
   douyin_preview:"已见到平台返回的通知列表，但明细格式尚未核对，暂不写入正文。",
   list_unverified:"收到通知接口响应，但没有可确认的列表；展开「原生接收状态」查看原因。",
   list_empty:"已看到平台返回空列表，不代表其他通知分类为空。",
-  list_seen:"已见到平台返回通知列表。没有明细时，可检查当前账号、分类和处理状态。"
+  list_seen:"已见到平台返回通知列表。没有明细时，可检查当前账号、分类和处理状态。",
+  resident_rows_seen:"本机常驻通知页已识别通知。若下方没有明细，请检查账号、分类和处理状态。",
+  resident_list_unverified:"本机常驻通知页已有条目，但格式未通过识别；不等于没有通知。",
+  resident_list_empty:"本机常驻通知页当前显示空列表，其他分类可能还有通知。",
+  resident_state_unavailable:"已打开本机常驻通知页，但尚未读取到可确认的列表。",
+  resident_page_missing:"本机账号浏览器没打开「通知」，请打开并选择相应分类。"
  };
  return types[state]||"尚未确认来源状态。";
 }
