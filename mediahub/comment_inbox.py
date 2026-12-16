@@ -264,7 +264,41 @@ class CommentInbox:
                 else:
                     db.execute("DELETE FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key)
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
-        return {"target":c,"draft":row[0] if row else ""}
+        result={"target":c,"draft":row[0] if row else ""}
+        if content is None and c["platform"]=="douyin":
+            result["reply_status"]=self.reply_status(source,c)
+        return result
+
+    @staticmethod
+    def reply_status(source,c):
+        """Read the native reservation only. Never create or execute a task."""
+        import json
+        from datetime import datetime
+        from .exact_comment_reply import MARKER,numeric_id,reservation_key,digest_value
+        if not numeric_id(c["item_id"]) or not numeric_id(c["comment_id"]):
+            return "unsupported"
+        try:
+            rows=catalog.rows(source,"SELECT response_json FROM tasksubmission WHERE digest=? AND scope=?",
+                (reservation_key(c["item_id"],c["comment_id"]),"mediahub-exact-target-v1"))
+            if not rows:
+                return "none"
+            receipt=json.loads(rows[0]["response_json"])
+            if not isinstance(receipt,dict) or any(receipt.get(k)!=c[k] for k in
+                    ("account_id","work_id","item_id","comment_id")):
+                return "uncertain"
+            tasks=catalog.rows(source,"SELECT content,created_at,status,result FROM commenttask "
+                "WHERE id=? AND platform='douyin' AND content_source=? AND account_id=? "
+                "AND aweme_id=? AND target_comment_id=?",
+                (receipt["id"],MARKER,c["account_id"],c["item_id"],c["comment_id"]))
+            if tasks:
+                t=tasks[0]
+                if (t["status"]=="done" and numeric_id(t["result"])
+                        and datetime.fromisoformat(t["created_at"]).isoformat()==receipt["created_at"]
+                        and digest_value(t["content"])==receipt["content_hash"]):
+                    return "done"
+        except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError):
+            pass
+        return "uncertain"
 
     def send_reply(self,wb,work_id,comment_id,content,submission_id):
         """Explicit local request; an ambiguous result never marks a comment handled."""
