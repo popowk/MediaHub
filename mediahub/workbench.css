@@ -151,3 +151,8 @@ body.native-mode #sync{display:none}
 .report-works-heading>h2{margin:0}
 .report-works-page-size{display:inline-flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap}
 .report-works-page-size select{width:auto;min-width:68px}
+
+/* Keep the bounded problem roll-up separate from the raw diagnostic view. */
+#log-issues { margin: 10px 0; }
+#log-issues th:nth-child(n+4), #log-issues td:nth-child(n+4) { white-space: nowrap; }
+#log-issues .actions { margin-top: 8px; }

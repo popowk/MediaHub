@@ -29,7 +29,7 @@ from .diagnostics import record as log_error, display as error_text, service_hos
 from .access import Access
 from .network import NetworkSettings, network_servers, local_interfaces
 from .lan_session import Sessions
-from .logs import Logs, page_limit, LOG_PAGE_MAX
+from .logs import Logs, page_limit, LOG_PAGE_MAX, log_issue_summary
 from .vault import Vault
 from .dm_queue import DMQueue, MERGE_SECONDS
 from .channels_login_alerts import ChannelLoginAlerts
@@ -683,6 +683,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             lines=["# Exporting MediaHub version: "+current_version(),
                                    "# Entries may include earlier versions. Runtime markers indicate actual startup versions.",*lines]
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
+                    elif q.get("summary",[""])[0]=="1" and not access.lan:
+                        self.response({"lines":lines,"summary":log_issue_summary(lines)})
                     else:
                         self.response(lines)
                 elif parts.path == "/api/interaction-inbox":

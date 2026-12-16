@@ -1,0 +1,44 @@
+import json
+import unittest
+from mediahub.logs import log_issue_summary
+
+
+def event(stamp, record, level="INFO", kind="detail"):
+    return f"2026-12-16 {stamp},000 {level} {kind} "+json.dumps(record,ensure_ascii=False)
+
+
+class LogIssueSummaryTest(unittest.TestCase):
+    def test_repeated_unobservable_page_and_unrelated_http_failures_stay_separate(self):
+        xhs={"task":"interaction_collect","stage":"finished","platform":"xhs","page_state":"no_notification_page","native_rows":0}
+        comment={"component":"CreatorHub","operation":"作品评论接收","platform":"shipinhao","http_status":400}
+        lines=[event("17:26:46",xhs),event("17:23:00",{**xhs,"page_state":"notification_list_empty"}),
+               event("17:09:22",comment,"ERROR","failure"),event("16:49:58",comment,"ERROR","failure"),
+               event("16:39:48",xhs),event("16:39:00",{"task":"dm_realtime","stage":"dispatch","platform":"xhs","state":"receiving"})]
+        result=log_issue_summary(lines)
+        self.assertEqual((result["scanned"],result["issue_groups"]),(6,2))
+        first,second=result["issues"]
+        self.assertEqual((first["platform"],first["reason"],first["count"]),("小红书","未看到通知页",2))
+        self.assertEqual((first["first"],first["last"]),("2026-12-16 16:39:48","2026-12-16 17:26:46"))
+        self.assertEqual((second["platform"],second["area"],second["reason"],second["count"]),("视频号","评论采集","HTTP 400",2))
+
+    def test_task_and_matching_incident_count_once_without_copying_noisy_data(self):
+        common={"incident":"aabbccddeeff","platform":"xhs","private":"my-token","customer":"my-customer","account_id":44}
+        lines=[event("17:00:02",{**common,"task":"interaction_collect","stage":"failed","failure_code":"network_error"}),
+               event("17:00:01",{**common,"http_status":403,"operation":"打开小红书通知页"},"ERROR","failure"),
+               event("16:59:00",{"task":"interaction_collect","interaction_open":"verification","platform":"xhs"}),
+               event("16:57:00",{"task":"comment_collect","stage":"deferred","defer_reason":"cooldown"})]
+        result=log_issue_summary(lines,max_groups=1)
+        self.assertEqual(result["issue_groups"],2)
+        self.assertEqual(len(result["issues"]),1)
+        self.assertEqual(result["issues"][0]["count"],1)
+        self.assertEqual(result["issues"][0]["reason"],"HTTP 403")
+        self.assertNotRegex(json.dumps(result,ensure_ascii=False),r"my-token|my-customer|aabbccddeeff|account_id")
+
+    def test_malformed_or_spoofed_fields_cannot_break_or_leak_in_summary(self):
+        lines=[event("17:00:02",{"platform":["xhs"],"operation":{"private":"secret"},"failure_code":["bad"],"state":"failed"},"ERROR"),
+               "2026-12-16 17:00:00,000 INFO detail {",
+               "normal"]
+        result=log_issue_summary(lines)
+        self.assertEqual(result["issue_groups"],1)
+        self.assertEqual(result["issues"][0]["reason"],"其他异常（原因未分类）")
+        self.assertNotIn("secret",json.dumps(result))
