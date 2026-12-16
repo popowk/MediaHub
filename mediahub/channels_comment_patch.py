@@ -229,6 +229,13 @@ class CommentCapture:
         if accepted:
             self.verified+=1
 
+    def record_entry(self, status):
+        """Keep the most actionable result across fallback native pages."""
+        order=("","missing","no_control","identity_mismatch","unscoped",
+               "scan_incomplete","ambiguous","click_failed","changed","opened")
+        if status in order and order.index(status)>order.index(self.entry_status):
+            self.entry_status=status
+
     def error(self):
         if self.hard_error:
             return self.hard_error
@@ -272,8 +279,13 @@ ENTRY_EDITS=(
     ("            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue", "            # Do not click an unscoped first comment button. Locate a\n            # verified target-work entry through the native DOM instead.\n            if not capture.verified and capture.entry_status!=\"opened\":\n                capture.entry_status=await open_scoped_entry_when_ready(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)\n                if capture.entry_status==\"opened\":\n                    await human_wait(page,settle_ms)\n                    await drain()\n            if capture.hard_error:\n                break\n            if route != COMMENT_MGMT_URL and not capture.verified and capture.entry_status!=\"opened\":\n                continue"),
 )
 
+ENTRY_RESULT_EDITS = ((
+    "                capture.entry_status=await open_scoped_entry_when_ready(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)",
+    "                capture.record_entry(await open_scoped_entry_when_ready(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))",
+),)
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,ENTRY_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
