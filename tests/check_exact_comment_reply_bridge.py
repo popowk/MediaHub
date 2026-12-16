@@ -11,7 +11,7 @@ from fastapi import APIRouter,FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import SQLModel,Session,create_engine,select
 
-from mediahub.exact_comment_reply import install,ROUTE,TOKEN_ENV,TOKEN_HEADER,MARKER
+from mediahub.exact_comment_reply import install,ROUTE,TOKEN_ENV,TOKEN_HEADER,MARKER,authorized,validate_exact_task,reservation_key
 
 sys.path.insert(0,str(Path(sys.argv[1]).resolve()))
 import app
@@ -32,14 +32,22 @@ with tempfile.TemporaryDirectory() as tmp:
         mode="api"
         calls=[]
         result="98765"
+        mutate=None
+        sent=[]
         def _douyin_write_mode(self):
             return self.mode
-        async def execute_comment_task(self,task_id,*,exact_manual=False):
+        async def execute_comment_task(self,task_id,*,exact_manual=False,exact_receipt=None):
             assert exact_manual
             self.calls.append(task_id)
+            if self.mutate:
+                self.mutate()
             with get_session() as s:
                 task=s.get(CommentTask,task_id)
                 assert task.content_source==MARKER and task.status=="pending"
+                if not validate_exact_task(s,task,exact_receipt):
+                    return {"ok":False}
+                assert not validate_exact_task(s,task,{**exact_receipt,"account_id":999})
+                self.sent.append(task_id)
                 task.status="done"
                 task.result=self.result
                 s.add(task)
@@ -49,11 +57,12 @@ with tempfile.TemporaryDirectory() as tmp:
     with get_session() as s:
         s.add(DouyinAccount(id=1,platform="douyin",status="active"))
         s.add(AccountWork(id=1,platform="douyin",account_id=1,item_id="12345"))
-        for cid in ("23456","34567","45678"):
+        for cid in ("23456","34567","45678","56789","67890"):
             s.add(CommentRecord(platform="douyin",watch_id=0,aweme_id="12345",
                                 comment_id=cid,text="fixture",create_time=1234))
         s.commit()
     with patch.dict(sys.modules,{"app.db":db_module,"app.runtime":runtime}),patch.object(app,"runtime",runtime,create=True),patch.dict(os.environ,{TOKEN_ENV:"a"*64}):
+        assert not authorized("é"*64)
         router=APIRouter()
         install(router)
         api=FastAPI()
@@ -75,6 +84,14 @@ with tempfile.TemporaryDirectory() as tmp:
             assert client.post(ROUTE,json={**payload,"content":"different"},headers=headers).status_code==409
             assert client.post(ROUTE,json=payload,headers={**headers,"Idempotency-Key":"c"*32}).status_code==409
             assert len(engine.calls)==1
+            # Physical deletion and a fresh request key cannot bypass reservation.
+            with get_session() as s:
+                assert s.get(TaskSubmission,reservation_key("12345","23456"))
+                s.delete(s.get(CommentTask,engine.calls[0]))
+                s.commit()
+            assert client.post(ROUTE,json=payload,headers={**headers,"Idempotency-Key":"1"*32}).status_code==409
+            assert client.post(ROUTE,json=payload,headers=headers).status_code==409
+            assert len(engine.calls)==1
             engine.result="ok"
             uncertain=client.post(ROUTE,json={**payload,"comment_id":"34567"},headers={**headers,"Idempotency-Key":"d"*32})
             assert uncertain.json()["status"]=="uncertain",uncertain.text
@@ -83,11 +100,31 @@ with tempfile.TemporaryDirectory() as tmp:
             with get_session() as s:
                 task=s.get(CommentTask,engine.calls[-1])
                 assert task.status=="uncertain" and task.content_source==MARKER
+            engine.result="98765"
+            # Simulate a relogin while the explicit send waits for its account lock.
+            def relogin():
+                with get_session() as s:
+                    acc=s.get(DouyinAccount,1)
+                    acc.login_revision+=1
+                    s.add(acc)
+                    s.commit()
+            engine.mutate=relogin
+            blocked=client.post(ROUTE,json={**payload,"comment_id":"45678"},headers={**headers,"Idempotency-Key":"f"*32})
+            assert blocked.json()["status"]=="uncertain",blocked.text
+            assert len(engine.calls)==3 and len(engine.sent)==2
+            engine.mutate=None
+            # Ordinary native queued replies also block a new exact reply.
+            with get_session() as s:
+                s.add(CommentTask(platform="douyin",account_id=1,aweme_id="12345",
+                                  target_comment_id="56789",content="native",status="pending"))
+                s.commit()
+            assert client.post(ROUTE,json={**payload,"comment_id":"56789"},headers={**headers,"Idempotency-Key":"2"*32}).status_code==409
+            with get_session() as s:
                 account=s.get(DouyinAccount,1)
                 account.status="invalid"
                 s.add(account)
                 s.commit()
-            assert client.post(ROUTE,json={**payload,"comment_id":"45678"},headers={**headers,"Idempotency-Key":"f"*32}).status_code==409
-            assert len(engine.calls)==2
+            assert client.post(ROUTE,json={**payload,"comment_id":"67890"},headers={**headers,"Idempotency-Key":"3"*32}).status_code==409
+            assert len(engine.calls)==3 and len(engine.sent)==2
     db.dispose()
 print("Exact reply bridge: token, API mode, own-work identity, durable receipts and ambiguous result verified")

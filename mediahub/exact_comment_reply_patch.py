@@ -23,19 +23,27 @@ RUNNER_EDITS=[
     ("class CommentTaskRunnerMixin:",
      "class CommentTaskRunnerMixin:\n    mediahub_exact_reply_supported=True"),
     ("async def execute_comment_task(self, task_id: int, *, scheduled: bool = False) -> dict:",
-     "async def execute_comment_task(self, task_id: int, *, scheduled: bool = False, exact_manual: bool = False) -> dict:"),
+     "async def execute_comment_task(self, task_id: int, *, scheduled: bool = False, exact_manual: bool = False, exact_receipt: dict | None = None) -> dict:"),
     ("                account_id = t.account_id if t else None\n            if await has_active_open_browser(account_id):",
      """                account_id = t.account_id if t else None
                 exact = bool(t and t.content_source=="mediahub_exact_reply")
                 if exact and (scheduled or not exact_manual):
                     return {"ok":False,"error":"精确回复只允许 MediaHub 主动提交"}
-                if exact_manual and not exact:
-                    return {"ok":False,"error":"无效精确回复任务"}
+                if exact_manual:
+                    from mediahub.exact_comment_reply import task_matches
+                    if not exact or not isinstance(exact_receipt,dict) or not task_matches(t,exact_receipt):
+                        return {"ok":False,"error":"精确回复提交身份已变化"}
             if await has_active_open_browser(account_id):"""),
     ("return await self._execute_comment_task_locked(task_id)",
-     "return await self._execute_comment_task_locked(task_id, exact_manual=exact_manual)"),
+     "return await self._execute_comment_task_locked(task_id, exact_manual=exact_manual, exact_receipt=exact_receipt)"),
     ("async def _execute_comment_task_locked(self, task_id: int) -> dict:",
-     "async def _execute_comment_task_locked(self, task_id: int, *, exact_manual: bool = False) -> dict:"),
+     "async def _execute_comment_task_locked(self, task_id: int, *, exact_manual: bool = False, exact_receipt: dict | None = None) -> dict:"),
+    ("            deferred = self._task_deferral(t)", """            exact = t.content_source=="mediahub_exact_reply"
+            if exact or exact_manual:
+                from mediahub.exact_comment_reply import validate_exact_task
+                if not exact or not exact_manual or not validate_exact_task(s,t,exact_receipt):
+                    return {"ok":False,"error":"精确回复目标、账号或提交凭证已变化"}
+            deferred = self._task_deferral(t)"""),
     ("            bili_write_mode = (",
      """            exact = t.content_source=="mediahub_exact_reply"
             if exact or exact_manual:
