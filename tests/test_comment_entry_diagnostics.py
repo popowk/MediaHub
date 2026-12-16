@@ -33,3 +33,15 @@ class LateCommentControlTest(unittest.IsolatedAsyncioTestCase):
         with patch("mediahub.channels_comment_patch.open_scoped_entry", new=AsyncMock(return_value="ambiguous")) as scan:
             self.assertEqual(await open_scoped_entry_when_ready(None, "A", None), "ambiguous")
             self.assertEqual(scan.await_count, 1)
+
+class MultiRouteDiagnosticTest(unittest.TestCase):
+    def test_fallback_cannot_erase_ambiguity_or_report_empty(self):
+        capture=CommentCapture("A")
+        capture.record_entry("ambiguous")
+        capture.record_entry("no_control")
+        self.assertEqual(capture.entry_status,"ambiguous")
+        self.assertIn("多个候选",capture.error())
+        capture.record_entry("opened")
+        capture.record_entry("no_control")
+        self.assertEqual(capture.entry_status,"opened")
+        self.assertIn("未捕获",capture.error())

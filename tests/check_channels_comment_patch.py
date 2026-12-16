@@ -20,8 +20,8 @@ print("Channels native comment response scope, idempotence and syntax verified")
 previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
 assert previous_status=="applied"
 assert transform(previous)==(fixed,"applied")
-assert b"capture.entry_status=await open_scoped_entry_when_ready(" in fixed
-assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)" in fixed
+assert b"capture.record_entry(await open_scoped_entry_when_ready(" in fixed
+assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))" in fixed
 
 async def check_entry():
     from playwright.async_api import async_playwright
