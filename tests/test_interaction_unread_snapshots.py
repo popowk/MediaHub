@@ -38,3 +38,16 @@ class UnreadSnapshotTest(unittest.TestCase):
                 self.assertEqual(probe.list(None,account="6")["unread_snapshots"],[])
             self.assertFalse(count_page("https://www.xiaohongshu.com.evil/explore"))
             self.assertFalse(count_page("https://www.xiaohongshu.com/user/profile/abc"))
+
+    def test_douyin_explicit_totals_are_not_guessed_from_groups_or_other_counts(self):
+        from mediahub.interaction_probe import douyin_unread
+        self.assertEqual(douyin_unread({"data":{"unread_count":0}}),{"unreadCount":0})
+        self.assertEqual(douyin_unread({"unreadCount":9,"data":{"unread_count":9}}),{"unreadCount":9})
+        for payload in (
+                {"data":{"interactive_group":[{"count":30}]}},
+                {"data":{"count":12}},
+                {"unread_count":3,"data":{"unreadCount":4}},
+                {"unread_count":True},{"unread_count":"7"},
+                {"code":5,"data":{"unread_count":2}},
+                {"notice_list":[],"unread_count":6}):
+            self.assertEqual(douyin_unread(payload),{},payload)
