@@ -181,6 +181,24 @@ def interaction_source_state(platform, enabled, observations, unread):
     return "not_observed"
 
 
+def xhs_resident_source_state(state, resident_states):
+    """Explain resident-page evidence without assigning HTTP status to it."""
+    if state not in ("not_observed","count_only","list_unverified"):
+        return state
+    choices=set(resident_states)
+    if "notification_rows_seen" in choices:
+        return "resident_rows_seen"
+    if "notification_list_unverified" in choices:
+        return "resident_list_unverified"
+    if choices=={"notification_list_empty"}:
+        return "resident_list_empty"
+    if "notification_state_unavailable" in choices:
+        return "resident_state_unavailable"
+    if choices & {"count_page_only","no_notification_page"}:
+        return "resident_page_missing"
+    return state
+
+
 def xhs_events(category,payload,now=None):
     """Recognize the documented XHS notification state shape, with explicit
     snake-case API aliases. Do not guess identities, dates or notice types."""
@@ -566,6 +584,11 @@ class InteractionProbe:
                         ON a.platform=u.platform AND a.account_id=u.account_id
                         WHERE u.stamp>=? AND (?='' OR u.platform=?) AND (?='' OR CAST(u.account_id AS TEXT)=?)
                         ORDER BY u.stamp DESC LIMIT 500""",(int(time.time())-86400,platform,platform,account,account))]
+            resident=[dict(row) for row in db.execute("""SELECT r.account_id,r.page_state
+                FROM interaction_resident_status r JOIN active_interaction_accounts a
+                  ON a.platform='xhs' AND a.account_id=r.account_id
+                WHERE r.stamp>=? AND (?='' OR CAST(r.account_id AS TEXT)=?)
+                ORDER BY r.stamp DESC LIMIT 300""",(int(time.time())-180,account,account))] if (enabled and enabled[0] and platform in ("","xhs")) else []
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
         source_status=[]
         for name in ("douyin","xhs"):
@@ -575,7 +598,10 @@ class InteractionProbe:
             scoped=[o for o in status if o["platform"]==name and o["stamp"]>=cutoff and (not account or str(o["account_id"])==account)]
             snapshots=[u for u in unread if u["platform"]==name]
             if candidates:
-                source_status.append({"platform":name,"state":interaction_source_state(name,receiving,scoped,snapshots)})
+                hint=interaction_source_state(name,receiving,scoped,snapshots)
+                if name=="xhs" and receiving:
+                    hint=xhs_resident_source_state(hint,[r["page_state"] for r in resident])
+                source_status.append({"platform":name,"state":hint})
         return {"enabled":receiving,"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
@@ -672,7 +698,7 @@ XHS_STATE_JS=r"""() => {
  }
  for(const tab of ["mentions","likes","connections"]){
   if(!Array.isArray(map?.[tab]?.messageList))continue;
-  out[tab]={messageList:map[tab].messageList.slice(0,100).filter(r=>r&&typeof r==="object").map(r=>{
+  out[tab]={rowCount:Math.min(100,map[tab].messageList.length),messageList:map[tab].messageList.slice(0,100).filter(r=>r&&typeof r==="object").map(r=>{
    const u=r.userInfo||r.user||{},c=r.commentInfo||{},i=r.itemInfo||{};
    return {id:ident(r.id),time:Number.isSafeInteger(r.time)?r.time:null,title:str(r.title,300),
     userInfo:{nickname:str(u.nickname,160)},commentInfo:{id:ident(c.id),content:str(c.content,2000),illegalInfo:status(c)},
@@ -725,7 +751,7 @@ def capture_enabled(path):
         return False
 
 RESIDENT_STATES={"no_notification_page","count_page_only","notification_state_unavailable",
-                 "notification_list_empty","notification_rows_seen"}
+                 "notification_list_empty","notification_list_unverified","notification_rows_seen"}
 RESIDENT_WAKES={"poll","socket_signal"}
 
 
@@ -770,7 +796,9 @@ class ResidentSignal:
         if page in self.pages or len(self.pages)>=12:
             return
         def socket_seen(socket):
-            if not self.active() or not notification_page(page.url) or not notification_socket(getattr(socket,"url",None)):
+            # Explore can open the same site socket before client-side navigation
+            # to the notification tab. A frame still wakes only that exact tab.
+            if not self.active() or not count_page(page.url) or not notification_socket(getattr(socket,"url",None)):
                 return
             if socket in self.sockets or len(self.sockets)>=24:
                 return
@@ -830,6 +858,7 @@ async def sample_resident(context,path,account,active,seen):
     count_seen=False
     notification_seen=False
     notification_lists=False
+    notification_nonempty=False
     total_rows=0
     explore_seen=False
     pages=sorted(list(context.pages)[:12],key=lambda page:not notification_page(page.url))
@@ -859,8 +888,11 @@ async def sample_resident(context,path,account,active,seen):
             for category in ("mentions","likes","connections"):
                 if category not in state:
                     continue
-                if isinstance(state[category],dict) and isinstance(state[category].get("messageList"),list):
+                group=state[category]
+                if isinstance(group,dict) and isinstance(group.get("messageList"),list):
                     notification_lists=True
+                    declared=group.get("rowCount")
+                    notification_nonempty |= bool(group["messageList"]) or (type(declared) is int and 0<declared<=100)
                 events=xhs_events(category,state[category])
                 total_rows+=len(events)
                 signature=tuple(events)
@@ -869,7 +901,8 @@ async def sample_resident(context,path,account,active,seen):
                         seen[category]=signature
         except (Exception,):
             continue
-    stage=("notification_rows_seen" if total_rows else "notification_list_empty" if notification_lists else
+    stage=("notification_rows_seen" if total_rows else "notification_list_unverified" if notification_nonempty else
+           "notification_list_empty" if notification_lists else
            "notification_state_unavailable" if notification_seen else "count_page_only" if explore_seen else "no_notification_page")
     return stage,total_rows
 
