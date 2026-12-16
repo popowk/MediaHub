@@ -490,8 +490,11 @@ def main() -> int:
                                                     text=True, encoding="utf-8", errors="replace",
                                                     bufsize=1)
                             def read_output(child):
+                                from mediahub.xhs_dm_trace import relay as relay_xhs_dm_trace
                                 with child.stdout:
                                     for line in child.stdout:
+                                        if relay_xhs_dm_trace(workbench.logger, line):
+                                            continue
                                         print(line.rstrip(), flush=True)
                                         state.output(line)
                             reader = threading.Thread(target=read_output, args=(proc,), daemon=True)
