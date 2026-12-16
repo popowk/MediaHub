@@ -61,9 +61,13 @@ function displayReplyStatus(t,status){
  if(status==="done"||status==="uncertain")commentReplyKeys.add(key);
  button.hidden=!canSendExactComment(t)||status==="done";
  button.textContent=commentReplyKeys.has(key)?"查询发送结果":"发送回复";
- $("comment-draft-status").textContent=status==="done"?"已确认发送成功。":commentReplyKeys.has(key)?"暂未确认发送结果，请核对平台。查询不会重新发送。":canSendExactComment(t)?"抖音精确回复仅支持已配置 API 通道，请核对账号及评论。":"请核对平台登录账号及对应评论，再手动发送回复。";
+ $("comment-draft-status").textContent=status==="done"?"已确认发送成功。":commentReplyKeys.has(key)?"暂未确认发送结果，请核对平台。查询不会重新发送。":canSendExactComment(t)?"精确回复仅支持已配置 API 通道，请核对账号及评论。":"请核对平台登录账号及对应评论，再手动发送回复。";
 }
-function canSendExactComment(t){return !!t&&t.platform==="douyin"&&!t.event_id&&/^[1-9][0-9]{0,31}$/.test(t.item_id)&&/^[1-9][0-9]{0,31}$/.test(t.comment_id);}
+function canSendExactComment(t){
+ if(!t||t.event_id)return false;
+ const pattern=t.platform==="douyin"?/^[1-9][0-9]{0,31}$/:t.platform==="xhs"?/^[a-f0-9]{24}$/:null;
+ return !!pattern&&pattern.test(t.item_id)&&pattern.test(t.comment_id);
+}
 function commentDraftControls(busy){commentDraftBusy=busy;for(const id of ["comment-draft-content","comment-draft-close","comment-draft-save","comment-draft-copy","comment-draft-send","comment-draft-done"])$(id).disabled=busy;}
 function commentDraftRequest(c,content){
  const native=!!c.event_id;
@@ -115,7 +119,7 @@ $("comment-draft-send").onclick=async()=>{
  }
  const content=$("comment-draft-content").value.trim();
  if(!content||Array.from(content).length>500){$("comment-draft-status").textContent="请输入1至500字符。";return;}
- if(!confirm("确认使用 "+t.account_name+" 回复该条抖音评论？"))return;
+ if(!confirm("确认使用 "+t.account_name+" 回复该条"+platforms[t.platform]+"评论？"))return;
  const receipt={id:crypto.randomUUID().replaceAll("-","")};
  commentReplyKeys.add(key);
  displayReplyStatus(t,"uncertain");

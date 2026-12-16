@@ -47,16 +47,24 @@ RUNNER_EDITS=[
     ("            bili_write_mode = (",
      """            exact = t.content_source=="mediahub_exact_reply"
             if exact or exact_manual:
-                from mediahub.exact_comment_reply import numeric_id
-                if (not exact or not exact_manual or platform!="douyin" or dy_write_mode!="api"
-                        or acc.platform!="douyin" or acc.status!="active"
-                        or not numeric_id(aweme_id) or not numeric_id(target_cid)):
+                from mediahub.exact_comment_reply import platform_id
+                api_ready = ((platform=="douyin" and dy_write_mode=="api") or
+                    (platform=="xhs" and self._xhs_comment_write_mode()=="api" and xsec_token
+                     and acc.identity_mode!="native" and not acc.xhs_read_expired
+                     and (acc.browser_backend or "").strip().lower()!="adspower"))
+                if (not exact or not exact_manual or not api_ready
+                        or acc.platform!=platform or acc.status!="active"
+                        or not platform_id(platform,aweme_id) or not platform_id(platform,target_cid)):
                     return {"ok":False,"error":"精确回复目标或 API 通道不可用"}
             bili_write_mode = ("""),
+    ('        manual_only = platform == "xhs" and xhs_mode == "manual"',
+     """        if exact and platform=="xhs" and xhs_mode!="api":
+            return {"ok":False,"error":"小红书 API 通道已变化"}
+        manual_only = platform == "xhs" and xhs_mode == "manual"\n"""),
     ("        uncertain = uncertain or (\n            not ok and str(err or \"\").startswith(\"write_uncertain:\"))",
      """        if exact:
-            from mediahub.exact_comment_reply import numeric_id
-            if ok and not numeric_id(result):
+            from mediahub.exact_comment_reply import platform_id
+            if ok and not platform_id(platform,result):
                 ok=False
                 uncertain=True
                 err="精确回复未取得明确的评论 ID，请人工核对"

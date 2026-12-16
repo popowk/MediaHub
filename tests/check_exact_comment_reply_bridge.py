@@ -34,6 +34,8 @@ with tempfile.TemporaryDirectory() as tmp:
         result="98765"
         mutate=None
         sent=[]
+        def _xhs_comment_write_mode(self):
+            return self.mode
         def _douyin_write_mode(self):
             return self.mode
         async def execute_comment_task(self,task_id,*,exact_manual=False,exact_receipt=None):
@@ -57,6 +59,10 @@ with tempfile.TemporaryDirectory() as tmp:
     with get_session() as s:
         s.add(DouyinAccount(id=1,platform="douyin",status="active"))
         s.add(AccountWork(id=1,platform="douyin",account_id=1,item_id="12345"))
+        s.add(DouyinAccount(id=2,platform="xhs",status="active",identity_mode="legacy"))
+        s.add(AccountWork(id=2,platform="xhs",account_id=2,item_id="a"*24,xsec_token="fixture"))
+        s.add(CommentRecord(platform="xhs",watch_id=0,aweme_id="a"*24,
+                            comment_id="b"*24,text="fixture",create_time=1234))
         for cid in ("23456","34567","45678","56789","67890"):
             s.add(CommentRecord(platform="douyin",watch_id=0,aweme_id="12345",
                                 comment_id=cid,text="fixture",create_time=1234))
@@ -126,5 +132,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 s.commit()
             assert client.post(ROUTE,json={**payload,"comment_id":"67890"},headers={**headers,"Idempotency-Key":"3"*32}).status_code==409
             assert len(engine.calls)==3 and len(engine.sent)==2
+            xhs={"work_id":2,"comment_id":"b"*24,"content":"reply"}
+            xheaders={**headers,"Idempotency-Key":"4"*32}
+            engine.mode="browser"
+            assert client.post(ROUTE,json=xhs,headers=xheaders).status_code==409
+            engine.mode="api"
+            engine.result="c"*24
+            sent=client.post(ROUTE,json=xhs,headers=xheaders)
+            assert sent.json()["status"]=="done",sent.text
+            assert client.post(ROUTE,json=xhs,headers=xheaders).json()["replayed"]
+            assert len(engine.sent)==3
+            with get_session() as s:
+                task=s.get(CommentTask,engine.sent[-1])
+                assert task.platform=="xhs" and task.xsec_token=="fixture"
     db.dispose()
 print("Exact reply bridge: token, API mode, own-work identity, durable receipts and ambiguous result verified")
