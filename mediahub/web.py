@@ -846,6 +846,27 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"SQLite","保存账号顺序")
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
+            if parts.path == "/api/interaction-inbox/open-xhs-notifications":
+                if access.lan:
+                    self.response({"error":"请在运行 MediaHub 的电脑上打开账号浏览器"},403)
+                    return
+                try:
+                    payload=self.json_body()
+                    if not isinstance(payload,dict) or set(payload)!={"account_id"}:
+                        raise ValueError("请选择一个小红书账号")
+                    from .interaction_probe import capture_enabled
+                    if not capture_enabled(workbench.interaction_probe.path):
+                        raise ValueError("请先开启接收互动")
+                    workbench.upstream_status.require()
+                    self.response(catalog.open_xhs_notifications(workbench.source,workbench.upstream_port,payload["account_id"]))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except UpstreamUnavailable as exc:
+                    self.response({"error":str(exc),"upstream":exc.state},503)
+                except Exception as exc:
+                    log_error(workbench.logger,exc,"CreatorHub","打开小红书通知页",platform="xhs")
+                    self.response({"error":"未能确认打开，请先查看本机账号浏览器或稍后重试"},502)
+                return
             if parts.path == "/api/interaction-inbox/draft":
                 if access.lan:
                     self.response({"error":"仅本机可管理互动回复"},403)

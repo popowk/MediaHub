@@ -8,6 +8,7 @@ import sqlite3
 import re
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from .ai import NoRedirect
 from .metrics import PLATFORMS
 
@@ -208,6 +209,32 @@ def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key
     if len(raw)>1024*1024:
         raise ValueError("upstream response too large")
     return json.loads(raw)
+
+def open_xhs_notifications(source, port, account_id):
+    """Open a fixed official page in an active XHS read-profile only."""
+    if type(account_id) is not int or account_id<=0 or account_id>2**53-1:
+        raise ValueError("请选择有效的小红书账号")
+    if not any(row["id"]==account_id and row["status"]=="active" for row in accounts(source,"xhs")):
+        raise ValueError("小红书账号不存在或未启用")
+    # Use CreatorHub's safe session indicator; never query or copy its cookies.
+    inventory=call(port,"/api/accounts?platform=xhs",method="GET")
+    if not isinstance(inventory,list):
+        raise RuntimeError("invalid CreatorHub account inventory")
+    matched=[a for a in inventory if isinstance(a,dict) and type(a.get("id")) is int
+             and a["id"]==account_id and a.get("platform")=="xhs" and a.get("status")=="active"]
+    if len(matched)!=1 or matched[0].get("has_read_login") is not True:
+        raise ValueError("该账号缺少小红书主站登录态；仅登录创作者后台不能读取互动通知")
+    query=urlencode({"url":"https://www.xiaohongshu.com/notification"})
+    result=call(port,f"/api/accounts/{account_id}/open-browser?{query}",{},timeout=40)
+    if not isinstance(result,dict) or result.get("ok") is not True or result.get("login_scope")!="read":
+        raise RuntimeError("unconfirmed account browser")
+    state=result.get("login_state")
+    if result.get("logged_out") is True:
+        state="logged_out"
+    if state not in ("authenticated","logged_out","verification"):
+        state="unconfirmed"
+    return {"login_state":state}
+
 
 def sync_account(source, port, account_id):
     if type(account_id) is not int or account_id<=0:

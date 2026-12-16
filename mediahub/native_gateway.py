@@ -220,7 +220,7 @@ def _native_request(handler,wb,access):
     if access.lan and (decoded.startswith(("/api/login/","/api/browser/"))
                        or (decoded.startswith("/api/browser-runtimes") and not runtime_catalog)
                        or (decoded.startswith("/api/external-browsers/") and not external_config)
-                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser|browser-backend)(?:/|$)",decoded)):
+                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser|browser-backend|open-browser)(?:/|$)",decoded)):
         gateway_error(handler,wb,decoded,403,"此操作需要在运行 MediaHub 的电脑上进行")
         return True
     if handler.headers.get("Upgrade") or handler.headers.get("Transfer-Encoding"):
