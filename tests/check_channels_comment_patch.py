@@ -1,8 +1,10 @@
 from pathlib import Path
 import sys
-from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry
+from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready
 from mediahub.source_patch import transform_staged
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import patch
 
 raw=(Path(sys.argv[1])/PATH).read_bytes()
 fixed,status=transform(raw)
@@ -18,7 +20,8 @@ print("Channels native comment response scope, idempotence and syntax verified")
 previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
 assert previous_status=="applied"
 assert transform(previous)==(fixed,"applied")
-assert b"await open_scoped_entry(" in fixed
+assert b"capture.entry_status=await open_scoped_entry_when_ready(" in fixed
+assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)" in fixed
 
 async def check_entry():
     from playwright.async_api import async_playwright
@@ -55,5 +58,22 @@ async def check_entry():
         await page.set_content('<button>返回</button>'*801)
         assert await open_scoped_entry(page,"A",click)=="scan_incomplete"
         assert clicked==["right","icon-button"]
+        # Inject the next render at the helper's wait boundary, without races.
+        await page.set_content('<div data-object-id="A"><button>返回</button></div>')
+        waits=[]
+        async def render_late_control(seconds):
+            waits.append(seconds)
+            await page.set_content(
+                '<div data-object-id="B"><button id="late-wrong">评论</button></div>'
+                '<div data-object-id="A"><button id="late-right">评论</button></div>'
+            )
+        with patch("mediahub.channels_comment_patch.asyncio", SimpleNamespace(sleep=render_late_control)):
+            assert await open_scoped_entry_when_ready(page,"A",click)=="opened"
+            assert clicked==["right","icon-button","late-right"]
+            assert waits==[0.6]
+            await page.set_content('<div><button id="unscoped">评论</button></div>')
+            assert await open_scoped_entry_when_ready(page,"A",click)=="unscoped"
+            assert waits==[0.6]
+            assert clicked==["right","icon-button","late-right"]
         await browser.close()
 asyncio.run(check_entry())
