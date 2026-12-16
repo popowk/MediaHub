@@ -146,3 +146,8 @@ body.native-mode #sync{display:none}
   .comment-table .comment-actions{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
   .comment-table .comment-actions button{margin:0}
 }
+
+.report-works-heading{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;margin-bottom:8px}
+.report-works-heading>h2{margin:0}
+.report-works-page-size{display:inline-flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap}
+.report-works-page-size select{width:auto;min-width:68px}
