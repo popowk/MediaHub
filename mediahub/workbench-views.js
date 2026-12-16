@@ -252,6 +252,14 @@ async function interactionLoad(){
   for(const a of data.accounts||[])if(!platform||a.platform===platform)select.add(new Option((platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)));
   select.value=account;
   if(account&&select.value!==account){interactionOffset=0;interactionRevision++;return;}
+  const sources=$("interaction-sources");
+  const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
+  sources.replaceChildren(...sourceRows.flatMap(x=>{
+   if(!x||(x.platform!=="douyin"&&x.platform!=="xhs")||(platform&&x.platform!==platform))return [];
+   const li=document.createElement("li");
+   li.textContent=(platforms[x.platform]||x.platform)+" · "+interactionSourceHint(x.platform,x.state);
+   return [li];
+  }));
   if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
   interactionPageRows=data.rows||[];
   const currentKeys=new Set(interactionPageRows.map(interactionKey));
@@ -285,8 +293,8 @@ async function interactionLoad(){
  }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
-$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;interactionLoad();};
+$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
