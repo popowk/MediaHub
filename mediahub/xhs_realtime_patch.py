@@ -317,11 +317,27 @@ CHAT_BADGE_WAKE_EDITS = [
 ]
 
 
+TRACE_EDITS = [
+    ["                            if increased:\n                                self._schedule_wake(account_id, \"push\", delay=0.3)\n",
+     "                            if increased:\n                                from mediahub.xhs_dm_trace import emit\n                                emit(account_id, \"signal\", \"unread_map_rise\")\n                                self._schedule_wake(account_id, \"push\", delay=0.3)\n"],
+    ["                    if unread_increased or frontier_advanced:\n                        self._schedule_wake(account_id, \"push\", delay=0.3)\n",
+     "                    if unread_increased or frontier_advanced:\n                        from mediahub.xhs_dm_trace import emit\n                        if unread_increased:\n                            emit(account_id, \"signal\", \"chat_badge_rise\")\n                        if frontier_advanced:\n                            emit(account_id, \"signal\", \"chat_frontier_advance\")\n                        self._schedule_wake(account_id, \"push\", delay=0.3)\n"],
+    ["                    status.update({\"mode\": \"realtime\", \"connected\": True,\n                                   \"state\": \"connected\", \"url\": url})\n",
+     "                    status.update({\"mode\": \"realtime\", \"connected\": True,\n                                   \"state\": \"connected\", \"url\": url})\n                    from mediahub.xhs_dm_trace import emit\n                    emit(account_id, \"signal\", \"socket_connected\")\n"],
+    ["                        status[\"last_push_at\"] = now.isoformat()\n                        self._schedule_wake(\n",
+     "                        status[\"last_push_at\"] = now.isoformat()\n                        emit(account_id, \"signal\", \"websocket_message\")\n                        self._schedule_wake(\n"],
+    ["                        status[\"state\"] = \"reconnecting\"\n                        self._schedule_wake(account_id, \"reconnect\", delay=5.0)\n",
+     "                        status[\"state\"] = \"reconnecting\"\n                        emit(account_id, \"signal\", \"socket_disconnected\")\n                        self._schedule_wake(account_id, \"reconnect\", delay=5.0)\n"],
+    ["        if pending is None or reason == \"push\" or pending[0] != \"push\":\n            self._pending_wakes[account_id] = (reason, delay)\n",
+     "        if pending is None or reason == \"push\" or pending[0] != \"push\":\n            self._pending_wakes[account_id] = (reason, delay)\n            from mediahub.xhs_dm_trace import emit\n            emit(account_id, \"queued\", reason)\n"],
+]
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else (), CHAT_BADGE_WAKE_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else (), CHAT_BADGE_WAKE_EDITS if engine else (), TRACE_EDITS if engine else ())
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
@@ -343,6 +359,10 @@ def transform_logout_wake(raw, original_sha, edits, relative):
 
 def transform_chat_badge_wake(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 10)
+
+
+def transform_traced(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 11)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -385,6 +405,17 @@ def transform_monitor(raw, *, expected=None):
     return transform_staged(raw, expected, (edits,), MONITOR_PATH)
 
 
+
+MONITOR_TRACE_EDITS = [
+    ["        if trigger != \"push\":\n            self.dm_automation.postpone(account_id)\n        if error.startswith(\"risk_deferred:\"):\n            return {\"ok\": True, \"skipped\": True,\n                    \"reason\": error.split(\":\", 1)[-1]}\n        if error and not result:\n            return {\"ok\": False, \"error\": error}\n        self._publish_dm_events(result)\n",
+     "        if trigger != \"push\":\n            self.dm_automation.postpone(account_id)\n        from mediahub.xhs_dm_trace import emit_result\n        if error.startswith(\"risk_deferred:\"):\n            reason = error.split(\":\", 1)[-1]\n            emit_result(account_id, trigger, deferred_reason=reason)\n            return {\"ok\": True, \"skipped\": True, \"reason\": reason}\n        emit_result(account_id, trigger, result, error=error)\n        if error and not result:\n            return {\"ok\": False, \"error\": error}\n        self._publish_dm_events(result)\n"],
+]
+
+
+def transform_monitor_traced(raw):
+    return transform_staged(raw, MONITOR_SHA, (MONITOR_V013_EDITS, MONITOR_TRACE_EDITS), MONITOR_PATH)
+
+
 def repair_xhs_realtime(source):
     source = Path(source).resolve()
     prepared = []
@@ -393,7 +424,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_chat_badge_wake(raw, original_sha, edits, relative)
+        changed, status = transform_traced(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:
@@ -402,7 +433,7 @@ def repair_xhs_realtime(source):
     if target is None:
         return "skipped_missing_or_unsafe"
     raw = target.read_bytes()
-    changed,status = transform_monitor(raw)
+    changed,status = transform_monitor_traced(raw)
     if status not in ("applied","already_fixed"):
         return status
     if changed is not None:
