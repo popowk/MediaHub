@@ -145,6 +145,41 @@ def clean_douyin_shape(shape):
     return result
 
 
+def douyin_unread(payload):
+    """Only render an explicitly named unread total; groups are not totals."""
+    schema,_=describe(payload)
+    if schema!="count_shape":
+        return {}
+    values=[]
+    for obj in (payload,payload.get("data")):
+        if isinstance(obj,dict):
+            for key in ("unread_count","unreadCount"):
+                if key not in obj:
+                    continue
+                count=obj[key]
+                if type(count) is not int or not 0<=count<=1000000:
+                    return {}
+                values.append(count)
+    return {"unreadCount":values[0]} if values and len(set(values))==1 else {}
+
+
+def interaction_source_state(platform, enabled, observations, unread):
+    """Turn scoped metadata into source status without pretending to fetch."""
+    if not enabled:
+        return "off"
+    feed=[o for o in observations if o["category"] in (("notifications",) if platform=="douyin" else ("mentions","likes","connections"))]
+    list_shapes={"notice_list_v2","notice_list","notices","message_list","messageList"}
+    if any(o["http_status"]==200 and o["schema_kind"] in list_shapes for o in feed):
+        if platform=="douyin":
+            return "douyin_preview"
+        return "list_seen" if any(o["rows_count"] for o in feed if o["http_status"]==200 and o["schema_kind"] in list_shapes) else "list_empty"
+    if feed:
+        return "list_unverified"
+    if unread or any(o["category"]=="unread_count" and o["http_status"]==200 for o in observations):
+        return "count_only"
+    return "not_observed"
+
+
 def xhs_events(category,payload,now=None):
     """Recognize the documented XHS notification state shape, with explicit
     snake-case API aliases. Do not guess identities, dates or notice types."""
@@ -526,7 +561,17 @@ class InteractionProbe:
                         ON a.platform=u.platform AND a.account_id=u.account_id
                         WHERE u.stamp>=? AND (?='' OR u.platform=?) AND (?='' OR CAST(u.account_id AS TEXT)=?)
                         ORDER BY u.stamp DESC LIMIT 500""",(int(time.time())-86400,platform,platform,account,account))]
-        return {"enabled":bool(enabled and enabled[0]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,
+        receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
+        source_status=[]
+        for name in ("douyin","xhs"):
+            if platform and name!=platform:
+                continue
+            candidates=[a for a in accounts if a["platform"]==name and (not account or str(a["id"])==account)]
+            scoped=[o for o in status if o["platform"]==name and o["stamp"]>=cutoff and (not account or str(o["account_id"])==account)]
+            snapshots=[u for u in unread if u["platform"]==name]
+            if candidates:
+                source_status.append({"platform":name,"state":interaction_source_state(name,receiving,scoped,snapshots)})
+        return {"enabled":receiving,"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status}
@@ -629,10 +674,11 @@ def count_page(url):
         return False
 
 
-def save_unread(path,account,counts):
-    if not isinstance(counts,dict):
+def save_unread(path,account,counts,platform="xhs"):
+    if not isinstance(counts,dict) or platform not in ("xhs","douyin") or type(account) is not int or account<=0:
         return False
-    values=[(k,v) for k,v in counts.items() if k in ("mentions","likes","connections","unreadCount") and type(v) is int and 0<=v<=1000000]
+    allowed=("mentions","likes","connections","unreadCount") if platform=="xhs" else ("unreadCount",)
+    values=[(k,v) for k,v in counts.items() if k in allowed and type(v) is int and 0<=v<=1000000]
     if not values:
         return False
     try:
@@ -640,9 +686,9 @@ def save_unread(path,account,counts):
             if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
                 return False
             now=int(time.time())
-            db.executemany("""INSERT INTO interaction_unread VALUES('xhs',?,?,?,?)
+            db.executemany("""INSERT INTO interaction_unread VALUES(?,?,?,?,?)
                 ON CONFLICT(platform,account_id,category) DO UPDATE SET count=excluded.count,stamp=excluded.stamp""",
-                [(account,key,value,now) for key,value in values])
+                [(platform,account,key,value,now) for key,value in values])
         return True
     except (OSError,ValueError,sqlite3.Error):
         return False
@@ -782,6 +828,7 @@ def attach(context,identity):
                 status=response.status
                 events=[]
                 shape={}
+                unread={}
                 if type(status) is not int or not 100<=status<=599:
                     return
                 if status!=200:
@@ -805,8 +852,12 @@ def attach(context,identity):
                                     events=xhs_events(category,payload)
                                 elif platform=="douyin":
                                     shape=douyin_shape(payload)
+                                    if category=="unread_count":
+                                        unread=douyin_unread(payload)
                 if active:
                     save_observation(path,platform,account,category,status,schema,count,events,shape)
+                    if unread:
+                        save_unread(path,account,unread,platform)
             except asyncio.TimeoutError:
                 if active and type(status) is int and 100<=status<=599:
                     save_observation(path,platform,account,category,status,"read_timeout",None)

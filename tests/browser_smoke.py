@@ -884,7 +884,9 @@ def main():
                 expect(page.locator("#comment-platform")).to_be_visible()
                 expect(page.locator("#comment-refresh")).to_be_visible()
                 page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
-                    "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"}],
+                    "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"},{"id":6,"platform":"douyin","name":"抖音测试账号"}],
+                    "source_status":[{"platform":"douyin","state":"count_only"},{"platform":"xhs","state":"list_seen"}],
+                    "unread_snapshots":[{"platform":"douyin","account_id":6,"account_name":"抖音测试账号","category":"unreadCount","count":4,"stamp":1760000000}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
                         "category":"mentions","body":"测试互动正文","actor":"客户","title":"评论了你的笔记",
                         "note_title":"作品标题","event_time":1760000000,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False,"pending":1,"handled":0,"total":1,"offset":0}))
@@ -895,6 +897,9 @@ def main():
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
                 expect(page.locator("#interaction-auto")).to_be_checked()
+                expect(page.locator("#interaction-sources")).to_contain_text("已收到未读计数响应，尚未见到通知明细")
+                expect(page.locator("#interaction-unread")).to_contain_text("抖音 · 抖音测试账号")
+                expect(page.locator("#interaction-unread")).to_contain_text("全部未读")
                 expect(page.locator("#interaction-page")).to_have_text("第1页 / 1页 · 1条")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url and "state=pending" in response.url):
                     page.locator("#interaction-state").select_option("pending")
