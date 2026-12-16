@@ -41,6 +41,42 @@ def conversation_unread(item, counts, peer, conv):
     return explicit_count(item.get("unread_count"))
 
 
+def native_chat_unread_edge(cache, rows):
+    """Recognize account-scoped chat-list badge increases without writing a badge.
+
+    The separate unread response and guarded sync remain authoritative. Missing
+    data is not zero and conflicting duplicate rows are not usable evidence.
+    """
+    counts={}
+    conflicting=set()
+    for row in rows:
+        if not isinstance(row,dict) or row.get("group_chat") or row.get("is_group_chat"):
+            continue
+        ident=row.get("chat_id") or row.get("conversation_id") or row.get("chat_user_id") or row.get("peer_user_id")
+        if type(ident) is int and ident>0:
+            ident=str(ident)
+        if not isinstance(ident,str) or not ident.strip() or len(ident)>512:
+            continue
+        count=explicit_count(row.get("unread_count"))
+        if count is None:
+            continue
+        if ident in counts and count!=counts[ident]:
+            conflicting.add(ident)
+        counts[ident]=count
+    for ident in conflicting:
+        counts.pop(ident,None)
+    previous=cache.setdefault("native_chat_unread",{})
+    # The resident cache belongs to the observed page. Bound it to prevent
+    # unbounded retention, while retaining absent entries across partial lists.
+    increased=False
+    for ident,count in counts.items():
+        increased |= count>previous.pop(ident,0)
+        previous[ident]=count
+    while len(previous)>2048:
+        previous.pop(next(iter(previous)))
+    return increased
+
+
 def apply_native_unread(account_id, counts, previous):
     """Update known scoped conversation badges from explicit platform counts.
     A new positive count wakes guarded history collection; no synthetic messages.
