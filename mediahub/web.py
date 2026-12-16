@@ -571,7 +571,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.send_header("Cache-Control","no-store")
                     self.end_headers()
                 elif parts.path == "/":
-                    self.response(render_page(), content_type="text/html; charset=utf-8")
+                    self.response(render_page(lan=access.lan), content_type="text/html; charset=utf-8")
                 elif parts.path == "/favicon.ico":
                     self.response(PAGE.with_name("app.ico").read_bytes(),content_type="image/x-icon")
                 elif parts.path == "/health":
@@ -673,10 +673,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         return
                     if access.lan and mode=="all":
                         mode="normal"
+                        q.pop("task", None)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
                                                 2000 if parts.path.endswith("/export") else 300,mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
-                        if mode=="detail":
+                        if mode in ("detail","all"):
                             # The export version describes the exporting runtime,
                             # not every historical entry in the rotating log.
                             lines=["# Exporting MediaHub version: "+current_version(),

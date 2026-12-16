@@ -98,6 +98,7 @@ class AccessLogsTest(unittest.TestCase):
             self.assertEqual(logs.read(mode="detail",task="comment_collect"),[detail,failure])
             self.assertEqual(logs.read(mode="detail",task="dm_collect"),[])
             self.assertEqual(logs.read(mode="all"),[trace,unrelated,detail,failure,normal])
+            self.assertEqual(logs.read(mode="all",task="comment_collect"),[detail,failure])
             with self.assertRaises(ValueError):
                 logs.read(mode="invalid")
             with self.assertRaises(ValueError):

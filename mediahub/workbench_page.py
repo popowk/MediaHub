@@ -28,6 +28,9 @@ def assemble(root):
     return page
 
 
-@lru_cache(maxsize=1)
-def render_page():
-    return assemble(ROOT)
+@lru_cache(maxsize=2)
+def render_page(lan=False):
+    page=assemble(ROOT)
+    if lan:
+        page=page.replace(b'<select id="log-task"', b'<select id="log-task" hidden disabled', 1)
+    return page

@@ -4,6 +4,7 @@ The native browser is the only source of responses. No new requests, guessed
 endpoints, raw payload logs, or writes are introduced by this compatibility patch.
 """
 from __future__ import annotations
+import asyncio
 import json
 from urllib.parse import urlsplit, parse_qs
 from .source_patch import transform_staged, source_file, replace_source
@@ -134,6 +135,15 @@ async def open_scoped_entry(page, target, click):
     except Exception:
         return "click_failed"
 
+async def open_scoped_entry_when_ready(page, target, click):
+    """Give a late-rendering comment control one bounded second scan."""
+    status=await open_scoped_entry(page, target, click)
+    if status!="no_control":
+        return status
+    await asyncio.sleep(0.6)
+    return await open_scoped_entry(page, target, click)
+
+
 class CommentCapture:
     def __init__(self, object_id):
         self.object_id=scalar(object_id)
@@ -258,8 +268,8 @@ EDITS=(( "    collected: Dict[str, dict] = {}\n    error = \"\"\n    api_seen: l
 
 # Upgrade the exact prior released patch in place, including existing installs.
 ENTRY_EDITS=(
-    ("    from mediahub.channels_comment_patch import CommentCapture", "    from mediahub.channels_comment_patch import CommentCapture, open_scoped_entry"),
-    ("            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue", "            # Do not click an unscoped first comment button. Locate a\n            # verified target-work entry through the native DOM instead.\n            if not capture.verified and capture.entry_status!=\"opened\":\n                capture.entry_status=await open_scoped_entry(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)\n                if capture.entry_status==\"opened\":\n                    await human_wait(page,settle_ms)\n                    await drain()\n            if capture.hard_error:\n                break\n            if route != COMMENT_MGMT_URL and not capture.verified and capture.entry_status!=\"opened\":\n                continue"),
+    ("    from mediahub.channels_comment_patch import CommentCapture", "    from mediahub.channels_comment_patch import CommentCapture, open_scoped_entry_when_ready"),
+    ("            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue", "            # Do not click an unscoped first comment button. Locate a\n            # verified target-work entry through the native DOM instead.\n            if not capture.verified and capture.entry_status!=\"opened\":\n                capture.entry_status=await open_scoped_entry_when_ready(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator)\n                if capture.entry_status==\"opened\":\n                    await human_wait(page,settle_ms)\n                    await drain()\n            if capture.hard_error:\n                break\n            if route != COMMENT_MGMT_URL and not capture.verified and capture.entry_status!=\"opened\":\n                continue"),
 )
 
 def transform(raw):

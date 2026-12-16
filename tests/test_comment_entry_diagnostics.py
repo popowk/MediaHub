@@ -22,3 +22,14 @@ class DiagnosticReasonTest(unittest.TestCase):
             ("missing","视频号评论入口未确认")):
             capture.entry_status=status
             self.assertEqual(capture.error(),expected)
+
+class LateCommentControlTest(unittest.IsolatedAsyncioTestCase):
+    async def test_rescans_only_an_absent_control(self):
+        from unittest.mock import AsyncMock, patch
+        from mediahub.channels_comment_patch import open_scoped_entry_when_ready
+        with patch("mediahub.channels_comment_patch.open_scoped_entry", new=AsyncMock(side_effect=["no_control", "opened"])) as scan, patch("mediahub.channels_comment_patch.asyncio.sleep", new=AsyncMock()):
+            self.assertEqual(await open_scoped_entry_when_ready(None, "A", None), "opened")
+            self.assertEqual(scan.await_count, 2)
+        with patch("mediahub.channels_comment_patch.open_scoped_entry", new=AsyncMock(return_value="ambiguous")) as scan:
+            self.assertEqual(await open_scoped_entry_when_ready(None, "A", None), "ambiguous")
+            self.assertEqual(scan.await_count, 1)
