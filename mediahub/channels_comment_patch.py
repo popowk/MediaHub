@@ -144,6 +144,64 @@ async def open_scoped_entry_when_ready(page, target, click):
     return await open_scoped_entry(page, target, click)
 
 
+
+MANAGEMENT_PATH="/platform/interaction/comment"
+MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
+WORK_OPTION_SELECTOR='[role="option"][data-object-id], [role="option"][data-export-id], [role="option"][data-object_id], [role="option"][data-export_id]'
+WORK_OPTION_MATCH=r"""(nodes,target)=>{
+    const headings=[...document.querySelectorAll('h1,h2,[role=heading]')];
+    if(!headings.some(h=>(h.innerText||'').trim()==='评论管理' && h.getClientRects().length))return [];
+    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id'];
+    const hits=[];
+    for(let i=0;i<nodes.length;i++){
+        const n=nodes[i], ids=new Set(attrs.map(a=>n.getAttribute(a)).filter(Boolean));
+        if(ids.size!==1 || !ids.has(target) || !n.closest('[role=listbox]'))continue;
+        if(n.matches('a,button,[aria-disabled="true"]') || !n.getClientRects().length ||
+           n.querySelector('a,button,input,textarea,select,[role=button]'))continue;
+        hits.push(i);
+    }
+    return hits;
+}"""
+
+def on_management_page(url):
+    try:
+        parts=urlsplit(url)
+        return parts.scheme=="https" and parts.netloc=="channels.weixin.qq.com" and parts.path.rstrip("/")==MANAGEMENT_PATH
+    except ValueError:
+        return False
+
+async def open_management_work(page,target,click):
+    """Select only a unique, independently identified work option in the confirmed UI."""
+    if not scalar(target) or not on_management_page(page.url):
+        return "missing"
+    try:
+        loc=page.locator(WORK_OPTION_SELECTOR)
+        if await loc.count()>800:
+            return "scan_incomplete"
+        indexes=await loc.evaluate_all(WORK_OPTION_MATCH,target)
+        if len(indexes)!=1:
+            return "ambiguous" if indexes else "no_control"
+        candidate=loc.nth(indexes[0])
+        # Re-evaluate against the complete list before acting; reordering and
+        # newly ambiguous work selectors must not pick an unrelated video.
+        if (not on_management_page(page.url) or
+            await loc.evaluate_all(WORK_OPTION_MATCH,target)!=indexes or
+            await candidate.evaluate("(node,target)=>("+WORK_OPTION_MATCH+")([node],target)",target)!=[0] or
+            not await candidate.is_visible()):
+            return "changed"
+        await click(candidate,page=page,timeout=2500)
+        return "opened"
+    except Exception:
+        return "click_failed"
+
+async def open_comment_work_when_ready(page,target,click):
+    status=await open_scoped_entry_when_ready(page,target,click)
+    if status in ("no_control","unscoped","identity_mismatch","missing") and on_management_page(page.url):
+        work_status=await open_management_work(page,target,click)
+        if work_status not in ("no_control","missing"):
+            return work_status
+    return status
+
 class CommentCapture:
     def __init__(self, object_id):
         self.object_id=scalar(object_id)
@@ -284,8 +342,15 @@ ENTRY_RESULT_EDITS = ((
     "                capture.record_entry(await open_scoped_entry_when_ready(\n                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))",
 ),)
 
+MANAGEMENT_EDITS=(
+    ("    from mediahub.channels_comment_patch import CommentCapture, open_scoped_entry_when_ready", "    from mediahub.channels_comment_patch import CommentCapture, MANAGEMENT_ROUTE, open_comment_work_when_ready"),
+    ("for route in (COMMENT_MGMT_URL, *POST_LIST_URLS):", "for route in (MANAGEMENT_ROUTE, *POST_LIST_URLS):"),
+    ("if route != COMMENT_MGMT_URL and not capture.verified and capture.entry_status!=\"opened\":", "if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!=\"opened\":"),
+    ("capture.record_entry(await open_scoped_entry_when_ready(", "capture.record_entry(await open_comment_work_when_ready("),
+)
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
