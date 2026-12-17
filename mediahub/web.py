@@ -93,6 +93,9 @@ class Workbench:
         self.comment_inbox = CommentInbox(destination.parent / "notifications.sqlite")
         from .interaction_probe import InteractionProbe
         self.interaction_probe=InteractionProbe(destination.parent / "notifications.sqlite")
+        from .xhs_auto_notifications import XHSAuto
+        self.xhs_auto=XHSAuto()
+        self.xhs_auto_token=None
         self.comment_notifications = CommentNotifications(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
         self.notify_scan_status = {"last_ok":None,"error":False}
@@ -123,6 +126,7 @@ class Workbench:
         runtime_detail(self.logger,version=current_version())
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.inbox_worker = threading.Thread(target=self.inbox_loop, daemon=True)
+        self.xhs_auto_worker=threading.Thread(target=self.xhs_auto_loop,daemon=True,name="xhs-interactions")
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
         self.comment_notify_worker = threading.Thread(target=self.comment_notification_loop,daemon=True,name="comment-webhook")
@@ -131,7 +135,7 @@ class Workbench:
 
     def start_workers(self):
         """Start every background service for both desktop and standalone entrypoints."""
-        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.xhs_auto_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
             worker.start()
 
     def stop_workers(self):
@@ -144,7 +148,7 @@ class Workbench:
         self.inbox_realtime.shutdown()
 
     def join_workers(self):
-        for worker in (self.worker,self.inbox_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
+        for worker in (self.worker,self.inbox_worker,self.xhs_auto_worker,self.report_worker,self.notify_scan_worker,self.notify_worker,self.comment_notify_worker,self.interaction_notify_worker):
             worker.join(timeout=3)
 
     def refresh(self):
@@ -165,6 +169,14 @@ class Workbench:
         finally:
             self.lock.release()
         return dict(self.state)
+
+    def xhs_auto_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                self.xhs_auto.tick(self)
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","小红书自动互动读取")
+            self.stop_event.wait(10)
 
     def report_loop(self):
         while not self.stop_event.is_set():
@@ -924,7 +936,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
-                    self.response(workbench.interaction_probe.configure(data.get("enabled")))
+                    self.response(workbench.interaction_probe.configure(data.get("enabled"),xhs_auto=data.get("xhs_auto")))
                     workbench.interaction_notify_wake.set()
                     workbench.comment_notify_wake.set()
                 except ValueError as exc:

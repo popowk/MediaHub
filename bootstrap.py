@@ -402,6 +402,9 @@ def main() -> int:
                 if upstream_port==args.analytics_port:
                     raise RuntimeError("internal port conflicts with workbench")
             workbench = Workbench(DEFAULT_DB, DEFAULT_STORE, upstream_port)
+            from secrets import token_hex
+            from mediahub.xhs_auto_notifications import TOKEN_ENV
+            workbench.xhs_auto_token=env[TOKEN_ENV]=token_hex(32)
             from mediahub.exact_comment_reply import TOKEN_ENV
             env[TOKEN_ENV]=workbench.exact_reply_token
             workbench.upstream_status.managed = True
@@ -455,6 +458,8 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub video-channel comment scope repair: %s",comment_result)
                                 from mediahub.interaction_probe import repair as repair_interaction_probe
                                 interaction_result=repair_interaction_probe(source)
+                                from mediahub.xhs_auto_notifications import repair as repair_xhs_auto
+                                xhs_auto_result=repair_xhs_auto(source)
                                 from mediahub.diagnostics import runtime_detail
                                 from mediahub.updates import current_version
                                 runtime_detail(workbench.logger,version=current_version(),revision=REVISION,
@@ -462,7 +467,7 @@ def main() -> int:
                                              "douyin_receiver":douyin_result,"douyin_ws":douyin_ws_result,
                                              "xhs_creator_fetcher":xhs_stats_result.get("app/browser/xhs_fetcher.py"),
                                              "xhs_account_works":xhs_stats_result.get("app/api/account_works.py"),
-                                             "interaction_probe":interaction_result})
+                                             "interaction_probe":interaction_result,"xhs_auto_notifications":xhs_auto_result})
                                 from mediahub.exact_comment_reply_patch import repair as repair_exact_reply
                                 exact_reply_result=repair_exact_reply(source)
                                 workbench.logger.info("CreatorHub exact comment reply adapter: %s",exact_reply_result)

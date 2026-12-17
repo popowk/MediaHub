@@ -529,13 +529,13 @@ class QueueTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
         from mediahub.web import Workbench
-        wb=SimpleNamespace(worker=Mock(),inbox_worker=Mock(),report_worker=Mock(),
+        wb=SimpleNamespace(worker=Mock(),inbox_worker=Mock(),xhs_auto_worker=Mock(),report_worker=Mock(),
             notify_scan_worker=Mock(),notify_worker=Mock(),comment_notify_worker=Mock(),interaction_notify_worker=Mock(),stop_event=Mock(),
             notify_wake=Mock(),notify_scan_wake=Mock(),comment_notify_wake=Mock(),interaction_notify_wake=Mock(),inbox_realtime=Mock())
         Workbench.start_workers(wb)
         Workbench.stop_workers(wb)
         Workbench.join_workers(wb)
-        for worker in (wb.worker,wb.inbox_worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker,wb.comment_notify_worker,wb.interaction_notify_worker):
+        for worker in (wb.worker,wb.inbox_worker,wb.xhs_auto_worker,wb.report_worker,wb.notify_scan_worker,wb.notify_worker,wb.comment_notify_worker,wb.interaction_notify_worker):
             worker.start.assert_called_once_with()
             worker.join.assert_called_once_with(timeout=3)
         for event in (wb.stop_event,wb.notify_wake,wb.notify_scan_wake,wb.comment_notify_wake,wb.interaction_notify_wake):

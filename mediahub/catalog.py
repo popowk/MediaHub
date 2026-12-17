@@ -177,7 +177,7 @@ def upstream_error_reason(exc):
         pass
     return ""
 
-def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key=None, reply_token=None):
+def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key=None, reply_token=None, xhs_auto_token=None):
     # No arbitrary URLs, external requests, redirects, or inherited proxy settings.
     headers={"Accept":"application/json"}
     if idempotency_key is not None:
@@ -189,6 +189,12 @@ def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key
         if path!=ROUTE or method!="POST" or not isinstance(reply_token,str) or not re.fullmatch(r"[a-f0-9]{64}",reply_token):
             raise ValueError("invalid private reply bridge")
         headers[TOKEN_HEADER]=reply_token
+    if xhs_auto_token is not None:
+        from .xhs_auto_notifications import ROUTE,TOKEN_HEADER
+        if (method!="POST" or not re.fullmatch(re.escape(ROUTE)+r"\?account_id=[1-9]\d{0,15}",path)
+                or not isinstance(xhs_auto_token,str) or not re.fullmatch(r"[a-f0-9]{64}",xhs_auto_token)):
+            raise ValueError("invalid private notification bridge")
+        headers[TOKEN_HEADER]=xhs_auto_token
     if payload is not None:
         headers["Content-Type"]="application/json"
     req=Request(f"http://127.0.0.1:{int(port)}"+path,
