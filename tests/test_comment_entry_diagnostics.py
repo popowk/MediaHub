@@ -45,3 +45,40 @@ class MultiRouteDiagnosticTest(unittest.TestCase):
         capture.record_entry("no_control")
         self.assertEqual(capture.entry_status,"opened")
         self.assertIn("未捕获",capture.error())
+
+
+class ManagementFrameTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def frame(indexes, url="https://channels.weixin.qq.com/child", size=1):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        candidate=SimpleNamespace(is_visible=AsyncMock(return_value=True),evaluate=AsyncMock(return_value=[0]))
+        options=SimpleNamespace(count=AsyncMock(return_value=size),evaluate_all=AsyncMock(return_value=indexes),
+                                nth=lambda index:candidate)
+        return SimpleNamespace(url=url,locator=lambda selector:options),candidate
+
+    async def test_management_requires_unique_option_across_trusted_frames(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from mediahub.channels_comment_patch import MANAGEMENT_ROUTE,open_management_work
+        main,_=self.frame([],MANAGEMENT_ROUTE)
+        child,option=self.frame([0])
+        unrelated,_=self.frame([0],"https://other.example/child")
+        page=SimpleNamespace(url=MANAGEMENT_ROUTE,frames=[main,child,unrelated])
+        click=AsyncMock()
+        self.assertEqual(await open_management_work(page,"A",click),"opened")
+        click.assert_awaited_once_with(option,page=page,timeout=2500)
+        click.reset_mock()
+        other,_=self.frame([0])
+        page.frames=[main,child,other]
+        self.assertEqual(await open_management_work(page,"A",click),"ambiguous")
+        page.frames=[main,unrelated]
+        self.assertEqual(await open_management_work(page,"A",click),"no_control")
+        page.frames=[main,self.frame([0],size=801)[0]]
+        self.assertEqual(await open_management_work(page,"A",click),"scan_incomplete")
+        page.frames=[main]*13
+        self.assertEqual(await open_management_work(page,"A",click),"scan_incomplete")
+        page.frames=[main,child]
+        child.locator("").evaluate_all.side_effect=[[0],[]]
+        self.assertEqual(await open_management_work(page,"A",click),"changed")
+        click.assert_not_awaited()

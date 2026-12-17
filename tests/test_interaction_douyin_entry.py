@@ -1,0 +1,133 @@
+"""Douyin work comments can be verified without writing native events."""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from mediahub.interaction_probe import (
+    describe, douyin_shape, douyin_unread, save_observation,
+)
+from mediahub.web import Workbench, create_server
+from test_unified_gateway import OPENER, running, FixtureHandler
+from http.server import ThreadingHTTPServer
+
+
+def seed(source, now):
+    with closing(sqlite3.connect(source)) as db,db:
+        db.executescript("""
+            CREATE TABLE douyinaccount(id INTEGER PRIMARY KEY,platform TEXT,alias TEXT,nickname TEXT,
+                status TEXT,group_name TEXT,account_role TEXT,follower_count INTEGER,aweme_count INTEGER);
+            CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,
+                item_id TEXT,desc TEXT,comment_count INTEGER,create_time INTEGER);
+            CREATE TABLE commentrecord(id INTEGER PRIMARY KEY,platform TEXT,watch_id INTEGER,aweme_id TEXT,
+                comment_id TEXT,text TEXT,user_nickname TEXT,create_time INTEGER,reply_to TEXT);
+            INSERT INTO douyinaccount VALUES(1,'douyin','甲','','active','','',0,1),
+                (2,'douyin','乙','','active','','',0,1),(3,'douyin','不可见','','inactive','','',0,1),
+                (4,'xhs','小红书','','active','','',0,1);
+            INSERT INTO accountwork VALUES(1,'douyin',1,'one','作品甲',2,1),
+                (2,'douyin',2,'two','作品乙',1,1),(3,'douyin',3,'three','停用',1,1),
+                (4,'xhs',4,'one','其他平台',1,1),(5,'douyin',2,'dup','冲突',1,1),
+                (6,'douyin',1,'dup','重复',1,1);
+        """)
+        db.executemany("INSERT INTO commentrecord VALUES(NULL,?,?,?,?,?,'演示',?,'')", [
+            ("douyin",0,"one","a","客户留言",now-15),
+            ("douyin",0,"one","a","客户留言",now-15),
+            ("douyin",0,"two","a","第二个账号",now-10),
+            ("douyin",1,"one","watch","监控内容",now-9),
+            ("douyin",0,"one","","无标识",now-8),
+            ("xhs",0,"one","a","不同平台",now-7),
+            ("douyin",0,"three","b","已停用",now-6),
+            ("douyin",0,"dup","c","归属不明",now-5),
+            ("douyin",0,"one","old","已过期",now-31*86400),
+        ])
+
+
+class DouyinInteractionEntryTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        self.now=int(time.time())
+        self.source=root/"source.db"
+        seed(self.source,self.now)
+        upstream=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
+        upstream.received=[]
+        self.enterContext(running(upstream))
+        self.wb=Workbench(self.source,root/"data"/"metrics.db",upstream.server_address[1])
+        self.addCleanup(self.close_logs)
+        self.probe=self.wb.interaction_probe
+        self.path=self.probe.path
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("UPDATE comment_inbox_baseline SET started=?",(self.now-12,))
+        self.base=self.enterContext(running(create_server(self.wb,0)))
+
+    def close_logs(self):
+        for handler in list(self.wb.logger.handlers):
+            self.wb.logger.removeHandler(handler)
+            handler.close()
+
+    def inbox(self,query=""):
+        with OPENER.open(self.base+"/api/interaction-inbox?"+query,timeout=5) as response:
+            return json.load(response)
+
+    def test_scope_filters_and_separate_totals_via_local_http(self):
+        self.assertIsNone(self.inbox()["douyin_comments"])
+        self.probe.configure(True)
+        with patch("mediahub.catalog.call") as request:
+            result=self.inbox()
+            self.assertEqual([r["body"] for r in result["douyin_comments"]["rows"]],["第二个账号","客户留言"])
+            self.assertFalse(result["douyin_comments"]["enabled"])
+            self.assertEqual((result["rows"],result["pending"],result["total"]),([],0,0))
+            self.assertEqual(self.inbox("platform=douyin&state=pending")["douyin_comments"]["rows"][0]["account_id"],2)
+            self.assertEqual(self.inbox("account=1&state=pending")["douyin_comments"]["rows"],[])
+            for q in ("platform=xhs","account=3","category=likes","category=connections"):
+                self.assertIsNone(self.inbox(q)["douyin_comments"])
+            self.wb.comment_inbox.configure(True)
+            self.wb.comment_inbox.mark(self.source,1,"a",True)
+            preview=self.inbox("platform=douyin&account=1&category=mentions&state=handled")["douyin_comments"]
+            self.assertTrue(preview["enabled"])
+            self.assertEqual([r["body"] for r in preview["rows"]],["客户留言"])
+            request.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as db:
+            for table in ("interaction_event","interaction_delivery","comment_notice_delivery"):
+                self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
+
+    def test_preview_limit_and_missing_comment_schema_do_not_break_native(self):
+        self.probe.configure(True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(NULL,'douyin',0,'one',?,'正常','演示',?,'')",
+                           [(str(i),self.now-i) for i in range(10)])
+        self.assertEqual(len(self.inbox()["douyin_comments"]["rows"]),5)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DROP TABLE commentrecord")
+        save_observation(self.path,"douyin",1,"notifications",200,"notice_list",0)
+        result=self.inbox("platform=douyin")
+        self.assertFalse(result["douyin_comments"]["available"])
+        self.assertEqual(result["source_status"][0]["state"],"list_empty")
+
+    def test_counts_are_structural_only_and_prior_run_is_not_live(self):
+        counts={"interactive_group":[{"count":321,"type":232,"tracking":"PRIVATE"}],"count":313}
+        shape=douyin_shape(counts)
+        self.assertEqual(shape,{"interactive_group":["array"],"interactive_group[].type":["integer"],
+                                "interactive_group[].count":["integer"],"count":["integer"]})
+        self.assertEqual(douyin_unread(counts),{})
+        with patch("mediahub.interaction_probe.time.time",return_value=self.now-60):
+            self.probe.configure(True)
+            save_observation(self.path,"douyin",1,"unread_count",200,"count_shape",None,shape=shape)
+        self.assertEqual(self.inbox("platform=douyin")["source_status"][0]["state"],"douyin_cached")
+        logger=Mock()
+        self.probe.tick(logger)
+        report=json.loads(logger.info.call_args.args[1])
+        self.assertEqual(report["count_fields"],shape)
+        self.assertEqual(report["observation_origin"],"historical_snapshot")
+        self.assertNotIn("PRIVATE",json.dumps(report))
+        save_observation(self.path,"douyin",1,"unread_count",200,"unknown",None)
+        self.assertEqual(self.inbox("platform=douyin")["source_status"][0]["state"],"douyin_unverified")
+        payload={**counts,"data":{"notice_list_v2":[{"nid":"PRIVATE"}]}}
+        self.assertEqual(describe(payload),("notice_list_v2",1))
+        self.assertEqual(douyin_shape(payload),{"nid":["string"]})
+        self.assertEqual(douyin_unread(payload),{})

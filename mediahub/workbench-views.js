@@ -234,6 +234,8 @@ function interactionSourceHint(platform,state){
   count_only:douyin?"已收到未读计数响应，尚未见到通知明细。可在抖音账号浏览器中打开消息通知面板；计数不计入待处理。":"仅看到未读计数。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
   not_observed:douyin?"最近没有观察到通知响应。可在抖音账号浏览器中打开消息通知面板。":"最近没有观察到通知响应。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
   douyin_preview:"已见到平台返回的通知列表，但明细格式尚未核对，暂不写入正文。",
+  douyin_cached:"本次启动尚未收到通知响应，下方接收状态为历史快照。",
+  douyin_unverified:"未读接口没有返回可确认的计数，请查看原生接收状态。",
   list_unverified:"收到通知接口响应，但没有可确认的列表；展开「原生接收状态」查看原因。",
   list_empty:"已看到平台返回空列表，不代表其他通知分类为空。",
   list_seen:"已见到平台返回通知列表。没有明细时，可检查当前账号、分类和处理状态。",
@@ -262,6 +264,47 @@ async function openXhsNotificationPage(account,button){
  }catch(e){interactionOpenNotice={account,message:e.message};}
  finally{interactionOpenBusy=false;button.disabled=false;interactionLoad();}
 }
+// A separate read-only projection: no native event IDs, selection, read
+// receipts, delivery, or duplicate pending counters for work comments.
+const douyinPreview=el("section","","panel");
+douyinPreview.hidden=true;
+douyinPreview.setAttribute("aria-label","抖音作品评论");
+$("view-interaction-view").append(douyinPreview);
+let douyinPreviewSignature=null;
+function renderDouyinComments(preview,account,state){
+ douyinPreview.hidden=!preview;
+ if(!preview)return;
+ const signature=JSON.stringify([preview,account,state]);
+ if(signature===douyinPreviewSignature)return;
+ douyinPreviewSignature=signature;
+ const header=el("div","","section-title"),button=el("button","评论管理");
+ button.type="button";
+ button.onclick=()=>{
+  $("comment-platform").value="douyin";
+  const target=$("comment-account");
+  if(account&&![...target.options].some(o=>o.value===account)){
+   target.add(new Option($("interaction-account").selectedOptions[0].text,account));
+  }
+  target.value=account;$("comment-state").value=state;
+  commentOffset=0;go("comments-view");
+ };
+ header.append(el("h2","抖音作品评论"),button);
+ const rows=preview.rows||[];
+ const info=preview.available===false?"暂时无法读取本地评论。":
+  "来自评论管理，不计入原生通知。"+(preview.enabled?"":"自动收取已关闭。")+
+  (rows.length?"近 30 天，最多显示最新 5 条。":"近 30 天暂无匹配评论。");
+ douyinPreview.replaceChildren(header,el("p",info,"notice"));
+ if(!rows.length)return;
+ const wrap=el("div","","table-wrap"),table=el("table","","comment-table");
+ const head=table.createTHead().insertRow(),body=table.createTBody();
+ for(const label of ["评论内容","评论人","账号","作品","北京时间","状态"])head.append(el("th",label));
+ for(const row of rows){
+  const line=tr(body,[row.body||"非文本评论",row.actor||"未知评论人",row.account_name,row.title||"—",commentTime(row.stamp),commentHandling[row.status]||"—"]);
+  line.className="comment-entry";
+  ["content","author","account","work","time","status-cell"].forEach((name,i)=>line.children[i].className="comment-"+name);
+ }
+ wrap.append(table);douyinPreview.append(wrap);
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
@@ -270,10 +313,11 @@ async function interactionLoad(){
   const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset)}));
   if(rev!==interactionRevision)return;
   const select=$("interaction-account");
-  select.replaceChildren(new Option("全部账号",""));
-  for(const a of data.accounts||[])if(!platform||a.platform===platform)select.add(new Option((platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)));
-  select.value=account;
-  if(account&&select.value!==account){interactionOffset=0;interactionRevision++;return;}
+  const choices=(data.accounts||[]).filter(a=>!platform||a.platform===platform)
+    .map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
+  syncSelectOptions(select,[["全部账号",""],...choices]);
+  if(account&&select.value!==account){douyinPreview.hidden=true;interactionOffset=0;interactionRevision++;return;}
+  renderDouyinComments(data.enabled&&data.douyin_comments,account,state);
   const sources=$("interaction-sources");
   const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
   sources.replaceChildren(...sourceRows.flatMap(x=>{
@@ -322,10 +366,10 @@ async function interactionLoad(){
   for(const x of data.unread_snapshots||[])tr(unread,[(platforms[x.platform]||x.platform)+" · "+x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
   if(!unread.children.length)tr(unread,["暂无网页未读快照","—","—","—"]);
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
-  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  $("interaction-status").textContent=(data.douyin_comments?"原生通知 · ":"")+(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){if(rev===interactionRevision){$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
+ }catch(e){if(rev===interactionRevision){douyinPreview.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
 $("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
@@ -340,6 +384,11 @@ if($("xhs-interaction-auto"))$("xhs-interaction-auto").onchange=async()=>{
  catch(e){$("interaction-status").textContent="保存失败："+e.message;}
  finally{interactionSaving=false;interactionLoad();}
 };
+for(const id of ["interaction-platform","interaction-account","interaction-category","interaction-state","interaction-auto"]){
+ $(id).addEventListener("change",()=>{douyinPreview.hidden=true;});
+}
+// Read the local inbox only. Never reload a platform tab or open a notification.
+setInterval(()=>{if(visibleView("view-interaction-view")&&networkConfigurable&&!interactionOpenBusy)interactionLoad();},15000);
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
  interactionSaving=true;interactionRevision++;$("interaction-auto").disabled=true;
