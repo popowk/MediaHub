@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, suppress
 import hmac
+import json
 import os
 import re
 import sqlite3
@@ -13,8 +14,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .diagnostics import task_detail
-from .interaction_probe import classify, notification_page, page_kind, describe, xhs_events, save_observation, MAX_BYTES, XHS_AUTOMATED_PAGES
-from .source_patch import source_file, replace_source, transform_staged
+from .interaction_probe import classify, notification_page, page_kind, describe, xhs_events, save_observation, MAX_BYTES, XHS_AUTOMATED_PAGES, XHS_STATE_JS
+from .source_patch import blob_sha, source_file, replace_source, transform_staged
 
 ROUTE="/api/mediahub/xhs-notification-read"
 TOKEN_ENV="MEDIAHUB_XHS_AUTO_TOKEN"
@@ -27,6 +28,57 @@ LABELS={"mentions":("评论和@","评论和＠","评论和@消息"),
 OUTCOMES={"ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error"}
 PATH="app/api/account_browser.py"
 SHA="15a4b16c6fad9a679bb7daaaa9496937eed8cf38"
+
+# All user-visible detail is selected from fixed labels. Neither WebView
+# errors nor response text, hostnames or worker URLs belong in exported logs.
+AUTO_ISSUES={
+    "bridge_forbidden":"本机自动接收接口拒绝请求（403）",
+    "bridge_missing":"本机自动接收接口未加载（404）",
+    "bridge_http":"本机自动接收接口请求失败",
+    "bridge_failed":"本机自动接收接口不可用或超时",
+    "bridge_invalid":"本机自动接收接口返回格式异常",
+    "runtime_unavailable":"本机账号浏览器或调度器未就绪",
+    "service_worker_unknown":"通知页后台控制状态无法确认，已暂停",
+    "service_worker_origin":"主站后台程序可能接管通知页，已暂停",
+    "login_missing":"小红书主站登录态不可用",
+    "auth_route":"通知页要求重新登录或验证",
+    "platform_http":"平台拒绝自动读取通知",
+    "platform_rejected":"通知接口返回失败",
+    "preflight":"账号读取受调度或风控限制",
+    "account_guard":"未取得账号读取权限",
+    "browser_context":"账号浏览器环境不可用",
+    "page_create":"临时通知页创建失败",
+    "page_load":"临时通知页加载失败",
+    "page_changed":"临时通知页已离开通知地址",
+    "read_failed":"通知明细未能读取",
+    "schema_unknown":"通知接口未返回可识别的明细",
+    "write_failed":"自动接收已识别明细，写入未确认",
+    "partial_tabs":"自动接收仅确认部分分类，未识别全部分类入口",
+}
+
+
+def worker_block(context):
+    """Only a worker on the document's own origin can control this page.
+
+    BrowserContext.service_workers includes other sites in a resident
+    profile. Do not unregister, modify or bypass workers: stop on any
+    unknown origin or any worker that could control the notification page.
+    """
+    try:
+        workers=context.service_workers
+        if not isinstance(workers,(list,tuple)):
+            return "service_worker_unknown"
+        for worker in workers:
+            u=urlsplit(worker.url)
+            if (u.scheme!="https" or not u.hostname or u.username is not None or u.password is not None
+                    or not re.fullmatch(r"[a-z0-9.-]+",u.hostname) or u.port not in (None,443)):
+                return "service_worker_unknown"
+            if u.hostname.rstrip(".")=="www.xiaohongshu.com":
+                return "service_worker_origin"
+    except Exception:
+        return "service_worker_unknown"
+    return ""
+
 
 def enabled(path):
     if not path:
@@ -42,6 +94,11 @@ def token_matches(value):
     return (isinstance(value,str) and re.fullmatch(r"[a-f0-9]{64}",expected)
             and re.fullmatch(r"[a-f0-9]{64}",value) and hmac.compare_digest(expected,value))
 
+def is_login_check(u):
+    return (u.scheme=="https" and u.netloc in ("www.xiaohongshu.com","edith.xiaohongshu.com")
+            and u.path=="/api/sns/web/v2/user/me")
+
+
 def read_request_ok(request):
     # No POST/PUT/DELETE, beacons, unknown APIs, or arbitrary navigations.
     try:
@@ -52,8 +109,7 @@ def read_request_ok(request):
         kind=request.resource_type
         if kind=="document":
             return request.method=="GET" and notification_page(request.url)
-        known_api=classify("xhs",request.url) is not None or (
-            host in ("www.xiaohongshu.com","edith.xiaohongshu.com") and u.path=="/api/sns/web/v2/user/me")
+        known_api=classify("xhs",request.url) is not None or is_login_check(u)
         if request.method=="OPTIONS" or kind in ("fetch","xhr"):
             return known_api and request.method in ("GET","OPTIONS")
         return kind in ("script","stylesheet","font","image") and (
@@ -62,110 +118,201 @@ def read_request_ok(request):
     except (AttributeError,TypeError,ValueError):
         return False
 
+def badge_pattern(labels):
+    # The first-party tab's accessible name may include an unread badge.
+    # Anchor to the complete label; never match a substring in a message.
+    names="|".join(re.escape(label) for label in labels)
+    return re.compile(r"^(?:"+names+r")\s*(?:[0-9]{1,5}\+?)?$")
+
+
 async def find_label(page,labels):
     found=[]
-    for label in labels:
-        # The text of an incoming comment is not a control. Prefer semantic
-        # tabs or native buttons; fail closed rather than click arbitrary text.
-        for kind in ("tab","button"):
-            exact=page.get_by_role(kind,name=label,exact=True)
-            if await exact.count()==1 and await exact.is_visible():
-                found.append(exact)
+    # A notification can itself contain the label. Require a real tab or
+    # button, or a label inside exactly one semantic tablist.
+    pattern=badge_pattern(labels)
+    for kind in ("tab","button"):
+        candidate=page.get_by_role(kind,name=pattern)
+        count=await candidate.count()
+        if count>1:
+            return None
+        if count==1 and await candidate.is_visible():
+            found.append(candidate)
     if found:
         return found[0] if len(found)==1 else None
-    group=page.get_by_role("tablist",exact=True)
+    group=page.get_by_role("tablist")
     if await group.count()!=1 or not await group.is_visible():
         return None
-    for label in labels:
-        exact=group.get_by_text(label,exact=True)
-        if await exact.count()==1 and await exact.is_visible():
-            found.append(exact)
-    return found[0] if len(found)==1 else None
+    candidate=group.get_by_text(pattern)
+    if await candidate.count()==1 and await candidate.is_visible():
+        return candidate
+    return None
+
 
 async def collect_page(page,path,account,allowed):
-    if not allowed() or getattr(page.context,"service_workers",[]):
-        return {"state":"unsupported","categories":0}
     observed=set()
     attempted=set()
-    failures=set()
-    blocked_auth=False
+    snapshots=set()
+    verified_ids=set()
     tasks=set()
+    stop={}
+    read_problem=""
+
+    def result(state,reason=""):
+        return {"state":state,"categories":len(observed),
+                **({"reason":reason} if reason else {}),
+                **({"verified_rows":len(verified_ids)} if verified_ids else {}),
+                **({"snapshot_categories":len(snapshots)} if snapshots else {})}
+
+    def ready():
+        if stop:
+            return False
+        if not allowed():
+            stop.update(result("disabled"))
+        elif reason:=worker_block(page.context):
+            stop.update(result("unsupported",reason))
+        return not stop
+
+    def at_notification():
+        if not ready():
+            return False
+        if not notification_page(page.url):
+            if page_kind(page.url)=="auth_route":
+                stop.update(result("auth_required","auth_route"))
+            else:
+                stop.update(result("browser_error","page_changed"))
+        return not stop
+
+    def check_status(status):
+        if type(status) is int and 400<=status<=599 and not stop:
+            stop.update(result("auth_required" if status==401 else "guarded","platform_http"),
+                        blocked_status=status)
+
     async def gate(route):
-        nonlocal blocked_auth
-        if route.request.resource_type=="document" and page_kind(route.request.url)=="auth_route":
-            blocked_auth=True
-        if not allowed() or not read_request_ok(route.request):
+        if route.request.resource_type=="document" and page_kind(route.request.url)=="auth_route" and not stop:
+            stop.update(result("auth_required","auth_route"))
+        if not ready() or not read_request_ok(route.request):
             await route.abort()
         else:
             await route.continue_()
+
+    def persist(category,rows,status=None,schema=None,count=None):
+        nonlocal read_problem
+        if not at_notification():
+            return
+        if save_observation(path,"xhs",account,category,status,schema,count,rows,require_xhs_auto=True):
+            observed.add(category)
+            verified_ids.update(row[0] for row in rows)
+            if status is None:
+                snapshots.add(category)
+        else:
+            read_problem="write_failed"
+
     async def read(response,category):
+        nonlocal read_problem
         try:
-            status=response.status
-            if status in (401,403,406,429,461,471):
-                failures.add(status)
-                return
-            if status!=200 or not allowed():
-                return
             size=await asyncio.wait_for(response.header_value("content-length"),timeout=2)
             if size and size.isdecimal() and int(size)>MAX_BYTES:
+                read_problem="read_failed"
                 return
             raw=await asyncio.wait_for(response.body(),timeout=3)
-            if len(raw)>MAX_BYTES or not allowed() or not notification_page(page.url):
+            if len(raw)>MAX_BYTES or not ready():
                 return
-            import json
             payload=json.loads(raw)
             schema,count=describe(payload)
+            if schema=="rejected":
+                stop.update(result("guarded","platform_rejected"))
+                return
+            if category=="login":
+                data=payload.get("data") if isinstance(payload,dict) else None
+                if isinstance(data,dict) and data.get("guest") is True:
+                    stop.update(result("auth_required","login_missing"))
+                return
             if schema not in ("messageList","message_list") or count is None:
+                read_problem="schema_unknown"
                 return
             rows=xhs_events(category,payload)
             if count and not rows:
+                read_problem="schema_unknown"
                 return
-            if save_observation(path,"xhs",account,category,status,schema,count,rows,require_xhs_auto=True):
-                observed.add(category)
+            persist(category,rows,200,schema,count)
         except Exception:
-            return
+            read_problem="read_failed"
+
     def receive(response):
+        nonlocal read_problem
         try:
+            if stop or response.request.method!="GET" or response.request.frame!=page.main_frame:
+                return
             category=classify("xhs",response.url)
-            if (category is None or len(tasks)>=4 or response.request.method!="GET" or
-                    response.request.frame!=page.main_frame):
+            if not category and is_login_check(urlsplit(response.url)):
+                category="login"
+            if not category:
+                return
+            check_status(response.status)
+            if response.status!=200 or stop:
+                return
+            if len(tasks)>=4:
+                read_problem="read_failed"
                 return
             task=asyncio.create_task(read(response,category))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
         except Exception:
-            return
-    async def wait_briefly(category=None):
+            read_problem="read_failed"
+
+    async def wait_briefly(category):
         for _ in range(6):
-            if not allowed() or failures or (category in observed):
+            if not at_notification() or category in observed:
                 break
             await asyncio.sleep(.25)
+        # A server-rendered notification page may have no /you/ response.
+        # Use the same bounded first-party state reader as the resident path.
+        # Ignore placeholder empty arrays; they do not verify a category.
+        if not at_notification() or len(observed)==len(LABELS):
+            return
+        try:
+            snapshot=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=1.5)
+        except Exception:
+            return
+        if not at_notification() or not isinstance(snapshot,dict) or snapshot.get("sampleKind")!="notification":
+            return
+        for name in LABELS:
+            if name not in observed:
+                rows=xhs_events(name,snapshot.get(name))
+                if rows:
+                    persist(name,rows)
+
+    if not ready():
+        return stop
     XHS_AUTOMATED_PAGES.add(page)
     await page.route("**/*",gate)
     page.on("response",receive)
     try:
         try:
-            await page.goto(HOME,wait_until="domcontentloaded",timeout=10_000)
+            response=await page.goto(HOME,wait_until="domcontentloaded",timeout=10_000)
+            check_status(getattr(response,"status",None))
         except Exception:
-            return {"state":"auth_required" if blocked_auth or failures else "browser_error","categories":len(observed),
-                    **({"blocked_status":min(failures)} if failures else {})}
-        if not notification_page(page.url) or getattr(page.context,"service_workers",[]):
-            return {"state":"auth_required","categories":len(observed)}
+            return stop or result("browser_error","page_load")
+        if not at_notification():
+            return stop
         await wait_briefly("mentions")
-        choices={}
-        if not failures:
-            # Require all three exact and unique visible labels before clicking.
-            # This fails closed on another layout instead of guessing a control.
+        selectors=False
+        if at_notification() and len(observed)!=len(LABELS):
+            # A click is allowed only after all three categories have been
+            # uniquely confirmed on this page. Recheck before each action.
+            selectors=True
+            for labels in LABELS.values():
+                if not at_notification() or await find_label(page,labels) is None:
+                    selectors=False
+                    break
+        if selectors:
             for category,labels in LABELS.items():
-                choices[category]=await find_label(page,labels)
-        if all(choices.values()) and len(choices)==len(LABELS):
-            for category,labels in LABELS.items():
-                if not allowed() or failures or not notification_page(page.url):
+                if not at_notification():
                     break
                 if category in observed:
                     continue
                 target=await find_label(page,labels)
-                if target is None:
+                if target is None or not at_notification():
                     break
                 try:
                     await target.click(timeout=1200)
@@ -175,10 +322,12 @@ async def collect_page(page,path,account,allowed):
                 await wait_briefly(category)
         if tasks:
             await asyncio.wait(tuple(tasks),timeout=3)
-        count=len(observed)
-        state=("guarded" if failures else "disabled" if not allowed() else "ok" if count==len(LABELS)
-               else "partial" if count else "selector_missing" if not attempted else "no_detail")
-        return {"state":state,"categories":count,**({"blocked_status":min(failures)} if failures else {})}
+        if not at_notification():
+            return stop
+        if len(observed)==len(LABELS):
+            return result("ok")
+        state="partial" if observed else "no_detail" if attempted or read_problem else "selector_missing"
+        return result(state,read_problem or ("partial_tabs" if observed and not selectors else ""))
     finally:
         page.remove_listener("response",receive)
         for task in tuple(tasks):
@@ -200,70 +349,104 @@ async def collect_page(page,path,account,allowed):
                 XHS_AUTOMATED_PAGES.discard(page)
 
 ANCHOR='@router.post("/api/accounts/{account_id}/open-browser")'
+# Released .697 installations already contain the old handler, not the
+# original upstream file. Recognize only that exact blob and the upstream SHA.
+LEGACY_SHA="8d31bc962261243d0638ee40de967d45bca1a779"
+FASTAPI_IMPORT="from fastapi import APIRouter, HTTPException"
 HANDLER=r'''@router.post("/api/mediahub/xhs-notification-read")
 async def mediahub_xhs_notification_read(account_id: int, request: Request):
-    import os
-    from mediahub.xhs_auto_notifications import collect_page, enabled, token_matches, TOKEN_HEADER
+    from mediahub.xhs_auto_notifications import read_account, token_matches, TOKEN_HEADER
     if not token_matches(request.headers.get(TOKEN_HEADER)):
         raise HTTPException(403, "MediaHub bridge only")
+    return await read_account(account_id,app_runtime,get_session,DouyinAccount,
+                              account_profiles_service,login_sessions_service,OperationKind.READ_LIGHT)
+
+
+'''
+
+
+async def read_account(account_id,runtime,get_session,model,profiles,leases,kind):
     path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
-    if not enabled(path):
-        return {"state":"disabled","categories":0}
-    if app_runtime.browser is None or app_runtime.engine is None:
-        return {"state":"unsupported","categories":0}
-    with get_session() as s:
-        acc=s.get(DouyinAccount,account_id)
-        if (not acc or acc.platform!="xhs" or acc.status!="active" or
-                not account_profiles_service._xhs_has_read_login_state(acc.storage_state)):
-            return {"state":"auth_required","categories":0}
-        identity=app_runtime.browser.identity_for(acc)
-    if login_sessions_service._lease_is_alive(app_runtime.open_browsers.get(account_id)):
-        return {"state":"manual_window","categories":0}
-    risk=app_runtime.engine.risk
-    if not risk.preflight(account_id,OperationKind.READ_LIGHT).allowed:
-        return {"state":"guarded","categories":0}
+    def outcome(state,reason=""):
+        return {"state":state,"categories":0,**({"reason":reason} if reason else {})}
+
+    def manual():
+        return leases._lease_is_alive(runtime.open_browsers.get(account_id))
+
     def allowed():
-        return enabled(path) and not login_sessions_service._lease_is_alive(app_runtime.open_browsers.get(account_id))
+        return enabled(path) and not manual()
+
+    def stopped():
+        return outcome("manual_window" if manual() else "disabled")
+
+    if not enabled(path):
+        return outcome("disabled")
+    if runtime.browser is None or runtime.engine is None:
+        return outcome("unsupported","runtime_unavailable")
+    risk=runtime.engine.risk
+    stage="account_guard"
     try:
-        async with app_runtime.engine.operation_guard(
-                account_id,OperationKind.READ_LIGHT,f"xhs-notifications:{account_id}",
-                operation_target=identity) as guarded:
+        with get_session() as session:
+            account=session.get(model,account_id)
+            if (not account or account.platform!="xhs" or account.status!="active" or
+                    not profiles._xhs_has_read_login_state(account.storage_state)):
+                return outcome("auth_required","login_missing")
+            identity=runtime.browser.identity_for(account)
+        if manual():
+            return outcome("manual_window")
+        decision=risk.preflight(account_id,kind)
+        if not decision.allowed:
+            return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown")}
+        async with runtime.engine.operation_guard(
+                account_id,kind,f"xhs-notifications:{account_id}",operation_target=identity) as guarded:
             if not allowed():
-                return {"state":"disabled","categories":0}
-            if not risk.preflight(account_id,OperationKind.READ_LIGHT).allowed:
-                return {"state":"guarded","categories":0}
-            async with app_runtime.browser.visible_action(guarded,keep_context=True):
+                return stopped()
+            decision=risk.preflight(account_id,kind)
+            if not decision.allowed:
+                return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown")}
+            stage="browser_context"
+            async with runtime.browser.visible_action(guarded,keep_context=True):
                 if not allowed():
-                    return {"state":"disabled","categories":0}
-                context=await app_runtime.browser.context_for(guarded)
-                if not allowed() or getattr(context,"service_workers",[]):
-                    return {"state":"unsupported","categories":0}
+                    return stopped()
+                context=await runtime.browser.context_for(guarded)
+                if not allowed():
+                    return stopped()
+                if reason:=worker_block(context):
+                    return outcome("unsupported",reason)
                 from app.windowing import CHROMIUM_WINDOW_CLASSES, capture_window_snapshot, send_window_to_back
                 snapshot=capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
-                # A separate short-lived tab must not redirect an existing DM
-                # or foreground account tab. The profile/network lease is shared.
+                # Never navigate, reuse or close a DM/manual account page.
+                stage="page_create"
                 page=await context.new_page()
                 try:
+                    stage="page_load"
                     await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
                     result=await collect_page(page,path,account_id,allowed)
                 finally:
                     if not page.is_closed():
                         with suppress(Exception):
                             await page.close()
+                stage="account_guard"
                 if result.get("state") in ("ok","partial") and result.get("categories",0):
-                    risk.record_success(account_id,OperationKind.READ_LIGHT)
+                    risk.record_success(account_id,kind)
                 elif type(result.get("blocked_status")) is int:
-                    risk.record_failure(account_id,OperationKind.READ_LIGHT,
-                                        RuntimeError("XHS notification read HTTP "+str(result["blocked_status"])))
+                    status=result["blocked_status"]
+                    risk.record_failure(account_id,kind,RuntimeError("XHS notification read HTTP "+str(status)),
+                                        status_code=status)
                 return result
     except Exception:
-        return {"state":"guarded","categories":0}
+        return outcome("guarded" if stage=="account_guard" else "browser_error",stage)
 
 
-'''
 def transform(raw):
-    return transform_staged(raw,SHA,((("from fastapi import APIRouter, HTTPException",
-        "from fastapi import APIRouter, HTTPException, Request"),(ANCHOR,HANDLER+ANCHOR)),),PATH)
+    lf=raw.replace(b"\r\n",b"\n")
+    if blob_sha(lf)==LEGACY_SHA:
+        start=lf.index(HANDLER.splitlines()[0].encode())
+        canonical=lf[:start]+lf[lf.index(ANCHOR.encode(),start):]
+        canonical=canonical.replace((FASTAPI_IMPORT+", Request").encode(),FASTAPI_IMPORT.encode(),1)
+        raw=canonical.replace(b"\n",b"\r\n") if b"\r\n" in raw else canonical
+    return transform_staged(raw,SHA,(((FASTAPI_IMPORT,FASTAPI_IMPORT+", Request"),(ANCHOR,HANDLER+ANCHOR)),),PATH)
+
 
 def repair(source):
     target=source_file(source,PATH)
@@ -307,19 +490,33 @@ class XHSAuto:
         if not enabled(workbench.interaction_probe.path):
             return
         state="browser_error";categories=0
+        details={"xhs_auto_reason":"bridge_invalid"}
         try:
             result=catalog.call(workbench.upstream_port,ROUTE+"?account_id="+str(account),{},
                                 timeout=35,xhs_auto_token=workbench.xhs_auto_token)
-            if isinstance(result,dict) and result.get("state") in OUTCOMES:
+            if isinstance(result,dict) and isinstance(result.get("state"),str) and result["state"] in OUTCOMES:
                 state=result["state"]
                 count=result.get("categories")
                 categories=count if type(count) is int and 0<=count<=3 else 0
+                details={"xhs_auto_reason":result.get("reason"),"defer_reason":result.get("defer_reason")}
+                for key,out,lo,hi in (("blocked_status","remote_http",400,599),
+                                      ("verified_rows","verified_rows",0,10000),
+                                      ("snapshot_categories","snapshot_categories",0,3)):
+                    value=result.get(key)
+                    if type(value) is int and lo<=value<=hi:
+                        details[out]=value
         except HTTPError as exc:
+            details={"http_status":exc.code,"xhs_auto_reason":{403:"bridge_forbidden",
+                     404:"bridge_missing"}.get(exc.code,"bridge_http")}
             if exc.code in (401,403,404,429,503):
                 state="unsupported" if exc.code in (403,404) else "guarded"
-        except (OSError,ValueError):
+        except OSError:
+            details={"xhs_auto_reason":"bridge_failed"}
+        except ValueError:
             pass
         if state in ("auth_required","manual_window","unsupported","guarded","selector_missing","browser_error"):
             self.due[account]=now+READ_GUARD
         task_detail(workbench.logger,"interaction_collect","finished",platform="xhs",account_id=account,
-                    interaction_phase="automation",interaction_auto=state,verified_categories=categories,source="browser")
+                    interaction_phase="automation",interaction_auto=state,verified_categories=categories,
+                    elapsed_ms=max(0,int((time.monotonic()-now)*1000)),delay_seconds=int(self.due[account]-now),
+                    source="browser",**details)

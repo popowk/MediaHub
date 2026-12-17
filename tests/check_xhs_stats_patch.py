@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import tempfile
 
-from mediahub.xhs_stats_patch import PATCHES, transform, repair_xhs_stats
+from mediahub.xhs_stats_patch import PATCHES, MANAGER_TRAFFIC_EDITS, transform, repair_xhs_stats
 
 def main(root):
     root=Path(root)
@@ -59,6 +59,16 @@ def main(root):
     fetcher=transform("app/browser/xhs_fetcher.py",(root/"app/browser/xhs_fetcher.py").read_bytes())[0]
     assert b"await collect_creator_pages(page, responses, on_response, collected, visible_reader=read_visible_creator_metrics)" in fetcher
     assert b"await probe_creator_note_detail(page, collected, account_id=identity.account_id)" in fetcher
+    assert b"await read_manager_traffic(page, identity.account_id, own_note_ids," in fetcher
+    # Installed 0.1.697 already contains every pre-manager transformation.
+    # Ensure the new read is installed once, not silently skipped as unknown.
+    relative="app/browser/xhs_fetcher.py"
+    previous=fetcher
+    for before,after in reversed(MANAGER_TRAFFIC_EDITS[relative]):
+        assert previous.count(after.encode())==1
+        previous=previous.replace(after.encode(),before.encode(),1)
+    assert transform(relative,previous)==(fetcher,"applied")
+    assert transform(relative,previous+b"\n# local edit\n")== (None,"skipped_unrecognized_source")
 
     ks=transform("app/browser/ks_fetcher.py",(root/"app/browser/ks_fetcher.py").read_bytes())[0]
     assert b"it = normalize_ks_feed(it)" in ks
@@ -71,6 +81,45 @@ def main(root):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
     from contextlib import asynccontextmanager
+    # Exercise the actual async response queue and transformed fetcher without
+    # a real site, browser profile or network. The native response arrives
+    # during page navigation, before .wait() starts.
+    names={"fetch_creator_published","_visible_page_scope","_ResponseInbox","_xhs_page_failure"}
+    selected=[n for n in ast.parse(fetcher).body if getattr(n,"name",None) in names]
+    assert {n.name for n in selected}==names
+    namespace={"asyncio":asyncio}
+    exec("from __future__ import annotations\n"+ast.unparse(ast.Module(body=selected,type_ignores=[])),namespace)
+
+    async def creator_read():
+        from mediahub.xhs_stats_patch import read_xhs_own_works
+        own,other="a"*24,"b"*24
+        page=Mock()
+        page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
+        page.locator.return_value.inner_text=AsyncMock(return_value="笔记管理")
+        page.get_by_role.return_value.first.is_visible=AsyncMock(return_value=False)
+        page.evaluate=AsyncMock(return_value=[])
+        async def navigate(url,**kwargs):
+            page.url=url
+            assert page.on.call_count==1
+            event,callback=page.on.call_args.args
+            assert event=="response"
+            callback(SimpleNamespace(url="https://creator.xiaohongshu.com/api/galaxy/creator/note/user/posted",
+                status=200,json=AsyncMock(return_value={"data":{"notes":[{"id":own,"videoPlayCount":0},
+                                                                            {"id":other,"videoPlayCount":42}]}})))
+        page.goto=AsyncMock(side_effect=navigate)
+        @asynccontextmanager
+        async def visible_page(identity,**kwargs):
+            yield page
+        observed,diagnostic={},{}
+        rows,error,used=await read_xhs_own_works(AsyncMock(return_value=([{"item_id":own}],"")),
+            namespace["fetch_creator_published"],SimpleNamespace(visible_page=visible_page),
+            SimpleNamespace(account_id=5),creator_login=False,observations=observed,diagnostics=diagnostic)
+        assert used and not error and len(rows)==1
+        assert list(observed)==[own] and observed[own][1]=={"plays":0}
+        assert diagnostic["list_status"]=="matched" and diagnostic["matched_notes"]==1
+        page.goto.assert_awaited_once()
+    asyncio.run(creator_read())
+
     work_sync=transform("app/engine/work_sync.py",(root/"app/engine/work_sync.py").read_bytes())[0]
     tree=ast.parse(work_sync)
     method=next(n for n in ast.walk(tree) if isinstance(n,ast.AsyncFunctionDef) and n.name=="_sync_work_comments_locked")

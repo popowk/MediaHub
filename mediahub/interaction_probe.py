@@ -91,10 +91,27 @@ DOUYIN_COUNT_FIELDS=("unread_count","unreadCount","count","interactive_group")
 DOUYIN_SHAPE_TYPES=("object","array","string","integer","boolean","null","other")
 
 
+def douyin_description(payload):
+    """An empty compatibility array must not hide another populated list.
+
+    This chooses only between the already allowlisted lists on the two
+    recognized levels. It never maps a group or a numeric type to an event.
+    """
+    schema,count=describe(payload)
+    if schema in LIST_SCHEMAS:
+        for obj in (payload,payload.get("data")):
+            if isinstance(obj,dict):
+                for key in LIST_SCHEMAS:
+                    rows=obj.get(key)
+                    if isinstance(rows,list) and rows:
+                        return key,min(len(rows),100000),rows
+    return schema,count,[]
+
+
 def douyin_shape(payload):
     if not isinstance(payload,dict):
         return {}
-    schema,_=describe(payload)
+    schema,_,rows=douyin_description(payload)
     if schema=="count_shape":
         # Preserve only the layout of an unread response. Group counts are
         # not additive; a group/type number is never a notification ID.
@@ -116,8 +133,6 @@ def douyin_shape(payload):
         return shape
     if schema not in LIST_SCHEMAS:
         return {}
-    rows=next((obj[schema] for obj in (payload,payload.get("data"))
-               if isinstance(obj,dict) and isinstance(obj.get(schema),list)),[])
     shape={}
     def remember(key,kind):
         if key in shape or len(shape)<96:
@@ -355,6 +370,7 @@ class InteractionProbe:
         self.path=Path(path)
         self.seen={}
         self.resident_seen={}
+        self.douyin_failed_seen={}
         self.diagnostics_started_at=int(time.time())
         self.next_tick=0.0
         self.next_maintenance=0.0
@@ -366,6 +382,9 @@ class InteractionProbe:
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
                 PRIMARY KEY(platform,account_id,category))""")
+            # No invented HTTP status for a request that failed before a response.
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_douyin_failure(
+                account_id INTEGER PRIMARY KEY,stamp INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_shape(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 profile TEXT NOT NULL,stamp INTEGER NOT NULL,
@@ -698,7 +717,13 @@ class InteractionProbe:
                   ON a.platform='xhs' AND a.account_id=r.account_id
                 WHERE r.stamp>=? AND (?='' OR CAST(r.account_id AS TEXT)=?)
                 ORDER BY r.stamp DESC LIMIT 300""",(int(time.time())-180,account,account))] if (enabled and enabled[0] and platform in ("","xhs")) else []
+            failures=dict(db.execute("""SELECT f.account_id,f.stamp FROM interaction_douyin_failure f
+                JOIN active_interaction_accounts a ON a.platform='douyin' AND a.account_id=f.account_id
+                WHERE f.stamp>=? AND (?='' OR CAST(f.account_id AS TEXT)=?)""",
+                (max(self.diagnostics_started_at,int(time.time())-86400),account,account))) if (
+                    enabled and enabled[0] and platform in ("","douyin")) else {}
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
+        douyin_sources=[]
         source_status=[]
         douyin_comments=None
         for name in ("douyin","xhs"):
@@ -716,6 +741,20 @@ class InteractionProbe:
                     scoped=[o for o in scoped if o["stamp"]>=self.diagnostics_started_at]
                     snapshots=[u for u in snapshots if u["stamp"]>=self.diagnostics_started_at]
                     cached_only=prior and not scoped and not snapshots
+                    # A response for one account says nothing about the others.
+                    for candidate in candidates:
+                        ident=candidate["id"]
+                        local=[o for o in scoped if o["account_id"]==ident]
+                        counts=[u for u in snapshots if u["account_id"]==ident]
+                        result=interaction_source_state(name,True,local,counts)
+                        if ident in failures:
+                            result="douyin_request_failed"
+                        elif result=="count_only" and not any(u["stamp"]>=o["stamp"] for u in counts
+                                for o in local if o["category"]=="unread_count"):
+                            result="douyin_count_unknown"
+                        elif result=="not_observed" and any(o["platform"]==name and o["account_id"]==ident for o in status):
+                            result="douyin_cached"
+                        douyin_sources.append({"account_id":ident,"account_name":names[(name,ident)],"state":result})
                     if category in ("","mentions") and offset==0:
                         douyin_comments=recent_douyin_comments(source,self.path,account,state,
                             {a["id"]:names[(name,a["id"])] for a in candidates})
@@ -726,13 +765,13 @@ class InteractionProbe:
         return {"enabled":receiving,"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
-                "observations":status,"douyin_comments":douyin_comments}
+                "observations":status,"douyin_comments":douyin_comments,"douyin_sources":douyin_sources}
 
     def maintain(self):
         """Age out idle stores as well as busy accounts, at most hourly."""
         now=int(time.time())
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
+            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_douyin_failure","stamp",now-86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
                 if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
                     db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
 
@@ -754,10 +793,19 @@ class InteractionProbe:
             rows=db.execute("""SELECT p.platform,p.account_id,p.category,p.http_status,p.schema_kind,p.rows_count,p.stamp,s.profile
                 FROM interaction_probe p LEFT JOIN interaction_shape s ON s.platform=p.platform AND s.account_id=p.account_id
                 AND s.category=p.category AND s.stamp=p.stamp WHERE p.stamp>=? ORDER BY p.stamp DESC LIMIT 500""",(int(time.time())-7*86400,)).fetchall()
+            previews={a:(profile,t) for a,profile,t in db.execute("""SELECT s.account_id,s.profile,s.stamp
+                FROM interaction_shape s JOIN interaction_probe p ON p.platform=s.platform
+                AND p.account_id=s.account_id AND p.category='notifications'
+                WHERE s.platform='douyin' AND s.category='last_nonempty'
+                AND s.stamp>? AND p.stamp-s.stamp BETWEEN 0 AND 60
+                ORDER BY s.stamp DESC LIMIT 500""",(self.diagnostics_started_at,))}
             # A transactionally maintained revision avoids a full-table scan
             # on every idle tick and also notices newly verified comment IDs.
             signature=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
-            enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
+            config=db.execute("SELECT enabled,xhs_auto FROM interaction_config WHERE id=1").fetchone()
+            enabled=config[:1] if config else None
+            failures=db.execute("""SELECT account_id,stamp FROM interaction_douyin_failure
+                WHERE stamp>=? ORDER BY stamp DESC LIMIT 500""",(int(time.time())-86400,)).fetchall() if enabled==(1,) else []
             resident=db.execute("""SELECT account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp,page_evidence
                 FROM interaction_resident_status WHERE stamp>=? ORDER BY stamp DESC LIMIT 300""",
                 (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
@@ -770,6 +818,24 @@ class InteractionProbe:
             task_detail(logger,"interaction_collect","finished",source="native",
                         interaction_phase="persist",persisted_changes=signature-self.logged_revision)
         self.logged_revision=signature
+        failed=set()
+        current_failures=set()
+        for account,stamp in failures:
+            if type(account) is not int or account<=0 or type(stamp) is not int or not 0<stamp<=time.time()+5:
+                continue
+            failed.add(account)
+            origin=self.observation_origin(stamp)
+            if origin=="current_observation":
+                current_failures.add(account)
+            if observation_due(self.douyin_failed_seen,account,stamp,origin):
+                logger.info("interaction detail %s",json.dumps({
+                    "task":"interaction_collect","stage":"failed","interaction_phase":"http",
+                    "observation_origin":origin,"platform":"douyin","account_id":account,
+                    "category":"notifications","http_observation":"request_failed","observed_at":stamp},
+                    separators=(",",":")))
+        self.douyin_failed_seen={k:v for k,v in self.douyin_failed_seen.items() if k in failed}
+        detail_seen={a:t for p,a,c,_,_,_,t,_ in rows if p=="douyin" and c=="notifications"
+                     and type(t) is int and self.diagnostics_started_at<t<=time.time()+5}
         active=set()
         for platform,account,category,status,schema,count,stamp,profile in rows:
             key=(platform,account,category)
@@ -787,14 +853,28 @@ class InteractionProbe:
             except (ValueError,TypeError,RecursionError):
                 shape={}
             origin=self.observation_origin(stamp)
-            fingerprint=(origin,status,schema,count,json.dumps(shape,sort_keys=True))
+            coverage={}
+            # A second, empty category may arrive before the 15s Workbench tick.
+            # Keep that response empty; attach only the earlier structural evidence.
+            if platform=="douyin" and category=="notifications" and not shape and account in previews:
+                raw,t=previews[account]
+                try:
+                    earlier=clean_douyin_shape(json.loads(raw)) if isinstance(raw,str) and len(raw)<=8192 else {}
+                except (ValueError,RecursionError):
+                    earlier={}
+                if earlier and type(t) is int and 0<=stamp-t<=60:
+                    coverage.update(earlier_list_at=t,earlier_row_shape=earlier)
+            fingerprint=(origin,status,schema,count,json.dumps(shape,sort_keys=True),coverage.copy())
             if not observation_due(self.seen,key,stamp,fingerprint):
                 continue
+            if platform=="douyin" and category=="unread_count" and schema=="count_shape" and origin=="current_observation":
+                coverage["detail_request"]=("failed" if account in current_failures else
+                    "response_seen" if detail_seen.get(account,0)>=stamp-OBSERVATION_LOG_INTERVAL else "not_observed")
             logger.info("interaction detail %s",json.dumps({
                 "task":"interaction_collect","stage":"finished","interaction_phase":"http","observation_origin":origin,
                 "platform":platform,"account_id":account,"category":category,"http_status":status,"schema_kind":schema,
                 "http_observation":http_observation_kind(platform,status,schema,count),"rows_count":count,
-                "observed_at":stamp,**({("count_fields" if schema=="count_shape" else "row_shape"):shape}
+                "observed_at":stamp,**coverage,**({("count_fields" if schema=="count_shape" else "row_shape"):shape}
                                        if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
         seen=set()
@@ -815,7 +895,8 @@ class InteractionProbe:
                 continue
             task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=account,
                         interaction_phase="page",observation_origin=origin,observed_at=stamp,source="browser",
-                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets,**evidence)
+                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets,
+                        xhs_auto_enabled=config==(1,1),**evidence)
         self.resident_seen={k:v for k,v in self.resident_seen.items() if k in seen}
         return changed
 
@@ -1172,11 +1253,16 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                     rows_count=excluded.rows_count,stamp=excluded.stamp""",
                     (platform,account,category,status,schema,count,observed))
                 if platform=="douyin":
+                    if category=="notifications":
+                        db.execute("DELETE FROM interaction_douyin_failure WHERE account_id=?",(account,))
                     safe=clean_douyin_shape(shape)
                     if safe:
-                        db.execute("""INSERT INTO interaction_shape VALUES(?,?,?,?,?)
+                        keys=[category]
+                        if category=="notifications" and status==200 and schema in LIST_SCHEMAS and count:
+                            keys.append("last_nonempty")
+                        db.executemany("""INSERT INTO interaction_shape VALUES(?,?,?,?,?)
                             ON CONFLICT(platform,account_id,category) DO UPDATE SET profile=excluded.profile,stamp=excluded.stamp""",
-                            (platform,account,category,json.dumps(safe,separators=(",",":")),observed))
+                            [(platform,account,key,json.dumps(safe,separators=(",",":")),observed) for key in keys])
                     else:
                         db.execute("DELETE FROM interaction_shape WHERE platform=? AND account_id=? AND category=?",(platform,account,category))
             if platform=="xhs" and status in (None,200) and events:
@@ -1203,6 +1289,17 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
         return True
     except (OSError,ValueError,sqlite3.Error):
         return False
+
+def save_douyin_failure(path,account):
+    """The browser reported a failed first-party list request, not HTTP 0."""
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.2)) as db,db:
+            db.execute("""INSERT OR REPLACE INTO interaction_douyin_failure(account_id,stamp)
+                SELECT ?,? WHERE EXISTS(SELECT 1 FROM interaction_config WHERE id=1 AND enabled=1)""",
+                (account,int(time.time())))
+    except (OSError,ValueError,sqlite3.Error):
+        pass
+
 
 def detach(context):
     try:
@@ -1279,7 +1376,10 @@ def attach(context,identity):
                             except (ValueError,UnicodeError,RecursionError):
                                 schema,count="invalid",None
                             else:
-                                schema,count=describe(payload)
+                                if platform=="douyin":
+                                    schema,count,_=douyin_description(payload)
+                                else:
+                                    schema,count=describe(payload)
                                 if platform=="xhs" and schema not in ("invalid","rejected","unknown"):
                                     events=xhs_events(category,payload)
                                 elif platform=="douyin":
@@ -1297,6 +1397,20 @@ def attach(context,identity):
                 if active and type(status) is int and 100<=status<=599:
                     save_observation(path,platform,account,category,status,"read_error",None)
 
+        def failed_request(request):
+            try:
+                if (not active or platform!="douyin" or classify(platform,request.url)!="notifications"
+                        or request.method!="GET" or request.resource_type not in ("fetch","xhr")):
+                    return
+                frame=request.frame
+                if frame!=frame.page.main_frame:
+                    return
+                page=urlsplit(frame.url)
+                if page.scheme=="https" and page.netloc==PAGE_HOSTS[platform]:
+                    save_douyin_failure(path,account)
+            except Exception:
+                pass
+
         def receive(response):
             try:
                 category=classify(platform,response.url)
@@ -1313,6 +1427,10 @@ def attach(context,identity):
                     return
                 # Avoid reading response bodies entirely when disabled.
                 if not capture_enabled(path):
+                    return
+                # Do not let bursts of count polling occupy the last body
+                # reader. A detail response may only be emitted once.
+                if platform=="douyin" and category=="unread_count" and len(pending)>=MAX_PENDING-1:
                     return
                 if len(pending)>=MAX_PENDING:
                     # Bound diagnostic writes under a burst of responses.
@@ -1339,6 +1457,8 @@ def attach(context,identity):
             if signal is not None:
                 signal.remove(context,"page",signal.attach_page)
                 signal.close()
+            if platform=="douyin":
+                ResidentSignal.remove(context,"requestfailed",failed_request)
             for event,handler in (("response",receive),("close",close)):
                 try:
                     context.remove_listener(event,handler)
@@ -1347,6 +1467,8 @@ def attach(context,identity):
         context.on("response",receive)
         context.on("close",close)
         _contexts[context]=(identity_key,close)
+        if platform=="douyin":
+            context.on("requestfailed",failed_request)
         if platform=="xhs":
             signal=ResidentSignal(path,is_active)
             context.on("page",signal.attach_page)

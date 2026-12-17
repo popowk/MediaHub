@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 import uuid
 
+from .xhs_traffic_status import LIST_STATUS, DETAIL_STATUS
+
 HTTP_REASONS = {
     400: "请求参数或模型接口不兼容", 401: "认证失败：API Key 无效、缺失或过期",
     403: "服务拒绝访问：权限不足或访问受限", 404: "请求接口或模型不存在",
@@ -293,6 +295,26 @@ def task_detail(logger,task,stage,**fields):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
+    if task=="interaction_collect" and fields.get("platform")=="xhs":
+        if fields.get("interaction_phase")=="automation":
+            from .xhs_auto_notifications import AUTO_ISSUES
+            reason=fields.get("xhs_auto_reason")
+            if isinstance(reason,str) and reason in AUTO_ISSUES:
+                data["xhs_auto_reason"]=reason
+            snapshots=fields.get("snapshot_categories")
+            if type(snapshots) is int and 0<=snapshots<=3:
+                data["snapshot_categories"]=snapshots
+        if fields.get("interaction_phase")=="page" and fields.get("xhs_auto_enabled") is True:
+            data["xhs_auto_enabled"]=True
+    if task=="work_sync" and fields.get("platform")=="xhs":
+        for key in ("traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes"):
+            value=fields.get(key)
+            if type(value) is int and (100<=value<=599 if key.endswith("_http") else 0<=value<=100000):
+                data[key]=value
+        for key,allowed in (("traffic_list_status",LIST_STATUS),("traffic_detail_status",DETAIL_STATUS)):
+            value=fields.get(key)
+            if isinstance(value,str) and value in allowed:
+                data[key]=value
     if type(fields.get("partial")) is bool:
         data["partial"]=fields["partial"]
     incident=fields.get("incident")
@@ -334,6 +356,6 @@ def runtime_detail(logger, *, version=None, revision=None, patches=None):
         allowed=("applied","already_fixed","skipped_missing_or_unsafe","skipped_unrecognized_source","skipped_changed_source","failed","unknown")
         data["patches"]={key: value if isinstance(value,str) and value in allowed else "unknown"
                          for key,value in patches.items()
-                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws","xhs_creator_fetcher","xhs_account_works","interaction_probe","xhs_auto_notifications")}
+                         if key in ("channels_comments","channels_dm","douyin_receiver","douyin_ws","xhs_creator_fetcher","xhs_account_works","interaction_probe","xhs_auto_notifications","xhs_dm_realtime")}
     if data:
         logger.info("runtime detail %s",json.dumps(data,ensure_ascii=False,separators=(",",":")))

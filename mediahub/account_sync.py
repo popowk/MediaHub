@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from . import catalog
 from .diagnostics import record, display, task_detail
+from .xhs_traffic_status import LIST_STATUS, DETAIL_STATUS
 
 HOURS=(1,3,6,12,24)
 DEFAULT_HOURS=1
@@ -86,11 +87,20 @@ def xhs_traffic_detail(value):
         "creator_no_notes":"创作者中心未返回笔记",
         "not_attempted":"未执行创作者中心阅读量读取",
     }
-    if type(value.get("detail_explicit_counts")) is int and value["detail_explicit_counts"]>0:
+    for key,labels,http in (("list_status",LIST_STATUS,"list_http"),("detail_status",DETAIL_STATUS,"detail_http")):
+        status=value.get(key)
+        if isinstance(status,str) and status in labels:
+            suffix+="；"+labels[status]
+            code=value.get(http)
+            if type(code) is int and 100<=code<=599:
+                suffix+=f" ({code})"
+    if reason=="creator_no_notes" and isinstance(value.get("list_status"),str) and value["list_status"] in LIST_STATUS:
+        reason=None
+    if not value.get("detail_status") and type(value.get("detail_explicit_counts")) is int and value["detail_explicit_counts"]>0:
         suffix+="；已取得数据中心实际累计指标"
-    if type(value.get("detail_empty_series")) is int and value["detail_empty_series"]>0:
+    if not value.get("detail_status") and type(value.get("detail_empty_series")) is int and value["detail_empty_series"]>0:
         suffix+="；数据中心返回空统计数组（非零值）"
-    if type(value.get("detail_unmapped_series")) is int and value["detail_unmapped_series"]>0:
+    if not value.get("detail_status") and type(value.get("detail_unmapped_series")) is int and value["detail_unmapped_series"]>0:
         suffix+="；数据中心返回未确认口径的统计序列"
     if value.get("source")=="creator_first":
         suffix+="；优先读取创作者后台"
@@ -219,6 +229,9 @@ class AccountSync:
                         **({k:traffic.get(v) for k,v in (
                             ("traffic_notes","notes"),("traffic_reads","reads"),("traffic_plays","plays"),
                             ("traffic_impressions","impressions"),("traffic_saved_notes","saved_notes"),
+                            ("traffic_list_status","list_status"),("traffic_detail_status","detail_status"),
+                            ("traffic_list_http","list_http"),("traffic_detail_http","detail_http"),
+                            ("traffic_matched_notes","matched_notes"),("traffic_visible_notes","visible_notes"),
                             ("traffic_save_status","save_status"),("traffic_reason","reason"))}
                             if isinstance(traffic,dict) else {}))
                     if isinstance(traffic,dict):

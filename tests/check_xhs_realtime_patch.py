@@ -93,6 +93,70 @@ async def test_logout_suspends_pending_wake(changed):
     assert calls==[(1,"push")]
 
 
+async def test_push_list_refresh(browser_source):
+    """Exercise the pinned reader: a push after a cached 41 must reveal 42."""
+    import json
+    import time
+    from typing import Any
+    from mediahub.xhs_realtime_patch import PushListCheck
+    methods={"_dict","_list","_json","_seconds","_message_text","parse_conversations",
+             "fetch_conversations_in_page"}
+    body=[node for node in ast.parse(browser_source).body
+          if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name in methods]
+    async def safe_json(response):
+        return response.payload
+    url="https://www.xiaohongshu.com/chat"
+    ns=dict(Any=Any,asyncio=asyncio,json=json,time=time,CHAT_URL=url,_page_cache=lambda p:p.cache,
+            _path=lambda r:"chats",_safe_json=safe_json,_CHATS_PATH="chats",_UNREAD_PATH="unread",
+            _READ_STATE_CONVS_JS="initial")
+    exec(compile(ast.Module(body=body,type_ignores=[]),"<push-reader>","exec"),ns)
+
+    def data(maximum):
+        return {"data":{"chats":[{"chat_id":"conversation","chat_user_id":"peer","max_store_id":maximum}]}}
+    class Page:
+        def __init__(self):
+            self.url=url
+            self.visits=[]
+            self.cache={"native_chats":data(41),"native_chats_at":time.monotonic()-1,
+                        "dm_signal_at":time.monotonic(),"chats":[data(40)]}
+        def on(self,name,callback):
+            assert name=="response"
+            self.listener=callback
+        def remove_listener(self,name,callback):
+            assert self.listener is callback
+            self.listener=None
+        async def goto(self,target,**kwargs):
+            assert target==url
+            self.visits.append(target)
+            await self.listener(SimpleNamespace(status=200,payload=data(42)))
+        async def evaluate(self,script):
+            return data(41) if script=="initial" else True
+
+    async def one(mode):
+        page=Page()
+        engine=SimpleNamespace(xhs_dm_monitor_enabled=True,xhs_dm_realtime_enabled=True,
+                               xhs_dm_auto_reply_enabled=False)
+        obj=SimpleNamespace(cfg=SimpleNamespace(engine=engine),_observer_pages={5:page},
+                            _dm_refresh_at={},_logged_out_suspended=lambda _:False)
+        if mode=="fresh":
+            page.cache.update(native_chats=data(42),native_chats_at=time.monotonic())
+        elif mode=="limited":
+            obj._dm_refresh_at[5]=time.monotonic()
+        elif mode=="rejected":
+            page.cache["dm_rejected_at"]=time.monotonic()
+        check=None if mode=="regular" else PushListCheck(obj,5)
+        rows,error=await ns["fetch_conversations_in_page"](page,push_check=check)
+        assert not error and page.listener is None,(mode,error)
+        assert page.visits==([url] if mode=="stale" else [])
+        if mode=="rejected":
+            assert not rows and check.status=="guarded"
+        else:
+            assert json.loads(rows[0]["raw_json"])["max_store_id"]==(42 if mode in ("fresh","stale") else 41)
+            if check:
+                assert check.status=={"fresh":"observed","stale":"refreshed","limited":"cooldown"}[mode]
+    await asyncio.gather(*(one(mode) for mode in ("regular","fresh","stale","limited","rejected")))
+
+
 def main(root):
     for relative,sha,edits in PATCHES:
         raw=(root/relative).read_bytes()
@@ -226,6 +290,22 @@ def main(root):
             asyncio.run(test_coalescing(guarded))
         else:
             assert priority is None and state=="already_fixed"
+        from mediahub.xhs_realtime_patch import transform_push_list
+        previous=traced if relative.endswith("dm_automation.py") else final
+        fresh,state=transform_push_list(previous,sha,edits,relative)
+        assert state=="applied",(relative,state)
+        assert transform_push_list(raw,sha,edits,relative)==(fresh,"applied")
+        assert transform_push_list(fresh,sha,edits,relative)==(None,"already_fixed")
+        assert transform_push_list(previous+b"\n# unrelated edit\n",sha,edits,relative)==(None,"skipped_unrecognized_source")
+        assert transform_push_list(previous.replace(b"\n",b"\r\n"),sha,edits,relative)==(fresh.replace(b"\n",b"\r\n"),"applied")
+        if relative.endswith("dm_automation.py"):
+            assert b'if trigger == "push" and not global_baseline and not self.cfg.engine.xhs_dm_auto_reply_enabled:' in fresh
+            assert b'history_failed += 1' in fresh and b'history_partial += 1' in fresh
+            asyncio.run(test_logout_suspends_pending_wake(fresh))
+            asyncio.run(test_push_interrupts_idle_reconnect(fresh))
+            asyncio.run(test_coalescing(fresh))
+        else:
+            asyncio.run(test_push_list_refresh(fresh))
         assert not reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,219)
         assert reconnect_reload_due(True,{"state":"reconnecting","connected":False},100,220)
         assert not reconnect_reload_due(True,{"state":"connected","connected":True},100,1000)

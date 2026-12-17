@@ -234,6 +234,8 @@ function interactionSourceHint(platform,state){
   count_only:douyin?"已收到未读计数响应，尚未见到通知明细。可在抖音账号浏览器中打开消息通知面板；计数不计入待处理。":"仅看到未读计数。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
   not_observed:douyin?"最近没有观察到通知响应。可在抖音账号浏览器中打开消息通知面板。":"最近没有观察到通知响应。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
   douyin_preview:"已见到平台返回的通知列表，但明细格式尚未核对，暂不写入正文。",
+  douyin_request_failed:"通知列表请求失败，未确认完整响应。",
+  douyin_count_unknown:"只观察到计数结构，没有可确认的未读总数或通知明细。",
   douyin_cached:"本次启动尚未收到通知响应，下方接收状态为历史快照。",
   douyin_unverified:"未读接口没有返回可确认的计数，请查看原生接收状态。",
   list_unverified:"收到通知接口响应，但没有可确认的列表；展开「原生接收状态」查看原因。",
@@ -322,9 +324,14 @@ async function interactionLoad(){
   const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
   sources.replaceChildren(...sourceRows.flatMap(x=>{
    if(!x||(x.platform!=="douyin"&&x.platform!=="xhs")||(platform&&x.platform!==platform))return [];
+   if(x.platform==="douyin"&&data.enabled&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
+    return data.douyin_sources.map(row=>el("li","抖音 · "+row.account_name+" · "+interactionSourceHint("douyin",row.state)));
+   }
    const li=document.createElement("li");
-   li.textContent=(platforms[x.platform]||x.platform)+" · "+interactionSourceHint(x.platform,x.state);
-   if(x.platform==="xhs"&&data.enabled&&!networkConfigurable&&["resident_page_missing","not_observed","count_only"].includes(x.state))li.append(" 当前是局域网页面，请在运行 MediaHub 的电脑上打开通知页。");
+   const idleXhs=x.platform==="xhs"&&data.enabled&&["resident_page_missing","not_observed","count_only"].includes(x.state);
+   li.textContent=(platforms[x.platform]||x.platform)+" · "+(idleXhs&&data.xhs_auto?
+    "已启用自动接收，无需常开通知页。最近读取结果见任务日志。":interactionSourceHint(x.platform,x.state));
+   if(idleXhs&&!data.xhs_auto&&!networkConfigurable)li.append(" 当前是局域网页面，请在运行 MediaHub 的电脑上打开通知页。");
    if(x.platform==="xhs"&&data.enabled&&networkConfigurable){
     const target=xhsNotificationAccount(data.accounts,account);
     if(["resident_page_missing","not_observed","count_only"].includes(x.state)){

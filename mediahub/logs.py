@@ -6,6 +6,8 @@ import re
 import json
 import time
 
+from .xhs_traffic_status import traffic_issue
+
 
 LOG_PAGE_DEFAULT=1000
 LOG_PAGE_MAX=2000
@@ -222,6 +224,14 @@ def log_issue_summary(lines, max_groups=20):
         elif (failure and platform_id=="shipinhao" and operation=="作品评论接收" and code==400
               and isinstance(event.get("message"),str) and event["message"] in _CHANNELS_READ_ISSUES):
             reason=_CHANNELS_READ_ISSUES[event["message"]]
+        elif (task=="dm_realtime" and platform_id=="xhs" and event.get("source")=="native"
+              and event.get("native_phase") in ("unconfirmed","received")):
+            if type(event.get("dm_failed")) is int and event["dm_failed"]>0:
+                reason="私信会话已变化，历史读取失败"
+            elif type(event.get("dm_partial")) is int and event["dm_partial"]>0:
+                reason="私信历史未覆盖会话最新消息"
+            elif event.get("native_phase")=="unconfirmed" and event.get("dm_list")=="unconfirmed":
+                reason="私信唤醒后未确认最新会话列表"
         elif task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
             reason=_LAUNCH_ISSUES[launch]
         elif task=="interaction_collect" and event.get("interaction_phase")=="automation":
@@ -231,12 +241,25 @@ def log_issue_summary(lines, max_groups=20):
                         "partial":"自动接收仅确认部分分类","auth_required":"自动接收需要主站登录",
                         "guarded":"自动接收受平台或风控限制","unsupported":"自动接收通道未就绪",
                         "browser_error":"自动接收浏览器错误"}.get(auto)
+            if platform_id=="xhs" and reason:
+                from .xhs_auto_notifications import AUTO_ISSUES
+                detail=event.get("xhs_auto_reason")
+                if isinstance(detail,str) and detail in AUTO_ISSUES:
+                    reason=AUTO_ISSUES[detail]
+                    remote=event.get("remote_http")
+                    if detail=="platform_http" and type(remote) is int and 400<=remote<=599:
+                        reason+="（HTTP "+str(remote)+"）"
         elif task=="interaction_collect" and isinstance(page,str):
             positive=lambda key:type(event.get(key)) is int and event[key]>0
             if positive("page_write_failed"):
                 reason="已识别互动明细，但写入未确认"
             elif page in ("no_notification_page","count_page_only") and positive("tabs_auth_route") and not positive("tabs_notification"):
                 reason="只看到登录或验证相关页面，未看到通知页"
+            elif (platform_id=="xhs" and event.get("xhs_auto_enabled") is True
+                  and page in ("no_notification_page","count_page_only")):
+                # Automatic reads use short-lived tabs. Not seeing one between
+                # scheduled reads is expected; the bridge logs each attempt.
+                continue
             elif page=="no_notification_page" and type(event.get("tabs_live")) is int and event["tabs_live"]==0:
                 reason="账号浏览器没有存活页面"
             elif page=="no_notification_page" and positive("tabs_other_xhs"):
@@ -251,12 +274,25 @@ def log_issue_summary(lines, max_groups=20):
             reason="HTTP "+str(code)
         elif native:
             schema=event.get("schema_kind")
-            if event.get("http_observation")=="list_preview":
+            if platform_id=="douyin" and event.get("http_observation")=="request_failed":
+                reason="通知列表请求失败，未确认完整响应"
+            elif platform_id=="douyin" and schema=="count_shape" and event.get("category")=="unread_count":
+                # A healthy count poll is not another failure when this account
+                # already had a detail response or a separate transport error.
+                if event.get("detail_request") in ("response_seen","failed"):
+                    continue
+                fields=event.get("count_fields")
+                if (isinstance(fields,dict) and fields.get("interactive_group")==["array"]
+                        and "unread_count" not in fields and "unreadCount" not in fields):
+                    reason="仅见未读分组，未确认总数或通知明细"
+                else:
+                    reason=_HTTP_ISSUES[schema]
+            elif event.get("http_observation")=="list_preview":
                 reason="仅观察到通知列表结构，未识别通知正文"
             elif isinstance(schema,str):
                 reason=_HTTP_ISSUES.get(schema)
-        elif task=="work_sync" and platform_id=="xhs" and event.get("traffic_reason")=="creator_no_notes":
-            reason="创作者中心未返回作品数据"
+        elif task=="work_sync" and platform_id=="xhs" and (traffic_reason:=traffic_issue(event)):
+            reason=traffic_reason
         elif level=="ERROR" or event.get("stage") in ("failed","unavailable") or (isinstance(event.get("state"),str) and event["state"] in _NEGATIVE):
             for key in ("failure_code","defer_reason","state","exit_reason"):
                 value=event.get(key)
