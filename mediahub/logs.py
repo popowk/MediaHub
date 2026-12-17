@@ -62,16 +62,21 @@ class Logs:
                 diagnostic = bool(re.search(r" (?:INFO|WARNING|ERROR) (?:detail |runtime detail |interaction detail |failure |HTTP trace |CreatorHub inbox sync )",line))
                 if mode == "detail" and not diagnostic:
                     continue
-                if mode == "normal" and re.search(r" (?:INFO|WARNING|ERROR) detail ",line):
+                if mode == "normal" and re.search(r" (?:INFO|WARNING|ERROR) (?:interaction )?detail ",line):
                     continue
                 if task:
-                    marker=line.find(" INFO detail ")
+                    prefix=" INFO detail "
+                    marker=line.find(prefix)
+                    native=marker<0 and task=="interaction_collect"
+                    if native:
+                        prefix=" INFO interaction detail "
+                        marker=line.find(prefix)
                     if marker>=0:
                         try:
-                            event=json.loads(line[marker+13:])
-                        except (ValueError,TypeError):
+                            event=json.loads(line[marker+len(prefix):])
+                        except (ValueError,TypeError,RecursionError):
                             continue
-                        if not isinstance(event,dict) or event.get("task")!=task:
+                        if not isinstance(event,dict) or (not native and event.get("task")!=task):
                             continue
                         incident=event.get("incident")
                         if isinstance(incident,str) and re.fullmatch(r"[a-f0-9]{12}",incident):
@@ -137,6 +142,9 @@ _OPERATIONS={"作品评论接收":"评论采集","打开小红书通知页":"互
 _PAGE_ISSUES={"no_notification_page":"未看到通知页","count_page_only":"仅看到计数页",
               "notification_state_unavailable":"通知页已打开但读取不到列表",
               "notification_list_unverified":"通知列表有内容但未识别"}
+_HTTP_ISSUES={"count_shape":"仅看到未读计数结构，未见通知明细","invalid":"通知响应不是有效数据",
+              "rejected":"通知响应被拒绝","unknown":"通知响应结构未识别","oversized":"通知响应超过诊断大小上限",
+              "read_timeout":"读取通知响应超时","read_error":"读取通知响应失败","backlog":"通知响应积压"}
 _LAUNCH_ISSUES={"local_required":"当前不是本机访问","logged_out":"通知页账号未登录","verification":"通知页要求平台验证",
                 "unconfirmed":"通知页打开结果未确认","invalid_request":"打开通知页的前置条件未满足",
                 "upstream_unavailable":"账号浏览器服务不可用","launch_failed":"打开通知页失败"}
@@ -152,6 +160,7 @@ def log_issue_summary(lines, max_groups=20):
     """Summarize the selected lines, never return bodies or arbitrary fields."""
     groups={}
     seen_incidents=set()
+    seen_observations=set()
 
     def ranked(line):
         match=_ISSUE_LINE.match(line)
@@ -165,30 +174,43 @@ def log_issue_summary(lines, max_groups=20):
         if not match:
             continue
         stamp,level,rest=match.groups()
-        structured=rest.startswith(("detail ","failure "))
-        failure=rest.startswith("failure ")
+        prefix=next((p for p in ("detail ","failure ","interaction detail ") if rest.startswith(p)),"")
+        failure=prefix=="failure "
+        native=prefix=="interaction detail "
         event={}
-        if structured:
+        if prefix:
             try:
-                raw=json.loads(rest.split(" ",1)[1])
+                raw=json.loads(rest[len(prefix):])
                 event=raw if isinstance(raw,dict) else {}
             except (ValueError,RecursionError):
                 pass
         platform_id=event.get("platform")
         platform=_PLATFORMS.get(platform_id,"—") if isinstance(platform_id,str) else "—"
-        task=event.get("task")
+        task="interaction_collect" if native else event.get("task")
         operation=event.get("operation")
         area=(_TASKS.get(task) if isinstance(task,str) else None) or (_OPERATIONS.get(operation) if isinstance(operation,str) else None) or "其他环节"
         reason=None
         page=event.get("page_state")
         launch=event.get("interaction_open")
         code=event.get("http_status")
+        if task=="interaction_collect" and event.get("observation_origin")=="historical_snapshot":
+            # Retained snapshots are useful context in the detail log, not
+            # fresh incidents reported again on every restart.
+            continue
         if task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
             reason=_LAUNCH_ISSUES[launch]
         elif task=="interaction_collect" and isinstance(page,str) and page in _PAGE_ISSUES:
             reason=_PAGE_ISSUES[page]
-        elif type(code) is int and 400<=code<=599 and (failure or structured):
+        elif type(code) is int and 400<=code<=599 and prefix:
             reason="HTTP "+str(code)
+        elif native:
+            schema=event.get("schema_kind")
+            if event.get("http_observation")=="list_preview":
+                reason="仅观察到通知列表结构，未识别通知正文"
+            elif isinstance(schema,str):
+                reason=_HTTP_ISSUES.get(schema)
+        elif task=="work_sync" and platform_id=="xhs" and event.get("traffic_reason")=="creator_no_notes":
+            reason="创作者中心未返回作品数据"
         elif level=="ERROR" or event.get("stage") in ("failed","unavailable") or (isinstance(event.get("state"),str) and event["state"] in _NEGATIVE):
             for key in ("failure_code","defer_reason","state","exit_reason"):
                 value=event.get(key)
@@ -200,6 +222,16 @@ def log_issue_summary(lines, max_groups=20):
             reason=_REASONS[event["defer_reason"]]
         if reason is None:
             continue
+        observed=event.get("observed_at",event.get("last_response"))
+        account=event.get("account_id")
+        if task=="interaction_collect" and type(observed) is int and 0<observed<4102444800 and type(account) is int:
+            # Also deduplicate legacy logs that did not label startup replays.
+            scope=event.get("category") if native else page
+            key=(platform,account,native,scope if isinstance(scope,str) else "",reason,observed)
+            if key in seen_observations:
+                continue
+            seen_observations.add(key)
+            stamp=time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(observed))
         incident=event.get("incident")
         if isinstance(incident,str) and re.fullmatch(r"[0-9a-f]{12}",incident):
             if incident in seen_incidents:

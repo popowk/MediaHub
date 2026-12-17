@@ -176,7 +176,7 @@ function renderLogIssues(summary){
  if(JSON.stringify(logIssues)===JSON.stringify(summary))return;
  logIssues=summary;body.replaceChildren();
  $("log-issues-count").textContent="· "+summary.issue_groups+" 类";
- $("log-issues-scope").textContent="当前筛选的 "+summary.scanned+" 条日志 · 仅统计观察到的异常"+(summary.issue_groups>summary.issues.length?" · 显示最近 "+summary.issues.length+" 类":"");
+ $("log-issues-scope").textContent="当前筛选的 "+summary.scanned+" 条日志 · 次数按诊断记录计，不代表通知条数"+(summary.issue_groups>summary.issues.length?" · 显示最近 "+summary.issues.length+" 类":"");
  for(const item of summary.issues)tr(body,[item.platform,item.area,item.reason,item.count,item.first,item.last]);
  if(!summary.issues.length)tr(body,["—","—","未见已识别异常","0","—","—"]);
  $("log-issues-export").disabled=!summary.issues.length;

@@ -43,6 +43,8 @@ HOSTS={"douyin":{"www.douyin.com"},"xhs":{"edith.xiaohongshu.com","www.xiaohongs
 PAGE_HOSTS={"douyin":"www.douyin.com","xhs":"www.xiaohongshu.com"}
 MAX_BYTES=512*1024
 MAX_PENDING=4
+OBSERVATION_LOG_INTERVAL=300
+LIST_SCHEMAS=("notice_list_v2","notice_list","notices","message_list","messageList")
 _contexts=weakref.WeakKeyDictionary()
 
 def classify(platform,url):
@@ -67,7 +69,7 @@ def describe(data):
     for obj in (data,data.get("data")):
         if not isinstance(obj,dict):
             continue
-        for key in ("notice_list_v2","notice_list","notices","message_list","messageList"):
+        for key in LIST_SCHEMAS:
             if isinstance(obj.get(key),list):
                 return key,min(len(obj[key]),100000)
         if any(type(obj.get(k)) is int for k in ("unread_count","unreadCount","count")) or isinstance(obj.get("interactive_group"),list):
@@ -89,7 +91,7 @@ def douyin_shape(payload):
     if not isinstance(payload,dict):
         return {}
     schema,_=describe(payload)
-    if schema not in ("notice_list_v2","notice_list","notices","message_list","messageList"):
+    if schema not in LIST_SCHEMAS:
         return {}
     rows=next((obj[schema] for obj in (payload,payload.get("data"))
                if isinstance(obj,dict) and isinstance(obj.get(schema),list)),[])
@@ -169,11 +171,10 @@ def interaction_source_state(platform, enabled, observations, unread):
     if not enabled:
         return "off"
     feed=[o for o in observations if o["category"] in (("notifications",) if platform=="douyin" else ("mentions","likes","connections"))]
-    list_shapes={"notice_list_v2","notice_list","notices","message_list","messageList"}
-    if any(o["http_status"]==200 and o["schema_kind"] in list_shapes for o in feed):
+    if any(o["http_status"]==200 and o["schema_kind"] in LIST_SCHEMAS for o in feed):
         if platform=="douyin":
             return "douyin_preview"
-        return "list_seen" if any(o["rows_count"] for o in feed if o["http_status"]==200 and o["schema_kind"] in list_shapes) else "list_empty"
+        return "list_seen" if any(o["rows_count"] for o in feed if o["http_status"]==200 and o["schema_kind"] in LIST_SCHEMAS) else "list_empty"
     if feed:
         return "list_unverified"
     if unread or any(o["category"]=="unread_count" and o["http_status"]==200 for o in observations):
@@ -252,11 +253,36 @@ def xhs_events(category,payload,now=None):
         events.setdefault(key,(key,category,stamp,actor,title,body,note_id,string(item.get("content"),300),comment_id))
     return list(events.values())
 
+def http_observation_kind(platform,status,schema,count):
+    if status!=200:
+        return "http_failure"
+    if schema=="count_shape":
+        return "count_only"
+    if schema in LIST_SCHEMAS and count is not None:
+        if not count:
+            return "empty_list"
+        # Douyin row shapes are diagnostic only; never imply a parsed message.
+        return "list_preview" if platform=="douyin" else "list_rows"
+    return "unverified"
+
+
+def observation_due(cache,key,stamp,signature):
+    """Log meaningful changes and occasional confirmed, unchanged observations."""
+    previous=cache.get(key)
+    if previous:
+        last_stamp,last_signature=previous
+        if stamp<last_stamp or (signature==last_signature and stamp-last_stamp<OBSERVATION_LOG_INTERVAL):
+            return False
+    cache[key]=(stamp,signature)
+    return True
+
+
 class InteractionProbe:
     def __init__(self,path):
         self.path=Path(path)
         self.seen={}
         self.resident_seen={}
+        self.diagnostics_started_at=int(time.time())
         self.next_tick=0.0
         self.next_maintenance=0.0
         self.event_signature=None
@@ -310,6 +336,7 @@ class InteractionProbe:
             db.execute("CREATE INDEX IF NOT EXISTS interaction_delivery_stamp ON interaction_delivery(stamp DESC)")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_route_pause(
                 route_id TEXT PRIMARY KEY,due INTEGER NOT NULL)""")
+            self.logged_revision=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
 
     def delivery_history(self):
         """Bounded metadata-only history, independent of current account status."""
@@ -615,6 +642,11 @@ class InteractionProbe:
                 if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
                     db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
 
+    def observation_origin(self,stamp):
+        # Stored stamps have one-second resolution. Treat the startup second
+        # conservatively: it cannot prove that a response arrived after launch.
+        return "historical_snapshot" if stamp<=self.diagnostics_started_at else "current_observation"
+
     def tick(self,logger):
         if time.monotonic()<self.next_tick:
             return
@@ -637,6 +669,13 @@ class InteractionProbe:
                 (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
         changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
         self.event_signature=signature if enabled and enabled[0] else None
+        # This is a committed insert/enrichment delta, not a platform count,
+        # a claim that every changed row is new, or a queued/sent notification.
+        if (enabled==(1,) and type(signature) is int and type(self.logged_revision) is int
+                and signature>self.logged_revision):
+            task_detail(logger,"interaction_collect","finished",source="native",
+                        interaction_phase="persist",persisted_changes=signature-self.logged_revision)
+        self.logged_revision=signature
         active=set()
         for platform,account,category,status,schema,count,stamp,profile in rows:
             key=(platform,account,category)
@@ -653,12 +692,15 @@ class InteractionProbe:
                 shape=clean_douyin_shape(json.loads(profile)) if platform=="douyin" and profile and len(profile)<=8192 else {}
             except (ValueError,TypeError,RecursionError):
                 shape={}
-            signature=(status,schema,count,json.dumps(shape,sort_keys=True))
-            if self.seen.get(key)==signature:
+            origin=self.observation_origin(stamp)
+            fingerprint=(origin,status,schema,count,json.dumps(shape,sort_keys=True))
+            if not observation_due(self.seen,key,stamp,fingerprint):
                 continue
-            self.seen[key]=signature
-            logger.info("interaction detail %s",json.dumps({"platform":platform,"account_id":account,"category":category,
-                "http_status":status,"schema_kind":schema,"rows_count":count,"observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
+            logger.info("interaction detail %s",json.dumps({
+                "task":"interaction_collect","stage":"finished","interaction_phase":"http","observation_origin":origin,
+                "platform":platform,"account_id":account,"category":category,"http_status":status,"schema_kind":schema,
+                "http_observation":http_observation_kind(platform,status,schema,count),"rows_count":count,
+                "observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
         seen=set()
         for account,state,wake,page_rows,signals,sockets,stamp in resident:
@@ -667,13 +709,12 @@ class InteractionProbe:
             if type(stamp) is not int or not 0<stamp<=time.time()+5:
                 continue
             seen.add(account)
-            previous=self.resident_seen.get(account)
-            if previous and (stamp<=previous[0] or (state==previous[1] and stamp-previous[0]<30)):
+            origin=self.observation_origin(stamp)
+            if not observation_due(self.resident_seen,account,stamp,(origin,state,page_rows,sockets)):
                 continue
-            self.resident_seen[account]=(stamp,state)
             task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=account,
-                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets,
-                        last_response=stamp,source="browser")
+                        interaction_phase="page",observation_origin=origin,observed_at=stamp,source="browser",
+                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets)
         self.resident_seen={k:v for k,v in self.resident_seen.items() if k in seen}
         return changed
 
