@@ -1,4 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager, closing, nullcontext
+import json
+import os
+import sqlite3
+import sys
+import time
+from urllib.error import HTTPError
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -6,7 +13,8 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from mediahub import xhs_auto_notifications as auto
-from mediahub.interaction_probe import InteractionProbe
+from mediahub.interaction_probe import InteractionProbe, save_resident_status
+from mediahub.logs import log_issue_summary
 
 
 def req(url,method="GET",kind="xhr",frame=None):
@@ -28,8 +36,8 @@ class Page:
         path="https://edith.xiaohongshu.com/api/sns/web/v1/you/"+category
         self.handlers["response"](SimpleNamespace(request=req(path,frame=self.main_frame),url=path,status=status,
                                 header_value=AsyncMock(return_value=None),body=AsyncMock(return_value=b'{"data":{"messageList":[]}}')))
-    def get_by_role(self,role,*,name="",exact):
-        category=next((key for key,labels in auto.LABELS.items() if labels[0]==name),None)
+    def get_by_role(self,role,*,name=None,exact=False):
+        category=next((key for key,labels in auto.LABELS.items() if name and name.fullmatch(labels[0]+" 99+")),None)
         async def click(**opts):
             self.clicks.append(category)
             self.emit(category)
@@ -63,7 +71,9 @@ class NotificationReadBoundary(unittest.IsolatedAsyncioTestCase):
             page.unroute.assert_awaited_once()
 
     async def test_unknown_layout_or_platform_rejection_does_not_click_retry(self):
-        for selector,status,result in [(False,200,{"state":"partial","categories":1}),(True,429,{"state":"guarded","categories":0,"blocked_status":429})]:
+        for selector,status,result in [
+                (False,200,{"state":"partial","categories":1,"reason":"partial_tabs"}),
+                (True,429,{"state":"guarded","categories":0,"blocked_status":429,"reason":"platform_http"})]:
             page=Page(selector)
             if status==429:
                 raw=page.emit
@@ -92,3 +102,148 @@ class NotificationReadBoundary(unittest.IsolatedAsyncioTestCase):
                 clock.return_value=450;cfg.tick(client);self.assertEqual(call.call_count,2)
                 probe.configure(False)
                 clock.return_value=550;cfg.tick(client);self.assertEqual(call.call_count,2)
+
+
+class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path=Path(directory.name)/"notifications.sqlite"
+        self.probe=InteractionProbe(self.path)
+        self.probe.configure(True,xhs_auto=True)
+
+    def test_badges_do_not_relax_category_match_to_arbitrary_text(self):
+        pattern=auto.badge_pattern(auto.LABELS["mentions"])
+        for text in ("评论和@","评论和＠ 6","评论和@消息99+"):
+            self.assertIsNotNone(pattern.search(text))
+        for text in ("收到评论和@","评论和@234567","评论和@消息 删除"):
+            self.assertIsNone(pattern.search(text))
+
+    async def test_unrelated_worker_does_not_disable_notifications(self):
+        page=Page()
+        page.context.service_workers=[SimpleNamespace(url="https://creator.xiaohongshu.com/sw.js")]
+        self.assertEqual((await auto.collect_page(page,self.path,5,lambda:True))["categories"],3)
+        self.assertEqual(page.clicks,["likes","connections"])
+
+    async def test_unknown_or_current_origin_workers_stop_before_navigation(self):
+        for worker,reason in [(object(),"service_worker_unknown"),
+                              (SimpleNamespace(url="https://www.xiaohongshu.com:443/sw.js"),"service_worker_origin")]:
+            page=Page()
+            page.context.service_workers=[worker]
+            page.goto=AsyncMock()
+            self.assertEqual((await auto.collect_page(page,self.path,5,lambda:True))["reason"],reason)
+            page.goto.assert_not_awaited()
+
+    async def test_rendered_data_without_http_is_deduplicated_and_no_false_empty_category(self):
+        page=Page(False)
+        page.emit=lambda category:None
+        event={"id":"event-123","time":int(time.time()),"title":"private"}
+        snapshot={"sampleKind":"notification","mentions":{"messageList":[event,event]},
+                  "likes":{"messageList":[]},"connections":{"messageList":[dict(event,id="evt-2")]}}
+        page.evaluate=AsyncMock(return_value=snapshot)
+        with patch.object(auto.asyncio,"sleep",new=AsyncMock()):
+            for _ in range(2):
+                result=await auto.collect_page(page,self.path,5,lambda:True)
+                self.assertEqual(result,{"state":"partial","categories":2,"verified_rows":2,
+                                         "snapshot_categories":2,"reason":"partial_tabs"})
+                self.assertNotIn("private",str(result))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM interaction_event").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM interaction_probe").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0],2)
+
+    async def test_login_guard_or_worker_change_never_click_or_commit(self):
+        for case in ("worker","guest","401","redirect","disabled","rejected"):
+            page=Page()
+            permitted=True
+            async def goto(url,**opts):
+                nonlocal permitted
+                page.url=url
+                if url!=auto.HOME:return
+                if case=="worker":
+                    page.context.service_workers=[SimpleNamespace(url="https://www.xiaohongshu.com/sw")]
+                elif case=="redirect":
+                    page.url="https://www.xiaohongshu.com/verify"
+                elif case=="disabled":
+                    permitted=False
+                elif case=="401":
+                    return SimpleNamespace(status=401)
+                else:
+                    link="https://edith.xiaohongshu.com/api/sns/web/"+("v2/user/me" if case=="guest" else "v1/you/likes")
+                    raw=b'{"data":{"guest":true}}' if case=="guest" else b'{"success":false}'
+                    page.handlers["response"](SimpleNamespace(request=req(link,frame=page.main_frame),url=link,status=200,
+                                              header_value=AsyncMock(return_value=None),body=AsyncMock(return_value=raw)))
+            page.goto=goto
+            page.evaluate=AsyncMock()
+            with patch.object(auto,"save_observation") as save:
+                out=await auto.collect_page(page,self.path,5,lambda:permitted)
+                self.assertEqual(out["state"],{"worker":"unsupported","disabled":"disabled",
+                                                "rejected":"guarded"}.get(case,"auth_required"))
+                save.assert_not_called()
+            self.assertFalse(page.clicks)
+            page.evaluate.assert_not_awaited()
+            self.assertNotIn(page,auto.XHS_AUTOMATED_PAGES)
+
+    async def test_isolated_tab_only_and_account_guard_are_both_required(self):
+        account=SimpleNamespace(platform="xhs",status="active",storage_state="private")
+        leases=Mock()
+        leases._lease_is_alive.return_value=False
+        profiles=Mock()
+        profiles._xhs_has_read_login_state.return_value=True
+        runtime=SimpleNamespace(open_browsers={},engine=Mock(),browser=Mock())
+        identity=object()
+        runtime.browser.identity_for.return_value=identity
+        @asynccontextmanager
+        async def lease(*args,**opts):
+            yield identity
+        runtime.engine.operation_guard=lease
+        runtime.browser.visible_action=lease
+        page=Page()
+        page.close=AsyncMock()
+        context=SimpleNamespace(service_workers=[],new_page=AsyncMock(return_value=page))
+        runtime.browser.context_for=AsyncMock(return_value=context)
+        risk=runtime.engine.risk
+        async def run():
+            return await auto.read_account(5,runtime,lambda:nullcontext(SimpleNamespace(get=lambda *_:account)),
+                                           object,profiles,leases,"READ_LIGHT")
+        with patch.dict(os.environ,{"MEDIAHUB_NOTIFICATION_DB":str(self.path)}),patch.dict(
+                sys.modules,{"app.windowing":Mock()}):
+            risk.preflight.side_effect=[SimpleNamespace(allowed=True),SimpleNamespace(allowed=False,signal="cooldown")]
+            self.assertEqual((await run())["defer_reason"],"cooldown")
+            runtime.browser.context_for.assert_not_awaited()
+            risk.preflight.side_effect=None
+            risk.preflight.return_value=SimpleNamespace(allowed=True)
+            leases._lease_is_alive.return_value=True
+            self.assertEqual((await run())["state"],"manual_window")
+            leases._lease_is_alive.return_value=False
+            context.service_workers=[object()]
+            self.assertEqual((await run())["reason"],"service_worker_unknown")
+            context.new_page.assert_not_awaited()
+            context.service_workers=[]
+            self.assertEqual((await run())["state"],"ok")
+            risk.record_success.assert_called_once_with(5,"READ_LIGHT")
+            context.new_page.assert_awaited_once()
+            page.close.assert_awaited_once()
+
+    def test_diagnostics_distinguish_local_403_404_platform_rejection_and_normal_idle(self):
+        logger=Mock()
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=logger,upstream_status=SimpleNamespace(require=Mock()))
+        cases=[HTTPError("private",403,"private",{},None),HTTPError("private",404,"private",{},None),
+               {"state":"guarded","reason":"platform_http","blocked_status":403,"unsafe":"private"},
+               {"state":"unsupported","reason":"private","snapshot_categories":9000}]
+        with patch("mediahub.catalog.accounts",return_value=[{"id":5,"status":"active"}]),patch(
+                "mediahub.catalog.call",side_effect=cases):
+            for _ in cases:
+                auto.XHSAuto().tick(wb)
+        self.probe.diagnostics_started_at=0
+        save_resident_status(self.path,5,"no_notification_page","poll",0,0,0,{"tabs_live":1,"tabs_other_xhs":1})
+        self.probe.tick(logger)
+        lines=["2026-12-17 10:00:00,000 INFO detail "+call.args[1] for call in logger.info.call_args_list]
+        self.assertNotIn("private",str(lines))
+        self.assertNotIn("snapshot_categories",str(lines))
+        self.assertIn('"xhs_auto_enabled":true',lines[-1])
+        issues=log_issue_summary(lines)["issues"]
+        self.assertEqual({row["reason"] for row in issues},
+                         {auto.AUTO_ISSUES["bridge_forbidden"],auto.AUTO_ISSUES["bridge_missing"],
+                          "平台拒绝自动读取通知（HTTP 403）","自动接收通道未就绪"})

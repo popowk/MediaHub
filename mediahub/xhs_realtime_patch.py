@@ -1,8 +1,11 @@
 """Version-checked compatibility repair for native XHS push reception.
 
-Only observes first-party responses on the existing logged-in page. Does not
-generate platform requests, alter rate limits, or change auto-reply settings.
+Observes first-party responses on the existing logged-in page. The guarded
+push reader can revisit the native chat page on stale data; no direct platform
+API calls, rate-limit changes, or changes to auto-reply settings.
 """
+import asyncio
+import time
 from pathlib import Path
 from .source_patch import source_file, replace_source, transform_staged
 
@@ -333,11 +336,164 @@ TRACE_EDITS = [
 ]
 
 
+# A business frame can arrive before the web client refreshes its signed
+# conversation list. Keep this as a new stage: old, fully patched installs
+# must upgrade just as cleanly as a pristine pinned checkout.
+PUSH_LIST_EDITS = {
+    "app/engine/dm_automation.py": [
+        ['        self._wake_signals: dict[int, asyncio.Event] = {}\n',
+         '        self._wake_signals: dict[int, asyncio.Event] = {}\n'
+         '        self._dm_refresh_at: dict[int, float] = {}\n'],
+        ['        self._wake_signals.clear()\n',
+         '        self._wake_signals.clear()\n        self._dm_refresh_at.clear()\n'],
+        ['                        self._next_poll, self._last_poll_monotonic):\n',
+         '                        self._next_poll, self._last_poll_monotonic, self._dm_refresh_at):\n'],
+        ['                    if path not in (_CHATS_PATH, _UNREAD_PATH) or int(getattr(response, "status", 0) or 0) != 200:\n',
+         '                    if path not in (_CHATS_PATH, _UNREAD_PATH):\n'
+         '                        return\n'
+         '                    if int(getattr(response, "status", 0) or 0) != 200:\n'
+         '                        _page_cache(page)["dm_rejected_at"] = time.monotonic()\n'],
+        ['or str(body.get("code", "0")) not in ("0", ""):\n                        return\n                    cache = _page_cache(page)\n',
+         'or str(body.get("code", "0")) not in ("0", ""):\n'
+         '                        _page_cache(page)["dm_rejected_at"] = time.monotonic()\n'
+         '                        return\n                    cache = _page_cache(page)\n'],
+        ['                                emit(account_id, "signal", "unread_map_rise")\n',
+         '                                cache["dm_signal_at"] = cache["native_unread_at"]\n'
+         '                                emit(account_id, "signal", "unread_map_rise")\n'],
+        ['                    if unread_increased or frontier_advanced:\n',
+         '                    if unread_increased or frontier_advanced:\n'
+         '                        cache["dm_signal_at"] = cache["native_chats_at"]\n'],
+        ['                        emit(account_id, "signal", "websocket_message")\n',
+         '                        _page_cache(page)["dm_signal_at"] = time.monotonic()\n'
+         '                        emit(account_id, "signal", "websocket_message")\n'],
+        ['            convs, error = await fetch_conversations_in_page(\n'
+         '                page, pages=5 if global_baseline else 1)\n',
+         '            from mediahub.xhs_realtime_patch import PushListCheck\n'
+         '            check = None\n'
+         '            if trigger == "push" and not global_baseline and not self.cfg.engine.xhs_dm_auto_reply_enabled:\n'
+         '                check = PushListCheck(self, account_id)\n'
+         '            convs, error = await fetch_conversations_in_page(\n'
+         '                page, pages=5 if global_baseline else 1, push_check=check)\n'],
+        ['            message_count = queued = drafts = 0\n',
+         '            message_count = queued = drafts = 0\n'
+         '            history_failed = history_partial = 0\n'],
+        ['                if hist_error:\n                    continue\n',
+         '                if hist_error:\n                    history_failed += 1\n                    continue\n'],
+        ['                if not frontier_complete:\n',
+         '                if not frontier_complete:\n                    history_partial += 1\n'],
+        ['                "events": events, "trigger": trigger,\n',
+         '                "events": events, "trigger": trigger,\n'
+         '                "dm_list": check.status if check else None,\n'
+         '                "dm_histories": len(updates), "dm_failed": history_failed,\n'
+         '                "dm_partial": history_partial,\n'],
+    ],
+    "app/browser/xhs_im.py": [
+        ['async def fetch_conversations_in_page(\n    page: Any, *, pages: int = 1\n',
+         'async def fetch_conversations_in_page(\n    page: Any, *, pages: int = 1, push_check=None\n'],
+        ['        payloads = list(captured_chats)\n'
+         '        if not payloads and time.monotonic() - cache.get("native_chats_at", -1e9) <= 10:\n',
+         '        if push_check is not None and on_chat:\n'
+         '            await push_check.reconcile(page, cache, captured_chats, chat_event, CHAT_URL)\n'
+         '            if push_check.status == "guarded":\n'
+         '                return [], ""\n'
+         '        payloads = list(captured_chats)\n'
+         '        if not payloads and (push_check is None or push_check.fresh(cache)) and time.monotonic() - cache.get("native_chats_at", -1e9) <= 10:\n'],
+        ['        if not payloads and cache.get("chats"):\n',
+         '        if not payloads and push_check is None and cache.get("chats"):\n'],
+        ['        if not payloads and on_chat:\n',
+         '        if not payloads and on_chat and push_check is None:\n'],
+    ],
+}
+
+
+class PushListCheck:
+    """One recovery inside the existing guarded account lease, never a new API."""
+    COOLDOWN = 120
+
+    def __init__(self, owner, account_id):
+        self.owner = owner
+        self.account_id = account_id
+        self.status = "observed"
+
+    @staticmethod
+    def fresh(cache):
+        observed = cache.get("native_chats_at", -1e9)
+        return (isinstance(cache.get("native_chats"), dict)
+                and observed >= cache.get("dm_signal_at", 0)
+                and 0 <= time.monotonic() - observed <= 10)
+
+    def allowed(self, page, cache, chat_url):
+        engine = self.owner.cfg.engine
+        url = str(getattr(page, "url", "") or "").split("?", 1)[0].split("#", 1)[0]
+        return (self.owner._observer_pages.get(self.account_id) is page
+                and engine.xhs_dm_monitor_enabled and engine.xhs_dm_realtime_enabled
+                and not engine.xhs_dm_auto_reply_enabled
+                and not self.owner._logged_out_suspended(self.account_id)
+                and (url == chat_url or url.startswith(chat_url + "/"))
+                and time.monotonic() - cache.get("dm_rejected_at", -1e9) >= self.COOLDOWN)
+
+    def source(self, cache, captured):
+        if not captured:
+            return "observed" if self.fresh(cache) else None
+        # A 200 response lacking the list shape is not an empty inbox.
+        if any(isinstance(body.get("data"), dict)
+               and isinstance(body["data"].get("chats"), list) for body in captured):
+            return "observed"
+        return "unconfirmed"
+
+    async def reconcile(self, page, cache, captured, event, chat_url):
+        # Wait for the page's normal XHR first (including during debounce).
+        # Never refresh a login/verification wall or interrupt someone typing.
+        available = self.source(cache, captured)
+        if available:
+            self.status = available
+            return
+        self.status = "guarded"
+        if not self.allowed(page, cache, chat_url):
+            return
+        last = max(self.owner._dm_refresh_at.get(self.account_id, -1e9),
+                   cache.get("realtime_navigation_at", -1e9))
+        if time.monotonic() - last < self.COOLDOWN:
+            self.status = "cooldown"
+            return
+        try:
+            ready = await asyncio.wait_for(page.evaluate("""() => {
+                const visible = n => n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+                if (!document.body || [...document.querySelectorAll(
+                    'iframe[src*="captcha"],[class*="captcha"],[class*="verify-modal"],[class*="login-modal"]'
+                )].some(visible)) return false;
+                if (/登录后查看消息|手机号登录|安全验证|访问受限|请完成验证|操作频繁/.test(document.body.innerText)) return false;
+                return ![...document.querySelectorAll('textarea,[contenteditable=true]')].some(
+                    n => (document.hasFocus() && n === document.activeElement) || (n.value || n.textContent || '').trim());
+            }"""), timeout=1.5)
+        except Exception:
+            return
+        if ready is not True or not self.allowed(page, cache, chat_url):
+            return
+        available = self.source(cache, captured)
+        if available:
+            self.status = available
+            return
+        # Same fixed /chat fallback as the native reader, but before an
+        # unversioned snapshot can mask the wake, and limited across page swaps.
+        self.owner._dm_refresh_at[self.account_id] = cache["realtime_navigation_at"] = time.monotonic()
+        event.clear()
+        await page.goto(chat_url, wait_until="domcontentloaded", timeout=30000)
+        if self.allowed(page, cache, chat_url):
+            try:
+                await asyncio.wait_for(event.wait(), timeout=7.5)
+            except asyncio.TimeoutError:
+                pass
+        if self.allowed(page, cache, chat_url):
+            self.status = "refreshed" if self.source(cache, captured) == "observed" else "unconfirmed"
+
+
 def _transform_version(raw, original_sha, edits, relative, version):
     engine=relative=="app/engine/dm_automation.py"
     stages=(edits, UNREAD_EDITS if engine else (), NICKNAME_EDITS if engine else (),
             IDENTITY_EDITS.get(relative,()), UNREAD_CONSISTENCY_EDITS.get(relative,()),
-            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else (), CHAT_BADGE_WAKE_EDITS if engine else (), TRACE_EDITS if engine else ())
+            RECONNECT_EDITS if engine else (), PARTIAL_HISTORY_EDITS if engine else (), WAKE_PRIORITY_EDITS if engine else (), LOGOUT_WAKE_EDITS if engine else (), CHAT_BADGE_WAKE_EDITS if engine else (), TRACE_EDITS if engine else (),
+            PUSH_LIST_EDITS.get(relative, ()))
     return transform_staged(raw, original_sha, stages[:version], relative)
 
 
@@ -363,6 +519,10 @@ def transform_chat_badge_wake(raw, original_sha, edits, relative):
 
 def transform_traced(raw, original_sha, edits, relative):
     return _transform_version(raw, original_sha, edits, relative, 11)
+
+
+def transform_push_list(raw, original_sha, edits, relative):
+    return _transform_version(raw, original_sha, edits, relative, 12)
 
 
 # Separate native maintenance from the long-running general monitor loop.
@@ -424,7 +584,7 @@ def repair_xhs_realtime(source):
         if target is None:
             return "skipped_missing_or_unsafe"
         raw = target.read_bytes()
-        changed, status = transform_traced(raw, original_sha, edits, relative)
+        changed, status = transform_push_list(raw, original_sha, edits, relative)
         if status not in ("applied", "already_fixed"):
             return status
         if changed is not None:

@@ -572,9 +572,29 @@ OBSERVATION_SAVE_EDITS = {
     ),
 }
 
+# The account-work reader can use the verified public profile as an ID
+# allowlist even when Creator Center does not emit its list request. Keep
+# the ordinary published-note and growth fetcher signatures compatible.
+MANAGER_TRAFFIC_EDITS = {
+    "app/browser/xhs_fetcher.py": (
+        ("""async def fetch_creator_published(mgr: BrowserManager, identity: Identity,
+                                  settle_ms: int = 2500, block_media: bool = True""",
+         """async def fetch_creator_published(mgr: BrowserManager, identity: Identity,
+                                  settle_ms: int = 2500, block_media: bool = True,
+                                  *, traffic=None, own_note_ids=()"""),
+        ("""    from mediahub.xhs_stats_patch import is_creator_note_response, is_creator_detail_response, remember_creator_detail, merge_creator_details""",
+         """    if traffic is not None:
+        from mediahub.xhs_creator_traffic import read_manager_traffic
+        async with _visible_page_scope(mgr, identity, False) as page:
+            return await read_manager_traffic(page, identity.account_id, own_note_ids,
+                                              traffic, _xhs_page_failure, _ResponseInbox)
+    from mediahub.xhs_stats_patch import is_creator_note_response, is_creator_detail_response, remember_creator_detail, merge_creator_details"""),
+    ),
+}
+
 def all_edits(relative, expected=None):
     base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ()))
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ()))
 
 
 
@@ -675,7 +695,7 @@ def note_id(note):
                 return value.strip()
     return ""
 
-def creator_note_rows(data):
+def creator_note_rows(data, *, include_empty=False):
     # Only known list containers from the authenticated creator response.
     if isinstance(data,list):
         yield data
@@ -690,7 +710,7 @@ def creator_note_rows(data):
             continue
         for key in ("notes","note_infos","noteList","list","items","noteInfos","records"):
             rows=node.get(key)
-            if isinstance(rows,list) and rows:
+            if isinstance(rows,list) and (rows or include_empty):
                 yield rows
         if depth<3:
             for key in ("data","result","pageData","page_data","pageInfo","page_info"):
@@ -907,14 +927,13 @@ def detail_candidates(collected,account_id=None,destination=None):
     return sorted(candidates,key=priority)
 
 
-async def probe_creator_note_detail(page, collected, *, account_id=None):
+async def probe_creator_note_detail(page, collected, *, account_id=None, diagnostics=None):
     """One optional read inside the existing authorized creator collection.
     Rotate by stored coverage, never repeatedly prioritize the same note.
     """
-    from urllib.parse import urlsplit
+    diagnostics=diagnostics if diagnostics is not None else {}
     try:
-        origin=urlsplit(str(page.url))
-        if origin.scheme!="https" or origin.netloc!="creator.xiaohongshu.com" or not origin.path.startswith("/new/note-manager"):
+        if not is_creator_manager(page):
             return ""
         ident=next(iter(detail_candidates(collected,account_id)),None)
         if ident is None:
@@ -932,8 +951,12 @@ async def probe_creator_note_detail(page, collected, *, account_id=None):
             }finally{clearTimeout(timer);}
         }""",url)
         if not isinstance(result,dict):
+            diagnostics["detail_status"]="failed"
             return ""
         status=result.get("status")
+        if type(status) is int and 100<=status<=599:
+            diagnostics["detail_http"]=status
+        diagnostics["detail_status"]="guarded" if status in (401,403,429) else "http_error"
         if status==401:
             return "logged_out:创作者数据中心登录失效"
         if status==403:
@@ -942,15 +965,22 @@ async def probe_creator_note_detail(page, collected, *, account_id=None):
             return "rate_limited:创作者数据中心请求受限"
         if status!=200 or not isinstance(result.get("body"),str) or len(result["body"])>524288:
             return ""
-        note=creator_detail_note(url,json.loads(result["body"]),ident)
+        payload=json.loads(result["body"])
+        note=creator_detail_note(url,payload,ident)
         if note is not None:
+            diagnostics["detail_status"]=note["_mediahub_detail_status"]
             old=collected[ident]
             # Prefer existing full title/type metadata, use detail only for missing fields.
             detail={k:v for k,v in note.items() if k.startswith("_mediahub_")
                     or k in ("like_count","comment_count","collect_count","share_count") or not old.get(k)}
             collected[ident]=merge_creator_note(old,detail)
+        else:
+            data=payload.get("data") if isinstance(payload,dict) else None
+            actual=note_id(data.get("note_info") or data.get("noteInfo")) if isinstance(data,dict) else ""
+            diagnostics["detail_status"]="id_mismatch" if actual and actual!=ident else "unparsed"
         return ""
     except Exception:
+        diagnostics["detail_status"]="unparsed" if diagnostics.get("detail_http")==200 else "failed"
         return ""
 
 
@@ -973,9 +1003,14 @@ def merge_creator_note(previous, current):
 # known note ID. Do not scrape unlabeled icons, unrelated totals or page text.
 _CREATOR_VISIBLE_JS = r"""ids => {
  const wanted=new Set(ids), out=[];
- const links=[...document.querySelectorAll("a[href]")];
+ const selector="a[href],[data-note-id]";
+ const links=[...document.querySelectorAll(selector)];
  const noteId=a=>{
+   const value=a.getAttribute("data-note-id");
+   if(value)return /^[a-f0-9]{24}$/i.test(value)?value:"";
+   if(!a.hasAttribute("href"))return "";
    try{const u=new URL(a.href,location.href);
+     if(u.protocol!=="https:"||u.port||u.username||u.password)return "";
      if(!["creator.xiaohongshu.com","www.xiaohongshu.com","xiaohongshu.com"].includes(u.hostname))return "";
      const path=u.pathname.match(/(?:explore|discovery\/item|note)\/([a-f0-9]{24})(?:\/|$)/i);
      const id=(path&&path[1])||u.searchParams.get("noteId")||u.searchParams.get("note_id")||"";
@@ -984,17 +1019,30 @@ _CREATOR_VISIBLE_JS = r"""ids => {
  };
  for(const link of links){
    const id=noteId(link);if(!wanted.has(id)||!link.getClientRects().length)continue;
-   let node=link.parentElement;
+   let node=link.hasAttribute("data-note-id")?link:link.parentElement;
    for(let depth=0;node&&depth<5;depth++,node=node.parentElement){
+     if(["TABLE","TBODY","BODY","HTML"].includes(node.tagName))break;
      const text=node.innerText||"";
      if(!text||text.length>1500)break;
-     const seen=new Set([...node.querySelectorAll("a[href]")].map(noteId).filter(Boolean));
+     const seen=new Set([node,...node.querySelectorAll(selector)].map(noteId).filter(Boolean));
      if(seen.size!==1||!seen.has(id))break;
      const values={};
+     // A real table may put the label only in its column heading.
+     const table=node.tagName==="TR"&&node.closest("table");
+     const header=table&&table.tHead&&table.tHead.rows.length===1&&table.tHead.rows[0];
+     const aligned=header&&header.cells.length===node.cells.length&&
+       [...header.cells,...node.cells].every(c=>c.rowSpan===1&&c.colSpan===1&&c.getClientRects().length);
      for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
        const pattern=new RegExp("(?:^|\\s)(?:"+label+")\\s*[：:]?\\s*([0-9][0-9,.]*[万亿千wW]?\\+?)(?=$|\\s)","g");
        const found=[...text.matchAll(pattern)].map(m=>m[1]);
        if(found.length===1)values[key]=found[0];
+       if(!found.length&&aligned){
+         const columns=[...header.cells].filter(c=>new RegExp("^(?:"+label+")$").test(c.innerText.trim()));
+         if(columns.length===1){
+           const count=node.cells[columns[0].cellIndex].innerText.trim();
+           if(/^[0-9][0-9,.]*[万亿千wW]?\+?$/.test(count))values[key]=count;
+         }
+       }
      }
      if(Object.keys(values).length){out.push({noteId:id,...values});break;}
    }
@@ -1003,10 +1051,18 @@ _CREATOR_VISIBLE_JS = r"""ids => {
 }"""
 
 
-async def read_visible_creator_metrics(page,collected):
+def is_creator_manager(page):
     from urllib.parse import urlsplit
-    url=urlsplit(str(getattr(page,"url","")))
-    if url.scheme!="https" or url.hostname!="creator.xiaohongshu.com" or not url.path.startswith("/new/note-manager"):
+    try:
+        url=urlsplit(str(getattr(page,"url","")))
+        return (url.scheme=="https" and url.netloc=="creator.xiaohongshu.com"
+                and url.path.rstrip("/")=="/new/note-manager")
+    except (ValueError,TypeError):
+        return False
+
+
+async def read_visible_creator_metrics(page,collected):
+    if not is_creator_manager(page):
         return
     missing=[ident for ident,note in collected.items()
              if not {"reads","plays","impressions"}<=note_metrics(note).keys()][:200]
@@ -1016,7 +1072,7 @@ async def read_visible_creator_metrics(page,collected):
         rows=await page.evaluate(_CREATOR_VISIBLE_JS,missing)
     except Exception:
         return
-    if not isinstance(rows,list):
+    if not is_creator_manager(page) or not isinstance(rows,list):
         return
     for row in rows:
         ident=note_id(row)
@@ -1040,10 +1096,17 @@ async def read_xhs_own_works(public_fetch,creator_fetch,browser,identity,*,creat
     diagnostics=diagnostics if diagnostics is not None else {}
     blocked=blocked or (lambda error: False)
     creator_result=None
+    public=[]
     async def once(*args,**kwargs):
         nonlocal creator_result
         if creator_result is None:
             try:
+                # Compatibility with an older, unmodified or third-party fetcher:
+                # never retry a browser operation after an ambiguous failure.
+                from inspect import signature
+                if "own_note_ids" in signature(creator_fetch).parameters:
+                    kwargs.update(traffic=diagnostics,own_note_ids=None if creator_login else tuple(
+                        w["item_id"] for w in public if isinstance(w,dict) and w.get("item_id")))
                 creator_result=await creator_fetch(*args,**kwargs)
             except Exception:
                 creator_result=([],"creator_fetch_error")
@@ -1252,9 +1315,11 @@ def own_profile_metrics(author, expected_uid):
         return {}
     return profile_counts(author)
 
-async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12, visible_reader=None):
+async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12, visible_reader=None, may_continue=None):
     """Collect further pages only via the explicit next-page button in the current session."""
     for _ in range(max_pages-1):
+        if may_continue is not None and not await may_continue():
+            break
         before=len(collected)
         try:
             button=page.get_by_role("button",name="下一页",exact=True).first
@@ -1279,7 +1344,7 @@ def is_creator_note_response(url):
         parts=urlsplit(url)
     except (ValueError,TypeError):
         return False
-    if parts.scheme!="https" or parts.hostname!="creator.xiaohongshu.com":
+    if parts.scheme!="https" or parts.netloc!="creator.xiaohongshu.com":
         return False
     path=parts.path.lower().rstrip("/")
     return path.startswith("/api/galaxy/creator/note/") and path.rsplit("/",1)[-1] in {"posted","list","notes","page","records"}

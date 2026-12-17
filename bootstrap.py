@@ -467,7 +467,8 @@ def main() -> int:
                                              "douyin_receiver":douyin_result,"douyin_ws":douyin_ws_result,
                                              "xhs_creator_fetcher":xhs_stats_result.get("app/browser/xhs_fetcher.py"),
                                              "xhs_account_works":xhs_stats_result.get("app/api/account_works.py"),
-                                             "interaction_probe":interaction_result,"xhs_auto_notifications":xhs_auto_result})
+                                             "interaction_probe":interaction_result,"xhs_auto_notifications":xhs_auto_result,
+                                             "xhs_dm_realtime":xhs_result})
                                 from mediahub.exact_comment_reply_patch import repair as repair_exact_reply
                                 exact_reply_result=repair_exact_reply(source)
                                 workbench.logger.info("CreatorHub exact comment reply adapter: %s",exact_reply_result)
