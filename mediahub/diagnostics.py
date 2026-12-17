@@ -289,7 +289,7 @@ def task_detail(logger,task,stage,**fields):
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return
     data={"task":task,"stage":stage}
-    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed","observed_at","persisted_changes"):
+    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed","observed_at","persisted_changes","tabs_live","tabs_notification","tabs_explore","tabs_auth_route","tabs_other_xhs","page_eval_timeout","page_eval_failed","page_route_changed","page_write_failed"):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value

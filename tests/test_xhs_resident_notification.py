@@ -68,7 +68,7 @@ class XhsResidentNotificationTest(unittest.IsolatedAsyncioTestCase):
             with keeper:
                 keeper.execute("UPDATE interaction_config SET enabled=1 WHERE id=1")
                 now=int(time.time())
-                keeper.executemany("INSERT INTO interaction_resident_status VALUES(?,?,?,?,?,?,?)",[
+                keeper.executemany("INSERT INTO interaction_resident_status (account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp) VALUES(?,?,?,?,?,?,?)",[
                     (5,"notification_list_unverified","poll",0,0,0,now),
                     (6,"notification_rows_seen","poll",3,0,0,now-360),
                     (9,"notification_rows_seen","poll",4,0,0,now),
@@ -79,3 +79,41 @@ class XhsResidentNotificationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target.list(None,"xhs","9")["source_status"],[])
         self.assertEqual(probe.xhs_resident_source_state("off",["notification_rows_seen"]),"off")
         self.assertEqual(probe.xhs_resident_source_state("list_seen",["notification_list_empty"]),"list_seen")
+
+    async def test_explore_to_notification_retries_immediately_but_discards_obsolete_snapshot(self):
+        page=Page("https://www.xiaohongshu.com/explore")
+        class Context:
+            pages=[page]
+        async def switch(_):
+            page.url="https://www.xiaohongshu.com/notification?never_log_me=1"
+            return {"sampleKind":"explore","counts":{"likes":99}}
+        async def new_state(_):
+            return {"sampleKind":"notification","likes":{"messageList":[]},"counts":{"likes":1}}
+        async def evaluate(script):
+            callback=next(callbacks)
+            return await callback(script)
+        callbacks=iter([switch,new_state])
+        page.evaluate=AsyncMock(side_effect=evaluate)
+        evidence={}
+        with patch.object(probe,"capture_enabled",return_value=True),patch.object(probe,"save_unread",return_value=True) as unread:
+            self.assertEqual(await probe.sample_resident(Context(),"unused",5,lambda:True,{},evidence),("notification_list_empty",0))
+            unread.assert_called_once_with("unused",5,{"likes":1})
+        self.assertEqual(page.evaluate.await_count,2)
+        self.assertEqual(evidence["page_route_changed"],1)
+        self.assertEqual(evidence["tabs_notification"],1)
+        self.assertNotIn("never_log_me",str(evidence))
+
+    async def test_notification_redirect_to_login_does_not_persist_old_rows(self):
+        page=Page("https://www.xiaohongshu.com/notification")
+        class Context:
+            pages=[page,Page("https://foreign.invalid/notification")]
+        async def redirect(_):
+            page.url="https://www.xiaohongshu.com/login?private=1"
+            return {"sampleKind":"notification","counts":{"likes":42},"likes":{"messageList":[{"id":"old"}]}}
+        page.evaluate=AsyncMock(side_effect=redirect)
+        evidence={}
+        with patch.object(probe,"capture_enabled",return_value=True),patch.object(probe,"save_observation") as save,patch.object(probe,"save_unread") as unread:
+            self.assertEqual(await probe.sample_resident(Context(),"unused",5,lambda:True,{},evidence),("no_notification_page",0))
+            save.assert_not_called()
+            unread.assert_not_called()
+        self.assertEqual((evidence["tabs_live"],evidence["tabs_auth_route"],evidence["tabs_notification"],evidence["page_route_changed"]),(2,1,0,1))
