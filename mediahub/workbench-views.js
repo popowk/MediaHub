@@ -321,7 +321,7 @@ async function interactionLoad(){
   const unread=$("interaction-unread");unread.replaceChildren();
   for(const x of data.unread_snapshots||[])tr(unread,[(platforms[x.platform]||x.platform)+" · "+x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
   if(!unread.children.length)tr(unread,["暂无网页未读快照","—","—","—"]);
-  $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;
+  $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
   $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"当前筛选无记录（不代表平台没有新消息）")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
@@ -333,6 +333,13 @@ $("interaction-account").onchange=$("interaction-category").onchange=$("interact
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
+if($("xhs-interaction-auto"))$("xhs-interaction-auto").onchange=async()=>{
+ if(interactionSaving)return;
+ interactionSaving=true;interactionRevision++;$("xhs-interaction-auto").disabled=true;
+ try{await postJSON("/api/interaction-inbox/configure",{enabled:$("interaction-auto").checked,xhs_auto:$("xhs-interaction-auto").checked});}
+ catch(e){$("interaction-status").textContent="保存失败："+e.message;}
+ finally{interactionSaving=false;interactionLoad();}
+};
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
  interactionSaving=true;interactionRevision++;$("interaction-auto").disabled=true;

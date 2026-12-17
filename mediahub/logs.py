@@ -199,6 +199,13 @@ def log_issue_summary(lines, max_groups=20):
             continue
         if task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
             reason=_LAUNCH_ISSUES[launch]
+        elif task=="interaction_collect" and event.get("interaction_phase")=="automation":
+            auto=event.get("interaction_auto")
+            if isinstance(auto,str):
+                reason={"selector_missing":"自动接收未识别通知分类","no_detail":"自动接收未确认通知明细",
+                        "partial":"自动接收仅确认部分分类","auth_required":"自动接收需要主站登录",
+                        "guarded":"自动接收受平台或风控限制","unsupported":"自动接收通道未就绪",
+                        "browser_error":"自动接收浏览器错误"}.get(auto)
         elif task=="interaction_collect" and isinstance(page,str):
             positive=lambda key:type(event.get(key)) is int and event[key]>0
             if positive("page_write_failed"):
