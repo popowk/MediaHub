@@ -321,3 +321,15 @@ class InteractionLogPhasesTest(unittest.TestCase):
         self.assertEqual(log[0]["observation_origin"],"historical_snapshot")
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_delivery").fetchone()[0],0)
+
+    def test_page_evidence_is_allowlisted_and_transition_logged_immediately(self):
+        self.shift(1)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0,{"tabs_live":1,"tabs_other_xhs":1,"url":"PRIVATE","page_write_failed":-1})
+        _,rows=self.tick()
+        self.assertEqual(rows[0]["tabs_live"],1)
+        self.assertNotIn("url",rows[0])
+        self.assertNotIn("page_write_failed",rows[0])
+        self.shift(30)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0,{"tabs_live":1,"tabs_auth_route":1})
+        _,rows=self.tick()
+        self.assertEqual(rows[0]["tabs_auth_route"],1)

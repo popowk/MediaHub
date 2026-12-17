@@ -313,6 +313,9 @@ class InteractionProbe:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_resident_status(
                 account_id INTEGER PRIMARY KEY,page_state TEXT NOT NULL,wake_reason TEXT NOT NULL,
                 page_rows INTEGER NOT NULL,socket_signals INTEGER NOT NULL,sockets_observed INTEGER NOT NULL,stamp INTEGER NOT NULL)""")
+            resident_columns={row[1] for row in db.execute("PRAGMA table_info(interaction_resident_status)")}
+            if "page_evidence" not in resident_columns:
+                db.execute("ALTER TABLE interaction_resident_status ADD COLUMN page_evidence TEXT NOT NULL DEFAULT '{}'")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_recent ON interaction_event(event_time DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS interaction_account_recent ON interaction_event(platform,account_id,event_time DESC)")
             db.execute("CREATE TABLE IF NOT EXISTS interaction_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL)")
@@ -664,7 +667,7 @@ class InteractionProbe:
             # on every idle tick and also notices newly verified comment IDs.
             signature=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()[0]
             enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
-            resident=db.execute("""SELECT account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp
+            resident=db.execute("""SELECT account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp,page_evidence
                 FROM interaction_resident_status WHERE stamp>=? ORDER BY stamp DESC LIMIT 300""",
                 (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
         changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
@@ -703,18 +706,24 @@ class InteractionProbe:
                 "observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
         seen=set()
-        for account,state,wake,page_rows,signals,sockets,stamp in resident:
+        for account,state,wake,page_rows,signals,sockets,stamp,raw_evidence in resident:
             if type(account) is not int or account<=0 or state not in RESIDENT_STATES or wake not in RESIDENT_WAKES:
                 continue
             if type(stamp) is not int or not 0<stamp<=time.time()+5:
                 continue
             seen.add(account)
             origin=self.observation_origin(stamp)
-            if not observation_due(self.resident_seen,account,stamp,(origin,state,page_rows,sockets)):
+            try:
+                evidence=clean_page_evidence(json.loads(raw_evidence)) if len(raw_evidence)<=2048 else {}
+            except (ValueError,TypeError,RecursionError):
+                evidence={}
+            # Page disposition changes are immediate; identical samples remain throttled.
+            if not observation_due(self.resident_seen,account,stamp,
+                                   (origin,state,page_rows,sockets,tuple(sorted(evidence.items())))):
                 continue
             task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=account,
                         interaction_phase="page",observation_origin=origin,observed_at=stamp,source="browser",
-                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets)
+                        page_state=state,interaction_wake=wake,native_rows=page_rows,socket_signals=signals,sockets_observed=sockets,**evidence)
         self.resident_seen={k:v for k,v in self.resident_seen.items() if k in seen}
         return changed
 
@@ -730,7 +739,7 @@ XHS_STATE_JS=r"""() => {
  const str=(v,n)=>typeof v==="string"?v.slice(0,n):"";
  const ident=v=>typeof v==="string"&&v.length<=160?v:"";
  const status=o=>({illegalStatus:str(o?.illegalInfo?.illegalStatus,40)});
- const out={};
+ const out={sampleKind:path==="/notification"?"notification":"explore"};
  if(counts&&typeof counts==="object"){
   out.counts={};
   for(const key of ["mentions","likes","connections","unreadCount"]){
@@ -796,17 +805,66 @@ RESIDENT_STATES={"no_notification_page","count_page_only","notification_state_un
 RESIDENT_WAKES={"poll","socket_signal"}
 
 
-def save_resident_status(path,account,state,reason,rows,signals,sockets):
+EVIDENCE_FIELDS=("tabs_live","tabs_notification","tabs_explore","tabs_auth_route","tabs_other_xhs",
+                 "page_eval_timeout","page_eval_failed","page_route_changed","page_write_failed")
+
+def clean_page_evidence(value):
+    if not isinstance(value,dict):
+        return {}
+    return {key:value[key] for key in EVIDENCE_FIELDS
+            if type(value.get(key)) is int and 0<=value[key]<=1000}
+
+def page_kind(url):
+    # Classify only, never retain original URL, query, title or page contents.
+    if notification_page(url):
+        return "notification"
+    if count_page(url):
+        return "explore"
+    try:
+        u=urlsplit(url)
+        if u.scheme!="https" or u.username or u.password or u.port not in (None,443):
+            return ""
+        if not u.hostname or not (u.hostname=="xiaohongshu.com" or u.hostname.endswith(".xiaohongshu.com")):
+            return ""
+        return "auth_route" if u.path.strip("/").split("/",1)[0] in ("login","signin","verify","verification") else "other_xhs"
+    except (ValueError,TypeError):
+        return ""
+
+def resident_page_kind(page):
+    try:
+        return "" if page.is_closed() else page_kind(page.url)
+    except Exception:
+        return ""
+
+def resident_inventory(context):
+    counts=dict.fromkeys(EVIDENCE_FIELDS,0)
+    for page in context.pages:
+        try:
+            if page.is_closed():
+                continue
+            counts["tabs_live"]=min(1000,counts["tabs_live"]+1)
+            kind=page_kind(page.url)
+            if kind:
+                key="tabs_"+kind
+                counts[key]=min(1000,counts[key]+1)
+        except Exception:
+            continue
+    return counts
+
+def save_resident_status(path,account,state,reason,rows,signals,sockets,evidence=None):
     if state not in RESIDENT_STATES or reason not in RESIDENT_WAKES:
         return
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
             if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
                 return
-            db.execute("""INSERT INTO interaction_resident_status VALUES(?,?,?,?,?,?,?)
+            db.execute("""INSERT INTO interaction_resident_status
+              (account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp,page_evidence)
+              VALUES(?,?,?,?,?,?,?,?)
               ON CONFLICT(account_id) DO UPDATE SET page_state=excluded.page_state,wake_reason=excluded.wake_reason,
-              page_rows=excluded.page_rows,socket_signals=excluded.socket_signals,sockets_observed=excluded.sockets_observed,stamp=excluded.stamp""",
-                (account,state,reason,rows,signals,sockets,int(time.time())))
+              page_rows=excluded.page_rows,socket_signals=excluded.socket_signals,sockets_observed=excluded.sockets_observed,
+              stamp=excluded.stamp,page_evidence=excluded.page_evidence""",
+                (account,state,reason,rows,signals,sockets,int(time.time()),json.dumps(clean_page_evidence(evidence))))
     except (OSError,ValueError,sqlite3.Error):
         return
 
@@ -912,10 +970,14 @@ class ResidentSignal:
         self.event.clear()
 
 
-async def sample_resident(context,path,account,active,seen):
+async def sample_resident(context,path,account,active,seen,evidence=None):
     if not active() or not capture_enabled(path):
         seen.clear()
         return
+    page_checks=resident_inventory(context)
+    if evidence is not None:
+        evidence.update(page_checks)
+        page_checks=evidence
     count_seen=False
     notification_seen=False
     notification_lists=False
@@ -926,15 +988,38 @@ async def sample_resident(context,path,account,active,seen):
     for page in pages:
         if not active():
             return
-        if page.is_closed() or not count_page(page.url):
+        before=resident_page_kind(page)
+        if before not in ("explore","notification"):
             continue
-        if notification_page(page.url):
-            notification_seen=True
-        else:
-            explore_seen=True
+        state=None
+        after=before
+        for attempt in range(2):
+            try:
+                state=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=3)
+            except asyncio.TimeoutError:
+                page_checks["page_eval_timeout"]+=1
+                state=None
+            except Exception:
+                page_checks["page_eval_failed"]+=1
+                state=None
+            if not active():
+                return
+            after=resident_page_kind(page)
+            sampled=state.get("sampleKind") if isinstance(state,dict) else None
+            changed=after!=before or (sampled is not None and sampled!=before)
+            if not changed:
+                break
+            # Retry once in this pass for an actual switch to Notifications.
+            # Never read after a redirect out, nor process the obsolete snapshot.
+            page_checks["page_route_changed"]+=1
+            state=None
+            if attempt or after!="notification":
+                break
+            before=after
         try:
-            state=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=3)
-            if not active() or not count_page(page.url) or not isinstance(state,dict):
+            notification_seen|=after=="notification"
+            explore_seen|=after=="explore"
+            if not isinstance(state,dict):
                 continue
             counts=state.get("counts")
             if not count_seen and isinstance(counts,dict):
@@ -960,8 +1045,13 @@ async def sample_resident(context,path,account,active,seen):
                 if events and seen.get(category)!=signature:
                     if save_observation(path,"xhs",account,category,None,None,None,events) is True:
                         seen[category]=signature
+                    else:
+                        page_checks["page_write_failed"]+=1
         except (Exception,):
             continue
+    if page_checks["page_route_changed"]:
+        # The live inventory corresponds to the post-navigation state.
+        page_checks.update({key:value for key,value in resident_inventory(context).items() if key.startswith("tabs_")})
     stage=("notification_rows_seen" if total_rows else "notification_list_unverified" if notification_nonempty else
            "notification_list_empty" if notification_lists else
            "notification_state_unavailable" if notification_seen else "count_page_only" if explore_seen else "no_notification_page")
@@ -1050,9 +1140,10 @@ def attach(context,identity):
             while active:
                 try:
                     signal.refresh_pages(resident_pages(context))
-                    result=await sample_resident(context,path,account,is_active,seen)
+                    evidence={}
+                    result=await sample_resident(context,path,account,is_active,seen,evidence)
                     if active and result is not None:
-                        save_resident_status(path,account,result[0],reason,result[1],signal.signals,len(signal.sockets))
+                        save_resident_status(path,account,result[0],reason,result[1],signal.signals,len(signal.sockets),evidence)
                 except Exception:
                     pass
                 try:

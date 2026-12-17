@@ -199,8 +199,22 @@ def log_issue_summary(lines, max_groups=20):
             continue
         if task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
             reason=_LAUNCH_ISSUES[launch]
-        elif task=="interaction_collect" and isinstance(page,str) and page in _PAGE_ISSUES:
-            reason=_PAGE_ISSUES[page]
+        elif task=="interaction_collect" and isinstance(page,str):
+            positive=lambda key:type(event.get(key)) is int and event[key]>0
+            if positive("page_write_failed"):
+                reason="已识别互动明细，但写入未确认"
+            elif page in ("no_notification_page","count_page_only") and positive("tabs_auth_route") and not positive("tabs_notification"):
+                reason="只看到登录或验证相关页面，未看到通知页"
+            elif page=="no_notification_page" and type(event.get("tabs_live")) is int and event["tabs_live"]==0:
+                reason="账号浏览器没有存活页面"
+            elif page=="no_notification_page" and positive("tabs_other_xhs"):
+                reason="看到小红书其他页面，未看到通知页"
+            elif page=="notification_state_unavailable" and positive("page_eval_timeout"):
+                reason="通知页已打开，读取超时"
+            elif page=="notification_state_unavailable" and positive("page_eval_failed"):
+                reason="通知页已打开，读取失败"
+            else:
+                reason=_PAGE_ISSUES.get(page)
         elif type(code) is int and 400<=code<=599 and prefix:
             reason="HTTP "+str(code)
         elif native:

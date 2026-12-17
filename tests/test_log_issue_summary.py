@@ -62,3 +62,13 @@ class LogIssueSummaryTest(unittest.TestCase):
         issues={r["reason"]:r["count"] for r in result["issues"]}
         self.assertEqual(issues,{"未看到通知页":1,"仅看到未读计数结构，未见通知明细":1,"创作者中心未返回作品数据":1})
         self.assertNotIn("account_id",json.dumps(result))
+
+    def test_resident_evidence_distinguishes_navigation_read_and_persist_failures(self):
+        base={"task":"interaction_collect","platform":"xhs","observation_origin":"current_observation"}
+        lines=[event("11:00:00",{**base,"page_state":"no_notification_page","tabs_live":0}),
+               event("11:01:00",{**base,"page_state":"no_notification_page","tabs_live":1,"tabs_auth_route":1}),
+               event("11:02:00",{**base,"page_state":"notification_state_unavailable","page_eval_timeout":1}),
+               event("11:03:00",{**base,"page_state":"notification_rows_seen","page_write_failed":1}),
+               event("11:04:00",{**base,"page_state":"notification_list_empty","page_route_changed":1})]
+        issues={r["reason"] for r in log_issue_summary(lines)["issues"]}
+        self.assertEqual(issues,{"账号浏览器没有存活页面","只看到登录或验证相关页面，未看到通知页","通知页已打开，读取超时","已识别互动明细，但写入未确认"})
