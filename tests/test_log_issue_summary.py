@@ -42,3 +42,23 @@ class LogIssueSummaryTest(unittest.TestCase):
         self.assertEqual(result["issue_groups"],1)
         self.assertEqual(result["issues"][0]["reason"],"其他异常（原因未分类）")
         self.assertNotIn("secret",json.dumps(result))
+
+
+    def test_count_only_and_page_state_are_distinct_and_replays_do_not_inflate_the_summary(self):
+        xhs={"task":"interaction_collect","platform":"xhs","account_id":5,"page_state":"no_notification_page",
+             "last_response":1797470015}
+        count={"platform":"douyin","account_id":6,"category":"unread_count","http_status":200,
+               "schema_kind":"count_shape","observed_at":1797470020,"rows_count":None}
+        lines=[event("09:50:00",{**xhs,"observation_origin":"historical_snapshot"}),
+               event("09:50:00",{**count,"observation_origin":"historical_snapshot"},"INFO","interaction detail"),
+               event("09:40:00",xhs),event("09:34:00",xhs),  # Legacy duplicate with different write time.
+               event("09:32:00",count,"INFO","interaction detail"),
+               event("09:31:00",{**count,"http_observation":"empty_list","schema_kind":"notice_list",
+                                 "rows_count":0},"INFO","interaction detail"),
+               event("09:29:00",{"task":"interaction_collect","interaction_phase":"persist","persisted_changes":2}),
+               event("09:28:00",{"task":"work_sync","platform":"xhs","state":"completed",
+                                 "traffic_reason":"creator_no_notes"})]
+        result=log_issue_summary(lines)
+        issues={r["reason"]:r["count"] for r in result["issues"]}
+        self.assertEqual(issues,{"未看到通知页":1,"仅看到未读计数结构，未见通知明细":1,"创作者中心未返回作品数据":1})
+        self.assertNotIn("account_id",json.dumps(result))

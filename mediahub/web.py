@@ -851,7 +851,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             if parts.path == "/api/interaction-inbox/open-xhs-notifications":
                 def trace(stage,state,account=None):
                     task_detail(workbench.logger,"interaction_collect",stage,platform="xhs",
-                                source="browser",account_id=account,interaction_open=state)
+                                source="browser",account_id=account,interaction_phase="open",interaction_open=state)
                 if access.lan:
                     trace("deferred","local_required")
                     self.response({"error":"请在运行 MediaHub 的电脑上打开账号浏览器"},403)

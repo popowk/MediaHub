@@ -289,7 +289,7 @@ def task_detail(logger,task,stage,**fields):
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
         return
     data={"task":task,"stage":stage}
-    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed"):
+    for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed","observed_at","persisted_changes"):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
@@ -312,6 +312,8 @@ def task_detail(logger,task,stage,**fields):
         ("page_state",("no_notification_page","count_page_only","notification_state_unavailable","notification_list_empty","notification_rows_seen","notification_list_unverified")),
         ("interaction_open",("local_required","requested","authenticated","logged_out","verification","unconfirmed","invalid_request","upstream_unavailable","launch_failed")),
         ("interaction_wake",("poll","socket_signal")),
+        ("interaction_phase",("open","page","persist")),
+        ("observation_origin",("historical_snapshot","current_observation")),
         ("failure_code",("missing_identity","auth_required","verification_required","empty_feed","rate_limited","timeout","network_error","browser_error","unknown")),
         ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled","running","pending","stopped","observing","waiting","stale","no_active_accounts","draft","doing","done")),
     ):

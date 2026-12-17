@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 import tempfile
@@ -6,9 +7,11 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from mediahub.interaction_probe import InteractionProbe, attach, detach, MAX_BYTES
+from mediahub.interaction_probe import (
+    InteractionProbe, MAX_BYTES, attach, detach, save_observation, save_resident_status, xhs_events,
+)
 
 
 class Context:
@@ -154,9 +157,6 @@ class InteractionObserverDiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(socket.handlers,{})
 
     async def test_resident_diagnostic_records_state_not_native_events_and_requires_opt_in(self):
-        import json
-        from unittest.mock import Mock
-        from mediahub.interaction_probe import save_resident_status
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"state.db"
             probe=InteractionProbe(path)
@@ -210,12 +210,114 @@ class InteractionObserverDiagnosticsTest(unittest.IsolatedAsyncioTestCase):
                 signal.close()
 
     def test_launch_diagnostic_records_only_fixed_fields(self):
-        import json
-        from unittest.mock import Mock
         from mediahub.diagnostics import task_detail
         logger=Mock()
         task_detail(logger,"interaction_collect","finished",platform="xhs",account_id=5,
-                    interaction_open="authenticated",url="SHOULD_NOT_STORE",cookie="SHOULD_NOT_STORE")
+                    interaction_phase="open",interaction_open="authenticated",
+                    url="SHOULD_NOT_STORE",cookie="SHOULD_NOT_STORE",identity="SHOULD_NOT_STORE")
         result=json.loads(logger.info.call_args.args[1])
         self.assertEqual(result,{"task":"interaction_collect","stage":"finished","account_id":5,
-                                 "platform":"xhs","interaction_open":"authenticated"})
+                                 "platform":"xhs","interaction_phase":"open","interaction_open":"authenticated"})
+
+
+class InteractionLogPhasesTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path=Path(tmp.name)/"state.db"
+        self.logger=Mock()
+        clock=patch("mediahub.interaction_probe.time.time",return_value=1797470000)
+        self.clock=clock.start()
+        self.addCleanup(clock.stop)
+        self.probe=InteractionProbe(self.path)
+        self.probe.configure(True)
+
+    def tick(self):
+        self.logger.reset_mock()
+        self.probe.next_tick=0
+        changed=self.probe.tick(self.logger)
+        return changed,[json.loads(c.args[1]) for c in self.logger.info.call_args_list]
+
+    def shift(self, seconds):
+        self.clock.return_value+=seconds
+
+    def test_restart_separates_cached_observations_from_current_checks(self):
+        self.shift(1)
+        stamp=self.clock.return_value
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0)
+        save_observation(self.path,"douyin",5,"unread_count",200,"count_shape",None)
+        self.shift(30)
+        self.probe=InteractionProbe(self.path)
+        changed,rows=self.tick()
+        self.assertFalse(changed)
+        self.assertEqual([r["interaction_phase"] for r in rows],["http","page"])
+        self.assertTrue(all(r["observed_at"]==stamp and r["observation_origin"]=="historical_snapshot" for r in rows))
+        self.assertEqual(rows[0]["http_observation"],"count_only")
+        self.assertIsNone(rows[0]["rows_count"])
+        self.assertEqual(self.tick(),(False,[]))
+
+        self.shift(1)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0)
+        save_observation(self.path,"douyin",5,"unread_count",200,"count_shape",None)
+        changed,rows=self.tick()
+        self.assertFalse(changed)
+        self.assertEqual(len(rows),2)
+        self.assertTrue(all(r["observation_origin"]=="current_observation" for r in rows))
+
+    def test_unchanged_page_logs_bounded_heartbeat_and_immediate_state_changes(self):
+        self.shift(1)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0)
+        self.assertEqual(len(self.tick()[1]),1)
+        for _ in range(9):
+            self.shift(30)
+            save_resident_status(self.path,6,"no_notification_page","poll",0,0,0)
+            self.assertEqual(self.tick(),(False,[]))
+        self.shift(30)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,0,0)
+        self.assertEqual(self.tick()[1][0]["page_state"],"no_notification_page")
+        self.assertEqual(self.tick(),(False,[]))
+        self.shift(1)
+        save_resident_status(self.path,6,"notification_list_empty","socket_signal",0,1,1)
+        row=self.tick()[1][0]
+        self.assertEqual((row["page_state"],row["interaction_wake"]),("notification_list_empty","socket_signal"))
+        self.shift(1)
+        save_resident_status(self.path,6,"no_notification_page","poll",0,1,0)
+        self.assertEqual(self.tick()[1][0]["page_state"],"no_notification_page")
+
+    def test_storage_delta_is_not_http_count_and_does_not_mark_snapshot_as_new(self):
+        self.shift(1)
+        data={"messageList":[{"id":"private-event","time":self.clock.return_value,"title":"private-title",
+            "userInfo":{"nickname":"private-user"},"itemInfo":{"id":"private-note","type":"note_info"},
+            "commentInfo":{"content":"private-message"}}]}
+        rows=xhs_events("mentions",data,now=self.clock.return_value)
+        self.assertEqual(len(rows),1)
+        save_observation(self.path,"xhs",6,"mentions",200,"messageList",1,rows)
+        changed,log=self.tick()
+        self.assertTrue(changed)
+        self.assertEqual([r["interaction_phase"] for r in log],["persist","http"])
+        self.assertEqual(log[0]["persisted_changes"],1)
+        self.assertNotIn("queued",log[0])
+        self.assertEqual(log[1]["rows_count"],1)
+        self.assertEqual(log[1]["http_observation"],"list_rows")
+        self.assertNotIn("private",json.dumps(log))
+
+        self.shift(1)
+        save_observation(self.path,"xhs",6,"mentions",200,"messageList",1,rows)
+        self.assertEqual(self.tick(),(False,[]))
+
+        data["messageList"][0]["commentInfo"]["id"]="private-comment"
+        enriched=xhs_events("mentions",data,now=self.clock.return_value)
+        save_observation(self.path,"xhs",6,"mentions",None,None,None,enriched)
+        changed,log=self.tick()
+        self.assertTrue(changed)
+        self.assertEqual([r["interaction_phase"] for r in log],["persist"])
+        self.assertEqual(log[0]["persisted_changes"],1)
+
+        self.shift(30)
+        self.probe=InteractionProbe(self.path)
+        changed,log=self.tick()
+        self.assertTrue(changed, "logging must not change the existing worker wake after restart")
+        self.assertEqual([r["interaction_phase"] for r in log],["http"])
+        self.assertEqual(log[0]["observation_origin"],"historical_snapshot")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_delivery").fetchone()[0],0)
