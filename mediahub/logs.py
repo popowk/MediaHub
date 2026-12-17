@@ -156,6 +156,22 @@ _NEGATIVE={"failed","error","unavailable","uncertain","login_required","verifica
            "rate_limited","invalid_response","upstream_error","not_captured"}
 
 
+_CHANNELS_PATCH_ISSUES={
+    "skipped_unrecognized_source":"评论适配未应用：未识别的源码版本",
+    "skipped_missing_or_unsafe":"评论适配未应用：源文件缺失或路径异常",
+    "skipped_changed_source":"评论适配未应用：源文件已变化",
+    "failed":"评论适配失败",
+}
+_CHANNELS_READ_ISSUES={
+    "CreatorHub 拒绝请求：视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）":"HTTP 400 · 未找到评论入口",
+    "CreatorHub 拒绝请求：视频号评论按钮缺少明确作品标识":"HTTP 400 · 评论入口缺少作品标识",
+    "CreatorHub 拒绝请求：视频号评论入口作品标识不匹配":"HTTP 400 · 评论入口作品不匹配",
+    "CreatorHub 拒绝请求：视频号评论入口存在多个候选按钮":"HTTP 400 · 评论入口不唯一",
+    "CreatorHub 拒绝请求：已打开目标作品评论入口，未捕获评论接口响应":"HTTP 400 · 入口已打开，未收到评论响应",
+    "CreatorHub 拒绝请求：视频号评论作品归属未确认":"HTTP 400 · 评论作品归属未确认",
+}
+
+
 def log_issue_summary(lines, max_groups=20):
     """Summarize the selected lines, never return bodies or arbitrary fields."""
     groups={}
@@ -174,7 +190,7 @@ def log_issue_summary(lines, max_groups=20):
         if not match:
             continue
         stamp,level,rest=match.groups()
-        prefix=next((p for p in ("detail ","failure ","interaction detail ") if rest.startswith(p)),"")
+        prefix=next((p for p in ("detail ","failure ","interaction detail ","runtime detail ") if rest.startswith(p)),"")
         failure=prefix=="failure "
         native=prefix=="interaction detail "
         event={}
@@ -197,7 +213,16 @@ def log_issue_summary(lines, max_groups=20):
             # Retained snapshots are useful context in the detail log, not
             # fresh incidents reported again on every restart.
             continue
-        if task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
+        if prefix=="runtime detail ":
+            patches=event.get("patches")
+            status=patches.get("channels_comments") if isinstance(patches,dict) else None
+            if not isinstance(status,str) or status not in _CHANNELS_PATCH_ISSUES:
+                continue
+            platform,area,reason="视频号","评论适配",_CHANNELS_PATCH_ISSUES[status]
+        elif (failure and platform_id=="shipinhao" and operation=="作品评论接收" and code==400
+              and isinstance(event.get("message"),str) and event["message"] in _CHANNELS_READ_ISSUES):
+            reason=_CHANNELS_READ_ISSUES[event["message"]]
+        elif task=="interaction_collect" and isinstance(launch,str) and launch in _LAUNCH_ISSUES:
             reason=_LAUNCH_ISSUES[launch]
         elif task=="interaction_collect" and event.get("interaction_phase")=="automation":
             auto=event.get("interaction_auto")

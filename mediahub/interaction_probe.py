@@ -67,12 +67,14 @@ def describe(data):
         return "rejected",None
     if type(data.get("code")) is int and data["code"]!=0:
         return "rejected",None
-    for obj in (data,data.get("data")):
-        if not isinstance(obj,dict):
-            continue
+    # A wrapper count is not proof of a count-only response. Check both
+    # envelope levels for a list before falling back to count diagnostics.
+    objects=[obj for obj in (data,data.get("data")) if isinstance(obj,dict)]
+    for obj in objects:
         for key in LIST_SCHEMAS:
             if isinstance(obj.get(key),list):
                 return key,min(len(obj[key]),100000)
+    for obj in objects:
         if any(type(obj.get(k)) is int for k in ("unread_count","unreadCount","count")) or isinstance(obj.get("interactive_group"),list):
             return "count_shape",None
     return "unknown",None
@@ -85,6 +87,7 @@ DOUYIN_SHAPE_FIELDS=("nid","nid_str","notice_id","notice_id_str","type","notice_
     "comment","reply_comment","replyComment","level1_comment","level1Comment",
     "parent_id","parentId","from_user","fromUser","user","aweme","item","item_id",
     "aweme_id","comment_id","cid","text","content","nickname","uid")
+DOUYIN_COUNT_FIELDS=("unread_count","unreadCount","count","interactive_group")
 DOUYIN_SHAPE_TYPES=("object","array","string","integer","boolean","null","other")
 
 
@@ -92,6 +95,25 @@ def douyin_shape(payload):
     if not isinstance(payload,dict):
         return {}
     schema,_=describe(payload)
+    if schema=="count_shape":
+        # Preserve only the layout of an unread response. Group counts are
+        # not additive; a group/type number is never a notification ID.
+        shape={}
+        for obj in (payload,payload.get("data")):
+            if not isinstance(obj,dict):
+                continue
+            for key in DOUYIN_COUNT_FIELDS:
+                if type(obj.get(key)) is int:
+                    shape[key]=["integer"]
+            groups=obj.get("interactive_group")
+            if isinstance(groups,list):
+                shape["interactive_group"]=["array"]
+                for group in groups[:10]:
+                    if isinstance(group,dict):
+                        for key in ("unread_count","unreadCount","count","type"):
+                            if type(group.get(key)) is int:
+                                shape["interactive_group[]."+key]=["integer"]
+        return shape
     if schema not in LIST_SCHEMAS:
         return {}
     rows=next((obj[schema] for obj in (payload,payload.get("data"))
@@ -129,15 +151,16 @@ def clean_douyin_shape(shape):
     if not isinstance(shape,dict):
         return {}
     result={}
+    allowed=DOUYIN_SHAPE_FIELDS+DOUYIN_COUNT_FIELDS
     for key,value in shape.items():
         if len(result)>=96:
             break
         if not isinstance(key,str) or len(key)>100:
             continue
         parts=key.split(".")
-        if not 1<=len(parts)<=4 or parts[-1] not in DOUYIN_SHAPE_FIELDS:
+        if not 1<=len(parts)<=4 or parts[-1] not in allowed:
             continue
-        if any(part.removesuffix("[]") not in DOUYIN_SHAPE_FIELDS for part in parts[:-1]):
+        if any(part.removesuffix("[]") not in allowed for part in parts[:-1]):
             continue
         if not isinstance(value,list) or not 0<len(value)<=len(DOUYIN_SHAPE_TYPES):
             continue
@@ -172,12 +195,16 @@ def interaction_source_state(platform, enabled, observations, unread):
     if not enabled:
         return "off"
     feed=[o for o in observations if o["category"] in (("notifications",) if platform=="douyin" else ("mentions","likes","connections"))]
-    if any(o["http_status"]==200 and o["schema_kind"] in LIST_SCHEMAS for o in feed):
-        if platform=="douyin":
-            return "douyin_preview"
-        return "list_seen" if any(o["rows_count"] for o in feed if o["http_status"]==200 and o["schema_kind"] in LIST_SCHEMAS) else "list_empty"
+    lists=[o for o in feed if o["http_status"]==200 and o["schema_kind"] in LIST_SCHEMAS and o["rows_count"] is not None]
+    if lists:
+        if not any(o["rows_count"] for o in lists):
+            return "list_empty"
+        return "douyin_preview" if platform=="douyin" else "list_seen"
     if feed:
         return "list_unverified"
+    if platform=="douyin" and observations and not any(o["category"]=="unread_count" and
+            o["http_status"]==200 and o["schema_kind"]=="count_shape" for o in observations):
+        return "douyin_unverified"
     if unread or any(o["category"]=="unread_count" and o["http_status"]==200 for o in observations):
         return "count_only"
     return "not_observed"
@@ -276,6 +303,51 @@ def observation_due(cache,key,stamp,signature):
             return False
     cache[key]=(stamp,signature)
     return True
+
+
+def recent_douyin_comments(source,path,account,state,accounts):
+    """Read a bounded view of verified own-work comments, never native events.
+
+    This is a local projection only: do not mirror comment bodies into the
+    notification DB, change handling state or enqueue an additional webhook.
+    """
+    from .comment_inbox import WORK_SQL
+    if not source:
+        return None
+    try:
+        now=int(time.time())
+        with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=.25)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute("ATTACH DATABASE ? AS mh",(Path(path).resolve().as_uri()+"?mode=ro",))
+            setting=db.execute("SELECT enabled FROM mh.comment_inbox_config WHERE id=1").fetchone()
+            # The preview should never stall the native inbox on a large catalog.
+            deadline=time.monotonic()+.25
+            db.set_progress_handler(lambda:time.monotonic()>deadline,10000)
+            rows=db.execute("""WITH recent AS (
+                SELECT w.account_id,w.item_id,c.comment_id,c.create_time AS stamp,c.id AS source_id,
+                  substr(CAST(c.text AS TEXT),1,240) AS body,substr(CAST(c.user_nickname AS TEXT),1,80) AS actor,
+                  substr(CAST(w.title AS TEXT),1,120) AS title,
+                  CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
+                       WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1)
+                       THEN 'pending' ELSE 'history' END AS status,
+                  ROW_NUMBER() OVER (PARTITION BY w.account_id,w.item_id,c.comment_id
+                                     ORDER BY c.create_time DESC,c.id DESC) AS rn
+                FROM ("""+WORK_SQL+""" AND a.status='active') w JOIN commentrecord c
+                  ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
+                  AND h.item_id=w.item_id AND h.comment_id=c.comment_id
+                WHERE (?='' OR CAST(w.account_id AS TEXT)=?) AND trim(w.item_id)<>''
+                  AND trim(c.comment_id)<>'' AND typeof(c.create_time)='integer'
+                  AND c.create_time BETWEEN ? AND ?)
+                SELECT account_id,stamp,body,actor,title,status FROM recent
+                WHERE rn=1 AND (?='' OR status=?) ORDER BY stamp DESC,source_id DESC LIMIT 5""",
+                ("douyin","douyin",account,account,now-30*86400,now,state,state))
+            return {"enabled":bool(setting and setting[0]),"rows":[
+                {**dict(r),"account_name":accounts[r["account_id"]]} for r in rows if r["account_id"] in accounts]}
+    except (sqlite3.Error,OSError,ValueError):
+        # Missing legacy tables, lock contention or a cancelled scan are not
+        # evidence of an empty response. Native diagnostics stay available.
+        return {"available":False}
 
 
 class InteractionProbe:
@@ -628,6 +700,7 @@ class InteractionProbe:
                 ORDER BY r.stamp DESC LIMIT 300""",(int(time.time())-180,account,account))] if (enabled and enabled[0] and platform in ("","xhs")) else []
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
         source_status=[]
+        douyin_comments=None
         for name in ("douyin","xhs"):
             if platform and name!=platform:
                 continue
@@ -635,14 +708,25 @@ class InteractionProbe:
             scoped=[o for o in status if o["platform"]==name and o["stamp"]>=cutoff and (not account or str(o["account_id"])==account)]
             snapshots=[u for u in unread if u["platform"]==name]
             if candidates:
-                hint=interaction_source_state(name,receiving,scoped,snapshots)
+                cached_only=False
+                if name=="douyin" and receiving:
+                    # Retained account snapshots are useful below, but cannot
+                    # stand in for this process receiving a live notification.
+                    prior=bool(scoped or snapshots)
+                    scoped=[o for o in scoped if o["stamp"]>=self.diagnostics_started_at]
+                    snapshots=[u for u in snapshots if u["stamp"]>=self.diagnostics_started_at]
+                    cached_only=prior and not scoped and not snapshots
+                    if category in ("","mentions") and offset==0:
+                        douyin_comments=recent_douyin_comments(source,self.path,account,state,
+                            {a["id"]:names[(name,a["id"])] for a in candidates})
+                hint="douyin_cached" if cached_only else interaction_source_state(name,receiving,scoped,snapshots)
                 if name=="xhs" and receiving:
                     hint=xhs_resident_source_state(hint,[r["page_state"] for r in resident])
                 source_status.append({"platform":name,"state":hint})
         return {"enabled":receiving,"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
-                "observations":status}
+                "observations":status,"douyin_comments":douyin_comments}
 
     def maintain(self):
         """Age out idle stores as well as busy accounts, at most hourly."""
@@ -710,7 +794,8 @@ class InteractionProbe:
                 "task":"interaction_collect","stage":"finished","interaction_phase":"http","observation_origin":origin,
                 "platform":platform,"account_id":account,"category":category,"http_status":status,"schema_kind":schema,
                 "http_observation":http_observation_kind(platform,status,schema,count),"rows_count":count,
-                "observed_at":stamp,**({"row_shape":shape} if shape else {})},separators=(",",":")))
+                "observed_at":stamp,**({("count_fields" if schema=="count_shape" else "row_shape"):shape}
+                                       if shape else {})},separators=(",",":")))
         self.seen={k:v for k,v in self.seen.items() if k in active}
         seen=set()
         for account,state,wake,page_rows,signals,sockets,stamp,raw_evidence in resident:

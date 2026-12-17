@@ -72,3 +72,22 @@ class LogIssueSummaryTest(unittest.TestCase):
                event("11:04:00",{**base,"page_state":"notification_list_empty","page_route_changed":1})]
         issues={r["reason"] for r in log_issue_summary(lines)["issues"]}
         self.assertEqual(issues,{"账号浏览器没有存活页面","只看到登录或验证相关页面，未看到通知页","通知页已打开，读取超时","已识别互动明细，但写入未确认"})
+
+    def test_channels_adapter_and_missing_entry_are_separate_and_deduplicated(self):
+        def startup(stamp,status):
+            return event(stamp,{"patches":{"channels_comments":status}},"INFO","runtime detail")
+        failure={"operation":"作品评论接收","platform":"shipinhao","http_status":400,"incident":"b586867eb465",
+                 "message":"CreatorHub 拒绝请求：视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）"}
+        lines=[startup("11:28:34","skipped_unrecognized_source"),startup("11:29:00","applied"),
+               startup("11:30:00","already_fixed"),startup("11:31:00",["secret"]),
+               event("11:33:46",{"stage":"failed","task":"comment_collect","incident":failure["incident"]}),
+               event("11:33:46",failure,"ERROR","failure"),startup("11:35:00","skipped_unrecognized_source"),
+               event("11:35:01",{**failure,"incident":"111111111111","message":failure["message"]+" secret"},"ERROR","failure")]
+        result=log_issue_summary(lines)
+        self.assertNotIn("secret",str(result))
+        self.assertEqual(result["issue_groups"],3)
+        unknown,adapter,control=result["issues"]
+        self.assertEqual(unknown["reason"],"HTTP 400")
+        self.assertEqual((adapter["platform"],adapter["area"],adapter["count"]),("视频号","评论适配",2))
+        self.assertEqual((adapter["first"],adapter["last"]),("2026-12-16 11:28:34","2026-12-16 11:35:00"))
+        self.assertEqual((control["reason"],control["count"]),("HTTP 400 · 未找到评论入口",1))

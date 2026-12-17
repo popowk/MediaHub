@@ -149,13 +149,19 @@ MANAGEMENT_PATH="/platform/interaction/comment"
 MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
 WORK_OPTION_SELECTOR='[role="option"][data-object-id], [role="option"][data-export-id], [role="option"][data-object_id], [role="option"][data-export_id]'
 WORK_OPTION_MATCH=r"""(nodes,target)=>{
-    const headings=[...document.querySelectorAll('h1,h2,[role=heading]')];
-    if(!headings.some(h=>(h.innerText||'').trim()==='评论管理' && h.getClientRects().length))return [];
+    const hasHeading = node => {
+        // Playwright locators pierce open shadow roots, document.querySelectorAll does not.
+        for(let root=node.getRootNode();root;root=root.host?.getRootNode()){
+            if([...root.querySelectorAll('h1,h2,[role=heading]')].some(h=>
+                (h.innerText||'').trim()==='评论管理' && h.getClientRects().length))return true;
+        }
+        return false;
+    };
     const attrs=['data-object-id','data-export-id','data-object_id','data-export_id'];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i], ids=new Set(attrs.map(a=>n.getAttribute(a)).filter(Boolean));
-        if(ids.size!==1 || !ids.has(target) || !n.closest('[role=listbox]'))continue;
+        if(ids.size!==1 || !ids.has(target) || !n.closest('[role=listbox]') || !hasHeading(n))continue;
         if(n.matches('a,button,[aria-disabled="true"]') || !n.getClientRects().length ||
            n.querySelector('a,button,input,textarea,select,[role=button]'))continue;
         hits.push(i);
@@ -170,25 +176,52 @@ def on_management_page(url):
     except ValueError:
         return False
 
+def _channels_frame(frame):
+    try:
+        parts=urlsplit(frame.url)
+        return parts.scheme=="https" and parts.netloc=="channels.weixin.qq.com"
+    except ValueError:
+        return False
+
+async def _management_matches(page,target):
+    """The native management list can be hosted in a same-origin Wujie frame."""
+    frames=list(page.frames)
+    if len(frames)>12:
+        return None
+    matches=[]
+    remaining=800
+    for frame in frames:
+        if not _channels_frame(frame):
+            continue
+        loc=frame.locator(WORK_OPTION_SELECTOR)
+        remaining-=await loc.count()
+        if remaining<0:
+            return None
+        indexes=await loc.evaluate_all(WORK_OPTION_MATCH,target)
+        matches.extend((frame,i) for i in indexes)
+    return matches
+
 async def open_management_work(page,target,click):
     """Select only a unique, independently identified work option in the confirmed UI."""
     if not scalar(target) or not on_management_page(page.url):
         return "missing"
     try:
-        loc=page.locator(WORK_OPTION_SELECTOR)
-        if await loc.count()>800:
+        matches=await _management_matches(page,target)
+        if matches is None:
             return "scan_incomplete"
-        indexes=await loc.evaluate_all(WORK_OPTION_MATCH,target)
-        if len(indexes)!=1:
-            return "ambiguous" if indexes else "no_control"
-        candidate=loc.nth(indexes[0])
-        # Re-evaluate against the complete list before acting; reordering and
-        # newly ambiguous work selectors must not pick an unrelated video.
-        if (not on_management_page(page.url) or
-            await loc.evaluate_all(WORK_OPTION_MATCH,target)!=indexes or
+        if len(matches)!=1:
+            return "ambiguous" if matches else "no_control"
+        frame,index=matches[0]
+        candidate=frame.locator(WORK_OPTION_SELECTOR).nth(index)
+        # Recheck all frames; a second matching frame is also ambiguous.
+        if (await _management_matches(page,target)!=matches or
+            not await candidate.is_visible() or
             await candidate.evaluate("(node,target)=>("+WORK_OPTION_MATCH+")([node],target)",target)!=[0] or
-            not await candidate.is_visible()):
+            not on_management_page(page.url) or not _channels_frame(frame)):
             return "changed"
+    except Exception:
+        return "scan_incomplete"
+    try:
         await click(candidate,page=page,timeout=2500)
         return "opened"
     except Exception:
@@ -349,8 +382,15 @@ MANAGEMENT_EDITS=(
     ("capture.record_entry(await open_scoped_entry_when_ready(", "capture.record_entry(await open_comment_work_when_ready("),
 )
 
+# Releases #132 and #142 installed the same two call sites before the
+# readiness retry was introduced. Keep that exact stage in the replay chain:
+# upgrading must still reverse to the pinned blob and replay byte-for-byte.
+LEGACY_ENTRY_EDITS=tuple((before,after.replace("open_scoped_entry_when_ready","open_scoped_entry"))
+                         for before,after in ENTRY_EDITS)
+READY_EDITS=tuple((legacy,ready) for (_,legacy),(_,ready) in zip(LEGACY_ENTRY_EDITS,ENTRY_EDITS))
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
