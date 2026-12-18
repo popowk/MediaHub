@@ -156,3 +156,9 @@ body.native-mode #sync{display:none}
 #log-issues { margin: 10px 0; }
 #log-issues th:nth-child(n+4), #log-issues td:nth-child(n+4) { white-space: nowrap; }
 #log-issues .actions { margin-top: 8px; }
+
+/* Named receiving/filter groups wrap independently on compact screens. */
+.notify-sections{padding:0;margin-bottom:10px;border:0}
+.interaction-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px}
+.interaction-toolbar .actions{margin:0;min-width:0}
+#view-interaction-view caption{text-align:start;font-weight:600;padding:8px 0}

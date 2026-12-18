@@ -12,6 +12,40 @@ from mediahub.notifications import Notifications
 
 
 class QueueTest(unittest.TestCase):
+    def test_douyin_blue_v_rating_prompt_does_not_join_real_dm_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            queue=DMQueue(Path(tmp)/"queue.db")
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("all","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+            messages=[
+                (1,"douyin",1,"c","rating1",now-12,"in","诚邀您评价本次服务（匿名）"),
+                (2,"douyin",1,"c","rating2",now-11,"in","　诚邀您评价本次服务(匿名)\n"),
+                (3,"douyin",1,"c","real1",now-10,"in","我想评价本次服务"),
+                (4,"douyin",1,"c","real2",now-9,"in","为什么收到‘诚邀您评价本次服务（匿名）’？"),
+                (5,"xhs",2,"c","other",now-8,"in","诚邀您评价本次服务（匿名）"),
+            ]
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",messages)
+            with patch("mediahub.dm_queue.time.time",return_value=now):
+                self.assertEqual(queue.scan(source,n,merge_window=10),3)
+                self.assertEqual(queue.scan(source,n,merge_window=10),0)
+            with patch("mediahub.dm_queue.time.time",return_value=now+12),patch("mediahub.dm_queue.deliver") as deliver:
+                self.assertEqual(queue.drain_live(n,source=source),3)
+            payloads=[call.args[1] for call in deliver.call_args_list]
+            self.assertEqual(len(payloads),2)
+            douyin=next(p for p in payloads if "平台：抖音" in p)
+            self.assertIn("合并消息：2 条",douyin)
+            self.assertIn(messages[2][-1],douyin)
+            self.assertIn(messages[3][-1],douyin)
+            self.assertNotIn(messages[1][-1].strip(),douyin)
+            self.assertTrue(any("平台：小红书" in p and messages[4][-1] in p for p in payloads))
+            with closing(sqlite3.connect(source)) as db:
+                self.assertEqual(db.execute("SELECT * FROM dmmessage ORDER BY id").fetchall(),messages)
+
     def test_route_baseline_dedup_and_redacted_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)/"source.db"

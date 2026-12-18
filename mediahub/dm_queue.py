@@ -24,6 +24,10 @@ MAX_MERGED_MESSAGES=20
 # Historical sync is not a real-time notification. Allow ordinary guarded
 # five-minute polling and transient reconnects without replaying old chats.
 MAX_NOTICE_AGE=15*60
+# Exact standalone forms of the observed Douyin Blue V service prompt.
+# Never use a substring match: customer feedback can quote the template.
+DOUYIN_RATING_NOTICES=("诚邀您评价本次服务（匿名）","诚邀您评价本次服务(匿名)")
+NOTICE_EDGE_WHITESPACE=" \t\r\n\u3000"
 
 
 def conversation_identity(row):
@@ -263,10 +267,16 @@ class DMQueue:
             # Share that read, and ordinary cursor reads for equal cursors,
             # without sharing per-route activation or delivery identities.
             columns="id,platform,account_id,conv_id,msg_id,create_time,direction"
+            notice_args=()
+            if any(c[1]=="text" for c in src.execute("PRAGMA table_info(dmmessage)")):
+                columns+=",CASE WHEN platform='douyin' AND direction='in' THEN trim(text, ?) IN (?,?) ELSE 0 END AS rating_notice"
+                notice_args=(NOTICE_EDGE_WHITESPACE,*DOUYIN_RATING_NOTICES)
+            else:
+                columns+=",0 AS rating_notice"
             cutoff=max(min(r["enabled_at"] for r in routes.values()),now-MAX_NOTICE_AGE)
             recent=src.execute(f"""SELECT {columns} FROM dmmessage
                 WHERE create_time>? AND direction='in' ORDER BY create_time DESC,id DESC LIMIT 2000""",
-                (cutoff,)).fetchall()
+                (*notice_args,cutoff)).fetchall()
             cursor_rows={}
             identities={}
             with closing(self.connect()) as db, db:
@@ -283,7 +293,7 @@ class DMQueue:
                     last_id = cursor if cursor is not None else 0
                     if last_id not in cursor_rows:
                         cursor_rows[last_id]=src.execute(
-                            f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(last_id,)).fetchall()
+                            f"SELECT {columns} FROM dmmessage WHERE id>? ORDER BY id LIMIT 2000",(*notice_args,last_id)).fetchall()
                     previous_id=last_id
                     rows=cursor_rows[last_id]
                     if len(rows)>=2000:
@@ -296,7 +306,7 @@ class DMQueue:
                                        if isinstance(r["create_time"],int) and r["create_time"]>route_cutoff})
                     pending={}
                     for r in sorted(candidates.values(),key=lambda r:r["id"]):
-                        if (r["direction"] != "in" or r["platform"] not in PLATFORMS
+                        if (r["direction"] != "in" or r["platform"] not in PLATFORMS or r["rating_notice"]
                             or not r["msg_id"] or not r["conv_id"] or r["account_id"] is None
                             or not isinstance(r["create_time"], int)
                             or not route["enabled_at"] < r["create_time"] <= now+300

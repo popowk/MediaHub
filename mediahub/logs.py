@@ -242,10 +242,17 @@ def log_issue_summary(lines, max_groups=20):
                         "guarded":"自动接收受平台或风控限制","unsupported":"自动接收通道未就绪",
                         "browser_error":"自动接收浏览器错误"}.get(auto)
             if platform_id=="xhs" and reason:
-                from .xhs_auto_notifications import AUTO_ISSUES
+                from .xhs_auto_notifications import AUTO_ISSUES,PACING_SIGNALS
                 detail=event.get("xhs_auto_reason")
+                signal=event.get("defer_reason")
+                if detail=="preflight" and isinstance(signal,str) and signal in PACING_SIGNALS:
+                    continue  # ordinary local scheduling, not a platform incident
                 if isinstance(detail,str) and detail in AUTO_ISSUES:
                     reason=AUTO_ISSUES[detail]
+                    if detail=="preflight" and isinstance(signal,str):
+                        reason={"cooldown":"平台风险冷却中","manual_review_required":"账号需要人工验证",
+                                "network_backoff":"账号读取处于网络退避","auth_required":"账号登录已失效",
+                                "proxy_unavailable":"账号代理不可用"}.get(signal,reason)
                     remote=event.get("remote_http")
                     if detail=="platform_http" and type(remote) is int and 400<=remote<=599:
                         reason+="（HTTP "+str(remote)+"）"

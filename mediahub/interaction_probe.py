@@ -675,7 +675,7 @@ class InteractionProbe:
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
         return {"target":target,"draft":row[0] if row else ""}
 
-    def list(self,source,platform="",account="",category="",offset=0,state=""):
+    def list(self,source,platform="",account="",category="",offset=0,state="",*,include_work_comments=True):
         from . import catalog
         if platform not in ("","douyin","xhs") or category not in ("","mentions","likes","connections"):
             raise ValueError("无效互动通知筛选")
@@ -763,7 +763,7 @@ class InteractionProbe:
                         if panel and panel["state"] in ("rows","unverified","empty"):
                             result="douyin_panel_"+panel["state"]
                         douyin_sources.append({"account_id":ident,"account_name":names[(name,ident)],"state":result})
-                    if category in ("","mentions") and offset==0:
+                    if include_work_comments and category in ("","mentions") and offset==0:
                         douyin_comments=recent_douyin_comments(source,self.path,account,state,
                             {a["id"]:names[(name,a["id"])] for a in candidates})
                 hint="douyin_cached" if cached_only else interaction_source_state(name,receiving,scoped,snapshots)
