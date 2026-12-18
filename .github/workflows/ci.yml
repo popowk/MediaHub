@@ -63,6 +63,10 @@ jobs:
             sudo mv "$source" "$source.disabled"
           done < <(grep -lF 'packages.microsoft.com/ubuntu/24.04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           python -m playwright install --with-deps chromium
+      - name: Exercise interaction notifications in local Chromium
+        run: |
+          python -m unittest discover -s tests -p test_douyin_visible_panel.py -v
+          python -m unittest discover -s tests -p test_xhs_notification_refresh.py -v
       - run: python tests/browser_smoke.py
         env:
           PYTHONPATH: .

@@ -145,7 +145,7 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 result=await auto.collect_page(page,self.path,5,lambda:True)
                 self.assertEqual(result,{"state":"partial","categories":2,"verified_rows":2,
-                                         "snapshot_categories":2,"reason":"partial_tabs"})
+                                         "snapshot_categories":2,"http_categories":0,"reason":"partial_tabs"})
                 self.assertNotIn("private",str(result))
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM interaction_event").fetchone()[0],2)
