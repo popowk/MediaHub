@@ -236,6 +236,30 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             context.new_page.assert_awaited_once()
             page.close.assert_awaited_once()
 
+    def test_actual_worker_coverage_is_exposed_only_for_current_xhs_account(self):
+        worker=auto.XHSAuto()
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()))
+        options=[{"id":5,"platform":"xhs"},{"id":6,"platform":"xhs"},{"id":5,"platform":"douyin"}]
+        covered={"state":"unsupported","categories":0,"reason":"service_worker_scope_match"}
+        with patch.object(auto.time,"monotonic",return_value=100), patch("mediahub.catalog.accounts",
+                return_value=[{"id":5,"status":"active"}]), patch("mediahub.catalog.call",return_value=covered):
+            worker.tick(wb)
+            self.assertEqual(worker.passive_accounts(options),[5])
+            self.assertEqual(worker.passive_accounts(options,"6"),[])
+            self.assertGreaterEqual(worker.due[5],100+auto.READ_GUARD)
+            with patch.object(auto,"enabled",return_value=False):
+                worker.next_tick=0
+                worker.tick(wb)
+            self.assertEqual(worker.passive_accounts(options),[])
+        with patch.object(auto.time,"monotonic",return_value=200), patch("mediahub.catalog.accounts",
+                return_value=[{"id":5,"status":"active"}]), patch("mediahub.catalog.call",return_value=covered):
+            worker.due.clear()
+            worker.tick(wb)
+            self.assertEqual(worker.passive_accounts(options),[5])
+        with patch.object(auto.time,"monotonic",return_value=200+auto.READ_GUARD+61):
+            self.assertEqual(worker.passive_accounts(options),[])
+
     def test_diagnostics_distinguish_local_403_404_platform_rejection_and_normal_idle(self):
         logger=Mock()
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,

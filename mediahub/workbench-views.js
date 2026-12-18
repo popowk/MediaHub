@@ -314,11 +314,15 @@ async function interactionLoad(){
    const li=document.createElement("li");
    const idleXhs=x.platform==="xhs"&&data.enabled&&["resident_page_missing","not_observed","count_only"].includes(x.state);
    li.textContent=(platforms[x.platform]||x.platform)+" · "+(idleXhs&&data.xhs_auto?
-    "已启用自动接收，尚未看到通知明细。":interactionSourceHint(x.platform,x.state));
+    "尚未收到通知明细":interactionSourceHint(x.platform,x.state));
+   const passive=x.platform==="xhs"&&Array.isArray(data.xhs_passive_accounts)?data.xhs_passive_accounts:[];
+   for(const entry of (data.accounts||[]).filter(a=>a.platform==="xhs"&&passive.includes(a.id))){
+    li.append(el("div",entry.name+" · 自动读取暂停；打开通知页后可接收网页实际载入的消息。","muted"));
+   }
    if(idleXhs&&!data.xhs_auto&&!networkConfigurable)li.append(" 当前是局域网页面，请在运行 MediaHub 的电脑上打开通知页。");
    if(x.platform==="xhs"&&data.enabled&&networkConfigurable){
     const target=xhsNotificationAccount(data.accounts,account);
-    if(["resident_page_missing","not_observed","count_only"].includes(x.state)){
+    if(idleXhs||(target&&passive.includes(Number(target)))){
      if(target){
       const button=el("button","打开小红书通知");
       button.type="button";button.disabled=interactionOpenBusy||!upstreamReady;

@@ -540,8 +540,16 @@ class XHSAuto:
     """One scoped account per tick. Never runs in or blocks the inbox loop."""
     def __init__(self):
         self.due={}
+        self._passive={}  # fixed reason, local monotonic expiry; never page or account credentials
         self.next_tick=0
         self.next_account_gap=0
+
+    def passive_accounts(self,accounts,selected=""):
+        now=time.monotonic()
+        passive=self._passive.copy()
+        return [a["id"] for a in accounts if a.get("platform")=="xhs"
+                and (not selected or str(a["id"])==selected)
+                and passive.get(a["id"],0)>now]
 
     def tick(self,workbench):
         from . import catalog
@@ -551,6 +559,7 @@ class XHSAuto:
             return
         self.next_tick=now+15
         if not workbench.xhs_auto_token or not enabled(workbench.interaction_probe.path):
+            self._passive.clear()
             return
         if now<self.next_account_gap:
             return
@@ -561,6 +570,7 @@ class XHSAuto:
             return
         current={a["id"] for a in accounts if a["status"]=="active" and type(a["id"]) is int and a["id"]>0}
         self.due={key:value for key,value in self.due.items() if key in current}
+        self._passive={key:value for key,value in self._passive.items() if key in current}
         ready=sorted((a for a in current if self.due.get(a,0)<=now),key=lambda a:(self.due.get(a,0),a))
         if not ready:
             return
@@ -606,6 +616,10 @@ class XHSAuto:
             self.due[account]=time.monotonic()+retry_after
         elif state in ("auth_required","unsupported","guarded","selector_missing","browser_error"):
             self.due[account]=time.monotonic()+READ_GUARD
+        if state=="unsupported" and details.get("xhs_auto_reason")=="service_worker_scope_match":
+            self._passive[account]=self.due[account]+60
+        elif state!="manual_window" and retry_after is None:
+            self._passive.pop(account,None)
         task_detail(workbench.logger,"interaction_collect","finished",platform="xhs",account_id=account,
                     interaction_phase="automation",interaction_auto=state,verified_categories=categories,
                     elapsed_ms=max(0,int((time.monotonic()-now)*1000)),delay_seconds=int(self.due[account]-now),

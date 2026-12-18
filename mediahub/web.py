@@ -704,9 +704,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"互动通知仅限本机访问"},403)
                     else:
                         q=parse_qs(parts.query)
-                        self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
-                            q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
-                            include_work_comments=q.get("include_work_comments",["1"])[0]!="0"))
+                        platform=q.get("platform",[""])[0]
+                        selected=q.get("account",[""])[0]
+                        result=workbench.interaction_probe.list(workbench.source,platform,selected,
+                            q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
+                            include_work_comments=q.get("include_work_comments",["1"])[0]!="0")
+                        result["xhs_passive_accounts"]=workbench.xhs_auto.passive_accounts(
+                            result["accounts"],selected) if result["enabled"] and result["xhs_auto"] and platform in ("","xhs") else []
+                        self.response(result)
                 elif parts.path == "/api/interaction-inbox/delivery":
                     if access.lan:
                         self.response({"error":"互动推送记录仅限本机访问"},403)
