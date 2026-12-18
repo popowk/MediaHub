@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
+from .xhs_worker_scope import HOME, WorkerScopeGuard, live_workers
 from .diagnostics import task_detail
 from .interaction_probe import classify, notification_page, page_kind, describe, xhs_events, save_observation, MAX_BYTES, XHS_AUTOMATED_PAGES, XHS_STATE_JS
 from .source_patch import blob_sha, source_file, replace_source, transform_staged
@@ -22,7 +23,6 @@ from .source_patch import blob_sha, source_file, replace_source, transform_stage
 ROUTE="/api/mediahub/xhs-notification-read"
 TOKEN_ENV="MEDIAHUB_XHS_AUTO_TOKEN"
 TOKEN_HEADER="X-MediaHub-XHS-Auto"
-HOME="https://www.xiaohongshu.com/notification"
 INTERVAL=300
 READ_GUARD=1800
 # These retries only revisit the local preflight/lease. They do not shorten
@@ -45,12 +45,15 @@ AUTO_ISSUES={
     "bridge_invalid":"本机自动接收接口返回格式异常",
     "runtime_unavailable":"本机账号浏览器或调度器未就绪",
     "service_worker_unknown":"通知页后台控制状态无法确认，已暂停",
-    "service_worker_origin":"主站后台程序可能接管通知页，已暂停",
+    "service_worker_origin":"旧版本仅确认主站有后台程序，未核实通知页范围",
+    "service_worker_scope_match":"网站后台程序覆盖通知页，仅保留被动接收",
+    "service_worker_scope_unknown":"无法确认通知页的后台控制范围，已暂停自动读取",
+    "service_worker_changed":"本轮读取期间后台控制状态发生变化，已停止",
     "login_missing":"小红书主站登录态不可用",
     "auth_route":"通知页要求重新登录或验证",
     "platform_http":"平台拒绝自动读取通知",
     "platform_rejected":"通知接口返回失败",
-    "preflight":"账号读取受调度或风控限制",
+    "preflight":"账号暂缓读取，原因未确认",
     "account_guard":"未取得账号读取权限",
     "browser_context":"账号浏览器环境不可用",
     "page_create":"临时通知页创建失败",
@@ -62,29 +65,6 @@ AUTO_ISSUES={
     "refresh_unconfirmed":"仅确认到页面快照，尚未确认全部分类的新明细响应",
     "partial_tabs":"自动接收仅确认部分分类，未识别全部分类入口",
 }
-
-
-def worker_block(context):
-    """Only a worker on the document's own origin can control this page.
-
-    BrowserContext.service_workers includes other sites in a resident
-    profile. Do not unregister, modify or bypass workers: stop on any
-    unknown origin or any worker that could control the notification page.
-    """
-    try:
-        workers=context.service_workers
-        if not isinstance(workers,(list,tuple)):
-            return "service_worker_unknown"
-        for worker in workers:
-            u=urlsplit(worker.url)
-            if (u.scheme!="https" or not u.hostname or u.username is not None or u.password is not None
-                    or not re.fullmatch(r"[a-z0-9.-]+",u.hostname) or u.port not in (None,443)):
-                return "service_worker_unknown"
-            if u.hostname.rstrip(".")=="www.xiaohongshu.com":
-                return "service_worker_origin"
-    except Exception:
-        return "service_worker_unknown"
-    return ""
 
 
 def enabled(path):
@@ -197,6 +177,20 @@ async def find_label(page,labels):
 
 
 async def collect_page(page,path,account,allowed):
+    if not allowed():
+        return {"state":"disabled","categories":0}
+    guard=WorkerScopeGuard(page.context)
+    try:
+        await guard.prepare(page.main_frame)
+        result=await _collect_guarded_page(page,path,account,allowed,guard)
+        if guard.disjoint and not result.get("reason","").startswith("service_worker"):
+            result["worker_scope"]="disjoint"
+        return result
+    finally:
+        await guard.close()
+
+
+async def _collect_guarded_page(page,path,account,allowed,guard):
     observed=set()
     http_categories=set()
     attempted=set()
@@ -217,7 +211,7 @@ async def collect_page(page,path,account,allowed):
             return False
         if not allowed():
             stop.update(result("disabled"))
-        elif reason:=worker_block(page.context):
+        elif reason:=guard.block():
             stop.update(result("unsupported",reason))
         return not stop
 
@@ -293,6 +287,9 @@ async def collect_page(page,path,account,allowed):
         nonlocal read_problem
         try:
             if stop or response.request.method!="GET" or response.request.frame!=page.main_frame:
+                return
+            if getattr(response,"from_service_worker",False) is True:
+                stop.update(result("unsupported","service_worker_scope_match"))
                 return
             category=classify("xhs",response.url)
             if not category and is_login_check(urlsplit(response.url)):
@@ -494,8 +491,8 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                 context=await runtime.browser.context_for(guarded)
                 if not allowed():
                     return stopped()
-                if reason:=worker_block(context):
-                    return outcome("unsupported",reason)
+                if live_workers(context) is None:
+                    return outcome("unsupported","service_worker_unknown")
                 from app.windowing import CHROMIUM_WINDOW_CLASSES, capture_window_snapshot, send_window_to_back
                 snapshot=capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
                 # Never navigate, reuse or close a DM/manual account page.
@@ -581,7 +578,8 @@ class XHSAuto:
                 state=result["state"]
                 count=result.get("categories")
                 categories=count if type(count) is int and 0<=count<=3 else 0
-                details={"xhs_auto_reason":result.get("reason"),"defer_reason":result.get("defer_reason")}
+                details={"xhs_auto_reason":result.get("reason"),"defer_reason":result.get("defer_reason"),
+                         "worker_scope":result.get("worker_scope")}
                 delay=result.get("retry_after_seconds")
                 if (state=="guarded" and details["xhs_auto_reason"]=="preflight" and
                         details["defer_reason"] in PACING_SIGNALS and type(delay) is int

@@ -705,7 +705,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     else:
                         q=parse_qs(parts.query)
                         self.response(workbench.interaction_probe.list(workbench.source,q.get("platform",[""])[0],
-                            q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0]))
+                            q.get("account",[""])[0],q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
+                            include_work_comments=q.get("include_work_comments",["1"])[0]!="0"))
                 elif parts.path == "/api/interaction-inbox/delivery":
                     if access.lan:
                         self.response({"error":"互动推送记录仅限本机访问"},403)

@@ -21,9 +21,20 @@ def req(url,method="GET",kind="xhr",frame=None):
     return SimpleNamespace(url=url,method=method,resource_type=kind,frame=frame)
 
 
+class RegistrationSession:
+    def __init__(self,rows=()):
+        self.rows=list(rows);self.callbacks={};self.sent=[];self.detach=AsyncMock()
+    def on(self,name,fn):self.callbacks[name]=fn
+    async def send(self,name):
+        self.sent.append(name)
+        if name!="ServiceWorker.enable":raise AssertionError(name)
+        self.callbacks["ServiceWorker.workerRegistrationUpdated"]({"registrations":self.rows})
+
+
 class Page:
     def __init__(self,labels=True):
-        self.url="about:blank";self.main_frame=object();self.context=SimpleNamespace(service_workers=[])
+        self.url="about:blank";self.main_frame=object();self.context=SimpleNamespace(
+            service_workers=[],new_cdp_session=AsyncMock(return_value=RegistrationSession()))
         self.labels=labels;self.handlers={};self.clicks=[]
         self.route=AsyncMock();self.unroute=AsyncMock()
     def is_closed(self):return False
@@ -127,7 +138,7 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_or_current_origin_workers_stop_before_navigation(self):
         for worker,reason in [(object(),"service_worker_unknown"),
-                              (SimpleNamespace(url="https://www.xiaohongshu.com:443/sw.js"),"service_worker_origin")]:
+                              (SimpleNamespace(url="https://www.xiaohongshu.com:443/sw.js"),"service_worker_scope_unknown")]:
             page=Page()
             page.context.service_workers=[worker]
             page.goto=AsyncMock()

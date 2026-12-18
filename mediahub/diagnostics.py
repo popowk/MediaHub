@@ -301,6 +301,8 @@ def task_detail(logger,task,stage,**fields):
             reason=fields.get("xhs_auto_reason")
             if isinstance(reason,str) and reason in AUTO_ISSUES:
                 data["xhs_auto_reason"]=reason
+            if fields.get("worker_scope")=="disjoint":
+                data["worker_scope"]="disjoint"
             for field in ("snapshot_categories","http_categories"):
                 count=fields.get(field)
                 if type(count) is int and 0<=count<=3:

@@ -96,6 +96,17 @@ class DouyinInteractionEntryTest(unittest.TestCase):
             for table in ("interaction_event","interaction_delivery","comment_notice_delivery"):
                 self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
 
+    def test_native_only_workbench_read_skips_comment_projection(self):
+        self.probe.configure(True)
+        with patch("mediahub.interaction_probe.recent_douyin_comments") as projection:
+            data=self.inbox("include_work_comments=0")
+            projection.assert_not_called()
+            self.assertIsNone(data["douyin_comments"])
+            self.assertTrue(data["enabled"])
+            self.assertEqual([r["account_id"] for r in data["douyin_sources"]],[1,2])
+        # The old integration endpoint still returns work comments on demand.
+        self.assertEqual(len(self.inbox()["douyin_comments"]["rows"]),2)
+
     def test_preview_limit_and_missing_comment_schema_do_not_break_native(self):
         self.probe.configure(True)
         with closing(sqlite3.connect(self.source)) as db,db:

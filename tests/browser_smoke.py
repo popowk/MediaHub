@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import os
 import sqlite3
 import json
 import re
@@ -49,7 +50,7 @@ def main():
         errors=[]
         try:
             with sync_playwright() as pw:
-                browser=pw.chromium.launch()
+                browser=pw.chromium.launch(executable_path=os.environ.get("MEDIAHUB_TEST_CHROMIUM"))
                 page=browser.new_page(viewport={"width":1440,"height":1000},color_scheme="light")
                 page.on("pageerror",lambda error: errors.append(str(error)))
                 initial_requests=[]
@@ -655,7 +656,7 @@ def main():
                 page.screenshot(path=str(out/"inbox.png"),full_page=True)
                 page.locator('.nav-button[data-tab="report"]').click()
                 expect(page.locator("#inbox-nav-unread")).to_have_text("3")
-                for tab in ("account-list","work-list","notify-view","logs-view","settings-view","report"):
+                for tab in ("account-list","work-list","logs-view","settings-view","report"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator("#view-"+tab)).to_be_visible()
                 page.locator('.nav-button[data-tab="logs-view"]').click()
@@ -750,7 +751,10 @@ def main():
                 page.route("**/api/notifications",lambda route: route.fulfill(json=[
                     {"name":"测试 A","signed":False,"dm_enabled":True,"platform":"douyin","account":"1"},
                     {"name":"测试 B","provider":"dingtalk","signed":False,"dm_enabled":False,"platform":"","account":""}]))
-                page.locator('.nav-button[data-tab="notify-view"]').click()
+                expect(page.locator('.sidebar [data-tab="notify-view"]')).to_have_count(0)
+                page.get_by_role("group",name="设置分类").get_by_role("button",name="消息通知").click()
+                expect(page.locator(".sidebar [aria-current=page]")).to_have_text("系统设置")
+                expect(page.locator("#settings-tab-notifications")).to_have_attribute("aria-pressed","true")
                 expect(page.locator("#notify-feishu")).to_be_visible()
                 assert page.evaluate("""async()=>{const original=request;let n=0;request=async (...args)=>{if(args[0]==="/api/network"){n++;return {enabled:false,port:8001};}return original(...args);};try{await networkStatusTick();return n;}finally{request=original;}}""")==0
                 expect(page.locator("#targets input")).to_have_count(2)
@@ -775,6 +779,18 @@ def main():
                 page.locator("#notify-tab-feishu").click()
                 expect(page.locator("#targets input:checked")).to_have_count(1)
                 expect(page.locator("#notify-selection")).to_have_text("已选 1 / 2")
+                page.locator("#notify-name").fill("保留未保存设置")
+                page.locator('.nav-button[data-tab="logs-view"]').click()
+                expect(page.locator("#notify-feishu")).to_be_hidden()
+                assert not page.evaluate("visibleView('view-notify-view')")
+                page.go_back()
+                expect(page.locator("#notify-feishu")).to_be_visible()
+                expect(page.locator("#notify-name")).to_have_value("保留未保存设置")
+                expect(page.locator("#targets input:checked")).to_have_count(1)
+                page.go_forward()
+                expect(page.locator("#view-logs-view")).to_be_visible()
+                page.go_back()
+                expect(page.locator("#notify-feishu")).to_be_visible()
                 page.locator("#notify-select-none").click()
                 expect(page.locator("#notify-test")).to_be_disabled()
                 assert not any("/api/notifications/log" in u for u in initial_requests)
@@ -898,6 +914,7 @@ def main():
                 expect(page.locator("#comment-refresh")).to_be_visible()
                 page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
                     "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"},{"id":6,"platform":"douyin","name":"抖音测试账号"}],
+                    "douyin_comments":{"available":True,"enabled":True,"rows":[{"body":"重复评论预览，不应出现"}]},
                     "source_status":[{"platform":"douyin","state":"count_only"},{"platform":"xhs","state":"list_seen"}],
                     "unread_snapshots":[{"platform":"douyin","account_id":6,"account_name":"抖音测试账号","category":"unreadCount","count":4,"stamp":1760000000}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
@@ -910,7 +927,11 @@ def main():
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
                 expect(page.locator("#interaction-auto")).to_be_checked()
-                expect(page.locator("#interaction-sources")).to_contain_text("已收到未读计数响应，尚未见到通知明细")
+                expect(page.get_by_role("region",name="抖音作品评论",include_hidden=True)).to_have_count(0)
+                expect(page.locator("#view-interaction-view")).not_to_contain_text("重复评论预览")
+                expect(page.locator("#interaction-sources")).not_to_be_visible()
+                page.locator("#view-interaction-view summary").filter(has_text="接收状态").click()
+                expect(page.locator("#interaction-sources")).to_contain_text("仅有未读计数，尚无通知明细")
                 expect(page.locator("#interaction-unread")).to_contain_text("抖音 · 抖音测试账号")
                 expect(page.locator("#interaction-unread")).to_contain_text("全部未读")
                 expect(page.locator("#interaction-page")).to_have_text("第1页 / 1页 · 1条")
@@ -919,6 +940,10 @@ def main():
                 page.wait_for_function("!interactionPending")
                 expect(page.locator("#interaction-status")).to_contain_text("待处理 1")
                 row=page.locator("#interaction-rows tr").first
+                # The 390px view must read as message cards, not isolated characters
+                # squeezed into seven table columns; hidden headers still label desktop.
+                assert row.locator(".comment-content").bounding_box()["width"]>row.bounding_box()["width"]*0.83
+                expect(row.locator(".comment-actions button").first).to_be_visible()
                 page.locator("#interaction-select-page").check()
                 expect(page.locator("#interaction-selection")).to_have_text("已选1条")
                 expect(page.locator("#interaction-batch-done")).to_be_enabled()
@@ -935,12 +960,24 @@ def main():
                 expect(page.locator("#comment-draft-content")).to_have_value("本地回复草稿")
                 page.locator("#comment-draft-close").click()
                 # Each MediaHub top-level page must remain navigable at phone width.
-                for tab in ("account-list","work-list","inbox-view","interaction-view","comments-view","notify-view","logs-view","settings-view"):
+                for tab in ("account-list","work-list","inbox-view","interaction-view","comments-view","logs-view","settings-view"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator(f"#view-{tab}")).to_be_visible()
                     expect(page.locator(f'.nav-button[data-tab="{tab}"]')).to_have_attribute("aria-current","page")
                     page.screenshot(path=str(out/f"{tab}-mobile.png"),full_page=True)
                     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), f"{tab} mobile page overflows"
+                # Every old notification link opens the same embedded form after a fresh load.
+                base="http://127.0.0.1:"+str(server.server_address[1])
+                for suffix in ("?view=notify-view","#view-notify-view","#settings/notifications"):
+                    page.goto(base+"/"+suffix)
+                    expect(page.locator("#view-settings-view #view-notify-view")).to_be_visible()
+                    expect(page.locator("#settings-tab-notifications")).to_have_attribute("aria-pressed","true")
+                    expect(page.locator(".sidebar [aria-current=page]")).to_have_text("系统设置")
+                    expect(page.locator("#notify-feishu")).to_be_visible()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                # Simulate a caller with the old programmatic tab identifier.
+                page.evaluate("go('notify-view')")
+                expect(page.locator("#notify-feishu")).to_be_visible()
                 assert not errors, errors
                 browser.close()
         finally:
