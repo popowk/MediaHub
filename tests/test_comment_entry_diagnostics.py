@@ -108,3 +108,63 @@ class ManagementFrameTest(unittest.IsolatedAsyncioTestCase):
         child.locator("").evaluate_all.side_effect=[[0],[]]
         self.assertEqual(await open_management_work(page,"A",click),"changed")
         click.assert_not_awaited()
+
+class ManagementRecheckTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bound_and_stop_states(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from mediahub.channels_comment_patch import MANAGEMENT_ROUTE
+        page=SimpleNamespace(url=MANAGEMENT_ROUTE)
+        c=CommentCapture("private");c.entry_status="no_control"
+        with patch("mediahub.channels_comment_patch.open_comment_work_when_ready",new=AsyncMock(return_value="no_control")) as lookup:
+            for expected in (True,True,False):
+                self.assertEqual(await c.recheck_management_entry(page,"private",None),expected)
+            self.assertEqual(lookup.await_count,2)
+            self.assertEqual(c.summary()["management_rescans"],2)
+        for stop in ("ambiguous","changed","click_failed","scan_incomplete","unscoped","opened"):
+            c=CommentCapture("private");c.entry_status=stop
+            self.assertFalse(await c.recheck_management_entry(page,"private",None))
+        for restriction in ("restricted","verified","left_page"):
+            c=CommentCapture("private");c.entry_status="no_control"
+            if restriction=="restricted": c.hard_error="risk_http"
+            if restriction=="verified": c.verified=1
+            if restriction=="left_page": page=SimpleNamespace(url="https://example.org")
+            self.assertFalse(await c.recheck_management_entry(page,"private",None))
+
+    def test_management_scroll_stop_explains_exit_without_urls(self):
+        from types import SimpleNamespace
+        from mediahub.channels_comment_patch import MANAGEMENT_ROUTE
+        c=CommentCapture("private")
+        self.assertEqual(c.summary()["management_scroll_stop"],"not_observed")
+        p=SimpleNamespace(url=MANAGEMENT_ROUTE+"?objectId=private")
+        for n,reason in [(0,"scroll_budget"),(2,"no_new_rows")]:
+            c.finish_management_scroll(p,n)
+            self.assertEqual(c.summary()["management_scroll_stop"],reason)
+        p.url="https://channels.weixin.qq.com/other?private"
+        c.finish_management_scroll(p,0)
+        self.assertEqual(c.summary()["management_scroll_stop"],"route_changed")
+        self.assertNotIn("private",str(c.summary()))
+
+    async def test_complete_trusted_observation_to_export(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from urllib.error import HTTPError
+        from mediahub.channels_comment_patch import open_management_work, MANAGEMENT_ROUTE
+        from mediahub.catalog import upstream_error_reason
+        from mediahub.logs import log_issue_summary
+        import io,json
+        for count,expected in ((0,"管理页未识别到作品选项或评论按钮"),(4,"管理页有作品候选，未确认目标评论入口")):
+            main=ManagementFrameTest.frame([],MANAGEMENT_ROUTE,size=count)[0]
+            other=ManagementFrameTest.frame([0],"https://unrelated.example",size=88)[0]
+            c=CommentCapture("private");c.entry_status="no_control";c.management_rescanned=True
+            page=SimpleNamespace(url=MANAGEMENT_ROUTE,frames=[main,other])
+            self.assertEqual(await open_management_work(page,"private",AsyncMock(),c),"no_control")
+            self.assertEqual(c.summary()["option_peak"],count)
+            self.assertEqual(c.summary()["trusted_frame_peak"],1)
+            self.assertNotIn("private",str(c.summary()))
+            e=HTTPError("http://localhost",400,"",{},io.BytesIO(json.dumps({"detail":"抓评论失败:"+c.error()+" secret"}).encode()))
+            e.creatorhub_route="POST /api/account-works/999/comments/sync"
+            safe=upstream_error_reason(e);self.assertNotIn("secret",safe)
+            fault={"operation":"作品评论接收","platform":"shipinhao","http_status":400,"message":"CreatorHub 拒绝请求："+safe}
+            issues=log_issue_summary(["2026-12-18 10:52:26,000 ERROR failure "+json.dumps(fault,ensure_ascii=False)])["issues"]
+            self.assertEqual(issues[0]["reason"],"HTTP 400 · "+expected)

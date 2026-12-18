@@ -116,7 +116,7 @@ class PanelStore(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.01)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):await task
-        self.assertFalse(any(g["rows"] for g in self.probe.list(None,"douyin")["douyin_panels"]))
+        self.assertFalse(self.probe.list(None,"douyin")["douyin_panels"])  # navigation is not evidence of closure
 
 
 try:

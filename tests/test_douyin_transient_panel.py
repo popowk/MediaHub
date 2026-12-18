@@ -95,3 +95,46 @@ class CachedPanel(unittest.IsolatedAsyncioTestCase):
                             detach(context);await asyncio.sleep(.1)
                 finally:
                     await browser.close()
+
+    async def test_new_tab_after_idle_can_show_and_dismiss_cached_panel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"i.db";probe=InteractionProbe(path);probe.configure(True)
+            async with async_playwright() as pw:
+                engine=os.getenv("MEDIAHUB_TEST_CHROMIUM") or pw.chromium.executable_path
+                if not Path(engine).is_file():self.skipTest("optional: install Playwright Chromium")
+                browser=await pw.chromium.launch(executable_path=engine)
+                try:
+                    context=await browser.new_context(viewport={"width":1200,"height":760})
+                    urls=[]
+                    async def fixture(route):
+                        urls.append(route.request.url)
+                        html="""<aside style="width:320px"><div><b>互动消息</b> <span>全部消息</span></div>
+                        <ul><li><b>新标签账号</b><p>关注了你</p><time>今天</time></li></ul></aside>
+                        <script>setTimeout(()=>document.querySelector('aside').remove(),2300)</script>"""
+                        await route.fulfill(content_type="text/html; charset=utf-8",body=html)
+                    await context.route("**/*",fixture)
+                    with patch.dict(os.environ,{"MEDIAHUB_NOTIFICATION_DB":str(path)}):
+                        # Attach before any page exists; no platform network
+                        # event or periodic scan occurs during this short view.
+                        attach(context,SimpleNamespace(account_id=2,platform="douyin"))
+                        try:
+                            await asyncio.sleep(.06)
+                            page=await context.new_page()
+                            await page.goto("https://www.douyin.com/user/self")
+                            loop=asyncio.get_running_loop();until=loop.time()+3
+                            rec=None
+                            while loop.time()<until:
+                                with closing(sqlite3.connect(path)) as db:
+                                    rec=db.execute("select items from interaction_douyin_panel where account_id=2 and state='rows'").fetchone()
+                                if rec:break
+                                await asyncio.sleep(.04)
+                            self.assertTrue(rec)
+                            self.assertEqual(json.loads(rec[0])[0]["actor"],"新标签账号")
+                            self.assertEqual(urls,["https://www.douyin.com/user/self"])
+                            with closing(sqlite3.connect(path)) as db:
+                                for table in ("interaction_event","interaction_delivery"):
+                                    self.assertEqual(db.execute("select count(*) from "+table).fetchone()[0],0)
+                        finally:
+                            detach(context);await asyncio.sleep(.12)
+                finally:
+                    await browser.close()

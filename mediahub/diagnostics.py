@@ -337,7 +337,7 @@ def task_detail(logger,task,stage,**fields):
         ("native_status",("connected","reconnecting","unknown")),
         ("page_state",("no_notification_page","count_page_only","notification_state_unavailable","notification_list_empty","notification_rows_seen","notification_list_unverified")),
         ("interaction_open",("local_required","requested","authenticated","logged_out","verification","unconfirmed","invalid_request","upstream_unavailable","launch_failed")),
-        ("interaction_wake",("poll","socket_signal")),
+        ("interaction_wake",("poll","socket_signal","notification_navigation")),
         ("interaction_phase",("open","page","persist","automation")),
         ("interaction_auto",("ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error")),
         ("observation_origin",("historical_snapshot","current_observation")),

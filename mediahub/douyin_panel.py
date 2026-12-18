@@ -197,7 +197,67 @@ async def _wait_signal(wake,pages):
         await asyncio.gather(*pending,return_exceptions=True)
     return None
 
-async def observe(context,path,account,active,wake):
+class _NewTabWake:
+    """A new native page may render cached notices before the old 12 s poll."""
+    def __init__(self,context,wake,active):
+        self.context=context
+        self.wake=wake
+        self.active=active
+        self.priority=None
+        self.pending={}
+        if callable(getattr(context,"on",None)):
+            context.on("page",self.attach)
+            for page in list(context.pages)[-12:]:
+                self.attach(page,existing=True)
+
+    def attach(self,page,*,existing=False):
+        if not self.active() or page.is_closed():
+            return
+        if page_ok(page.url):
+            if not existing:
+                self.priority=page
+                self.wake.set()
+            return
+        # A newly created foreground tab often starts blank. Observe only
+        # readiness, not requests/content; discard after the first real load.
+        key=id(page)
+        if page.url!="about:blank" or key in self.pending or not callable(getattr(page,"on",None)):
+            return
+        if len(self.pending)>=12:
+            self.remove(next(iter(self.pending)))
+        def loaded(*_):
+            if page.url=="about:blank" and not page.is_closed():
+                return
+            self.remove(key)
+            if self.active() and not page.is_closed() and page_ok(page.url):
+                self.priority=page
+                self.wake.set()
+        def closed(*_):
+            self.remove(key)
+        self.pending[key]=(page,loaded,closed)
+        page.on("domcontentloaded",loaded)
+        page.on("close",closed)
+
+    def remove(self,key):
+        if (entry:=self.pending.pop(key,None)) is not None:
+            page,loaded,closed=entry
+            for event,handler in (("domcontentloaded",loaded),("close",closed)):
+                try:page.remove_listener(event,handler)
+                except Exception:pass
+
+    def close(self):
+        try:self.context.remove_listener("page",self.attach)
+        except Exception:pass
+        for key in list(self.pending):
+            self.remove(key)
+        self.priority=None
+
+def new_tab_wake(context,path,active,wake):
+    from .interaction_probe import capture_enabled
+    return _NewTabWake(context,wake,lambda:active() and capture_enabled(path))
+
+
+async def observe(context,path,account,active,wake,ready=None):
     from .interaction_probe import capture_enabled
     cursor=0
     priority=None
@@ -212,10 +272,13 @@ async def observe(context,path,account,active,wake):
                     # Bounded across busy accounts without starving later tabs.
                     batch=[pages[(cursor+i)%len(pages)] for i in range(min(4,len(pages)))]
                     cursor=(cursor+len(batch))%len(pages)
+                    if ready is not None and ready.priority is not None:
+                        priority,ready.priority=ready.priority,None
                     if priority in pages:
                         batch=[priority,*[p for p in batch if p is not priority]][:4]
                     priority=None
                     best=("closed",[])
+                    closed=0
                     rank={"closed":0,"unavailable":1,"incomplete":2,"unverified":3,"empty":4,"rows":5}
                     for page in batch:
                         start=page.url
@@ -227,11 +290,12 @@ async def observe(context,path,account,active,wake):
                         if page.is_closed() or page.url!=start or not page_ok(page.url) or not isinstance(seen,dict):
                             continue
                         state=seen.get("state")
+                        if state=="closed":closed+=1
                         if state in ("closed","unverified","empty","rows"):
                             watched.append(page)
                         if isinstance(state,str) and state in rank and rank[state]>rank[best[0]]:
                             best=(state,seen.get("rows",[]))
-                    if active() and (best[0]!="closed" or len(batch)==len(pages)):
+                    if active() and (best[0]!="closed" or closed==len(pages)):
                         store(path,account,*best)
         except (OSError,ValueError,RuntimeError,sqlite3.Error,AttributeError):
             pass

@@ -226,30 +226,36 @@ async def _trusted_frame(page,frame,depth=0):
                 pass
 
 
-async def _management_matches(page,target):
+async def _management_matches(page,target,probe=None):
     """The native management list can be hosted in a same-origin Wujie frame."""
     frames=list(page.frames)
     if len(frames)>12:
         return None
     matches=[]
     remaining=800
+    trusted=0
     for frame in frames:
         if not await _trusted_frame(page,frame):
             continue
+        trusted+=1
         loc=frame.locator(WORK_OPTION_SELECTOR)
         remaining-=await loc.count()
         if remaining<0:
             return None
         indexes=await loc.evaluate_all(WORK_OPTION_MATCH,target)
         matches.extend((frame,i) for i in indexes)
+    # Capture only counts from a complete scan of the expected route. A changed
+    # page, untrusted frame or interrupted scan isn't evidence of zero options.
+    if probe is not None and trusted and on_management_page(page.url):
+        probe.record_management_options(trusted,800-remaining)
     return matches
 
-async def open_management_work(page,target,click):
+async def open_management_work(page,target,click,probe=None):
     """Select only a unique, independently identified work option in the confirmed UI."""
     if not scalar(target) or not on_management_page(page.url):
         return "missing"
     try:
-        matches=await _management_matches(page,target)
+        matches=await _management_matches(page,target,probe)
         if matches is None:
             return "scan_incomplete"
         if len(matches)!=1:
@@ -270,10 +276,10 @@ async def open_management_work(page,target,click):
     except Exception:
         return "click_failed"
 
-async def open_comment_work_when_ready(page,target,click):
+async def open_comment_work_when_ready(page,target,click,probe=None):
     status=await open_scoped_entry_when_ready(page,target,click)
     if status in ("no_control","unscoped","identity_mismatch","missing") and on_management_page(page.url):
-        work_status=await open_management_work(page,target,click)
+        work_status=await open_management_work(page,target,click,probe)
         if work_status not in ("no_control","missing"):
             return work_status
     return status
@@ -291,6 +297,32 @@ class CommentCapture:
         self.hard_error=""
         self.entry_status=""
         self.management_rescanned=False
+        self.management_rescans=0
+        self.option_peak=None
+        self.trusted_frame_peak=0
+        self.management_scroll_stop="not_observed"
+
+    def finish_management_scroll(self,page,stagnant):
+        self.management_scroll_stop=("restricted" if self.hard_error else
+                                     "verified_response" if self.verified else
+                                     "route_changed" if not on_management_page(page.url) else
+                                     "no_new_rows" if stagnant>=2 else "scroll_budget")
+
+    def record_management_options(self,frames,options):
+        self.trusted_frame_peak=max(self.trusted_frame_peak,frames)
+        self.option_peak=max(self.option_peak or 0,options)
+
+    async def recheck_management_entry(self,page,target,click):
+        # Use ONLY the already-budgeted management-page scrolls. Stop on
+        # ambiguity, a failed click, changed scope, or any verified response.
+        if (self.management_rescans>=2 or self.hard_error or self.verified or
+                self.entry_status not in ("no_control","missing","identity_mismatch") or
+                not on_management_page(page.url)):
+            return False
+        self.management_rescanned=True
+        self.management_rescans+=1
+        self.record_entry(await open_comment_work_when_ready(page,target,click,self))
+        return True
 
     @staticmethod
     def matches(url):
@@ -387,6 +419,9 @@ class CommentCapture:
         if self.entry_status=="opened":
             return "视频号已打开目标评论入口但未捕获评论响应"
         if self.entry_status=="no_control" and self.management_rescanned:
+            if self.option_peak is not None:
+                return ("视频号评论管理页复查：有带作品标识的候选，未确认目标入口" if self.option_peak else
+                        "视频号评论管理页复查：未识别到带作品标识的选项或可见评论按钮")
             return "视频号评论管理页滚动后仍无可见评论入口"
         entry_errors={
             "missing":"视频号评论入口未确认",
@@ -406,7 +441,9 @@ class CommentCapture:
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
                 "overflow":self.overflow,"restricted":bool(self.hard_error),
-                "entry":self.entry_status or "not_attempted","management_rescanned":self.management_rescanned}
+                "entry":self.entry_status or "not_attempted","management_rescanned":self.management_rescanned,
+                "management_rescans":self.management_rescans,"option_peak":self.option_peak,
+                "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
 
 EDITS=(( "    collected: Dict[str, dict] = {}\n    error = \"\"\n    api_seen: list = []\n    comment_resp_seen = 0\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n\n    async def on_response(resp):\n        nonlocal comment_resp_seen\n        url = resp.url\n        _record_api_seen(api_seen, url, resp.status)\n        if COMMENT_API not in url and FINDER_COMMENT_API not in url:\n            return\n        comment_resp_seen += 1\n        try:\n            data = await resp.json()\n        except Exception:\n            return\n        for c in _dig_comments(data):\n            if not isinstance(c, dict):\n                continue\n            row_oid = str(_rf(c, \"objectId\", \"exportId\", default=\"\") or \"\")\n            if row_oid and object_id and row_oid != str(object_id):\n                continue\n            cid = str(_rf(c, \"commentId\", \"comment_id\", \"id\", default=\"\") or \"\")\n            if cid:\n                collected[cid] = c\n\n    page.on(\"response\", on_response)\n    try:\n        candidate_urls = (\n            f\"{COMMENT_MGMT_URL}?objectId={object_id}\",\n            f\"{POST_LIST_URL}?objectId={object_id}\",\n        )\n        for nav_url in candidate_urls:\n            await page.goto(nav_url, wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if not collected:\n                await _click_in_frames(page, _OPEN_COMMENT_DRAWER_SEL, timeout=2500)\n                await human_wait(page, settle_ms)\n            stagnant = 0\n            for _ in range(max_scrolls):\n                before = len(collected)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                if len(collected) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if collected:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {e!r}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not collected and not error and comment_resp_seen == 0:\n        error = \"未拦截到评论响应(若需采集公开作品评论及全量二级回复，请连接桌面微信 Finder CDP 协议通道)\"\n        _log.debug(\"视频号评论未命中 object_id=%s api_seen(%d)=%s\", object_id, len(api_seen), api_seen[:40])\n    new = [c for cid, c in collected.items() if cid not in known_cids]\n    return new, error", "    from mediahub.channels_comment_patch import CommentCapture\n    from urllib.parse import urlencode\n    capture = CommentCapture(object_id)\n    error = \"\"\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n    pending = set()\n\n    async def read_response(resp):\n        try:\n            payload = await resp.json() if resp.status == 200 else None\n        except Exception:\n            payload = None\n        try:\n            body = resp.request.post_data\n        except Exception:\n            body = None\n        capture.ingest(resp.url, resp.status, body, payload)\n\n    def on_response(resp):\n        if not capture.matches(resp.url):\n            return\n        if len(pending) >= 32:\n            capture.overflow = True\n            return\n        task = asyncio.create_task(read_response(resp))\n        pending.add(task)\n        task.add_done_callback(pending.discard)\n\n    async def drain():\n        if pending:\n            done, waiting = await asyncio.wait(tuple(pending), timeout=3)\n            for task in done:\n                with suppress(Exception):\n                    task.result()\n            for task in waiting:\n                task.cancel()\n            if waiting:\n                capture.overflow = True\n                await asyncio.gather(*waiting, return_exceptions=True)\n\n    page.on(\"response\", on_response)\n    try:\n        # Open only known native views. A query parameter alone does not prove\n        # the UI honored the selected work; each response must prove scope.\n        query = urlencode({\"objectId\": str(object_id)})\n        for route in (COMMENT_MGMT_URL, *POST_LIST_URLS):\n            await page.goto(f\"{route}?{query}\", wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            await drain()\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if capture.hard_error:\n                break\n            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue\n            stagnant = 0\n            for _ in range(min(max_scrolls, 6)):\n                before = len(capture.rows)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                await drain()\n                if capture.hard_error:\n                    break\n                if len(capture.rows) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if capture.verified or capture.hard_error:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {type(e).__name__}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await drain()\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not error:\n        error = capture.error()\n    _log.info(\"视频号评论读取诊断 %s\", capture.summary())\n    new = [c for cid, c in capture.rows.items() if cid not in known_cids]\n    return new, error" ),)
 
@@ -452,6 +489,22 @@ RENDER_EDITS=((
                 if len(capture.rows) == before:""",
 ),)
 
+# Keep the exact #194 deployed stage above for upgrades. The original loop
+# already scrolls twice when rows have not changed, but only the first render
+# was checked for a late work control. Reuse both scroll observations.
+SECOND_RENDER_EDITS=((
+    RENDER_EDITS[1][1].split('                    if capture.entry_status=="opened":')[0],
+    """                if route==MANAGEMENT_ROUTE and await capture.recheck_management_entry(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator):
+""",
+),(
+    "            if capture.verified or capture.hard_error:\n                break",
+    """            if route==MANAGEMENT_ROUTE:
+                capture.finish_management_scroll(page,stagnant)
+            if capture.verified or capture.hard_error:
+                break""",
+),)
+
 # Releases #132 and #142 installed the same two call sites before the
 # readiness retry was introduced. Keep that exact stage in the replay chain:
 # upgrading must still reverse to the pinned blob and replay byte-for-byte.
@@ -460,7 +513,7 @@ LEGACY_ENTRY_EDITS=tuple((before,after.replace("open_scoped_entry_when_ready","o
 READY_EDITS=tuple((legacy,ready) for (_,legacy),(_,ready) in zip(LEGACY_ENTRY_EDITS,ENTRY_EDITS))
 
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

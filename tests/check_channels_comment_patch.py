@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 import os
 from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready,open_management_work,MANAGEMENT_ROUTE
-from mediahub.channels_comment_patch import ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, repair
+from mediahub.channels_comment_patch import ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, RENDER_EDITS, repair
 from mediahub.source_patch import blob_sha, transform_staged
 from tempfile import TemporaryDirectory
 import asyncio
@@ -34,7 +34,8 @@ legacy=early.replace(b"open_scoped_entry_when_ready",b"open_scoped_entry")
 assert blob_sha(legacy)== "d5f4960b239dd99bc3f00b16140fae2f58ecf9b3"
 prior,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
 released704,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
-for source in (legacy,early,prior,released704):
+released706,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
+for source in (legacy,early,prior,released704,released706):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -49,7 +50,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-async def exercise_patched_entry(browser,source,*,expect_rows):
+async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1):
     from contextlib import suppress
     import logging
     imports={"asyncio":asyncio,"suppress":suppress,"_log":logging.getLogger(__name__),
@@ -75,7 +76,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows):
     async def wait(*_): await asyncio.sleep(.05)
     async def scroll(p,delta):
         scrolls.append(delta)
-        if len(scrolls)==1: await p.evaluate("loaded()")
+        if len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE: await p.evaluate("loaded()")
     async def click(loc,**kwargs):
         clicks.append(await loc.inner_text())
         await loc.click()
@@ -85,13 +86,13 @@ async def exercise_patched_entry(browser,source,*,expect_rows):
                    _close_channels_page=close)
     code=source.decode(); start=code.index('async def fetch_channels_comments(')
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
-    rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=1)
+    rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
     if not expect_rows:
-        assert rows==[] and "未找到可见评论按钮" in err,(rows,err)
+        assert rows==[] and any(label in err for label in ("未找到可见评论按钮","滚动后仍无可见评论入口")),(rows,err)
         assert not clicks and not any('/cgi-bin/' in url for url in calls)
         return
     assert not err and rows==[{"commentId":"c1"}],(rows,err)
-    assert clicks==["评论管理"] and len(scrolls)==1
+    assert clicks==["评论管理"] and len(scrolls)==appear_after
     assert len([u for u in calls if '/cgi-bin/' in u])==1
     assert not any('/platform/post/list' in u for u in calls)
 
@@ -209,5 +210,9 @@ async def check_entry():
         # click produces a first-party response scoped to this exact work.
         await exercise_patched_entry(browser,released704,expect_rows=False)
         await exercise_patched_entry(browser,fixed,expect_rows=True)
+        # Prior release checked only after scroll one; the second pre-existing
+        # scroll could render the correct control without ever checking it.
+        await exercise_patched_entry(browser,released706,expect_rows=False,appear_after=2)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await browser.close()
 asyncio.run(check_entry())
