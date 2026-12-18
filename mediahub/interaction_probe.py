@@ -718,7 +718,7 @@ class InteractionProbe:
                 FROM interaction_resident_status r JOIN active_interaction_accounts a
                   ON a.platform='xhs' AND a.account_id=r.account_id
                 WHERE r.stamp>=? AND (?='' OR CAST(r.account_id AS TEXT)=?)
-                ORDER BY r.stamp DESC LIMIT 300""",(int(time.time())-180,account,account))] if (enabled and enabled[0] and platform in ("","xhs")) else []
+                ORDER BY r.stamp DESC LIMIT 300""",(max(int(time.time())-180,self.diagnostics_started_at),account,account))] if (enabled and enabled[0] and platform in ("","xhs")) else []
             failures=dict(db.execute("""SELECT f.account_id,f.stamp FROM interaction_douyin_failure f
                 JOIN active_interaction_accounts a ON a.platform='douyin' AND a.account_id=f.account_id
                 WHERE f.stamp>=? AND (?='' OR CAST(f.account_id AS TEXT)=?)""",
@@ -739,6 +739,12 @@ class InteractionProbe:
             snapshots=[u for u in unread if u["platform"]==name]
             if candidates:
                 cached_only=False
+                if name=="xhs" and receiving:
+                    # Keep history in the tables, but never present yesterday's
+                    # list / badge as evidence that reception is working now.
+                    fresh=max(self.diagnostics_started_at,int(time.time())-360)
+                    scoped=[o for o in scoped if o["stamp"]>=fresh]
+                    snapshots=[u for u in snapshots if u["stamp"]>=fresh]
                 if name=="douyin" and receiving:
                     # Retained account snapshots are useful below, but cannot
                     # stand in for this process receiving a live notification.
@@ -1003,7 +1009,7 @@ def capture_enabled(path):
 
 RESIDENT_STATES={"no_notification_page","count_page_only","notification_state_unavailable",
                  "notification_list_empty","notification_list_unverified","notification_rows_seen"}
-RESIDENT_WAKES={"poll","socket_signal"}
+RESIDENT_WAKES={"poll","socket_signal","notification_navigation"}
 
 
 EVIDENCE_FIELDS=("tabs_live","tabs_notification","tabs_explore","tabs_auth_route","tabs_other_xhs",
@@ -1093,6 +1099,23 @@ def resident_pages(context):
     return sorted(eligible,key=lambda page:not notification_page(page.url))[:12]
 
 
+def resident_watch_pages(context):
+    """Observe main-frame transitions without ever sampling unrelated pages."""
+    pages=resident_pages(context)
+    for page in reversed(context.pages):
+        if len(pages)>=12:
+            break
+        if page in pages or page in XHS_AUTOMATED_PAGES:
+            continue
+        try:
+            if not page.is_closed() and (page.url=="about:blank" or
+                    (urlsplit(page.url).netloc=="www.xiaohongshu.com" and page_kind(page.url)=="other_xhs")):
+                pages.append(page)
+        except (AttributeError,ValueError,TypeError):
+            continue
+    return pages
+
+
 class ResidentSignal:
     """Observe only already-open first-party connections; never send frames."""
     def __init__(self,path,active):
@@ -1100,29 +1123,43 @@ class ResidentSignal:
         self.active=active
         self.event=asyncio.Event()
         self.last_hint=-float("inf")
+        self.reason="poll"
         self.signals=0
         self.pages={}
         self.sockets={}
 
+    def wake(self,page,reason):
+        # The event is just a local re-read hint; never load, focus, reload
+        # or click a site page. A new document may not have a socket at all.
+        now=time.monotonic()
+        if (not self.active() or page in XHS_AUTOMATED_PAGES or
+                not notification_page(page.url) or now-self.last_hint<5 or not capture_enabled(self.path)):
+            return
+        self.last_hint=now
+        self.reason=reason
+        if reason=="socket_signal":
+            self.signals=min(1000000,self.signals+1)
+        self.event.set()
+
+    def opened(self,page):
+        self.attach_page(page)
+        self.wake(page,"notification_navigation")
+
     def attach_page(self,page):
         if page in self.pages or len(self.pages)>=12:
             return
+        def navigated(frame):
+            if frame is page.main_frame:
+                self.wake(page,"notification_navigation")
         def socket_seen(socket):
             # Explore can open the same site socket before client-side navigation
             # to the notification tab. A frame still wakes only that exact tab.
-            if not self.active() or not count_page(page.url) or not notification_socket(getattr(socket,"url",None)):
+            if not self.active() or page in XHS_AUTOMATED_PAGES or not count_page(page.url) or not notification_socket(getattr(socket,"url",None)):
                 return
             if socket in self.sockets or len(self.sockets)>=24:
                 return
             def frame(*_):
-                now=time.monotonic()
-                if not self.active() or not notification_page(page.url) or now-self.last_hint<5:
-                    return
-                if not capture_enabled(self.path):
-                    return
-                self.last_hint=now
-                self.signals=min(1000000,self.signals+1)
-                self.event.set()
+                self.wake(page,"socket_signal")
             def closed(*_):
                 self.remove_socket(socket)
             socket.on("framereceived",frame)
@@ -1132,7 +1169,8 @@ class ResidentSignal:
             self.remove_page(page)
         page.on("websocket",socket_seen)
         page.on("close",closed)
-        self.pages[page]=(socket_seen,closed)
+        page.on("framenavigated",navigated)
+        self.pages[page]=(socket_seen,closed,navigated)
 
     def refresh_pages(self,pages):
         desired=set(pages)
@@ -1161,6 +1199,7 @@ class ResidentSignal:
         if handlers:
             self.remove(page,"websocket",handlers[0])
             self.remove(page,"close",handlers[1])
+            self.remove(page,"framenavigated",handlers[2])
         for socket,values in list(self.sockets.items()):
             if values[0] is page:
                 self.remove_socket(socket)
@@ -1355,6 +1394,7 @@ def attach(context,identity):
         resident_task=None
         signal=None
         panel_wake=None
+        panel_tabs=None
         def is_active():
             return active
         async def resident_loop():
@@ -1362,9 +1402,13 @@ def attach(context,identity):
             reason="poll"
             while active:
                 try:
-                    signal.refresh_pages(resident_pages(context))
+                    signal.refresh_pages(resident_watch_pages(context))
                     evidence={}
                     result=await sample_resident(context,path,account,is_active,seen,evidence)
+                    if reason=="notification_navigation" and result and result[0]=="notification_state_unavailable":
+                        await asyncio.sleep(1)
+                        evidence={}
+                        result=await sample_resident(context,path,account,is_active,seen,evidence)
                     if active and result is not None:
                         save_resident_status(path,account,result[0],reason,result[1],signal.signals,len(signal.sockets),evidence)
                 except Exception:
@@ -1375,7 +1419,7 @@ def attach(context,identity):
                     reason="poll"
                 else:
                     signal.event.clear()
-                    reason="socket_signal"
+                    reason=signal.reason
                     # Page state often updates shortly after its own frame.
                     await asyncio.sleep(.6)
         # Restrict the source to native top-level first-party pages in this
@@ -1486,9 +1530,10 @@ def attach(context,identity):
             if resident_task is not None:
                 resident_task.cancel()
             if signal is not None:
-                signal.remove(context,"page",signal.attach_page)
+                signal.remove(context,"page",signal.opened)
                 signal.close()
             if platform=="douyin":
+                if panel_tabs is not None:panel_tabs.close()
                 ResidentSignal.remove(context,"requestfailed",failed_request)
             for event,handler in (("response",receive),("close",close)):
                 try:
@@ -1503,11 +1548,12 @@ def attach(context,identity):
             if hasattr(context,"pages"):
                 loop=asyncio.get_running_loop()
                 panel_wake=asyncio.Event()
-                resident_task=loop.create_task(douyin_panel.observe(context,path,account,is_active,panel_wake))
+                panel_tabs=douyin_panel.new_tab_wake(context,path,is_active,panel_wake)
+                resident_task=loop.create_task(douyin_panel.observe(context,path,account,is_active,panel_wake,panel_tabs))
         if platform=="xhs":
             signal=ResidentSignal(path,is_active)
-            context.on("page",signal.attach_page)
-            signal.refresh_pages(resident_pages(context))
+            context.on("page",signal.opened)
+            signal.refresh_pages(resident_watch_pages(context))
             resident_task=asyncio.create_task(resident_loop())
     except Exception:
         # Diagnostic observer failure never affects the platform workflow.
