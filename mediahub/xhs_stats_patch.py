@@ -594,7 +594,8 @@ MANAGER_TRAFFIC_EDITS = {
 
 def all_edits(relative, expected=None):
     base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ()))
+    from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ()))
 
 
 
@@ -1002,7 +1003,7 @@ def merge_creator_note(previous, current):
 # Read visible, explicitly labelled counts only inside a row/card linked to a
 # known note ID. Do not scrape unlabeled icons, unrelated totals or page text.
 _CREATOR_VISIBLE_JS = r"""ids => {
- const wanted=new Set(ids), out=[];
+ const wanted=new Set(ids), out=new Map();
  const selector="a[href],[data-note-id]";
  const links=[...document.querySelectorAll(selector)];
  const noteId=a=>{
@@ -1019,11 +1020,14 @@ _CREATOR_VISIBLE_JS = r"""ids => {
  };
  for(const link of links){
    const id=noteId(link);if(!wanted.has(id)||!link.getClientRects().length)continue;
-   let node=link.hasAttribute("data-note-id")?link:link.parentElement;
+   if(getComputedStyle(link).visibility!=="visible")continue;
+   if(!out.has(id))out.set(id,{noteId:id});
+   const tableRow=link.closest("tr");
+   let node=tableRow||(link.hasAttribute("data-note-id")?link:link.parentElement);
    for(let depth=0;node&&depth<5;depth++,node=node.parentElement){
      if(["TABLE","TBODY","BODY","HTML"].includes(node.tagName))break;
      const text=node.innerText||"";
-     if(!text||text.length>1500)break;
+     if(!text.trim()||text.length>1500)break;
      const seen=new Set([node,...node.querySelectorAll(selector)].map(noteId).filter(Boolean));
      if(seen.size!==1||!seen.has(id))break;
      const values={};
@@ -1034,7 +1038,9 @@ _CREATOR_VISIBLE_JS = r"""ids => {
        [...header.cells,...node.cells].every(c=>c.rowSpan===1&&c.colSpan===1&&c.getClientRects().length);
      for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
        const pattern=new RegExp("(?:^|\\s)(?:"+label+")\\s*[：:]?\\s*([0-9][0-9,.]*[万亿千wW]?\\+?)(?=$|\\s)","g");
-       const found=[...text.matchAll(pattern)].map(m=>m[1]);
+       // In a table a title or another column can literally contain "播放量 999".
+       // Only a unique aligned header establishes the meaning of a table cell.
+       const found=table?[]:[...text.matchAll(pattern)].map(m=>m[1]);
        if(found.length===1)values[key]=found[0];
        if(!found.length&&aligned){
          const columns=[...header.cells].filter(c=>new RegExp("^(?:"+label+")$").test(c.innerText.trim()));
@@ -1044,10 +1050,10 @@ _CREATOR_VISIBLE_JS = r"""ids => {
          }
        }
      }
-     if(Object.keys(values).length){out.push({noteId:id,...values});break;}
+     if(Object.keys(values).length){out.set(id,{...out.get(id),...values});break;}
    }
  }
- return out.slice(0,ids.length);
+ return Array.from(out.values());
 }"""
 
 
@@ -1074,16 +1080,19 @@ async def read_visible_creator_metrics(page,collected):
         return
     if not is_creator_manager(page) or not isinstance(rows,list):
         return
+    seen=set()
     for row in rows:
         ident=note_id(row)
         if ident not in missing:
             continue
         # Native explicit values, including zero, take priority over UI.
+        seen.add(ident)
         current=collected[ident]
         visible=note_metrics(row)
         native=note_metrics(current)
         if any(k not in native for k in visible):
             collected[ident]=merge_creator_note(row,current)
+    return len(seen)
 
 
 async def read_xhs_own_works(public_fetch,creator_fetch,browser,identity,*,creator_login,

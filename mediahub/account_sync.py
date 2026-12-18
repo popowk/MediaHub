@@ -20,6 +20,11 @@ def failure_reason(task,platform):
     # Return fixed descriptions only; upstream errors may contain URLs or secrets.
     raw=task.get("error")
     error=raw.lower()[:2000] if isinstance(raw,str) else ""
+    if platform=="kuaishou":
+        from .ks_work_feed import ERRORS
+        for code,label in ERRORS.items():
+            if code in error:
+                return label
     if "missing_uid" in error or "缺自身 uid" in error or "刷新资料" in error:
         return "未取得本人主页 ID，请在 CreatorHub 刷新账号资料后重试"
     if "logged_out" in error or "登录态失效" in error or "登录态已失效" in error:
@@ -44,6 +49,9 @@ def failure_reason(task,platform):
     return "上游作品同步失败，具体原因未能安全识别，请查看 CreatorHub 对应任务日志"
 
 def work_failure_code(detail):
+    from .ks_work_feed import ERRORS
+    for code,label in ERRORS.items():
+        if detail==label:return code
     for prefix,code in (
         ("未取得本人主页 ID","missing_identity"),
         ("快手主站读取登录态失效","auth_required"),
@@ -94,6 +102,9 @@ def xhs_traffic_detail(value):
             code=value.get(http)
             if type(code) is int and 100<=code<=599:
                 suffix+=f" ({code})"
+    visible=value.get("visible_ids")
+    if value.get("list_status")=="absent" and type(visible) is int and 0<=visible<=100000:
+        suffix+=f"；页面匹配本人作品 {visible} 条；未发起额外详情请求"
     if reason=="creator_no_notes" and isinstance(value.get("list_status"),str) and value["list_status"] in LIST_STATUS:
         reason=None
     if not value.get("detail_status") and type(value.get("detail_explicit_counts")) is int and value["detail_explicit_counts"]>0:
@@ -231,7 +242,7 @@ class AccountSync:
                             ("traffic_impressions","impressions"),("traffic_saved_notes","saved_notes"),
                             ("traffic_list_status","list_status"),("traffic_detail_status","detail_status"),
                             ("traffic_list_http","list_http"),("traffic_detail_http","detail_http"),
-                            ("traffic_matched_notes","matched_notes"),("traffic_visible_notes","visible_notes"),
+                            ("traffic_matched_notes","matched_notes"),("traffic_visible_notes","visible_notes"),("traffic_visible_ids","visible_ids"),
                             ("traffic_save_status","save_status"),("traffic_reason","reason"))}
                             if isinstance(traffic,dict) else {}))
                     if isinstance(traffic,dict):

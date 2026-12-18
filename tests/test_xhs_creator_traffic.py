@@ -53,7 +53,7 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         self.page = Mock()
         self.page.get_by_role.return_value.first.is_visible = AsyncMock(return_value=False)
 
-    async def run_read(self, *replies, own_ids=(OWN,), redirected=None, creator_login=False):
+    async def run_read(self, *replies, own_ids=(OWN,), redirected=None, creator_login=False, late_response=None):
         async def goto(url, **kwargs):
             self.page.url = redirected or url
             for r in replies:
@@ -61,6 +61,8 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
 
         async def evaluate(js, value):
             if isinstance(value, list):
+                if late_response is not None:
+                    self.page.enqueue(late_response)
                 return self.visible
             self.requested.append(value)
             return self.result
@@ -78,22 +80,47 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.page.goto.call_args.args[0], HOST+"/new/note-manager")
         return out
 
-    async def test_public_170_without_native_list_uses_one_confirmed_id_and_rotates(self):
+    async def test_native_list_uses_one_confirmed_id_and_rotates(self):
         ids = tuple(f"{i:024x}" for i in range(170))
         self.result["body"] = json.dumps(detail(ids[0], play_count=0, view_count=4, impl_count=29))
-        rows, err, used = await self.run_read(own_ids=ids)
+        listing=response({'data':{'notes':[{'noteId':i} for i in ids]}})
+        rows, err, used = await self.run_read(listing,own_ids=ids)
         self.assertEqual((len(rows), err, used), (170, "", True))
         self.assertEqual(self.requested, [DETAIL+ids[0]])
         self.assertEqual(list(self.observed), [ids[0]])
         self.assertEqual(self.observed[ids[0]][1], {"plays":0,"reads":4,"impressions":29})
-        self.assertEqual(self.diagnostic["list_status"], "absent")
+        self.assertEqual(self.diagnostic["list_status"], "matched")
         self.assertEqual(self.diagnostic["detail_status"], "explicit_counts")
         self.assertEqual(self.diagnostic["reason"], "play_observed")
         self.observed, self.diagnostic = {}, {}
-        await self.run_read(own_ids=ids)
+        await self.run_read(listing,own_ids=ids)
         self.assertEqual(self.requested, [DETAIL+ids[0], DETAIL+ids[1]])
         self.assertEqual(self.diagnostic["detail_status"], "id_mismatch")
         self.assertFalse(self.observed)
+
+    async def test_171_public_ids_without_creator_list_never_probe_for_missing_detail(self):
+        ids=tuple(f"{i:024x}" for i in range(171))
+        self.result={"status":406}  # old fallback would have produced this
+        rows,err,used=await self.run_read(own_ids=ids)
+        self.assertEqual((len(rows),err,used),(171,"",False))
+        self.assertEqual(self.requested,[])
+        self.assertEqual(self.observed,{})
+        self.assertFalse(any("play_count" in row for row in rows))
+        self.assertEqual((self.diagnostic["list_status"],self.diagnostic["visible_ids"]),("absent",0))
+
+    async def test_native_detail_arriving_during_dom_read_is_not_lost_without_a_list(self):
+        late=response(detail(OWN,videoPlayCount=7,view_count=12),DETAIL+OWN)
+        rows,err,used=await self.run_read(late_response=late)
+        self.assertEqual((self.requested,err,used),([],"",True))
+        self.assertEqual((self.diagnostic["matched_notes"],self.diagnostic["list_status"]),(0,"absent"))
+        self.assertEqual((rows[0]["play_count"],self.observed[OWN][1]),(7,{"plays":7,"reads":12}))
+
+    async def test_passive_406_does_not_request_again_or_discard_verified_visible_zero(self):
+        self.visible=[{"noteId":OWN,"playCount":0}]
+        rows,err,used=await self.run_read(response({},DETAIL+OWN,status=406))
+        self.assertEqual((self.requested,err,used),([],"",True))
+        self.assertEqual((self.diagnostic["detail_http"],self.diagnostic["detail_status"]),(406,"http_error"))
+        self.assertEqual((rows[0]["play_count"],self.observed[OWN][1]),(0,{"plays":0}))
 
     async def test_visible_and_passive_counts_do_not_require_list_or_foreign_probe(self):
         self.visible = [{"noteId":OWN,"playCount":5},{"noteId":OTHER,"playCount":600}]
@@ -150,7 +177,7 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_detail_read_or_exposure_is_not_playback(self):
         self.result["body"] = json.dumps(detail(OWN, view_count=4, impl_count=29))
-        await self.run_read()
+        await self.run_read(response({"data":{"notes":[{"id":OWN}]}}))
         self.assertEqual(self.observed[OWN][1], {"reads":4, "impressions":29})
         self.assertEqual(self.diagnostic["reason"], "read_observed")
 
@@ -161,11 +188,24 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 self.requested, self.diagnostic = [], {}
                 self.result = {"status":status,"body":body}
-                await self.run_read()
+                await self.run_read(response({"data":{"notes":[{"id":OWN}]}}))
                 self.assertEqual(self.requested,[DETAIL+OWN])
                 self.assertEqual(self.diagnostic["detail_status"], verdict)
                 self.assertFalse(self.observed)
                 self.assertNotIn("secret",str(self.diagnostic))
+
+    def test_export_summary_distinguishes_406_from_no_visible_id_and_no_labelled_value(self):
+        from mediahub.xhs_traffic_status import traffic_issue
+        previous={"traffic_reason":"creator_no_notes","traffic_detail_status":"http_error","traffic_detail_http":406}
+        self.assertIn("406",traffic_issue(previous))
+        for count,phrase in ((0,"页面未匹配本人作品"),(3,"没有可确认流量指标")):
+            logger=Mock()
+            task_detail(logger,"work_sync","finished",platform="xhs",traffic_list_status="absent",
+                        traffic_reason="creator_no_notes",traffic_visible_ids=count,raw_url="redacted.invalid")
+            fmt,value=logger.info.call_args.args
+            self.assertNotIn("redacted",value)
+            self.assertEqual(json.loads(value)["traffic_visible_ids"],count)
+            self.assertIn(phrase,traffic_issue(json.loads(value)))
 
     def test_allowlisted_diagnostics_and_summary_keep_legacy_but_not_recovered_issues(self):
         lines = []

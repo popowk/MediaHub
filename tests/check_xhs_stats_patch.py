@@ -160,6 +160,8 @@ def main(root):
         assert all(value=="applied" for value in results.values()),results
         again=repair_xhs_stats(base)
         assert all(value=="already_fixed" for value in again.values()),again
+    from check_ks_work_feed import verify as verify_ks_works
+    verify_ks_works(root)
     print("CreatorHub XHS follower parsing, daily snapshots and Creator Center traffic enrichment verified")
 
 if __name__=="__main__":

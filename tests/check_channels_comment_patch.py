@@ -1,7 +1,8 @@
 from pathlib import Path
 import sys
+import os
 from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready,open_management_work,MANAGEMENT_ROUTE
-from mediahub.channels_comment_patch import ENTRY_EDITS, ENTRY_RESULT_EDITS, repair
+from mediahub.channels_comment_patch import ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, repair
 from mediahub.source_patch import blob_sha, transform_staged
 from tempfile import TemporaryDirectory
 import asyncio
@@ -32,7 +33,8 @@ early,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS),PATH)
 legacy=early.replace(b"open_scoped_entry_when_ready",b"open_scoped_entry")
 assert blob_sha(legacy)== "d5f4960b239dd99bc3f00b16140fae2f58ecf9b3"
 prior,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
-for source in (legacy,early,prior):
+released704,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
+for source in (legacy,early,prior,released704):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -47,11 +49,59 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
+async def exercise_patched_entry(browser,source,*,expect_rows):
+    from contextlib import suppress
+    import logging
+    imports={"asyncio":asyncio,"suppress":suppress,"_log":logging.getLogger(__name__),
+             "_is_login_url":lambda _:False,"_is_target_closed_error":lambda _:False,
+             "POST_LIST_URLS":("https://channels.weixin.qq.com/platform/post/list",)}
+    page=await browser.new_page()
+    obj="local-test-work"
+    body="""<meta charset="utf-8"><main id="list"></main><script>
+      function loaded(){
+        document.querySelector('#list').innerHTML='<ul><li data-object-id="local-test-work">评论管理</li></ul>';
+        const li=document.querySelector('li');
+        li.onclick=()=>fetch('/cgi-bin/mmfinderassistant-bin/comment/list?objectId=local-test-work')
+      }
+    </script>"""
+    calls=[]; scrolls=[]; clicks=[]
+    async def route(req):
+        calls.append(req.request.url)
+        if '/cgi-bin/' in req.request.url:
+            await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
+        else:
+            await req.fulfill(status=200,content_type="text/html",body=body)
+    await page.route("**/*",route)
+    async def wait(*_): await asyncio.sleep(.05)
+    async def scroll(p,delta):
+        scrolls.append(delta)
+        if len(scrolls)==1: await p.evaluate("loaded()")
+    async def click(loc,**kwargs):
+        clicks.append(await loc.inner_text())
+        await loc.click()
+    async def create(*_): return page
+    async def close(*_): await page.close()
+    imports.update(_scroll_all_frames=scroll,human_wait=wait,DEFAULT_HUMAN_ENGINE=SimpleNamespace(click_locator=click),
+                   _close_channels_page=close)
+    code=source.decode(); start=code.index('async def fetch_channels_comments(')
+    exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
+    rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=1)
+    if not expect_rows:
+        assert rows==[] and "未找到可见评论按钮" in err,(rows,err)
+        assert not clicks and not any('/cgi-bin/' in url for url in calls)
+        return
+    assert not err and rows==[{"commentId":"c1"}],(rows,err)
+    assert clicks==["评论管理"] and len(scrolls)==1
+    assert len([u for u in calls if '/cgi-bin/' in u])==1
+    assert not any('/platform/post/list' in u for u in calls)
+
 async def check_entry():
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
-        browser=await pw.chromium.launch()
+        browser=await pw.chromium.launch(executable_path=os.environ.get("MEDIAHUB_TEST_CHROMIUM"))
         page=await browser.new_page()
+        await page.route("**/*",lambda route:route.fulfill(status=200,content_type="text/html",body="<body></body>"))
+        await page.goto("https://channels.weixin.qq.com/platform/post/list")
         await page.set_content("""<base href="https://channels.weixin.qq.com/">
             <table><tbody><tr data-object-id="B"><td><button id="wrong">评论</button></td></tr>
             <tr><td><a href="/platform/post/list?objectId=A">作品A</a></td>
@@ -141,5 +191,23 @@ async def check_entry():
         await page.evaluate("""() => document.querySelectorAll('iframe[src^="/"]').forEach(f=>f.remove())""")
         assert await open_management_work(page,"A",click)=="no_control"
         assert clicked.count("nested")==1
+        # A Wujie-style about:srcdoc inherits its first-party origin; an
+        # identically rendered sandboxed opaque frame cannot be used.
+        await page.set_content('<iframe srcdoc="<h1>评论管理</h1>"></iframe><iframe sandbox srcdoc="<h1>评论管理</h1>"></iframe>')
+        inner='<h1>评论管理</h1><div role="listbox"><div id="inherited" role="option" data-object-id="A">作品</div></div>'
+        await page.locator('iframe').first.evaluate("(n,v)=>{n.srcdoc=v}",inner)
+        await page.locator('iframe').last.evaluate("(n,v)=>{n.srcdoc=v}",inner)
+        await page.frame_locator("iframe").first.locator("#inherited").wait_for()
+        await page.frame_locator("iframe").last.locator("#inherited").wait_for()
+        assert await open_management_work(page,"A",click)=="opened"
+        assert clicked[-1]=="inherited"
+        await page.locator("iframe").first.evaluate("n=>n.remove()")
+        assert await open_management_work(page,"A",click)=="no_control"
+        assert clicked.count("inherited")==1
+        # Adapted read entrypoint, not just the selector. The target item is
+        # inserted after the existing management-page scroll, then a native
+        # click produces a first-party response scoped to this exact work.
+        await exercise_patched_entry(browser,released704,expect_rows=False)
+        await exercise_patched_entry(browser,fixed,expect_rows=True)
         await browser.close()
 asyncio.run(check_entry())

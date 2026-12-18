@@ -310,7 +310,7 @@ def task_detail(logger,task,stage,**fields):
         if fields.get("interaction_phase")=="page" and fields.get("xhs_auto_enabled") is True:
             data["xhs_auto_enabled"]=True
     if task=="work_sync" and fields.get("platform")=="xhs":
-        for key in ("traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes"):
+        for key in ("traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes","traffic_visible_ids"):
             value=fields.get(key)
             if type(value) is int and (100<=value<=599 if key.endswith("_http") else 0<=value<=100000):
                 data[key]=value
@@ -323,6 +323,7 @@ def task_detail(logger,task,stage,**fields):
     incident=fields.get("incident")
     if isinstance(incident,str) and re.fullmatch(r"[a-f0-9]{12}",incident):
         data["incident"]=incident
+    from .ks_work_feed import ERRORS as KS_FAILURES
     for key,allowed in (
         ("platform",("douyin","xhs","shipinhao","kuaishou","tiktok","bilibili","instagram","twitter","facebook","youtube","rednote")),
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
@@ -340,7 +341,7 @@ def task_detail(logger,task,stage,**fields):
         ("interaction_phase",("open","page","persist","automation")),
         ("interaction_auto",("ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error")),
         ("observation_origin",("historical_snapshot","current_observation")),
-        ("failure_code",("missing_identity","auth_required","verification_required","empty_feed","rate_limited","timeout","network_error","browser_error","unknown")),
+        ("failure_code",(*KS_FAILURES,"missing_identity","auth_required","verification_required","empty_feed","rate_limited","timeout","network_error","browser_error","unknown")),
         ("state",("collected","empty","deferred","failed","uncertain","unavailable","busy","sent","finished","disabled","history_only","error","rate_limited","login_required","verification_required","unsupported","upstream_error","invalid_response","not_captured","unknown","connecting","subscribed","receiving","fallback","cancelled","submitted","completed","skipped","canceled","running","pending","stopped","observing","waiting","stale","no_active_accounts","draft","doing","done")),
     ):
         value=fields.get(key)

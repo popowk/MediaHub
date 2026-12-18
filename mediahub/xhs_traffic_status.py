@@ -31,8 +31,13 @@ def traffic_issue(event):
         return None
     detail = event.get("traffic_detail_status")
     listing = event.get("traffic_list_status")
+    if detail=="http_error" and event.get("traffic_detail_http")==406:
+        return "数据中心拒绝详情请求（HTTP 406），未确认指标"
     if isinstance(detail, str) and detail in DETAIL_STATUS and detail != "explicit_counts":
         return DETAIL_STATUS[detail]
+    if listing=="absent" and reason=="creator_no_notes" and type(event.get("traffic_visible_ids")) is int:
+        return ("未收到创作者列表，页面未匹配本人作品" if event["traffic_visible_ids"]==0 else
+                "未收到创作者列表，已匹配的作品没有可确认流量指标")
     if isinstance(listing, str) and listing in LIST_STATUS and listing != "matched":
         return LIST_STATUS[listing]
     return {

@@ -46,7 +46,7 @@ def request_ids(url, body):
 
 # Locate a read-only comment entry only inside a uniquely identified work.
 # Never infer an ID from visible text, a substring, list position or a title.
-ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"]'
+ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理")'
 ENTRY_MATCH=r"""(nodes, target) => {
     const keys = ['objectId','exportId','object_id','export_id'];
     const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
@@ -56,7 +56,7 @@ ENTRY_MATCH=r"""(nodes, target) => {
         const href=el.getAttribute('href');
         if(href)try{
             const u=new URL(href,document.baseURI);
-            if(u.hostname==='channels.weixin.qq.com')for(const k of keys)
+            if(u.origin==='https://channels.weixin.qq.com'&&!u.username&&!u.password)for(const k of keys)
                 for(const v of u.searchParams.getAll(k))if(v)out.add(v);
         }catch(_){}
         return out;
@@ -67,6 +67,10 @@ ENTRY_MATCH=r"""(nodes, target) => {
     for(let i=0;i<nodes.length;i++){
         const node=nodes[i], label=(node.innerText||'').trim();
         const classes=String(node.getAttribute('class')||'');
+        // The pinned native view also uses a plain li for its 评论管理
+        // entry. Never click a container holding other controls.
+        if(node.matches('li') && (label!=='评论管理'||node.querySelector(
+            'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
         const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
         const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
         const knownClass=/(^|\s)[\w-]*comment-(count|btn)[\w-]*(\s|$)/.test(classes);
@@ -96,10 +100,15 @@ ENTRY_MATCH=r"""(nodes, target) => {
 async def open_scoped_entry(page, target, click):
     if not scalar(target):
         return "missing"
+    # Only the official top-level page and its own HTTPS frames are evidence.
+    if not _channels_frame(page):
+        return "missing"
     matches=[]
     controls=unscoped=conflicts=0
     incomplete=len(page.frames)>12
     for frame in page.frames[:12]:
+        if not await _trusted_frame(page,frame):
+            continue
         try:
             loc=frame.locator(ENTRY_SELECTOR)
             found=await loc.evaluate_all(ENTRY_MATCH,target)
@@ -108,7 +117,7 @@ async def open_scoped_entry(page, target, click):
             conflicts+=found["conflicts"]
             incomplete=incomplete or found["overflow"]
             for index in found["indexes"]:
-                matches.append(loc.nth(index))
+                matches.append((frame,loc.nth(index)))
                 if len(matches)>1:
                     return "ambiguous"
         except Exception:
@@ -123,12 +132,14 @@ async def open_scoped_entry(page, target, click):
         if conflicts:
             return "identity_mismatch"
         return "missing"
-    candidate=matches[0]
+    frame,candidate=matches[0]
     try:
         # Recheck identity immediately before clicking, since list DOM can move.
+        if not await _trusted_frame(page,frame):
+            return "changed"
         if await candidate.evaluate("(node,target)=>("+ENTRY_MATCH+")([node],target).indexes",target)!=[0]:
             return "changed"
-        if not await candidate.is_visible():
+        if not _channels_frame(page) or not await candidate.is_visible():
             return "changed"
         await click(candidate,page=page,timeout=2500)
         return "opened"
@@ -183,6 +194,38 @@ def _channels_frame(frame):
     except ValueError:
         return False
 
+async def _trusted_frame(page,frame,depth=0):
+    """Allow an inherited same-origin frame only if its *parent* can access
+    its document through ordinary browser origin checks. Never infer this
+    from an about: URL, title, CSS class or the embedder URL alone.
+    """
+    if not _channels_frame(page) or depth>8:
+        return False
+    if _channels_frame(frame):
+        return True
+    if getattr(frame,"url","") not in ("about:blank","about:srcdoc"):
+        return False
+    parent=getattr(frame,"parent_frame",None)
+    if parent is None or not await _trusted_frame(page,parent,depth+1):
+        return False
+    handle=None
+    try:
+        handle=await frame.frame_element()
+        return (await handle.evaluate("""el=>{
+            const d=el.contentDocument;
+            return !!d && d.defaultView.origin==='https://channels.weixin.qq.com' &&
+                el.ownerDocument.defaultView.top.location.origin==='https://channels.weixin.qq.com';
+        }""")) is True
+    except Exception:
+        return False
+    finally:
+        if handle is not None:
+            try:
+                await handle.dispose()
+            except Exception:
+                pass
+
+
 async def _management_matches(page,target):
     """The native management list can be hosted in a same-origin Wujie frame."""
     frames=list(page.frames)
@@ -191,7 +234,7 @@ async def _management_matches(page,target):
     matches=[]
     remaining=800
     for frame in frames:
-        if not _channels_frame(frame):
+        if not await _trusted_frame(page,frame):
             continue
         loc=frame.locator(WORK_OPTION_SELECTOR)
         remaining-=await loc.count()
@@ -217,7 +260,7 @@ async def open_management_work(page,target,click):
         if (await _management_matches(page,target)!=matches or
             not await candidate.is_visible() or
             await candidate.evaluate("(node,target)=>("+WORK_OPTION_MATCH+")([node],target)",target)!=[0] or
-            not on_management_page(page.url) or not _channels_frame(frame)):
+            not on_management_page(page.url) or not await _trusted_frame(page,frame)):
             return "changed"
     except Exception:
         return "scan_incomplete"
@@ -247,6 +290,7 @@ class CommentCapture:
         self.overflow=False
         self.hard_error=""
         self.entry_status=""
+        self.management_rescanned=False
 
     @staticmethod
     def matches(url):
@@ -342,6 +386,8 @@ class CommentCapture:
             return "视频号评论作品归属未确认"
         if self.entry_status=="opened":
             return "视频号已打开目标评论入口但未捕获评论响应"
+        if self.entry_status=="no_control" and self.management_rescanned:
+            return "视频号评论管理页滚动后仍无可见评论入口"
         entry_errors={
             "missing":"视频号评论入口未确认",
             "no_control":"视频号评论入口未找到可见评论按钮",
@@ -360,7 +406,7 @@ class CommentCapture:
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
                 "overflow":self.overflow,"restricted":bool(self.hard_error),
-                "entry":self.entry_status or "not_attempted"}
+                "entry":self.entry_status or "not_attempted","management_rescanned":self.management_rescanned}
 
 EDITS=(( "    collected: Dict[str, dict] = {}\n    error = \"\"\n    api_seen: list = []\n    comment_resp_seen = 0\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n\n    async def on_response(resp):\n        nonlocal comment_resp_seen\n        url = resp.url\n        _record_api_seen(api_seen, url, resp.status)\n        if COMMENT_API not in url and FINDER_COMMENT_API not in url:\n            return\n        comment_resp_seen += 1\n        try:\n            data = await resp.json()\n        except Exception:\n            return\n        for c in _dig_comments(data):\n            if not isinstance(c, dict):\n                continue\n            row_oid = str(_rf(c, \"objectId\", \"exportId\", default=\"\") or \"\")\n            if row_oid and object_id and row_oid != str(object_id):\n                continue\n            cid = str(_rf(c, \"commentId\", \"comment_id\", \"id\", default=\"\") or \"\")\n            if cid:\n                collected[cid] = c\n\n    page.on(\"response\", on_response)\n    try:\n        candidate_urls = (\n            f\"{COMMENT_MGMT_URL}?objectId={object_id}\",\n            f\"{POST_LIST_URL}?objectId={object_id}\",\n        )\n        for nav_url in candidate_urls:\n            await page.goto(nav_url, wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if not collected:\n                await _click_in_frames(page, _OPEN_COMMENT_DRAWER_SEL, timeout=2500)\n                await human_wait(page, settle_ms)\n            stagnant = 0\n            for _ in range(max_scrolls):\n                before = len(collected)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                if len(collected) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if collected:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {e!r}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not collected and not error and comment_resp_seen == 0:\n        error = \"未拦截到评论响应(若需采集公开作品评论及全量二级回复，请连接桌面微信 Finder CDP 协议通道)\"\n        _log.debug(\"视频号评论未命中 object_id=%s api_seen(%d)=%s\", object_id, len(api_seen), api_seen[:40])\n    new = [c for cid, c in collected.items() if cid not in known_cids]\n    return new, error", "    from mediahub.channels_comment_patch import CommentCapture\n    from urllib.parse import urlencode\n    capture = CommentCapture(object_id)\n    error = \"\"\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n    pending = set()\n\n    async def read_response(resp):\n        try:\n            payload = await resp.json() if resp.status == 200 else None\n        except Exception:\n            payload = None\n        try:\n            body = resp.request.post_data\n        except Exception:\n            body = None\n        capture.ingest(resp.url, resp.status, body, payload)\n\n    def on_response(resp):\n        if not capture.matches(resp.url):\n            return\n        if len(pending) >= 32:\n            capture.overflow = True\n            return\n        task = asyncio.create_task(read_response(resp))\n        pending.add(task)\n        task.add_done_callback(pending.discard)\n\n    async def drain():\n        if pending:\n            done, waiting = await asyncio.wait(tuple(pending), timeout=3)\n            for task in done:\n                with suppress(Exception):\n                    task.result()\n            for task in waiting:\n                task.cancel()\n            if waiting:\n                capture.overflow = True\n                await asyncio.gather(*waiting, return_exceptions=True)\n\n    page.on(\"response\", on_response)\n    try:\n        # Open only known native views. A query parameter alone does not prove\n        # the UI honored the selected work; each response must prove scope.\n        query = urlencode({\"objectId\": str(object_id)})\n        for route in (COMMENT_MGMT_URL, *POST_LIST_URLS):\n            await page.goto(f\"{route}?{query}\", wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            await drain()\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if capture.hard_error:\n                break\n            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue\n            stagnant = 0\n            for _ in range(min(max_scrolls, 6)):\n                before = len(capture.rows)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                await drain()\n                if capture.hard_error:\n                    break\n                if len(capture.rows) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if capture.verified or capture.hard_error:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {type(e).__name__}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await drain()\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not error:\n        error = capture.error()\n    _log.info(\"视频号评论读取诊断 %s\", capture.summary())\n    new = [c for cid, c in capture.rows.items() if cid not in known_cids]\n    return new, error" ),)
 
@@ -382,6 +428,30 @@ MANAGEMENT_EDITS=(
     ("capture.record_entry(await open_scoped_entry_when_ready(", "capture.record_entry(await open_comment_work_when_ready("),
 )
 
+# Reuse the native management route's *existing* bounded scroll. Previously
+# each post-scroll wait only checked network results: an option/control that
+# first appeared at hydration or via native lazy rendering was never examined.
+# No extra navigation or scroll, no list-position matches, and no retry after
+# an ambiguous control, failed click, restriction, or changed page.
+RENDER_EDITS=((
+    "    from mediahub.channels_comment_patch import CommentCapture, MANAGEMENT_ROUTE, open_comment_work_when_ready",
+    "    from mediahub.channels_comment_patch import CommentCapture, MANAGEMENT_ROUTE, open_comment_work_when_ready, on_management_page",
+),(
+    "                if len(capture.rows) == before:",
+    """                if (route==MANAGEMENT_ROUTE and not capture.verified and not capture.management_rescanned
+                        and capture.entry_status in ("no_control","missing","identity_mismatch")
+                        and on_management_page(page.url)):
+                    capture.management_rescanned=True
+                    capture.record_entry(await open_comment_work_when_ready(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))
+                    if capture.entry_status=="opened":
+                        await human_wait(page,settle_ms)
+                        await drain()
+                    if capture.hard_error:
+                        break
+                if len(capture.rows) == before:""",
+),)
+
 # Releases #132 and #142 installed the same two call sites before the
 # readiness retry was introduced. Keep that exact stage in the replay chain:
 # upgrading must still reverse to the pinned blob and replay byte-for-byte.
@@ -390,7 +460,7 @@ LEGACY_ENTRY_EDITS=tuple((before,after.replace("open_scoped_entry_when_ready","o
 READY_EDITS=tuple((legacy,ready) for (_,legacy),(_,ready) in zip(LEGACY_ENTRY_EDITS,ENTRY_EDITS))
 
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

@@ -72,7 +72,7 @@
    if(m && (m.length || /(?:暂无互动消息|暂无消息|没有更多消息)/u.test(n.innerText||""))){roots.add(n);break;}
   }
  }
- if(!roots.size)return missing(titles.length&&filters.length?"unverified":"closed");
+ if(!roots.size)return missing(titles.length?"unverified":"closed");
  if(roots.size!==1)return missing("unverified");
  const root=[...roots][0], marks=findMarkers(root);
  const badges=new Set(["粉丝","你的关注","朋友","互相关注","已关注","回关","关注","回复"]);

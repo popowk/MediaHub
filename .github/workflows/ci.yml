@@ -66,6 +66,8 @@ jobs:
       - name: Exercise interaction notifications in local Chromium
         run: |
           python -m unittest discover -s tests -p test_douyin_visible_panel.py -v
+          python -m unittest discover -s tests -p test_douyin_transient_panel.py -v
+          python -m unittest discover -s tests -p test_xhs_visible_creator_table.py -v
           python -m unittest discover -s tests -p test_xhs_notification_refresh.py -v
           python -m unittest discover -s tests -p test_xhs_worker_scope.py -v
       - run: python tests/browser_smoke.py
