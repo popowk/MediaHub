@@ -23,6 +23,32 @@ class DiagnosticReasonTest(unittest.TestCase):
             capture.entry_status=status
             self.assertEqual(capture.error(),expected)
 
+class RecheckedCommentControlTest(unittest.TestCase):
+    def test_comment_error_evidence_survives_fastapi_then_summary(self):
+        import io,json
+        from urllib.error import HTTPError
+        from mediahub.catalog import upstream_error_reason
+        from mediahub.logs import log_issue_summary
+        c=CommentCapture("private_work_id")
+        c.record_entry("no_control");c.management_rescanned=True
+        reason=c.error()
+        self.assertIn("滚动后",reason)
+        self.assertNotIn("private_work_id",reason)
+        error=HTTPError("http://localhost/",400,"Bad request",{},
+                        io.BytesIO(json.dumps({"detail":"抓评论失败:"+reason+" (private contents)"},ensure_ascii=False).encode()))
+        error.creatorhub_route="POST /api/account-works/22/comments/sync"
+        safe=upstream_error_reason(error)
+        self.assertIn("滚动后",safe)
+        self.assertNotIn("private",safe)
+        fault={"operation":"作品评论接收","platform":"shipinhao","http_status":400,
+               "message":"CreatorHub 拒绝请求："+safe}
+        summary=log_issue_summary(["2026-12-18 10:52:26,000 ERROR failure "+json.dumps(fault,ensure_ascii=False)])
+        self.assertEqual(summary["issues"][0]["reason"],"HTTP 400 · 已到评论管理页，滚动后仍未找到入口")
+        self.assertTrue(c.summary()["management_rescanned"])
+        c.record_entry("ambiguous")
+        self.assertNotIn("滚动后",c.error())
+
+
 class LateCommentControlTest(unittest.IsolatedAsyncioTestCase):
     async def test_rescans_only_an_absent_control(self):
         from unittest.mock import AsyncMock, patch

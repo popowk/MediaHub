@@ -233,6 +233,7 @@ function interactionSourceHint(platform,state){
   count_only:douyin?"仅有未读计数，尚无通知明细。可在账号浏览器打开互动面板。":"仅有未读计数，尚无通知明细。",
   not_observed:douyin?"未收到通知响应。可在账号浏览器打开互动面板。":"未收到通知响应",
   douyin_panel_rows:"已读取面板明细",
+  douyin_count_panel_closed:"只收到未读分组；请在该账号抖音网页右上角打开「通知」里的互动面板。",
   douyin_panel_empty:"当前面板为空",
   douyin_panel_unverified:"面板条目暂未识别",
   douyin_preview:"已收到列表，明细格式尚未确认",

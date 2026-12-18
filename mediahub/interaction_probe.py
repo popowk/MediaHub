@@ -762,6 +762,8 @@ class InteractionProbe:
                         panel=panel_states.get(ident)
                         if panel and panel["state"] in ("rows","unverified","empty"):
                             result="douyin_panel_"+panel["state"]
+                        elif panel and panel["state"]=="closed" and result in ("count_only","douyin_count_unknown"):
+                            result="douyin_count_panel_closed"
                         douyin_sources.append({"account_id":ident,"account_name":names[(name,ident)],"state":result})
                     if include_work_comments and category in ("","mentions") and offset==0:
                         douyin_comments=recent_douyin_comments(source,self.path,account,state,
@@ -821,10 +823,12 @@ class InteractionProbe:
                 (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
             panels=db.execute("SELECT account_id,state,observed FROM interaction_douyin_panel WHERE observed>=?",(int(time.time())-3600,)).fetchall() if enabled==(1,) else []
         visible={}
+        closed={}
         for ident,pstate,stamp in panels:
             if pstate not in douyin_panel.STATES:continue
             origin=self.observation_origin(stamp)
             if pstate=="rows" and origin=="current_observation":visible[ident]=stamp
+            if pstate=="closed" and origin=="current_observation":closed[ident]=stamp
             if observation_due(self.panel_seen,ident,stamp,(origin,pstate)):
                 logger.info("interaction detail %s",json.dumps({"task":"interaction_collect","stage":"finished",
                     "interaction_phase":"page","platform":"douyin","account_id":ident,"douyin_panel_state":pstate,
@@ -891,6 +895,7 @@ class InteractionProbe:
                 continue
             if platform=="douyin" and category=="unread_count" and schema=="count_shape" and origin=="current_observation":
                 if account in visible and abs(visible[account]-stamp)<=120:coverage["panel_details_seen"]=True
+                if account in closed and abs(closed[account]-stamp)<=15:coverage["panel_sample"]="closed"
                 coverage["detail_request"]=("failed" if account in current_failures else
                     "response_seen" if detail_seen.get(account,0)>=stamp-OBSERVATION_LOG_INTERVAL else "not_observed")
             logger.info("interaction detail %s",json.dumps({

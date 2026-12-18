@@ -32,3 +32,28 @@ class CollectionLanesRegression(unittest.TestCase):
                                   ("抖音", "互动通知"): 1})
         self.assertEqual(result["issue_groups"], 3)
         self.assertNotIn("account_id", json.dumps(result))
+
+    def test_distinguish_observed_failures_from_configured_and_healthy_lanes(self):
+        stamp = "2026-12-18 10:{}.{:03d} INFO {} "
+        events = [
+            (8, 41, "detail", {"platform":"xhs","task":"interaction_collect","interaction_phase":"automation",
+               "interaction_auto":"unsupported","xhs_auto_reason":"service_worker_scope_match"}),
+            (12, 15, "failure", {"platform":"shipinhao","operation":"作品评论接收","http_status":400,
+               "message":"CreatorHub 拒绝请求：视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）"}),
+            (22, 20, "interaction detail", {"platform":"douyin","category":"unread_count","schema_kind":"count_shape",
+               "http_status":200,"count_fields":{"interactive_group":["array"]},"detail_request":"not_observed"}),
+            (48, 7, "detail", {"platform":"kuaishou","task":"work_sync","state":"failed","failure_code":"empty_feed"}),
+            (56, 38, "detail", {"platform":"xhs","task":"work_sync","state":"completed","fetched":171,
+               "traffic_reason":"creator_no_notes","traffic_detail_http":406,"traffic_detail_status":"http_error","traffic_list_status":"absent"}),
+            (56, 40, "detail", {"platform":"xhs","task":"interaction_collect","interaction_phase":"page",
+               "page_state":"no_notification_page","xhs_auto_enabled":True,"tabs_other_xhs":1}),
+            (57, 10, "detail", {"platform":"douyin","task":"comment_collect","state":"collected","added":1}),
+        ]
+        lines = [stamp.format(f"{minute:02d}:{second:02d}",0,prefix)+json.dumps(payload)
+                 for minute,second,prefix,payload in reversed(events)]
+        result = log_issue_summary(lines)
+        self.assertCountEqual(
+            [(row["platform"],row["area"],row["count"]) for row in result["issues"]],
+            [("小红书","互动通知",1),("视频号","评论采集",1),("抖音","互动通知",1),
+             ("快手","作品同步",1),("小红书","作品同步",1)],
+        )

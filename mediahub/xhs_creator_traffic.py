@@ -18,8 +18,8 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     """Do not treat a missing native list as a confirmed empty account.
 
     A saved creator login can supply its own list. For a live profile without a
-    saved creator login, restrict *every* read (including the single existing
-    detail slot) to IDs just obtained from this account's public works.
+    saved creator login, use public work IDs only to match native creator
+    results or already-visible rows, never as evidence of a creator list.
     """
     restricted = own_note_ids is not None
     own = dict.fromkeys(i for i in (own_note_ids or ())
@@ -27,7 +27,7 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     if restricted and not own:
         traffic["list_status"] = "id_mismatch"
         return [], ""
-    rows, details = {}, {}
+    rows, details, listed_ids = {}, {}, set()
     traffic["list_status"] = "absent"
     failure = ""
 
@@ -79,6 +79,7 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
                     continue
                 has_id = True
                 if not restricted or ident in own:
+                    listed_ids.add(ident)
                     rows[ident] = merge_creator_note(rows.get(ident), row)
         traffic[field] = ("matched" if rows else "id_mismatch" if has_id else
                           "empty" if found_container and not nonempty else "unparsed")
@@ -117,18 +118,25 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
         await collect_creator_pages(page, responses, consume, rows,
                                     visible_reader=read_visible_creator_metrics,
                                     may_continue=allowed)
-        # A passive detail can be queued immediately after the last list.
-        await responses.wait(150, consume, ready=lambda: bool(failure))
     if not await allowed():
         return [], failure
-    traffic["matched_notes"] = len(rows)
     if not rows and own:
         # Match only explicitly labelled values and exact IDs. Empty candidate
         # shells never become works, observations, or zero counts.
         candidates = {i: {"noteId": i} for i in own}
-        await read_visible_creator_metrics(page, candidates)
+        matched_dom = await read_visible_creator_metrics(page, candidates)
+        if matched_dom is not None:
+            traffic["visible_ids"] = matched_dom
         rows.update((i, row) for i, row in candidates.items() if note_metrics(row))
         traffic["visible_notes"] = len(rows)
+    # A native detail can arrive while reading the rendered manager, even
+    # when the native list never arrives. Drain the existing listener once;
+    # do not generate network traffic to manufacture a detail response.
+    await responses.wait(150, consume, ready=lambda: bool(failure))
+    if not await allowed():
+        return [], failure
+    traffic["matched_notes"] = len(listed_ids)
+    if restricted:
         for i in details.keys() & own.keys():
             rows.setdefault(i, {"noteId": i})
     merge_creator_details(rows, details)
@@ -138,10 +146,11 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     # Same one-note request budget and persistent per-account rotation as
     # before. Never probe an unknown account after an explicit refusal, an
     # empty list, an unfamiliar schema, a redirect, or an identity mismatch.
-    if traffic["list_status"] in ("absent", "matched") and not traffic.get("detail_status"):
+    # Public work IDs only establish identity. They do not establish that the
+    # creator detail API is available. On the real absent-list/406 path, use
+    # only native responses and labelled visible rows; make no direct request.
+    if traffic["list_status"] == "matched" and not traffic.get("detail_status"):
         pending = {i: row for i, row in rows.items() if "plays" not in note_metrics(row)}
-        if not rows and own and traffic["list_status"] == "absent" and not details:
-            pending = {i: {"noteId": i} for i in own}
         if pending:
             detail_error = await probe_creator_note_detail(page, pending, account_id=account_id,
                                                             diagnostics=traffic)

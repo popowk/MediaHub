@@ -100,11 +100,111 @@ def previews(db, accounts, category, enabled):
     return out
 
 
+
+# A DOM-only wakeup for a short-lived, manually opened panel that is hydrated
+# from cache and therefore emits no notifications request. A boolean hint only:
+# the existing first-party visible-panel parser must verify every row afresh.
+# No bindings, page globals, navigation, clicks or network traffic.
+RENDER_WAKE = r"""() => {
+ let done, watcher, timer, stopped=false;
+ const promise=new Promise(resolve=>done=resolve);
+ function finish(v=false){
+  if(stopped)return;stopped=true;
+  if(watcher)watcher.disconnect();clearTimeout(timer);
+  removeEventListener("pagehide",close);done(v===true);
+ }
+ const close=()=>finish(false);
+ if(location.origin!=="https://www.douyin.com"||top!==self||!document.body){
+  finish();return {promise,close};
+ }
+ let deliveries=0;
+ const cue=s=>/^(?:互动消息|全部消息|赞了你的作品|关注了你|在发布作品时提到了你)(?:\s*(?:刚刚|昨天|前天|今天|\d{1,2}:\d{2}))?$/u.test(s.trim());
+ watcher=new MutationObserver(records=>{
+  // One bounded check of the changed subtree, not repeated scans of the feed.
+  if(++deliveries>96){finish(false);return;}
+  let left=300;
+  const check=t=>{
+   if(t.nodeType!==Node.TEXT_NODE||t.length>32||!cue(t.data))return false;
+   const n=t.parentElement;
+   return n && !n.closest('script,style,template,[hidden],[inert],[aria-hidden="true"]')
+         && !!n.getClientRects().length;
+  };
+  const inspect=n=>{
+   if(--left<0)return false;
+   if(n.nodeType===Node.TEXT_NODE)return check(n);
+   if(n.nodeType!==Node.ELEMENT_NODE||n.matches('body,html,main,#root,#app,script,style,template'))return false;
+   const walk=document.createTreeWalker(n,NodeFilter.SHOW_TEXT);
+   let t;while(left-->0&&(t=walk.nextNode()))if(check(t))return true;
+   return false;
+  };
+  for(const r of records.slice(0,40)){
+   if(left<=0)break;
+   if(r.type==="childList"){
+    for(let k=0;k<Math.min(r.addedNodes.length,20)&&left>0;k++)if(inspect(r.addedNodes[k])){finish(true);return;}
+   } else if(inspect(r.target)){finish(true);return;}
+  }
+ });
+ watcher.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,
+      attributeFilter:["hidden","aria-hidden","style","open","class"]});
+ addEventListener("pagehide",close,{once:true});timer=setTimeout(close,11500);
+ return {promise,close};
+}"""
+
+
+async def _render_wake(page):
+    handle=None
+    try:
+        if page.is_closed() or not page_ok(page.url) or not callable(getattr(page,"evaluate_handle",None)):
+            return None
+        handle=await asyncio.wait_for(page.evaluate_handle(RENDER_WAKE),1.5)
+        if await asyncio.wait_for(handle.evaluate("h=>h.promise"),12) is True and page_ok(page.url):
+            return page
+    except Exception:
+        pass  # detached frame/closed page: ordinary periodic sampling remains
+    finally:
+        if handle is not None:
+            try:
+                await asyncio.wait_for(handle.evaluate("h=>h.close()"),.4)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(handle.dispose(),.4)
+            except Exception:
+                pass
+    return None
+
+
+async def _wait_signal(wake,pages):
+    # A closed/unsupported tab must not create a tight loop; wait for the
+    # other eligible tabs or the original poll deadline. Cancel and clean all.
+    pending={asyncio.create_task(_render_wake(page)) for page in pages}
+    http=asyncio.create_task(wake.wait())
+    pending.add(http)
+    due=asyncio.get_running_loop().time()+12
+    try:
+        while pending:
+            left=due-asyncio.get_running_loop().time()
+            if left<=0:break
+            done,pending=await asyncio.wait(pending,timeout=left,return_when=asyncio.FIRST_COMPLETED)
+            if not done:break
+            for task in done:
+                if task is not http and (page:=task.result()) is not None:return page
+            if http in done:
+                await asyncio.sleep(.6)
+                break
+    finally:
+        for task in pending:task.cancel()
+        await asyncio.gather(*pending,return_exceptions=True)
+    return None
+
 async def observe(context,path,account,active,wake):
     from .interaction_probe import capture_enabled
     cursor=0
+    priority=None
+    last_dom_wake=False
     while active():
         wake.clear()
+        watched=[]
         try:
             if capture_enabled(path):
                 pages=[p for p in reversed(list(context.pages)) if not p.is_closed() and page_ok(p.url)]
@@ -112,6 +212,9 @@ async def observe(context,path,account,active,wake):
                     # Bounded across busy accounts without starving later tabs.
                     batch=[pages[(cursor+i)%len(pages)] for i in range(min(4,len(pages)))]
                     cursor=(cursor+len(batch))%len(pages)
+                    if priority in pages:
+                        batch=[priority,*[p for p in batch if p is not priority]][:4]
+                    priority=None
                     best=("closed",[])
                     rank={"closed":0,"unavailable":1,"incomplete":2,"unverified":3,"empty":4,"rows":5}
                     for page in batch:
@@ -124,15 +227,17 @@ async def observe(context,path,account,active,wake):
                         if page.is_closed() or page.url!=start or not page_ok(page.url) or not isinstance(seen,dict):
                             continue
                         state=seen.get("state")
+                        if state in ("closed","unverified","empty","rows"):
+                            watched.append(page)
                         if isinstance(state,str) and state in rank and rank[state]>rank[best[0]]:
                             best=(state,seen.get("rows",[]))
                     if active() and (best[0]!="closed" or len(batch)==len(pages)):
                         store(path,account,*best)
         except (OSError,ValueError,RuntimeError,sqlite3.Error,AttributeError):
             pass
-        try:
-            await asyncio.wait_for(wake.wait(),timeout=12)
-            # Debounce a burst while letting the native UI paint received rows.
-            await asyncio.sleep(.6)
-        except asyncio.TimeoutError:
-            pass
+        if watched and active() and last_dom_wake:
+            # Bound re-sampling under frequent DOM mutations. This delay
+            # follows the sample, so a newly opened short-lived panel is seen.
+            await asyncio.sleep(.5)
+        priority=await _wait_signal(wake,watched)
+        last_dom_wake=priority is not None

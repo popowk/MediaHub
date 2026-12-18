@@ -1,0 +1,154 @@
+"""Replay the installed CreatorHub sync entrypoint with a fake DB and recorded-shape page.
+
+The fixture uses no real account, credentials, private works, or network access.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import random
+import re
+from contextlib import nullcontext
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from mediahub.account_sync import failure_reason, work_failure_code
+from mediahub.ks_work_feed import EDITS, ERRORS
+from mediahub.logs import log_issue_summary
+from mediahub.xhs_stats_patch import all_edits, transform
+
+
+def installed(root, path):
+    raw = (root / path).read_bytes()
+    new, status = transform(path, raw)
+    assert status == "applied", (path, status)
+    # Check direct upgrade from previous release, not just an unpatched developer checkout.
+    old = raw.replace(b"\r\n", b"\n")
+    for before, after in all_edits(path)[:-len(EDITS[path])]:
+        assert old.count(before.encode()) == 1
+        old = old.replace(before.encode(), after.encode(), 1)
+    assert old != new
+    assert transform(path, old)[0] == new.replace(b"\r\n", b"\n")
+    assert transform(path, old + b"# local edit\n")[1] == "skipped_unrecognized_source"
+    return new
+
+
+def load_funcs(ns, src, names):
+    tree = ast.parse(src)
+    functions = [n for n in tree.body if getattr(n, "name", None) in names]
+    assert {n.name for n in functions} == set(names)
+    for n in functions:
+        n.decorator_list = []  # No server listener in the offline replay.
+    exec(compile("from __future__ import annotations\n" + ast.unparse(
+        ast.Module(body=functions, type_ignores=[])), "<pinned-sync>", "exec"), ns)
+
+
+class HttpError(Exception):
+    def __init__(self, status, detail):
+        self.status, self.detail = status, detail
+
+
+def verify(root):
+    root = Path(root)
+    ns = dict(re=re, _log=Mock(), human_wait=AsyncMock(), _ks_human_scroll=AsyncMock(),
+              DEFAULT_HUMAN_ENGINE=SimpleNamespace(rng=random.Random(2)), datetime=datetime,
+              HTTPException=HttpError, OperationKind=Mock(), DouyinAccount=Mock(),
+              AccountWork=Mock(side_effect=lambda **kwargs: kwargs), select=Mock(),
+              thumb_cache=Mock(), account_profiles_service=Mock(), douyin_client_environment=Mock())
+    fetcher = installed(root, "app/browser/ks_fetcher.py")
+    # Preserve actual browser functions, endpoints and output normalizer.
+    for n in ast.parse(fetcher).body:
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name):
+            if n.targets[0].id in {"GRAPHQL_API", "PROFILE_URL", "PROFILE_FEED_API"}:
+                ns[n.targets[0].id] = ast.literal_eval(n.value)
+    load_funcs(ns, fetcher, {"fetch_ks_videos","_rf","_feed_id","_feed_ts","_ks_page_reaches_boundary",
+                             "_dig_profile","_dig_rest_feeds","_dig_feeds"})
+    load_funcs(ns, installed(root, "app/browser/hub_works.py"), {"fetch_account_works", "_norm_ks_work"})
+    load_funcs(ns, (root/"app/browser/hub_common.py").read_bytes(), {"_num","_first"})
+    api = "app/api/account_works.py"
+    api_raw = (root/api).read_bytes()
+    load_funcs(ns, transform(api,api_raw)[0] or api_raw, {"sync_account_works"})
+    host = "https://www.kuaishou.com"
+    uid = "3xfixture12345"
+    item = {"photo":{"id":"work1","caption":"fixture", "viewCount":73}}
+    profile = {"profile":{"user_id":"123", "eid":uid}}
+    good = ("/rest/v/profile/feed", 200, {"result":1,"feeds":[], "data":{"feeds":[item]}})
+
+    async def run(events, p=profile, incoming="123", route=None, expected=""):
+        async def submit(account_id, operation, label, read, empty_result):
+            assert (account_id,label,empty_result)==(3,"account-works:3",[])
+            return await read()
+
+        seen=[]; opened=[]
+        class FakePage:
+            def on(self, event, callback):
+                assert event=="response"
+                self.callback=callback
+            async def goto(self, url, **kwargs):
+                opened.append(url)
+                self.url = host+route if route is not None else url
+                for path,status,body,*ops in events:
+                    response=SimpleNamespace(url=host+path,status=status,
+                        request=SimpleNamespace(resource_type="xhr",post_data=json.dumps(
+                            {"operationName":ops[0]} if ops else {})),
+                        json=AsyncMock(return_value=body,side_effect=body if isinstance(body,Exception) else None))
+                    await self.callback(response)
+            close=AsyncMock()
+
+        mgr=SimpleNamespace(new_page=AsyncMock(return_value=FakePage()),identity_for=Mock())
+        ns["app_runtime"]=SimpleNamespace(engine=SimpleNamespace(guarded_read_pair=submit,
+            _proxy_bad=lambda account:False),browser=mgr,cfg=SimpleNamespace(engine=SimpleNamespace()))
+        acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform="kuaishou",
+                            proxy="",sec_uid=incoming,aweme_count=0)
+        db=Mock(); db.get.side_effect=[acc,None]
+        db.exec.return_value.first.return_value=None
+        db.add.side_effect=seen.append
+        ns["get_session"]=lambda:nullcontext(db)
+        ns["fetch_ks_self_profile"]=AsyncMock(return_value=(p,""))
+        try:
+            ret=await ns["sync_account_works"](3)
+        except HttpError as exc:
+            assert exc.status==400 and expected and expected in exc.detail,(exc.detail,expected)
+            assert not seen
+        else:
+            assert not expected and ret["ok"] and ret["fetched"]==ret["added"]==1,ret
+            assert seen[0]["item_id"]=="work1" and seen[0]["play_count"]==73
+        if incoming.isdecimal():
+            ns["fetch_ks_self_profile"].assert_awaited_once()
+        else:
+            ns["fetch_ks_self_profile"].assert_not_awaited()
+        return opened
+
+    assert asyncio.run(run([good]))==[host+"/profile/"+uid]
+    assert asyncio.run(run([good],incoming=uid))==[host+"/profile/"+uid]
+    assert asyncio.run(run([],p={"profile":{"user_id":"123"}},expected="刷新"))==[]
+    assert asyncio.run(run([],p={"profile":{"user_id":"999","eid":uid}},expected="刷新"))==[]
+    assert asyncio.run(run([],p={"profile":{"eid":uid,"encryptedUserId":"3xelse"}},expected="刷新"))==[]
+    g={"data":{"visionProfilePhotoList":{"feeds":[item]}}}
+    asyncio.run(run([("/graphql",200,g,"visionProfilePhotoList")]))
+    search={"data":{"visionSearchPhoto":{"feeds":[item]}}}
+    asyncio.run(run([("/graphql",200,search,"visionSearchPhoto")],expected="ks_feed_absent"))
+    asyncio.run(run([("/rest/v/profile/feed",200,{"feeds":[]})],expected="ks_feed_empty"))
+    asyncio.run(run([("/rest/v/profile/feed",200,{"feeds":[{}]})],expected="ks_feed_rows"))
+    asyncio.run(run([("/rest/v/profile/feed",200,{"redacted":42})],expected="ks_feed_shape"))
+    asyncio.run(run([("/rest/v/profile/feed",200,ValueError())],expected="ks_feed_unreadable"))
+    asyncio.run(run([("/rest/v/profile/feed",403,{"feeds":[item]}),good],expected="ks_feed_rejected"))
+    asyncio.run(run([("/rest/v/profile/feed",429,{}),good],expected="rate_limit"))
+    asyncio.run(run([("/rest/v/profile/feed",401,{}),good],expected="logged_out"))
+    asyncio.run(run([good],route="/profile/3xother",expected="ks_profile_changed"))
+    asyncio.run(run([good],route="/login",expected="logged_out"))
+    for code,label in ERRORS.items():
+        detail=failure_reason({"error":f"未抓到作品:{code}(详情见服务端控制台日志)"},"kuaishou")
+        assert detail==label and work_failure_code(detail)==code
+        line="2026-12-18 10:48:07,531 INFO detail "+json.dumps(
+            {"platform":"kuaishou","task":"work_sync","state":"failed","failure_code":code})
+        assert log_issue_summary([line])["issues"][0]["reason"]==label
+    print("Kuaishou own-work sync: 16 HTTP-entrypoint offline cases + reason-code and pinned-upgrade checks passed")
+
+
+if __name__=="__main__":
+    import sys
+    verify(sys.argv[1])

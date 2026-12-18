@@ -150,7 +150,8 @@ _HTTP_ISSUES={"count_shape":"仅看到未读计数结构，未见通知明细","
 _LAUNCH_ISSUES={"local_required":"当前不是本机访问","logged_out":"通知页账号未登录","verification":"通知页要求平台验证",
                 "unconfirmed":"通知页打开结果未确认","invalid_request":"打开通知页的前置条件未满足",
                 "upstream_unavailable":"账号浏览器服务不可用","launch_failed":"打开通知页失败"}
-_REASONS={"auth_required":"需要登录","login_required":"需要登录","verification_required":"需要平台验证",
+from .ks_work_feed import ERRORS as _KS_WORK_ISSUES
+_REASONS={**_KS_WORK_ISSUES,"auth_required":"需要登录","login_required":"需要登录","verification_required":"需要平台验证",
           "rate_limited":"触发限流","timeout":"请求超时","network_error":"网络异常","browser_error":"浏览器异常",
           "invalid_response":"返回格式异常","upstream_error":"上游错误","unsupported":"不支持",
           "proxy_unavailable":"代理不可用","missing_identity":"缺少账号身份","not_captured":"未采集到结果","empty_feed":"未返回作品或列表数据"}
@@ -165,6 +166,7 @@ _CHANNELS_PATCH_ISSUES={
     "failed":"评论适配失败",
 }
 _CHANNELS_READ_ISSUES={
+    "CreatorHub 拒绝请求：视频号评论管理页滚动后仍未找到可见入口（不等于无评论）":"HTTP 400 · 已到评论管理页，滚动后仍未找到入口",
     "CreatorHub 拒绝请求：视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）":"HTTP 400 · 未找到评论入口",
     "CreatorHub 拒绝请求：视频号评论按钮缺少明确作品标识":"HTTP 400 · 评论入口缺少作品标识",
     "CreatorHub 拒绝请求：视频号评论入口作品标识不匹配":"HTTP 400 · 评论入口作品不匹配",
@@ -294,7 +296,8 @@ def log_issue_summary(lines, max_groups=20):
                 fields=event.get("count_fields")
                 if (isinstance(fields,dict) and fields.get("interactive_group")==["array"]
                         and "unread_count" not in fields and "unreadCount" not in fields):
-                    reason="仅见未读分组，未确认总数或通知明细"
+                    reason=("仅见未读分组，同期采样未见互动面板" if event.get("panel_sample")=="closed" else
+                            "仅见未读分组，未确认总数或通知明细")
                 else:
                     reason=_HTTP_ISSUES[schema]
             elif event.get("http_observation")=="list_preview":
