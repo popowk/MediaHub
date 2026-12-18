@@ -272,6 +272,9 @@ def log_issue_summary(lines, max_groups=20):
                 reason=_PAGE_ISSUES.get(page)
         elif type(code) is int and 400<=code<=599 and prefix:
             reason="HTTP "+str(code)
+        elif task=="interaction_collect" and platform_id=="douyin" and isinstance(event.get("douyin_panel_state"),str):
+            reason={"unverified":"互动面板已打开，但没有识别出可确认的明细",
+                    "unavailable":"互动面板读取未成功","incomplete":"互动面板超出本次读取范围"}.get(event.get("douyin_panel_state"))
         elif native:
             schema=event.get("schema_kind")
             if platform_id=="douyin" and event.get("http_observation")=="request_failed":
@@ -279,7 +282,7 @@ def log_issue_summary(lines, max_groups=20):
             elif platform_id=="douyin" and schema=="count_shape" and event.get("category")=="unread_count":
                 # A healthy count poll is not another failure when this account
                 # already had a detail response or a separate transport error.
-                if event.get("detail_request") in ("response_seen","failed"):
+                if event.get("detail_request") in ("response_seen","failed") or event.get("panel_details_seen") is True:
                     continue
                 fields=event.get("count_fields")
                 if (isinstance(fields,dict) and fields.get("interactive_group")==["array"]

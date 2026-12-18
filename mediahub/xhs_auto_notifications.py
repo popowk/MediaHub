@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing, suppress
+from datetime import datetime, timezone
+import math
 import hmac
 import json
 import os
@@ -23,6 +25,10 @@ TOKEN_HEADER="X-MediaHub-XHS-Auto"
 HOME="https://www.xiaohongshu.com/notification"
 INTERVAL=300
 READ_GUARD=1800
+# These retries only revisit the local preflight/lease. They do not shorten
+# the interval between actual platform reads or override an upstream deadline.
+LOCAL_RECHECK=60
+PACING_SIGNALS={"kind_gap","operation_pacing"}
 LABELS={"mentions":("评论和@","评论和＠","评论和@消息"),
         "likes":("赞和收藏","赞与收藏"),"connections":("新增关注","新增粉丝")}
 OUTCOMES={"ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error"}
@@ -53,6 +59,7 @@ AUTO_ISSUES={
     "read_failed":"通知明细未能读取",
     "schema_unknown":"通知接口未返回可识别的明细",
     "write_failed":"自动接收已识别明细，写入未确认",
+    "refresh_unconfirmed":"仅确认到页面快照，尚未确认全部分类的新明细响应",
     "partial_tabs":"自动接收仅确认部分分类，未识别全部分类入口",
 }
 
@@ -125,10 +132,37 @@ def badge_pattern(labels):
     return re.compile(r"^(?:"+names+r")\s*(?:[0-9]{1,5}\+?)?$")
 
 
+# Some first-party pages style a sibling group as tabs without assigning
+# ARIA roles. A free-standing matching message is *not* a tab: require
+# three visible and distinct adjacent labels in a tab-labelled container.
+# Never return page text to the app or use a synthetic DOM click.
+VISUAL_TAB_CHECK=r"""(leaf,labels)=>{
+ const norm=v=>(v||"").trim().replace(/\s*[0-9]{1,5}\+?$/,"").trim();
+ const shown=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility==="visible";
+ const blocked='a, input, textarea, select, form, [contenteditable="true"], [role="link"]';
+ if(!shown(leaf)||leaf.closest(blocked))return false;
+ function tabGroup(el){
+  return el.matches('[role="tablist"]')||Array.from(el.classList).some(c=>
+   /(?:^|[-_])tabs?(?:$|[-_])/i.test(c)||/^(?:tabs?)(?:List|Group|Nav|Container)$/.test(c));
+ }
+ for(let child=leaf,k=0;k<4&&child.parentElement;k++,child=child.parentElement){
+  const group=child.parentElement;
+  if(!tabGroup(group)||group.children.length>8||group.closest(blocked))continue;
+  const items=Array.from(group.children).filter(e=>shown(e)&&e.textContent.trim());
+  if(items.length!==3||!items.includes(child))continue;
+  const indices=items.map(e=>{
+   if(e.matches(blocked)||e.querySelector(blocked))return -1;
+   return labels.findIndex(aliases=>aliases.includes(norm(e.textContent)));
+  });
+  if(indices.every(k=>k>=0)&&new Set(indices).size===3)return true;
+ }
+ return false;
+}"""
+
+
 async def find_label(page,labels):
     found=[]
-    # A notification can itself contain the label. Require a real tab or
-    # button, or a label inside exactly one semantic tablist.
+    # Prefer the site’s exact accessible controls; never use substring matches.
     pattern=badge_pattern(labels)
     for kind in ("tab","button"):
         candidate=page.get_by_role(kind,name=pattern)
@@ -140,16 +174,31 @@ async def find_label(page,labels):
     if found:
         return found[0] if len(found)==1 else None
     group=page.get_by_role("tablist")
-    if await group.count()!=1 or not await group.is_visible():
+    groups=await group.count()
+    if groups==1 and await group.is_visible():
+        candidate=group.get_by_text(pattern)
+        if await candidate.count()==1 and await candidate.is_visible():
+            return candidate
+    if groups:
         return None
-    candidate=group.get_by_text(pattern)
+    # Preserve the fail-closed behavior of backends without text locators.
+    locate=getattr(page,"get_by_text",None)
+    if locate is None:
+        return None
+    candidate=locate(pattern)
     if await candidate.count()==1 and await candidate.is_visible():
-        return candidate
+        try:
+            verified=await asyncio.wait_for(candidate.evaluate(VISUAL_TAB_CHECK,list(LABELS.values()),timeout=500),timeout=.65)
+        except Exception:
+            return None
+        if verified is True:
+            return candidate
     return None
 
 
 async def collect_page(page,path,account,allowed):
     observed=set()
+    http_categories=set()
     attempted=set()
     snapshots=set()
     verified_ids=set()
@@ -161,7 +210,7 @@ async def collect_page(page,path,account,allowed):
         return {"state":state,"categories":len(observed),
                 **({"reason":reason} if reason else {}),
                 **({"verified_rows":len(verified_ids)} if verified_ids else {}),
-                **({"snapshot_categories":len(snapshots)} if snapshots else {})}
+                **({"snapshot_categories":len(snapshots),"http_categories":len(http_categories)} if snapshots else {})}
 
     def ready():
         if stop:
@@ -204,6 +253,8 @@ async def collect_page(page,path,account,allowed):
             verified_ids.update(row[0] for row in rows)
             if status is None:
                 snapshots.add(category)
+            else:
+                http_categories.add(category)
         else:
             read_problem="write_failed"
 
@@ -262,13 +313,13 @@ async def collect_page(page,path,account,allowed):
 
     async def wait_briefly(category):
         for _ in range(6):
-            if not at_notification() or category in observed:
+            if not at_notification() or category in http_categories:
                 break
             await asyncio.sleep(.25)
         # A server-rendered notification page may have no /you/ response.
         # Use the same bounded first-party state reader as the resident path.
         # Ignore placeholder empty arrays; they do not verify a category.
-        if not at_notification() or len(observed)==len(LABELS):
+        if not at_notification() or len(http_categories)==len(LABELS):
             return
         try:
             snapshot=await asyncio.wait_for(page.evaluate(XHS_STATE_JS),timeout=1.5)
@@ -297,21 +348,28 @@ async def collect_page(page,path,account,allowed):
             return stop
         await wait_briefly("mentions")
         selectors=False
-        if at_notification() and len(observed)!=len(LABELS):
-            # A click is allowed only after all three categories have been
-            # uniquely confirmed on this page. Recheck before each action.
-            selectors=True
-            for labels in LABELS.values():
-                if not at_notification() or await find_label(page,labels) is None:
-                    selectors=False
-                    break
-        if selectors:
-            for category,labels in LABELS.items():
+        # An SSR snapshot is useful for dedup/history, but does not establish
+        # that this round loaded the current list. Give the page a bounded
+        # chance to hydrate after the first HTTP response, without reloading.
+        if at_notification() and len(http_categories)!=len(LABELS):
+            for attempt in range(7):
                 if not at_notification():
                     break
-                if category in observed:
+                if all([await find_label(page,labels) is not None for labels in LABELS.values()]):
+                    selectors=True
+                    break
+                if attempt<6:
+                    await asyncio.sleep(.25)
+        if selectors:
+            # The notification route opens on comments/@. If it only supplied
+            # cached rows, visit the other categories first so selecting the
+            # first tab again can load new rows rather than reselect itself.
+            for category in ("likes","connections","mentions"):
+                if not at_notification():
+                    break
+                if category in http_categories:
                     continue
-                target=await find_label(page,labels)
+                target=await find_label(page,LABELS[category])
                 if target is None or not at_notification():
                     break
                 try:
@@ -324,10 +382,11 @@ async def collect_page(page,path,account,allowed):
             await asyncio.wait(tuple(tasks),timeout=3)
         if not at_notification():
             return stop
-        if len(observed)==len(LABELS):
+        if len(http_categories)==len(LABELS):
             return result("ok")
         state="partial" if observed else "no_detail" if attempted or read_problem else "selector_missing"
-        return result(state,read_problem or ("partial_tabs" if observed and not selectors else ""))
+        return result(state,read_problem or ("partial_tabs" if observed and not selectors else
+                                              "refresh_unconfirmed" if snapshots-http_categories else ""))
     finally:
         page.remove_listener("response",receive)
         for task in tuple(tasks):
@@ -365,10 +424,34 @@ async def mediahub_xhs_notification_read(account_id: int, request: Request):
 '''
 
 
+def pacing_delay(decision,now=None):
+    """Only a known ordinary pacing decision has a short retry time.
+    The pinned upstream uses naive UTC; never reinterpret it in local time.
+    Missing/invalid or other risk signals retain the conservative backoff.
+    """
+    if getattr(decision,"signal",None) not in PACING_SIGNALS:
+        return None
+    due=getattr(decision,"next_allowed_at",None)
+    if not isinstance(due,datetime):
+        return None
+    try:
+        if due.tzinfo is None:
+            due=due.replace(tzinfo=timezone.utc)
+        seconds=math.ceil((due-(now or datetime.now(timezone.utc))).total_seconds())
+        return max(LOCAL_RECHECK,seconds) if seconds<=7*86400 else None
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+
 async def read_account(account_id,runtime,get_session,model,profiles,leases,kind):
     path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
     def outcome(state,reason=""):
         return {"state":state,"categories":0,**({"reason":reason} if reason else {})}
+
+    def deferred(decision):
+        delay=pacing_delay(decision)
+        return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown"),
+                **({"retry_after_seconds":delay} if delay is not None else {})}
 
     def manual():
         return leases._lease_is_alive(runtime.open_browsers.get(account_id))
@@ -396,14 +479,14 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
             return outcome("manual_window")
         decision=risk.preflight(account_id,kind)
         if not decision.allowed:
-            return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown")}
+            return deferred(decision)
         async with runtime.engine.operation_guard(
                 account_id,kind,f"xhs-notifications:{account_id}",operation_target=identity) as guarded:
             if not allowed():
                 return stopped()
             decision=risk.preflight(account_id,kind)
             if not decision.allowed:
-                return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown")}
+                return deferred(decision)
             stage="browser_context"
             async with runtime.browser.visible_action(guarded,keep_context=True):
                 if not allowed():
@@ -489,7 +572,7 @@ class XHSAuto:
         self.next_account_gap=now+30
         if not enabled(workbench.interaction_probe.path):
             return
-        state="browser_error";categories=0
+        state="browser_error";categories=0;retry_after=None
         details={"xhs_auto_reason":"bridge_invalid"}
         try:
             result=catalog.call(workbench.upstream_port,ROUTE+"?account_id="+str(account),{},
@@ -499,9 +582,14 @@ class XHSAuto:
                 count=result.get("categories")
                 categories=count if type(count) is int and 0<=count<=3 else 0
                 details={"xhs_auto_reason":result.get("reason"),"defer_reason":result.get("defer_reason")}
+                delay=result.get("retry_after_seconds")
+                if (state=="guarded" and details["xhs_auto_reason"]=="preflight" and
+                        details["defer_reason"] in PACING_SIGNALS and type(delay) is int
+                        and LOCAL_RECHECK<=delay<=7*86400):
+                    retry_after=delay
                 for key,out,lo,hi in (("blocked_status","remote_http",400,599),
                                       ("verified_rows","verified_rows",0,10000),
-                                      ("snapshot_categories","snapshot_categories",0,3)):
+                                      ("snapshot_categories","snapshot_categories",0,3),("http_categories","http_categories",0,3)):
                     value=result.get(key)
                     if type(value) is int and lo<=value<=hi:
                         details[out]=value
@@ -514,8 +602,12 @@ class XHSAuto:
             details={"xhs_auto_reason":"bridge_failed"}
         except ValueError:
             pass
-        if state in ("auth_required","manual_window","unsupported","guarded","selector_missing","browser_error"):
-            self.due[account]=now+READ_GUARD
+        if state=="manual_window":
+            self.due[account]=time.monotonic()+LOCAL_RECHECK
+        elif retry_after is not None:
+            self.due[account]=time.monotonic()+retry_after
+        elif state in ("auth_required","unsupported","guarded","selector_missing","browser_error"):
+            self.due[account]=time.monotonic()+READ_GUARD
         task_detail(workbench.logger,"interaction_collect","finished",platform="xhs",account_id=account,
                     interaction_phase="automation",interaction_auto=state,verified_categories=categories,
                     elapsed_ms=max(0,int((time.monotonic()-now)*1000)),delay_seconds=int(self.due[account]-now),

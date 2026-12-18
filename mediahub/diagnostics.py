@@ -301,9 +301,10 @@ def task_detail(logger,task,stage,**fields):
             reason=fields.get("xhs_auto_reason")
             if isinstance(reason,str) and reason in AUTO_ISSUES:
                 data["xhs_auto_reason"]=reason
-            snapshots=fields.get("snapshot_categories")
-            if type(snapshots) is int and 0<=snapshots<=3:
-                data["snapshot_categories"]=snapshots
+            for field in ("snapshot_categories","http_categories"):
+                count=fields.get(field)
+                if type(count) is int and 0<=count<=3:
+                    data[field]=count
         if fields.get("interaction_phase")=="page" and fields.get("xhs_auto_enabled") is True:
             data["xhs_auto_enabled"]=True
     if task=="work_sync" and fields.get("platform")=="xhs":

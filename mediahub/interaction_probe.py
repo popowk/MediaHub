@@ -1,8 +1,8 @@
 """Passive, opt-in discovery of native account notification responses.
 
 No navigation, extra HTTP requests or platform read-marking calls.
-Only recognized XHS notification rows are retained locally; unknown Douyin
-payloads remain schema diagnostics until verified.
+Recognized XHS events and bounded Douyin visible-panel snapshots remain
+separate. Unknown Douyin network payloads are only schema diagnostics.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from email.utils import parsedate_to_datetime
 import weakref
 
 from .source_patch import source_file, replace_source, transform_staged
-from . import webhook_gate
+from . import douyin_panel, webhook_gate
 from .diagnostics import task_detail
 
 PATH="app/browser/manager.py"
@@ -371,6 +371,7 @@ class InteractionProbe:
         self.seen={}
         self.resident_seen={}
         self.douyin_failed_seen={}
+        self.panel_seen={}
         self.diagnostics_started_at=int(time.time())
         self.next_tick=0.0
         self.next_maintenance=0.0
@@ -378,6 +379,7 @@ class InteractionProbe:
         self.route_offset=0
         with closing(sqlite3.connect(self.path,timeout=5)) as db,db:
             webhook_gate.initialize(db)
+            douyin_panel.init(db)
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
@@ -722,6 +724,9 @@ class InteractionProbe:
                 WHERE f.stamp>=? AND (?='' OR CAST(f.account_id AS TEXT)=?)""",
                 (max(self.diagnostics_started_at,int(time.time())-86400),account,account))) if (
                     enabled and enabled[0] and platform in ("","douyin")) else {}
+            panels=douyin_panel.previews(db,{i:n for (p,i),n in names.items() if p=='douyin' and (not account or str(i)==account)},
+                category, bool(enabled and enabled[0]) and platform in ('','douyin'))
+        panel_states={r['account_id']:r for r in panels if r['observed']>self.diagnostics_started_at and r['observed']>=int(time.time())-120}
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
         douyin_sources=[]
         source_status=[]
@@ -754,6 +759,9 @@ class InteractionProbe:
                             result="douyin_count_unknown"
                         elif result=="not_observed" and any(o["platform"]==name and o["account_id"]==ident for o in status):
                             result="douyin_cached"
+                        panel=panel_states.get(ident)
+                        if panel and panel["state"] in ("rows","unverified","empty"):
+                            result="douyin_panel_"+panel["state"]
                         douyin_sources.append({"account_id":ident,"account_name":names[(name,ident)],"state":result})
                     if category in ("","mentions") and offset==0:
                         douyin_comments=recent_douyin_comments(source,self.path,account,state,
@@ -765,13 +773,15 @@ class InteractionProbe:
         return {"enabled":receiving,"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
-                "observations":status,"douyin_comments":douyin_comments,"douyin_sources":douyin_sources}
+                "observations":status,"douyin_comments":douyin_comments,"douyin_sources":douyin_sources,
+                "douyin_panels":panels if not state else []}
 
     def maintain(self):
         """Age out idle stores as well as busy accounts, at most hourly."""
         now=int(time.time())
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-            for table,field,cutoff in (("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_douyin_failure","stamp",now-86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
+            db.execute("UPDATE interaction_douyin_panel SET items='[]',snapshot_at=0 WHERE snapshot_at>0 AND snapshot_at<?",(now-douyin_panel.MAX_AGE,))
+            for table,field,cutoff in (("interaction_douyin_panel","observed",now-douyin_panel.MAX_AGE),("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_douyin_failure","stamp",now-86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
                 if db.execute(f"SELECT 1 FROM {table} WHERE {field}<? LIMIT 1",(cutoff,)).fetchone():
                     db.execute(f"DELETE FROM {table} WHERE {field}<?",(cutoff,))
 
@@ -809,6 +819,18 @@ class InteractionProbe:
             resident=db.execute("""SELECT account_id,page_state,wake_reason,page_rows,socket_signals,sockets_observed,stamp,page_evidence
                 FROM interaction_resident_status WHERE stamp>=? ORDER BY stamp DESC LIMIT 300""",
                 (int(time.time())-3600,)).fetchall() if enabled==(1,) else []
+            panels=db.execute("SELECT account_id,state,observed FROM interaction_douyin_panel WHERE observed>=?",(int(time.time())-3600,)).fetchall() if enabled==(1,) else []
+        visible={}
+        for ident,pstate,stamp in panels:
+            if pstate not in douyin_panel.STATES:continue
+            origin=self.observation_origin(stamp)
+            if pstate=="rows" and origin=="current_observation":visible[ident]=stamp
+            if observation_due(self.panel_seen,ident,stamp,(origin,pstate)):
+                logger.info("interaction detail %s",json.dumps({"task":"interaction_collect","stage":"finished",
+                    "interaction_phase":"page","platform":"douyin","account_id":ident,"douyin_panel_state":pstate,
+                    "observation_origin":origin,"observed_at":stamp},separators=(",",":")))
+        panel_accounts={a for a,_,_ in panels}
+        self.panel_seen={k:v for k,v in self.panel_seen.items() if k in panel_accounts}
         changed=bool(enabled and enabled[0] and signature and signature!=self.event_signature)
         self.event_signature=signature if enabled and enabled[0] else None
         # This is a committed insert/enrichment delta, not a platform count,
@@ -868,6 +890,7 @@ class InteractionProbe:
             if not observation_due(self.seen,key,stamp,fingerprint):
                 continue
             if platform=="douyin" and category=="unread_count" and schema=="count_shape" and origin=="current_observation":
+                if account in visible and abs(visible[account]-stamp)<=120:coverage["panel_details_seen"]=True
                 coverage["detail_request"]=("failed" if account in current_failures else
                     "response_seen" if detail_seen.get(account,0)>=stamp-OBSERVATION_LOG_INTERVAL else "not_observed")
             logger.info("interaction detail %s",json.dumps({
@@ -1326,6 +1349,7 @@ def attach(context,identity):
         active=True
         resident_task=None
         signal=None
+        panel_wake=None
         def is_active():
             return active
         async def resident_loop():
@@ -1428,6 +1452,8 @@ def attach(context,identity):
                 # Avoid reading response bodies entirely when disabled.
                 if not capture_enabled(path):
                     return
+                if panel_wake is not None and category=="notifications":
+                    panel_wake.set()
                 # Do not let bursts of count polling occupy the last body
                 # reader. A detail response may only be emitted once.
                 if platform=="douyin" and category=="unread_count" and len(pending)>=MAX_PENDING-1:
@@ -1469,6 +1495,10 @@ def attach(context,identity):
         _contexts[context]=(identity_key,close)
         if platform=="douyin":
             context.on("requestfailed",failed_request)
+            if hasattr(context,"pages"):
+                loop=asyncio.get_running_loop()
+                panel_wake=asyncio.Event()
+                resident_task=loop.create_task(douyin_panel.observe(context,path,account,is_active,panel_wake))
         if platform=="xhs":
             signal=ResidentSignal(path,is_active)
             context.on("page",signal.attach_page)

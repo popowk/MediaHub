@@ -233,6 +233,9 @@ function interactionSourceHint(platform,state){
   off:"接收互动未开启。开启后只监听本机已登录的账号浏览器。",
   count_only:douyin?"已收到未读计数响应，尚未见到通知明细。可在抖音账号浏览器中打开消息通知面板；计数不计入待处理。":"仅看到未读计数。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
   not_observed:douyin?"最近没有观察到通知响应。可在抖音账号浏览器中打开消息通知面板。":"最近没有观察到通知响应。请在 MediaHub 用于登录此账号的浏览器里打开「通知」，并点相应通知分类。",
+  douyin_panel_rows:"已读取「互动消息」面板明细，见下方快照。",
+  douyin_panel_empty:"互动面板显示为空；不代表其他账号也为空。",
+  douyin_panel_unverified:"检测到互动面板，但暂未确认可识别的通知行。",
   douyin_preview:"已见到平台返回的通知列表，但明细格式尚未核对，暂不写入正文。",
   douyin_request_failed:"通知列表请求失败，未确认完整响应。",
   douyin_count_unknown:"只观察到计数结构，没有可确认的未读总数或通知明细。",
@@ -307,6 +310,29 @@ function renderDouyinComments(preview,account,state){
  }
  wrap.append(table);douyinPreview.append(wrap);
 }
+// The native panel exposes relative labels, not necessarily IDs/dates. These
+// read-only rows must not become pending, trigger delivery or enable replies.
+const dyPanelSection=el("section","","panel");
+dyPanelSection.hidden=true;
+dyPanelSection.setAttribute("aria-label","抖音互动面板明细");
+$("view-interaction-view").insertBefore(dyPanelSection,douyinPreview);
+let dyPanelSignature="";
+function renderDyPanels(panels){
+ const visible=(panels||[]).filter(p=>p.snapshot_at && Array.isArray(p.rows)&&p.rows.length);
+ dyPanelSection.hidden=!visible.length;
+ const sig=JSON.stringify(visible.map(p=>[p.account_id,p.account_name,p.state,p.snapshot_at,p.rows]));
+ if(sig===dyPanelSignature)return;
+ dyPanelSignature=sig;
+ dyPanelSection.replaceChildren(el("h2","抖音互动面板明细"),el("p","显示账号浏览器最近读到的可见通知。时间是抖音原文；没有平台通知标识，不计入待处理，也不单独推送。","notice"));
+ for(const group of visible){
+  dyPanelSection.append(el("p",group.account_name+" · 上次读取 "+stamp(group.snapshot_at),"small muted"));
+  const wrap=el("div","","table-wrap"),table=el("table","","comment-table");
+  const head=table.createTHead().insertRow(),body=table.createTBody();
+  for(const label of ["客户","互动","内容","平台显示时间"])head.append(el("th",label));
+  for(const row of group.rows)tr(body,[row.actor,row.action,row.body||"—",row.time_label]);
+  wrap.append(table);dyPanelSection.append(wrap);
+ }
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
@@ -318,8 +344,9 @@ async function interactionLoad(){
   const choices=(data.accounts||[]).filter(a=>!platform||a.platform===platform)
     .map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions(select,[["全部账号",""],...choices]);
-  if(account&&select.value!==account){douyinPreview.hidden=true;interactionOffset=0;interactionRevision++;return;}
+  if(account&&select.value!==account){douyinPreview.hidden=true;dyPanelSection.hidden=true;interactionOffset=0;interactionRevision++;return;}
   renderDouyinComments(data.enabled&&data.douyin_comments,account,state);
+  renderDyPanels(data.enabled&&data.douyin_panels);
   const sources=$("interaction-sources");
   const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
   sources.replaceChildren(...sourceRows.flatMap(x=>{
