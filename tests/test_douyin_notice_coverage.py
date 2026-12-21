@@ -140,6 +140,70 @@ class DouyinNoticeCoverage(unittest.IsolatedAsyncioTestCase):
                                           douyin_events(rows)))
         self.assertEqual(inbox(account="4")["total"],0)
 
+    def test_v2_nested_comment_uses_actual_author_and_text(self):
+        now=self.clock.return_value
+        actor={"nickname":"留言人","uid":"10"}
+        inner={"cid":"55","text":"这款怎么安装","aweme_id":"77","user":actor}
+        outer={"comment":inner,"content":"平台摘要","aweme":{"aweme_id":"77","desc":"作品标题"},
+               "reply_comment":{"text":"旧内容","user":{"nickname":"被引用人"}}}
+        row={"nid":9007199254740993,"nid_str":"9007199254740993","create_time":now,
+             "type":123,"aweme_id":"77","comment":outer}
+        events=douyin_events([row,row])
+        self.assertEqual(events,[("9007199254740993","mentions",now,"留言人","评论",
+                                  "这款怎么安装","77","作品标题","55")])
+        self.assertEqual(events.previews,[])
+        for change in ({"comment":{**outer,"comment":None}},{"aweme_id":"88"},
+                       {"comment":{**outer,"user":{**actor,"uid":"11"}}},
+                       {"digg":{"user":actor}},{"nid_str":"9"}):
+            self.assertFalse(douyin_events([{**row,**change}]))
+        self.assertEqual(douyin_events([{"nid":14,"create_time":now,"digg":{"user_list":[actor]}}])[0][1],"likes")
+        self.assertNotIn("留言人",json.dumps(douyin_shape({"notice_list_v2":[row]}),ensure_ascii=False))
+
+    def test_v2_header_previews_are_bounded_and_never_actionable(self):
+        now=self.clock.return_value
+        self.probe.configure(True,douyin_auto=True)
+        def header(i):
+            return {"nid":i,"nid_str":str(i),"create_time":now,"type":300,
+                    "aweme_id":"77","secret":"never store"}
+        def save(rows,account=4):
+            self.assertTrue(save_observation(self.path,"douyin",account,"notifications",200,
+                "notice_list_v2",len(rows),douyin_events(rows),require_douyin_auto=True))
+        def previews(**scope):
+            return self.probe.list(None,include_work_comments=False,**scope)["douyin_previews"]
+        save([header(1),header(1),header(2),{**header(3),"create_time":now-31*86400}])
+        self.assertEqual(previews()[0]["notices"],2)
+        self.assertEqual(previews()[0]["latest"],now)
+        source=self.path.with_name("works.db")
+        with closing(sqlite3.connect(source)) as db,db:
+            db.executescript("""
+                CREATE TABLE accountwork(platform TEXT,account_id INTEGER,item_id TEXT,desc TEXT);
+                INSERT INTO accountwork VALUES('douyin',4,'77','目标作品'),('douyin',2,'77','另一账号'),
+                    ('xhs',4,'77','其他平台');
+            """)
+        result=self.probe.list(source,include_work_comments=False)
+        self.assertEqual(result["douyin_previews"][0]["work_title"],"目标作品")
+        self.assertEqual(self.probe.list(None,"douyin",include_work_comments=False)["total"],0)
+        self.assertEqual(self.read("SELECT * FROM interaction_event"),[])
+        self.assertEqual(self.read("SELECT * FROM interaction_delivery"),[])
+        self.assertNotIn("never store",str(self.read("SELECT * FROM interaction_douyin_preview")))
+        for scope in ({"state":"pending"},{"category":"likes"},{"account":"2"},{"platform":"xhs"}):
+            self.assertEqual(previews(**scope),[])
+        save([header(i) for i in range(1,101)],6)
+        self.assertEqual(previews(account="6")[0]["notices"],20)
+        save([header(1),{**header(1),"follow":{"user":{"nickname":"客户"}}}])
+        self.assertEqual(previews(account="4"),[])
+        self.assertEqual(self.probe.list(None,"douyin",include_work_comments=False)["pending"],1)
+        save([header(1)])
+        self.assertEqual(previews(account="4"),[])
+        save([],6)
+        self.assertEqual(previews(),[])
+        save([header(3)])
+        self.probe.configure(False)
+        self.assertEqual(previews(),[])
+        self.clock.return_value+=86401
+        self.probe.maintain()
+        self.assertEqual(self.read("SELECT * FROM interaction_douyin_preview"),[])
+
     def test_ambiguous_notices_and_count_payloads_do_not_become_events(self):
         now=self.clock.return_value
         actor={"nickname":"测试用户"}

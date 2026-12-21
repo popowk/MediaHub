@@ -296,13 +296,25 @@ dyPanelSection.hidden=true;
 dyPanelSection.setAttribute("aria-label","抖音互动面板明细");
 $("view-interaction-view").append(dyPanelSection);
 let dyPanelSignature="";
-function renderDyPanels(panels){
+function renderDyPanels(panels,previews){
  const visible=(panels||[]).filter(p=>p.snapshot_at && Array.isArray(p.rows)&&p.rows.length);
- dyPanelSection.hidden=!visible.length;
- const sig=JSON.stringify(visible.map(p=>[p.account_id,p.account_name,p.state,p.snapshot_at,p.rows]));
+ dyPanelSection.hidden=!visible.length&&!previews.length;
+ const sig=JSON.stringify([visible.map(p=>[p.account_id,p.account_name,p.state,p.snapshot_at,p.rows]),previews]);
  if(sig===dyPanelSignature)return;
  dyPanelSignature=sig;
- dyPanelSection.replaceChildren(el("h2","抖音互动面板明细（只读）"));
+ dyPanelSection.replaceChildren();
+ if(previews.length){
+  dyPanelSection.append(el("h2","抖音通知预览"),el("p","仅显示近期列表中有编号和时间、但未能确认类型的通知。按账号和作品汇总，不计入待处理，不推送。","small muted"));
+  const wrap=el("div","","table-wrap"),table=el("table","","comment-table");
+  const head=table.createTHead().insertRow(),body=table.createTBody();
+  for(const label of ["账号","关联作品","通知数","最近通知"])head.append(el("th",label));
+  for(const item of previews){
+   const title=item.work_title||(item.work_id?"作品 ID "+item.work_id:"未关联作品");
+   styleMessageRow(tr(body,[item.account_name,title,item.notices+" 条",stamp(item.latest)]),["author","content","status-cell","time"]);
+  }
+  wrap.append(table);dyPanelSection.append(wrap);
+ }
+ if(visible.length)dyPanelSection.append(el("h2","抖音互动面板明细（只读）"));
  for(const group of visible){
   dyPanelSection.append(el("p",group.account_name+" · 上次读取 "+stamp(group.snapshot_at),"small muted"));
   const wrap=el("div","","table-wrap"),table=el("table","","comment-table");
@@ -337,7 +349,8 @@ async function interactionLoad(){
     .map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions(select,[["全部账号",""],...choices]);
   if(account&&select.value!==account){dyPanelSection.hidden=true;interactionOffset=0;interactionRevision++;return;}
-  renderDyPanels(data.enabled&&data.douyin_panels);
+  const previews=data.enabled&&Array.isArray(data.douyin_previews)?data.douyin_previews:[];
+  renderDyPanels(data.enabled&&data.douyin_panels,previews);
   const sources=$("interaction-sources");
   const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
   sources.replaceChildren(...sourceRows.flatMap(x=>{
@@ -400,7 +413,8 @@ async function interactionLoad(){
   const dy=$("douyin-interaction-auto");
   if(dy){dy.checked=!!data.douyin_auto;dy.disabled=!data.enabled;}
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
-  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":previews.length?"暂无已核实的互动明细":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知可在下方预览";
   if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
    const accounts=data.douyin_sources, checked=accounts.filter(x=>x.automatic).length;
    $("interaction-status").textContent+=" · 抖音 "+(accounts.length===1?douyinReadHint(accounts[0].automatic):
