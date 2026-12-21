@@ -412,6 +412,19 @@ def main(root):
             for repair in repairs:
                 assert repair(base)=="already_fixed",relative
             compile(copy.read_bytes(),str(copy),"exec")
+            if relative=="app/windowing.py":
+                from unittest.mock import patch
+                from mediahub import macos_windowing
+                with patch.object(sys,"platform","darwin"), patch.object(macos_windowing,"foreground_pid",return_value=42), \
+                        patch.object(macos_windowing,"restore_previous_app",return_value=True) as restore:
+                    window={}
+                    exec(compile(copy.read_bytes(),str(copy),"exec"),window)
+                    classes=window["CHROMIUM_WINDOW_CLASSES"]
+                    snapshot=window["capture_window_snapshot"](classes)
+                    # CreatorHub 0.14.1 and the older MediaHub call forms.
+                    assert window["send_window_to_back"](snapshot,classes,"title",0.45,target_pids={77})
+                    restore.assert_called_once_with(42)
+                    assert window["send_window_to_back"](snapshot,classes,"",0.4)
             if relative=="app/api/messages.py":
                 source=copy.read_bytes()
                 assert b"mediahub_channels: bool = False" in source

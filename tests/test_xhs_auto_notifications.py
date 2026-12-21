@@ -247,7 +247,7 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             worker.tick(wb)
             self.assertEqual(worker.passive_accounts(options),[5])
             self.assertEqual(worker.passive_accounts(options,"6"),[])
-            self.assertGreaterEqual(worker.due[5],100+auto.READ_GUARD)
+            self.assertEqual(worker.due[5],100+auto.INTERVAL)
             with patch.object(auto,"enabled",return_value=False):
                 worker.next_tick=0
                 worker.tick(wb)
@@ -257,8 +257,22 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             worker.due.clear()
             worker.tick(wb)
             self.assertEqual(worker.passive_accounts(options),[5])
-        with patch.object(auto.time,"monotonic",return_value=200+auto.READ_GUARD+61):
+        with patch.object(auto.time,"monotonic",return_value=200+auto.INTERVAL+61):
             self.assertEqual(worker.passive_accounts(options),[])
+
+    def test_verified_rows_wake_delivery_and_auth_keeps_long_guard(self):
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()),
+                           interaction_notify_wake=Mock())
+        for reply,delay in (({"state":"partial","categories":1,"verified_rows":2},auto.INTERVAL),
+                            ({"state":"auth_required","reason":"login_missing"},auto.READ_GUARD),
+                            ({"state":"guarded","reason":"platform_http","blocked_status":429},auto.READ_GUARD)):
+            worker=auto.XHSAuto()
+            with patch.object(auto.time,"monotonic",return_value=100), patch("mediahub.catalog.accounts",
+                    return_value=[{"id":5,"status":"active"}]), patch("mediahub.catalog.call",return_value=reply):
+                worker.tick(wb)
+                self.assertEqual(worker.due[5],100+delay)
+        wb.interaction_notify_wake.set.assert_called_once_with()
 
     def test_diagnostics_distinguish_local_403_404_platform_rejection_and_normal_idle(self):
         logger=Mock()
