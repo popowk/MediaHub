@@ -317,11 +317,13 @@ function douyinReadHint(info){
  if(!info)return "等待轮询";
  const reasons={entry_missing:"未找到通知入口",detail_missing:"已打开通知，未收到明细",
   panel_only:"已读取面板预览",schema_unknown:"收到列表，未识别单条消息",isolation:"临时页未就绪",
-  count_only:"只收到未读分组",verification:"需要手动验证"};
+  supplement_failed:"补读未收到有效响应",list_timeout:"等待通知列表超时",list_invalid:"列表响应格式无效",
+  list_oversized:"通知列表超出读取上限",platform_rejected:"平台拒绝读取",platform_http:"平台返回错误",
+  login_missing:"需要登录抖音主站",count_only:"只收到未读分组",verification:"需要手动验证"};
  const states={auth_required:"需登录抖音主站",guarded:"账号暂缓读取",manual_window:"手动窗口使用中",
   browser_error:"账号浏览器读取失败",unsupported:"读取通道未就绪",disabled:"暂停读取",
   selector_missing:"未找到通知入口",no_detail:"未收到通知明细",partial:"已读取部分内容"};
- const detail=info.state==="ok"?"核实 "+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
+ const detail=info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }
 async function interactionLoad(){

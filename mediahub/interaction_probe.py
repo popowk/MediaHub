@@ -85,7 +85,7 @@ DOUYIN_SHAPE_FIELDS=("nid","nid_str","notice_id","notice_id_str","type","notice_
     "create_time","createTime","comment_notice","commentNotice","digg_notice",
     "diggNotice","follow_notice","followNotice","mention_notice","mentionNotice",
     "comment","reply_comment","replyComment","level1_comment","level1Comment",
-    "parent_id","parentId","from_user","fromUser","user","aweme","item","item_id",
+    "parent_id","parentId","from_user","fromUser","user","users","aweme","item","item_id",
     "aweme_id","comment_id","cid","text","content","nickname","uid")
 DOUYIN_COUNT_FIELDS=("unread_count","unreadCount","count","interactive_group")
 DOUYIN_SHAPE_TYPES=("object","array","string","integer","boolean","null","other")
@@ -135,6 +135,8 @@ def douyin_events(rows,now=None):
             continue
         key=identifier(row,"nid","nid_str","notice_id","notice_id_str")
         stamp=row.get("create_time",row.get("createTime"))
+        if isinstance(stamp,str) and len(stamp) in (10,13) and stamp.isascii() and stamp.isdecimal():
+            stamp=int(stamp)
         if not key or type(stamp) is not int:
             continue
         if stamp>=10**12:
@@ -153,7 +155,7 @@ def douyin_events(rows,now=None):
         if kind=="comment_notice" and not body:
             continue
         actors=set()
-        for user in (notice.get("from_user"),notice.get("fromUser"),notice.get("user"),comment.get("user")):
+        for user in (notice.get("from_user"),notice.get("fromUser"),notice.get("user"),notice.get("users"),comment.get("user")):
             if user is None:
                 continue
             if isinstance(user,list) and len(user)==1:
