@@ -23,7 +23,7 @@ from . import douyin_panel, webhook_gate
 from .diagnostics import task_detail
 
 PATH="app/browser/manager.py"
-SHA="e4e068395993d2f29009dd953f7420b2a59b3d07"
+SHA="0722baf9feedf97b49d1235f2e516ec003123563"
 EDITS=((
     '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            return ctx',
     '            if key in self._adspower_sessions:\n                self._adspower_sessions[key].last_used = self._last_used[key]\n            from mediahub.interaction_probe import attach\n            attach(ctx, identity)\n            return ctx',
@@ -243,6 +243,13 @@ def xhs_resident_source_state(state, resident_states):
     return state
 
 
+class NotificationRows(list):
+    """Keep deletion evidence separate from displayable or deliverable rows."""
+    def __init__(self,rows,deleted):
+        super().__init__(rows)
+        self.deleted=tuple(deleted)
+
+
 def xhs_events(category,payload,now=None):
     """Recognize the documented XHS notification state shape, with explicit
     snake-case API aliases. Do not guess identities, dates or notice types."""
@@ -267,6 +274,7 @@ def xhs_events(category,payload,now=None):
                 return row[key]
         return {}
     events={}
+    deleted=set()
     for row in rows[:500]:
         if not isinstance(row,dict):
             continue
@@ -281,6 +289,11 @@ def xhs_events(category,payload,now=None):
         user=obj(row,"userInfo","user_info","user")
         comment=obj(row,"commentInfo","comment_info")
         item=obj(row,"itemInfo","item_info")
+        flag=obj(comment,"illegalInfo","illegal_info")
+        if category=="mentions" and flag.get("illegalStatus",flag.get("illegal_status")) in ("DELETED","COMMENT_DELETED"):
+            if item.get("type")=="note_info" and ident(item.get("id")) and ident(comment.get("id")):
+                deleted.add((item["id"],comment["id"]))
+            continue
         # Deleted or non-normal content is not surfaced.
         if any(obj(x,"illegalInfo","illegal_info").get("illegalStatus",
                 obj(x,"illegalInfo","illegal_info").get("illegal_status","")) not in ("","NORMAL")
@@ -294,7 +307,7 @@ def xhs_events(category,payload,now=None):
         note_id=ident(item.get("id")) if item.get("type")=="note_info" else ""
         comment_id=ident(comment.get("id")) if category=="mentions" and body and note_id else ""
         events.setdefault(key,(key,category,stamp,actor,title,body,note_id,string(item.get("content"),300),comment_id))
-    return list(events.values())
+    return NotificationRows(events.values(),deleted)
 
 def http_observation_kind(platform,status,schema,count):
     if status!=200:
@@ -1281,8 +1294,9 @@ async def sample_resident(context,path,account,active,seen,evidence=None):
                     notification_nonempty |= bool(group["messageList"]) or (type(declared) is int and 0<declared<=100)
                 events=xhs_events(category,state[category])
                 total_rows+=len(events)
-                signature=tuple(events)
-                if events and seen.get(category)!=signature:
+                removed=getattr(events,"deleted",())
+                signature=(tuple(events),removed)
+                if (events or removed) and seen.get(category)!=signature:
                     if save_observation(path,"xhs",account,category,None,None,None,events) is True:
                         seen[category]=signature
                     else:
@@ -1332,6 +1346,10 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                             [(platform,account,key,json.dumps(safe,separators=(",",":")),observed) for key in keys])
                     else:
                         db.execute("DELETE FROM interaction_shape WHERE platform=? AND account_id=? AND category=?",(platform,account,category))
+            if platform=="xhs" and category=="mentions" and status in (None,200) and getattr(events,"deleted",()):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
+                    db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES('xhs',?,?,?,'platform')",
+                        [(account,note,cid) for note,cid in events.deleted])
             if platform=="xhs" and status in (None,200) and events:
                 before=db.total_changes
                 db.executemany("""INSERT INTO interaction_event
@@ -1414,7 +1432,7 @@ def attach(context,identity):
                 except Exception:
                     pass
                 try:
-                    await asyncio.wait_for(signal.event.wait(),timeout=30)
+                    await asyncio.wait_for(signal.event.wait(),timeout=10)
                 except asyncio.TimeoutError:
                     reason="poll"
                 else:

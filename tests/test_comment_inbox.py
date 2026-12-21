@@ -59,6 +59,30 @@ class CommentInboxTests(unittest.TestCase):
                 self.assertEqual(restored.draft(self.source,1,"456")["reply_status"],"uncertain")
             call.assert_not_called()
 
+    def test_review_filter_and_batch(self):
+        from mediahub.interaction_probe import InteractionProbe,xhs_events,save_observation
+        import time
+        probe=InteractionProbe(self.path)
+        probe.configure(True,xhs_auto=True)
+        row={"id":"task","time":int(time.time()),"itemInfo":{"type":"note_info","id":"same"},
+             "commentInfo":{"id":"m1","illegalInfo":{"illegalStatus":"DELETED"}}}
+        events=xhs_events("mentions",{"messageList":[row]})
+        self.assertEqual(events,[])
+        save_observation(self.path,"xhs",2,"mentions",200,"messageList",1,events)
+        rows=self.inbox.list(self.source,status="deleted",search="客户2")["comments"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["platform"],"xhs")
+        self.assertEqual(self.inbox.list(self.source,status="deleted",platform="douyin")["comments"],[])
+        with self.assertRaises(ValueError):
+            self.inbox.handle_page(self.source,rows+[dict(rows[0],account_id=888)])
+        self.assertFalse(self.inbox.list(self.source,status="handled")["comments"])
+        self.inbox.handle_page(self.source,rows)
+        self.assertEqual(len(self.inbox.list(self.source,status="handled")["comments"]),1)
+        self.inbox.review_deleted(self.source,1,"m1",True)
+        self.assertEqual(len(self.inbox.list(self.source,status="deleted")["comments"]),2)
+        self.inbox.review_deleted(self.source,1,"m1",False)
+        self.assertEqual(len(self.inbox.list(self.source,status="deleted")["comments"]),1)
+
     def test_only_verified_own_work_comments_and_no_invented_unread_counts(self):
         data=self.inbox.list(self.source)
         self.assertEqual({w["work_id"] for w in data["works"]},{1,2,3})

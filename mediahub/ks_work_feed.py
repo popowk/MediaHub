@@ -99,7 +99,7 @@ class ProfileFeed:
         return []
 
 
-# Exact final-stage edits over the pinned v0.13.0 source. Default fetches
+# Exact final-stage edits over the pinned v0.14.1 source. Default fetches
 # for search/other accounts remain unchanged; these apply only to own works.
 EDITS={
 "app/browser/hub_works.py":(

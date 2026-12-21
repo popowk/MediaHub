@@ -129,6 +129,11 @@ jobs:
             app/engine/health_probes.py
             app/engine/monitor.py
             app/engine/im_receiver.py
+            app/engine/work_sync.py
+            app/browser/manager.py
+            app/api/account_browser.py
+            app/platforms/xhs/creator_api.py
+            app/windowing.py
       - name: Validate actual upstream database migration
         run: |
           python -m pip install sqlmodel==0.0.22

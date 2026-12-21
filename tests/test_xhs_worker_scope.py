@@ -37,6 +37,21 @@ class WorkerScope(unittest.IsolatedAsyncioTestCase):
         for malformed in ("https://private@www.xiaohongshu.com/","https://mal formed.invalid/"):
             self.assertEqual(sw.scope_relation(malformed),"unknown")
 
+    async def test_read_only_private_tab_with_site_worker(self):
+        class Session(RegistrationSession):
+            async def send(self,name,params=None):
+                if name=="Network.setBypassServiceWorker" and params=={"bypass":True}:
+                    return {}
+                return await super().send(name)
+        p=Page()
+        p.context.new_cdp_session=AsyncMock(return_value=Session([row("https://www.xiaohongshu.com/")]))
+        with tempfile.TemporaryDirectory() as tmp:
+            db=Path(tmp)/"test.sqlite"
+            InteractionProbe(db).configure(True,xhs_auto=True)
+            result=await auto.collect_page(p,db,5,lambda:True,private_tab=True)
+            self.assertEqual(result["categories"],3)
+            self.assertEqual(result["state"],"ok")
+
     async def test_disjoint_worker_allows_three_native_lists_without_manual_page(self):
         p=Page(); base="https://www.xiaohongshu.com"
         # Its script lives at an unrelated path; the *registered* scope is
