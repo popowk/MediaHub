@@ -93,8 +93,9 @@ class Workbench:
         self.comment_inbox = CommentInbox(destination.parent / "notifications.sqlite")
         from .interaction_probe import InteractionProbe
         self.interaction_probe=InteractionProbe(destination.parent / "notifications.sqlite")
-        from .xhs_auto_notifications import XHSAuto
+        from .xhs_auto_notifications import XHSAuto,DouyinAuto
         self.xhs_auto=XHSAuto()
+        self.douyin_auto=DouyinAuto()
         self.xhs_auto_token=None
         self.comment_notifications = CommentNotifications(destination.parent / "notifications.sqlite")
         self.notify_scan_wake = threading.Event()
@@ -126,7 +127,7 @@ class Workbench:
         runtime_detail(self.logger,version=current_version())
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.inbox_worker = threading.Thread(target=self.inbox_loop, daemon=True)
-        self.xhs_auto_worker=threading.Thread(target=self.xhs_auto_loop,daemon=True,name="xhs-interactions")
+        self.xhs_auto_worker=threading.Thread(target=self.xhs_auto_loop,daemon=True,name="native-interactions")
         self.report_worker = threading.Thread(target=self.report_loop, daemon=True)
         self.notify_worker = threading.Thread(target=self.notification_loop, daemon=True)
         self.comment_notify_worker = threading.Thread(target=self.comment_notification_loop,daemon=True,name="comment-webhook")
@@ -172,10 +173,13 @@ class Workbench:
 
     def xhs_auto_loop(self):
         while not self.stop_event.is_set():
-            try:
-                self.xhs_auto.tick(self)
-            except Exception as exc:
-                log_error(self.logger,exc,"CreatorHub","小红书自动互动读取")
+            for reader,label in ((self.xhs_auto,"小红书"),(self.douyin_auto,"抖音")):
+                if self.stop_event.is_set():
+                    return
+                try:
+                    reader.tick(self)
+                except Exception as exc:
+                    log_error(self.logger,exc,"CreatorHub",label+"自动互动读取")
             self.stop_event.wait(10)
 
     def report_loop(self):
@@ -709,6 +713,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         result=workbench.interaction_probe.list(workbench.source,platform,selected,
                             q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
                             include_work_comments=q.get("include_work_comments",["1"])[0]!="0")
+                        if result["enabled"] and result["douyin_auto"]:
+                            for entry in result["douyin_sources"]:
+                                entry["automatic"]=workbench.douyin_auto.latest.get(entry["account_id"])
                         result["xhs_passive_accounts"]=workbench.xhs_auto.passive_accounts(
                             result["accounts"],selected) if result["enabled"] and result["xhs_auto"] and platform in ("","xhs") else []
                         self.response(result)
@@ -942,7 +949,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     data=self.json_body()
                     if not isinstance(data,dict):
                         raise ValueError("无效请求")
-                    self.response(workbench.interaction_probe.configure(data.get("enabled"),xhs_auto=data.get("xhs_auto")))
+                    self.response(workbench.interaction_probe.configure(data.get("enabled"),xhs_auto=data.get("xhs_auto"),douyin_auto=data.get("douyin_auto")))
                     workbench.interaction_notify_wake.set()
                     workbench.comment_notify_wake.set()
                 except ValueError as exc:

@@ -313,6 +313,17 @@ function renderDyPanels(panels){
   wrap.append(table);dyPanelSection.append(wrap);
  }
 }
+function douyinReadHint(info){
+ if(!info)return "等待轮询";
+ const reasons={entry_missing:"未找到通知入口",detail_missing:"已打开通知，未收到明细",
+  panel_only:"已读取面板预览",schema_unknown:"收到列表，未识别单条消息",isolation:"临时页未就绪",
+  count_only:"只收到未读分组",verification:"需要手动验证"};
+ const states={auth_required:"需登录抖音主站",guarded:"账号暂缓读取",manual_window:"手动窗口使用中",
+  browser_error:"账号浏览器读取失败",unsupported:"读取通道未就绪",disabled:"暂停读取",
+  selector_missing:"未找到通知入口",no_detail:"未收到通知明细",partial:"已读取部分内容"};
+ const detail=info.state==="ok"?"核实 "+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
+ return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
@@ -331,7 +342,10 @@ async function interactionLoad(){
   sources.replaceChildren(...sourceRows.flatMap(x=>{
    if(!x||(x.platform!=="douyin"&&x.platform!=="xhs")||(platform&&x.platform!==platform))return [];
    if(x.platform==="douyin"&&data.enabled&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
-    return data.douyin_sources.map(row=>el("li","抖音 · "+row.account_name+" · "+interactionSourceHint("douyin",row.state)));
+    return data.douyin_sources.map(row=>{
+     const hint=data.douyin_auto?douyinReadHint(row.automatic):interactionSourceHint("douyin",row.state);
+     return el("li","抖音 · "+row.account_name+" · "+hint);
+    });
    }
    const li=document.createElement("li");
    const idleXhs=x.platform==="xhs"&&data.enabled&&["resident_page_missing","not_observed","count_only"].includes(x.state);
@@ -383,8 +397,15 @@ async function interactionLoad(){
   const unread=$("interaction-unread");unread.replaceChildren();
   for(const x of data.unread_snapshots||[])tr(unread,[(platforms[x.platform]||x.platform)+" · "+x.account_name,x.category==="unreadCount"?"全部未读":interactionKinds[x.category]||x.category,x.count,stamp(x.stamp)]);
   if(!unread.children.length)tr(unread,["暂无网页未读快照","—","—","—"]);
+  const dy=$("douyin-interaction-auto");
+  if(dy){dy.checked=!!data.douyin_auto;dy.disabled=!data.enabled;}
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
   $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
+   const accounts=data.douyin_sources, checked=accounts.filter(x=>x.automatic).length;
+   $("interaction-status").textContent+=" · 抖音 "+(accounts.length===1?douyinReadHint(accounts[0].automatic):
+    "已检查 "+checked+"/"+accounts.length+" 个账号，详见接收状态");
+  }
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
  }catch(e){if(rev===interactionRevision){dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
@@ -395,13 +416,17 @@ $("interaction-account").onchange=$("interaction-category").onchange=$("interact
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;
-if($("xhs-interaction-auto"))$("xhs-interaction-auto").onchange=async()=>{
- if(interactionSaving)return;
- interactionSaving=true;interactionRevision++;$("xhs-interaction-auto").disabled=true;
- try{await postJSON("/api/interaction-inbox/configure",{enabled:$("interaction-auto").checked,xhs_auto:$("xhs-interaction-auto").checked});}
- catch(e){$("interaction-status").textContent="保存失败："+e.message;}
- finally{interactionSaving=false;interactionLoad();}
-};
+for(const platform of ["xhs","douyin"]){
+ const toggle=$(platform+"-interaction-auto");
+ if(toggle)toggle.onchange=async()=>{
+  if(interactionSaving)return;
+  interactionSaving=true;interactionRevision++;
+  for(const id of ["interaction-auto","xhs-interaction-auto","douyin-interaction-auto"])$(id).disabled=true;
+  try{await postJSON("/api/interaction-inbox/configure",{enabled:$("interaction-auto").checked,[platform+"_auto"]:toggle.checked});}
+  catch(e){$("interaction-status").textContent="保存失败："+e.message;}
+  finally{interactionSaving=false;interactionLoad();}
+ };
+}
 for(const id of ["interaction-platform","interaction-account","interaction-category","interaction-state","interaction-auto"]){
  $(id).addEventListener("change",()=>{dyPanelSection.hidden=true;});
 }
@@ -409,7 +434,8 @@ for(const id of ["interaction-platform","interaction-account","interaction-categ
 setInterval(()=>{if(!document.hidden&&visibleView("view-interaction-view")&&networkConfigurable&&!interactionOpenBusy)interactionLoad();},5000);
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
- interactionSaving=true;interactionRevision++;$("interaction-auto").disabled=true;
+ interactionSaving=true;interactionRevision++;
+ for(const id of ["interaction-auto","xhs-interaction-auto","douyin-interaction-auto"])$(id).disabled=true;
  try{await postJSON("/api/interaction-inbox/configure",{enabled:$("interaction-auto").checked});}
  catch(e){$("interaction-status").textContent="保存失败："+e.message;}
  finally{interactionSaving=false;interactionLoad();}

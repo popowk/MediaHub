@@ -295,6 +295,12 @@ def task_detail(logger,task,stage,**fields):
         value=fields.get(key)
         if type(value) is int and 0<=value<=10**15:
             data[key]=value
+    if task=="interaction_collect" and fields.get("platform")=="douyin" and fields.get("interaction_phase")=="automation":
+        from .xhs_auto_notifications import AUTO_ISSUES
+        from .douyin_auto_notifications import ISSUES
+        reason=fields.get("douyin_auto_reason")
+        if isinstance(reason,str) and (reason in ISSUES or reason in AUTO_ISSUES):
+            data["douyin_auto_reason"]=reason
     if task=="interaction_collect" and fields.get("platform")=="xhs":
         if fields.get("interaction_phase")=="automation":
             from .xhs_auto_notifications import AUTO_ISSUES

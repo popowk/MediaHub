@@ -501,6 +501,8 @@ class InteractionProbe:
             db.execute("CREATE TABLE IF NOT EXISTS interaction_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))")
             db.execute("INSERT OR IGNORE INTO interaction_config(id,enabled) VALUES(1,0)")
             config_cols={row[1] for row in db.execute("PRAGMA table_info(interaction_config)")}
+            if "douyin_auto" not in config_cols:
+                db.execute("ALTER TABLE interaction_config ADD COLUMN douyin_auto INTEGER NOT NULL DEFAULT 1 CHECK(douyin_auto IN (0,1))")
             if "xhs_auto" not in config_cols:
                 db.execute("ALTER TABLE interaction_config ADD COLUMN xhs_auto INTEGER NOT NULL DEFAULT 0 CHECK(xhs_auto IN (0,1))")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_delivery(
@@ -662,14 +664,12 @@ class InteractionProbe:
                         break
         return budget==0
 
-    def configure(self,enabled,*,xhs_auto=None):
-        if type(enabled) is not bool or (xhs_auto is not None and type(xhs_auto) is not bool):
+    def configure(self,enabled,*,xhs_auto=None,douyin_auto=None):
+        if type(enabled) is not bool or any(v is not None and type(v) is not bool for v in (xhs_auto,douyin_auto)):
             raise ValueError("无效互动接收设置")
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
-            if xhs_auto is None:
-                db.execute("UPDATE interaction_config SET enabled=? WHERE id=1",(int(enabled),))
-            else:
-                db.execute("UPDATE interaction_config SET enabled=?,xhs_auto=? WHERE id=1",(int(enabled),int(xhs_auto)))
+            db.execute("""UPDATE interaction_config SET enabled=?,xhs_auto=COALESCE(?,xhs_auto),
+                          douyin_auto=COALESCE(?,douyin_auto) WHERE id=1""",(enabled,xhs_auto,douyin_auto))
         return {"enabled":enabled}
 
     def mark(self,source,platform,account,event_id,handled):
@@ -766,7 +766,7 @@ class InteractionProbe:
         names={(a["platform"],a["id"]):a.get("alias") or a.get("nickname") or str(a["id"]) for a in accounts}
         with closing(sqlite3.connect(self.path,timeout=2)) as db:
             db.row_factory=sqlite3.Row
-            enabled=db.execute("SELECT enabled,xhs_auto FROM interaction_config WHERE id=1").fetchone()
+            enabled=db.execute("SELECT enabled,xhs_auto,douyin_auto FROM interaction_config WHERE id=1").fetchone()
             # Filter active account identities before counting or paginating.
             # The per-account retention cap is enforced at ingestion, not here.
             db.execute("CREATE TEMP TABLE active_interaction_accounts(platform TEXT,account_id INTEGER,PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
@@ -861,7 +861,7 @@ class InteractionProbe:
                 if name=="xhs" and receiving:
                     hint=xhs_resident_source_state(hint,[r["page_state"] for r in resident])
                 source_status.append({"platform":name,"state":hint})
-        return {"enabled":receiving,"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
+        return {"enabled":receiving,"douyin_auto":bool(enabled and enabled["douyin_auto"]),"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
                 "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status,"douyin_comments":douyin_comments,"douyin_sources":douyin_sources,
@@ -1382,11 +1382,17 @@ async def sample_resident(context,path,account,active,seen,evidence=None):
     return stage,total_rows
 
 
-def save_observation(path,platform,account,category,status,schema,count,events=(),shape=None,*,require_xhs_auto=False):
+def save_observation(path,platform,account,category,status,schema,count,events=(),shape=None,*,require_xhs_auto=False,require_douyin_auto=False):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
             # Recheck independent interaction opt-in immediately before persistence.
-            if require_xhs_auto:
+            if require_douyin_auto:
+                if platform!="douyin" or require_xhs_auto:
+                    return
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT enabled,douyin_auto FROM interaction_config WHERE id=1").fetchone()!=(1,1):
+                    return
+            elif require_xhs_auto:
                 if platform!="xhs":
                     return
                 db.execute("BEGIN IMMEDIATE")
@@ -1567,7 +1573,7 @@ def attach(context,identity):
                         or request.method!="GET" or request.resource_type not in ("fetch","xhr")):
                     return
                 frame=request.frame
-                if frame!=frame.page.main_frame:
+                if frame!=frame.page.main_frame or id(frame.page) in douyin_panel.AUTO_PAGES:
                     return
                 page=urlsplit(frame.url)
                 if page.scheme=="https" and page.netloc==PAGE_HOSTS[platform]:
@@ -1584,7 +1590,7 @@ def attach(context,identity):
                 if req.method!="GET" or req.resource_type not in ("fetch","xhr"):
                     return
                 frame=req.frame
-                if frame!=frame.page.main_frame or (platform=="xhs" and frame.page in XHS_AUTOMATED_PAGES):
+                if frame!=frame.page.main_frame or id(frame.page) in douyin_panel.AUTO_PAGES or (platform=="xhs" and frame.page in XHS_AUTOMATED_PAGES):
                     return
                 page=urlsplit(frame.url)
                 if page.scheme!="https" or page.netloc!=PAGE_HOSTS[platform]:

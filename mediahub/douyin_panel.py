@@ -15,8 +15,9 @@ from urllib.parse import urlsplit
 
 SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 STATES = {"rows", "empty", "unverified", "closed", "unavailable", "incomplete"}
-ACTIONS = {"赞了你的作品": "likes", "关注了你": "connections", "在发布作品时提到了你": "mentions"}
+ACTIONS = {"评论了你的作品":"mentions","回复了你的评论":"mentions","赞了你的评论":"likes","收藏了你的作品":"likes","赞了你的作品": "likes", "关注了你": "connections", "在发布作品时提到了你": "mentions"}
 MAX_AGE = 86400
+AUTO_PAGES=set()  # IDs of disposable tabs with a separate read-only handler
 
 
 def init(db):
@@ -55,7 +56,7 @@ def sanitize(rows):
     return out
 
 
-def store(path, account, state, rows):
+def store(path, account, state, rows, *, require_auto=False):
     if type(account) is not int or account<=0 or state not in STATES:
         return
     rows = sanitize(rows) if state == "rows" else []
@@ -67,6 +68,8 @@ def store(path, account, state, rows):
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.4)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()!=(1,):
+            return
+        if require_auto and db.execute("SELECT douyin_auto FROM interaction_config WHERE id=1").fetchone()!=(1,):
             return
         old=db.execute("SELECT state,observed,items FROM interaction_douyin_panel WHERE account_id=?",(account,)).fetchone()
         if old and old[0]==state and now-old[1]<70 and (not confirmed or old[2]==content):
@@ -118,7 +121,7 @@ RENDER_WAKE = r"""() => {
   finish();return {promise,close};
  }
  let deliveries=0;
- const cue=s=>/^(?:互动消息|全部消息|赞了你的作品|关注了你|在发布作品时提到了你)(?:\s*(?:刚刚|昨天|前天|今天|\d{1,2}:\d{2}))?$/u.test(s.trim());
+ const cue=s=>/^(?:互动消息|全部消息|评论了你的作品|回复了你的评论|赞了你的评论|收藏了你的作品|赞了你的作品|关注了你|在发布作品时提到了你)(?:\s*(?:刚刚|昨天|前天|今天|\d{1,2}:\d{2}))?$/u.test(s.trim());
  watcher=new MutationObserver(records=>{
   // One bounded check of the changed subtree, not repeated scans of the feed.
   if(++deliveries>96){finish(false);return;}
@@ -267,7 +270,7 @@ async def observe(context,path,account,active,wake,ready=None):
         watched=[]
         try:
             if capture_enabled(path):
-                pages=[p for p in reversed(list(context.pages)) if not p.is_closed() and page_ok(p.url)]
+                pages=[p for p in reversed(list(context.pages)) if id(p) not in AUTO_PAGES and not p.is_closed() and page_ok(p.url)]
                 if pages:
                     # Bounded across busy accounts without starving later tabs.
                     batch=[pages[(cursor+i)%len(pages)] for i in range(min(4,len(pages)))]
