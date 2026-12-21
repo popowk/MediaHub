@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 import os
 from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready,open_management_work,MANAGEMENT_ROUTE
-from mediahub.channels_comment_patch import ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, RENDER_EDITS, repair
+from mediahub.channels_comment_patch import SECOND_RENDER_EDITS, ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, RENDER_EDITS, repair
 from mediahub.source_patch import blob_sha, transform_staged
 from tempfile import TemporaryDirectory
 import asyncio
@@ -18,7 +18,7 @@ assert transform(raw.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"app
 assert transform(raw+b"\n# local change\n")== (None,"skipped_unrecognized_source")
 assert b"capture.ingest(resp.url, resp.status, body, payload)" in fixed
 assert b"Do not click an unscoped first comment button" in fixed
-assert b"for route in (MANAGEMENT_ROUTE, *POST_LIST_URLS):" in fixed
+assert b"for route in (MANAGEMENT_ROUTE, COMMENT_MGMT_URL, *POST_LIST_URLS):" in fixed
 print("Channels native comment response scope, idempotence and syntax verified")
 
 previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
@@ -35,7 +35,8 @@ assert blob_sha(legacy)== "d5f4960b239dd99bc3f00b16140fae2f58ecf9b3"
 prior,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
 released704,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
 released706,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
-for source in (legacy,early,prior,released704,released706):
+released730,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS),PATH)
+for source in (legacy,early,prior,released704,released706,released730):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -50,10 +51,11 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1):
+async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False):
     from contextlib import suppress
     import logging
-    imports={"asyncio":asyncio,"suppress":suppress,"_log":logging.getLogger(__name__),
+    direct_route="https://channels.weixin.qq.com/platform/comment"
+    imports={"COMMENT_MGMT_URL":direct_route,"asyncio":asyncio,"suppress":suppress,"_log":logging.getLogger(__name__),
              "_is_login_url":lambda _:False,"_is_target_closed_error":lambda _:False,
              "POST_LIST_URLS":("https://channels.weixin.qq.com/platform/post/list",)}
     page=await browser.new_page()
@@ -71,12 +73,13 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1):
         if '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
-            await req.fulfill(status=200,content_type="text/html",body=body)
+            show=direct and req.request.url.split("?")[0]==direct_route
+            await req.fulfill(status=200,content_type="text/html",body=body+("<script>loaded()</script>" if show else ""))
     await page.route("**/*",route)
     async def wait(*_): await asyncio.sleep(.05)
     async def scroll(p,delta):
         scrolls.append(delta)
-        if len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE: await p.evaluate("loaded()")
+        if not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE: await p.evaluate("loaded()")
     async def click(loc,**kwargs):
         clicks.append(await loc.inner_text())
         await loc.click()
@@ -92,7 +95,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1):
         assert not clicks and not any('/cgi-bin/' in url for url in calls)
         return
     assert not err and rows==[{"commentId":"c1"}],(rows,err)
-    assert clicks==["评论管理"] and len(scrolls)==appear_after
+    assert clicks==["评论管理"] and (direct or len(scrolls)==appear_after)
+    if direct: assert direct_route+"?objectId="+obj in calls
     assert len([u for u in calls if '/cgi-bin/' in u])==1
     assert not any('/platform/post/list' in u for u in calls)
 
@@ -214,5 +218,17 @@ async def check_entry():
         # scroll could render the correct control without ever checking it.
         await exercise_patched_entry(browser,released706,expect_rows=False,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
+        await page.goto("https://channels.weixin.qq.com/platform/comment?objectId=A")
+        await page.set_content('<h2>评论管理</h2><ul role="listbox"><li role="option" id="nested-id"><span data-exportid="A">目标作品</span></li></ul>')
+        assert await open_management_work(page,"A",click)=="opened"
+        assert clicked[-1]=="nested-id"
+        await page.locator("#nested-id").evaluate("e=>e.dataset.objectId='B'")
+        assert await open_management_work(page,"A",click)=="no_control"
+        await page.set_content('<div data-objectid="A"><span id="counter" class="commentCount">3</span></div>')
+        assert await open_scoped_entry(page,"A",click)=="opened"
+        assert clicked[-1]=="counter"
+        await page.set_content('<a href="https://example.invalid/" data-objectid="A">评论</a>')
+        assert await open_scoped_entry(page,"A",click)=="no_control"
         await browser.close()
 asyncio.run(check_entry())

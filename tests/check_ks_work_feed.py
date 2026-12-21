@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -30,6 +30,11 @@ def installed(root, path):
     for before, after in all_edits(path)[:-len(EDITS[path])]:
         assert old.count(before.encode()) == 1
         old = old.replace(before.encode(), after.encode(), 1)
+    if path=="app/browser/ks_fetcher.py":
+        released=old
+        for before,after in EDITS[path][:-len(PROFILE_RECOVERY)]:
+            released=released.replace(before.encode(),after.encode(),1)
+        assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
     assert old != new
     assert transform(path, old)[0] == new.replace(b"\r\n", b"\n")
     assert transform(path, old + b"# local edit\n")[1] == "skipped_unrecognized_source"
@@ -77,7 +82,7 @@ def verify(root):
     profile = {"profile":{"user_id":"123", "eid":uid}}
     good = ("/rest/v/profile/feed", 200, {"result":1,"feeds":[], "data":{"feeds":[item]}})
 
-    async def run(events, p=profile, incoming="123", route=None, expected=""):
+    async def run(events, p=profile, incoming="123", route=None, expected="", snapshot=None):
         async def submit(account_id, operation, label, read, empty_result):
             assert (account_id,label,empty_result)==(3,"account-works:3",[])
             return await read()
@@ -96,6 +101,9 @@ def verify(root):
                             {"operationName":ops[0]} if ops else {})),
                         json=AsyncMock(return_value=body,side_effect=body if isinstance(body,Exception) else None))
                     await self.callback(response)
+            async def evaluate(self,script,user):
+                assert user==uid and "__APOLLO_STATE__" in script
+                return snapshot
             close=AsyncMock()
 
         mgr=SimpleNamespace(new_page=AsyncMock(return_value=FakePage()),identity_for=Mock())
@@ -135,18 +143,26 @@ def verify(root):
     asyncio.run(run([("/rest/v/profile/feed",200,{"feeds":[{}]})],expected="ks_feed_rows"))
     asyncio.run(run([("/rest/v/profile/feed",200,{"redacted":42})],expected="ks_feed_shape"))
     asyncio.run(run([("/rest/v/profile/feed",200,ValueError())],expected="ks_feed_unreadable"))
-    asyncio.run(run([("/rest/v/profile/feed",403,{"feeds":[item]}),good],expected="ks_feed_rejected"))
+    asyncio.run(run([("/rest/v/profile/feed",403,{"feeds":[item]}),good],expected="ks_feed_forbidden"))
     asyncio.run(run([("/rest/v/profile/feed",429,{}),good],expected="rate_limit"))
     asyncio.run(run([("/rest/v/profile/feed",401,{}),good],expected="logged_out"))
     asyncio.run(run([good],route="/profile/3xother",expected="ks_profile_changed"))
     asyncio.run(run([good],route="/login",expected="logged_out"))
+    server=("/rest/v/profile/feed",503,{})
+    cached=[{"author_id":uid,**item}]
+    asyncio.run(run([server],snapshot=cached))
+    asyncio.run(run([good,server]))
+    asyncio.run(run([("/rest/v/profile/feed",302,{}),good]))
+    asyncio.run(run([server],snapshot=[{"author_id":"3xother",**item}],expected="ks_feed_server"))
+    asyncio.run(run([("/rest/v/profile/feed",403,{})],snapshot=cached,expected="ks_feed_forbidden"))
+    asyncio.run(run([("/rest/v/profile/feed",200,{"result":2})],snapshot=cached,expected="ks_feed_business"))
     for code,label in ERRORS.items():
         detail=failure_reason({"error":f"未抓到作品:{code}(详情见服务端控制台日志)"},"kuaishou")
         assert detail==label and work_failure_code(detail)==code
         line="2026-12-18 10:48:07,531 INFO detail "+json.dumps(
             {"platform":"kuaishou","task":"work_sync","state":"failed","failure_code":code})
         assert log_issue_summary([line])["issues"][0]["reason"]==label
-    print("Kuaishou own-work sync: 16 HTTP-entrypoint offline cases + reason-code and pinned-upgrade checks passed")
+    print("Kuaishou own-work sync: HTTP-entrypoint offline cases + reason-code and pinned-upgrade checks passed")
 
 
 if __name__=="__main__":

@@ -46,7 +46,7 @@ def request_ids(url, body):
 
 # Locate a read-only comment entry only inside a uniquely identified work.
 # Never infer an ID from visible text, a substring, list position or a title.
-ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理")'
+ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_MATCH=r"""(nodes, target) => {
     const keys = ['objectId','exportId','object_id','export_id'];
     const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
@@ -73,9 +73,17 @@ ENTRY_MATCH=r"""(nodes, target) => {
             'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
         const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
         const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
-        const knownClass=/(^|\s)[\w-]*comment-(count|btn)[\w-]*(\s|$)/.test(classes);
+        const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
+            node.getAttribute('data-e2e')==='comment';
         if(!knownLabel && !(knownClass && /^\d*$/.test(label)))continue;
-        if(node.matches(':disabled,[aria-disabled="true"]')||!node.getClientRects().length)continue;
+        if(node.closest('[hidden],[aria-hidden=true],:disabled,[aria-disabled=true],form')||!node.getClientRects().length)continue;
+        const link=node.closest('a[href]');
+        if(link){
+            let dest;
+            try{dest=new URL(link.getAttribute('href'),document.baseURI);}catch(_){continue;}
+            if(dest.origin!=='https://channels.weixin.qq.com'||dest.username||dest.password||
+               !['/platform/comment','/platform/interaction/comment'].includes(dest.pathname.replace(/\/$/,'')))continue;
+        }
         controls++;
         let scope=node, scoped=false;
         for(let depth=0;scope&&depth<6;depth++,scope=scope.parentElement){
@@ -158,7 +166,7 @@ async def open_scoped_entry_when_ready(page, target, click):
 
 MANAGEMENT_PATH="/platform/interaction/comment"
 MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
-WORK_OPTION_SELECTOR='[role="option"][data-object-id], [role="option"][data-export-id], [role="option"][data-object_id], [role="option"][data-export_id]'
+WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id]'
 WORK_OPTION_MATCH=r"""(nodes,target)=>{
     const hasHeading = node => {
         // Playwright locators pierce open shadow roots, document.querySelectorAll does not.
@@ -168,13 +176,18 @@ WORK_OPTION_MATCH=r"""(nodes,target)=>{
         }
         return false;
     };
-    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id'];
+    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid'];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
-        const n=nodes[i], ids=new Set(attrs.map(a=>n.getAttribute(a)).filter(Boolean));
-        if(ids.size!==1 || !ids.has(target) || !n.closest('[role=listbox]') || !hasHeading(n))continue;
-        if(n.matches('a,button,[aria-disabled="true"]') || !n.getClientRects().length ||
-           n.querySelector('a,button,input,textarea,select,[role=button]'))continue;
+        const n=nodes[i];
+        if(!n.closest('[role=listbox]') || !hasHeading(n) || !n.getClientRects().length ||
+           n.closest('a,button,form,[aria-disabled=true],[aria-hidden=true],[hidden]') ||
+           n.querySelector('a,button,input,textarea,select,[role=button],[contenteditable=true]'))continue;
+        if(!n.matches('[role=option]') && (n.closest('[role=option]') || !n.matches('li,[role=listitem]')))continue;
+        const nested=n.querySelectorAll(attrs.map(a=>'['+a+']').join(','));
+        if(nested.length>16 || n.querySelector('[role=option]'))continue;
+        const ids=new Set([n,...nested].flatMap(el=>attrs.map(a=>el.getAttribute(a))).filter(Boolean));
+        if(ids.size!==1 || !ids.has(target))continue;
         hits.push(i);
     }
     return hits;
@@ -183,7 +196,7 @@ WORK_OPTION_MATCH=r"""(nodes,target)=>{
 def on_management_page(url):
     try:
         parts=urlsplit(url)
-        return parts.scheme=="https" and parts.netloc=="channels.weixin.qq.com" and parts.path.rstrip("/")==MANAGEMENT_PATH
+        return parts.scheme=="https" and parts.netloc=="channels.weixin.qq.com" and parts.path.rstrip("/") in (MANAGEMENT_PATH,"/platform/comment")
     except ValueError:
         return False
 
@@ -512,8 +525,18 @@ LEGACY_ENTRY_EDITS=tuple((before,after.replace("open_scoped_entry_when_ready","o
                          for before,after in ENTRY_EDITS)
 READY_EDITS=tuple((legacy,ready) for (_,legacy),(_,ready) in zip(LEGACY_ENTRY_EDITS,ENTRY_EDITS))
 
+# The pinned CreatorHub also ships a direct object-scoped comment route.
+# Try it only after the interaction view failed to resolve an entry. Stop on
+# ambiguous controls, failed clicks and verified responses on every route.
+DIRECT_ROUTE_EDITS=((
+    "        for route in (MANAGEMENT_ROUTE, *POST_LIST_URLS):",
+    """        for route in (MANAGEMENT_ROUTE, COMMENT_MGMT_URL, *POST_LIST_URLS):
+            if capture.entry_status in ("opened","changed","click_failed","ambiguous","scan_incomplete"):
+                break""",
+),)
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

@@ -15,6 +15,9 @@ ERRORS={
     "ks_feed_absent":"快手本人主页未收到已识别的作品列表响应",
     "ks_feed_unreadable":"快手作品列表响应不可读",
     "ks_feed_rejected":"快手作品列表请求未成功",
+    "ks_feed_forbidden":"快手作品列表拒绝访问，请在主站确认账号授权或验证状态",
+    "ks_feed_business":"快手主站返回业务失败，请在本人主页确认作品是否正常显示",
+    "ks_feed_server":"快手作品列表服务异常，本轮已停止翻页",
     "ks_feed_shape":"快手作品列表结构未识别",
     "ks_feed_empty":"快手作品列表返回空数组，未确认账号没有作品",
     "ks_feed_rows":"快手作品列表含记录，但没有识别到作品",
@@ -38,6 +41,7 @@ class ProfileFeed:
     def __init__(self):
         self.reason="ks_feed_absent"
         self.stop_reason=""
+        self.interrupted=False
 
     def mark(self,code):
         # A rejected response is never reclassified as an empty list. A list
@@ -48,7 +52,31 @@ class ProfileFeed:
 
     def reject(self,status=0):
         self.mark("ks_feed_rejected")
-        self.stop_reason={401:"logged_out",429:"rate_limit"}.get(status,"ks_feed_rejected")
+        if 500<=status<600:
+            # Do not scroll/retry after a server error. Keep independently
+            # successful pages and allow only the current page's own snapshot.
+            self.interrupted=True
+            return
+        self.stop_reason={401:"logged_out",403:"ks_feed_forbidden",429:"rate_limit",
+                          0:"ks_feed_business"}.get(status,"ks_feed_rejected")
+
+    def accepts(self,resp):
+        # Redirect hops and OPTIONS are not the result of a list read.
+        return (getattr(resp.request,"method","GET") in ("GET","POST") and
+                resp.status not in (204,301,302,303,307,308))
+
+    async def rendered(self,page,uid):
+        if self.stop_reason or not self.on_own_page(page.url,uid):
+            return []
+        try:
+            data=await page.evaluate(PROFILE_SNAPSHOT,uid)
+        except Exception:
+            return []
+        if not isinstance(data,list) or self.stop_reason or not self.on_own_page(page.url,uid):
+            return []
+        return [row for row in data[:100] if isinstance(row,dict) and row.get("author_id")==uid
+                and isinstance(row.get("photo"),dict) and isinstance(row["photo"].get("id"),str)
+                and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}",row["photo"]["id"])]
 
     def kind(self,url):
         try:
@@ -84,8 +112,8 @@ class ProfileFeed:
             if not containers and operation not in PROFILE_OPS:return []
             keys=("feeds",)
         else:return []
-        if data.get("success") is False or data.get("errors") or any(
-                v.get("result") not in (None,1,"1") for v in (data,*containers)):
+        if any(v.get("success") is False or v.get("errors") or
+               v.get("result") not in (None,1,"1") for v in (data,*containers)):
             self.reject()
             return []
         seen=[v.get(k) for v in containers for k in keys if isinstance(v.get(k),list)]
@@ -97,6 +125,41 @@ class ProfileFeed:
             return populated[0]
         self.mark("ks_feed_shape" if not seen or populated else "ks_feed_empty")
         return []
+
+
+# Read only the account's already rendered profile query. Never traverse
+# recommended/search feeds, request another page, or return the cache itself.
+PROFILE_SNAPSHOT=r"""uid=>{
+ if(location.origin!=="https://www.kuaishou.com"||location.pathname.replace(/\/$/,"")!=="/profile/"+uid)return [];
+ const root=window.__APOLLO_STATE__,cache=root?.defaultClient||root;
+ const query=cache?.ROOT_QUERY;
+ if(!query||typeof query!=="object")return [];
+ const resolve=x=>x&&typeof x.__ref==="string"?cache[x.__ref]:x;
+ const result=[];
+ for(const key of Object.keys(query).slice(0,300)){
+  const m=/^visionProfilePhotoList(?:V2)?\((\{.*\})\)$/.exec(key);
+  if(!m)continue;
+  let args;try{args=JSON.parse(m[1]);}catch{continue;}
+  if((args.userId??args.user_id)!==uid)continue;
+  const bucket=resolve(query[key]);
+  if(!Array.isArray(bucket?.feeds)||bucket.errors||bucket.success===false||
+     ![1,"1",undefined,null].includes(bucket.result))continue;
+  for(const ref of bucket.feeds.slice(0,100)){
+   const feed=resolve(ref),photo=resolve(feed?.photo),author=resolve(feed?.author);
+   if(!photo||(author?.id??author?.userId)!==uid)continue;
+   const id=photo.id??photo.photoId, timestamp=photo.timestamp??photo.createTime;
+   const viewCount=photo.viewCount??photo.playCount,likeCount=photo.realLikeCount??photo.likeCount;
+   const {commentCount,shareCount}=photo;
+   if(typeof id!=="string"||typeof photo.caption!=="string"||
+      ![viewCount,likeCount,commentCount,shareCount,timestamp].every(n=>Number.isSafeInteger(n)&&n>=0)||!timestamp)continue;
+   result.push({author_id:uid,photo:{id,caption:photo.caption.slice(0,2000),timestamp,
+     coverUrl:typeof photo.coverUrl==="string"?photo.coverUrl:"",viewCount,likeCount,commentCount,shareCount,
+     atlas:!!(photo.atlas||photo.imgUrls?.length)}});
+   if(result.length>=100)return result;
+  }
+ }
+ return result;
+}"""
 
 
 # Exact final-stage edits over the pinned v0.14.1 source. Default fetches
@@ -131,3 +194,26 @@ EDITS={
      '                error = (own_evidence.reason if own_evidence is not None else "empty_feed:快手主页未返回可识别的作品数据")'),
 ),
 }
+
+
+# Append a stage so existing v0.1.730 installations reverse to the same
+# pinned upstream before reapplying. Search and third-party reads are unchanged.
+PROFILE_RECOVERY=(
+    ('        if kind == "" or (own_evidence is not None and own_evidence.stop_reason):',
+     '        if kind == "" or (own_evidence is not None and (own_evidence.stop_reason or not own_evidence.accepts(resp))):'),
+    ('            if own_evidence is not None and own_evidence.stop_reason:\n                break',
+     '            if own_evidence is not None and (own_evidence.stop_reason or own_evidence.interrupted):\n                break'),
+    ('            return [], None, "ks_profile_changed"\n        if not collected:',
+     """            return [], None, "ks_profile_changed"
+        if own_evidence is not None and not collected:
+            for row in await own_evidence.rendered(page,user_id):
+                collected.setdefault(row["photo"]["id"],row)
+            if own_evidence.stop_reason:
+                return [], None, own_evidence.stop_reason
+            if not own_evidence.on_own_page(page.url,user_id):
+                return [], None, "ks_profile_changed"
+            if not collected and own_evidence.interrupted:
+                return [], None, "ks_feed_server"
+        if not collected:"""),
+)
+EDITS["app/browser/ks_fetcher.py"]+=PROFILE_RECOVERY
