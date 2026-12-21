@@ -621,6 +621,10 @@ class NotificationAuto:
                 categories=count if type(count) is int and 0<=count<=3 else 0
                 details={reason_key:result.get("reason"),"defer_reason":result.get("defer_reason"),
                          "worker_scope":result.get("worker_scope")}
+                if self.platform=="douyin":
+                    from .douyin_auto_notifications import READ_SOURCES
+                    if result.get("douyin_read_source") in READ_SOURCES:
+                        details["douyin_read_source"]=result["douyin_read_source"]
                 delay=result.get("retry_after_seconds")
                 if (state=="guarded" and details[reason_key]=="preflight" and
                         details["defer_reason"] in PACING_SIGNALS and type(delay) is int
@@ -661,6 +665,7 @@ class NotificationAuto:
             reason=details.get(reason_key)
             self.latest[account]={"state":state,"at":int(time.time()),"verified":details.get("verified_rows",0),
                 "reason":reason if isinstance(reason,str) and reason in ISSUES else "",
+                "read_source":details.get("douyin_read_source",""),
                 "next_at":int(time.time()+max(0,self.due[account]-time.monotonic()))}
         task_detail(workbench.logger,"interaction_collect","finished",platform=self.platform,account_id=account,
                     interaction_phase="automation",interaction_auto=state,verified_categories=categories,

@@ -5,18 +5,40 @@ import asyncio
 from contextlib import suppress
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from . import douyin_panel
 from .interaction_probe import (MAX_BYTES, LIST_SCHEMAS, classify, douyin_description,
     douyin_events, douyin_shape, save_observation)
 
 HOME="https://www.douyin.com/"
+# The all-notifications first page is requested at most once, in the same
+# temporary first-party tab. Leave session management to the browser.
+FIRST_PAGE=("/aweme/v1/web/notice/?device_platform=webapp&aid=6383&channel=channel_pc_web"
+            "&is_new_notice=1&is_mark_read=0&notice_group=700&count=20&min_time=0&max_time=0")
+READ_LIST=r"""async path => {
+ if (window!==top || location.origin!=="https://www.douyin.com" ||
+     !["/","/recommend","/user/self"].includes(location.pathname))return -1;
+ try {
+  const response=await fetch(path,{method:"GET",mode:"same-origin",credentials:"same-origin",
+    redirect:"error",cache:"no-store",signal:AbortSignal.timeout(4500)});
+  // The bounded native response listener is the sole body reader.
+  return response.status;
+ } catch { return 0; }
+}"""
+READ_SOURCES=("page","supplement")
 ISSUES={
     "entry_missing":"未找到抖音网页顶部的通知入口",
     "count_only":"抖音本轮只返回了未读分组",
     "panel_only":"已读取抖音面板预览，缺少可核实的通知编号或时间",
     "detail_missing":"打开抖音通知后未收到明细",
+    "supplement_failed":"抖音通知列表补读未收到有效响应",
+    "list_timeout":"抖音网页已请求通知列表，但未及时返回",
+    "list_invalid":"抖音通知列表响应格式无效",
+    "list_oversized":"抖音通知列表超出读取上限",
+    "platform_rejected":"抖音通知接口拒绝读取",
+    "platform_http":"抖音通知接口返回错误",
+    "login_missing":"抖音主站登录态不可用",
     "schema_unknown":"抖音通知列表有内容，尚未识别到独立消息",
     "isolation":"未确认抖音临时页的只读隔离",
     "verification":"抖音账号需要手动验证",
@@ -29,6 +51,14 @@ def read_request_ok(req):
         if req.method not in ("GET","HEAD","OPTIONS") or url.scheme!="https" or url.username is not None or url.port not in (None,443):
             return False
         own=url.netloc=="www.douyin.com"
+        if own and url.path.startswith("/aweme/"):
+            if req.resource_type not in ("fetch","xhr") and req.method!="OPTIONS":
+                return False
+            # A GET can also acknowledge notifications. Examine *all* flag
+            # occurrences, including encoded names and conflicting duplicates.
+            for key,value in parse_qsl(url.query,keep_blank_values=True,max_num_fields=150):
+                if key.lower() in ("is_mark_read","mark_read","mark_as_read","is_read") and value!="0":
+                    return False
         if req.resource_type=="document":
             return own and req.method=="GET" and url.path in ("/","/recommend","/user/self")
         if req.resource_type in ("fetch","xhr") or req.method=="OPTIONS":
@@ -97,7 +127,9 @@ async def collect_page(page,path,account,allowed):
         async def close_socket(ws):
             await ws.close()
         await page.route_web_socket("**/*",close_socket)
-        return await _read(page,path,account,allowed,session)
+        evidence={}
+        result=await _read(page,path,account,allowed,session,evidence)
+        return {**result,**evidence}
     finally:
         # Close before detaching the tab-only network guard.
         with suppress(Exception):
@@ -108,7 +140,7 @@ async def collect_page(page,path,account,allowed):
         douyin_panel.AUTO_PAGES.discard(id(page))
 
 
-async def _read(page,path,account,allowed,session):
+async def _read(page,path,account,allowed,session,evidence):
     stop={}
     pending=set()
     detail=asyncio.Event()
@@ -139,6 +171,11 @@ async def _read(page,path,account,allowed,session):
         if req.resource_type=="document" and not read_request_ok(req) and not stop:
             stop.update(outcome("auth_required","verification"))
         if not stop and read_request_ok(req) and (req.resource_type in ("script","stylesheet","font","image") or ready()):
+            if req.method=="GET" and classify("douyin",req.url)=="notifications":
+                if req.frame!=page.main_frame:
+                    await route.abort()
+                    return
+                evidence.setdefault("douyin_read_source","page")
             await route.fallback()
         else:
             await route.abort()
@@ -147,13 +184,17 @@ async def _read(page,path,account,allowed,session):
         try:
             size=await response.header_value("content-length")
             if size and size.isdecimal() and int(size)>MAX_BYTES:
+                seen.add("oversized")
                 return
             raw=await asyncio.wait_for(response.body(),timeout=3)
-            if len(raw)>MAX_BYTES or not ready() or not douyin_panel.page_ok(page.url):
+            if len(raw)>MAX_BYTES:
+                seen.add("oversized")
+                return
+            if not ready() or not douyin_panel.page_ok(page.url):
                 return
             payload=json.loads(raw)
             schema,count,rows=douyin_description(payload)
-            if schema=="rejected":
+            if schema=="rejected" or (isinstance(payload,dict) and str(payload.get("status_code",0))!="0"):
                 stop.update(outcome("guarded","platform_rejected"))
                 return
             events=douyin_events(rows)
@@ -163,8 +204,12 @@ async def _read(page,path,account,allowed,session):
                 return
             if schema in LIST_SCHEMAS:
                 seen.add("rows" if rows else "empty")
+            else:
+                seen.add("invalid")
             ids.update(row[0] for row in events)
             categories.update(row[1] for row in events)
+        except asyncio.TimeoutError:
+            seen.add("timeout")
         except Exception:
             seen.add("invalid")
         finally:
@@ -197,6 +242,35 @@ async def _read(page,path,account,allowed,session):
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(detail.wait(),timeout=seconds)
 
+    async def login_prompt():
+        return await page.get_by_text(re.compile(
+            r"^(?:请完成安全验证|请完成下方验证|扫码登录|登录后查看消息|登录后查看通知)$")).first.is_visible()
+
+    def awaiting_list():
+        return not detail.is_set() and not pending and "douyin_read_source" not in evidence
+
+    async def supplement():
+        # Only after the toolbar was seen or the page supplied a count.
+        # No extra request for an empty, rejected or still-running native list.
+        if not ready() or not awaiting_list():
+            return
+        if not douyin_panel.page_ok(page.url) or await login_prompt():
+            stop.update(outcome("auth_required","verification"))
+            return
+        if not ready() or not awaiting_list():
+            return
+        evidence["douyin_read_source"]="supplement"
+        try:
+            status=await asyncio.wait_for(page.evaluate(READ_LIST,FIRST_PAGE),timeout=5)
+        except Exception:
+            status=0
+        if status==-1:
+            stop.update(outcome("auth_required","verification"))
+        elif type(status) is int and status>0:
+            check(status)
+            if status==200 and ready():
+                await settle(1.0)
+
     await page.route("**/*",gate)
     page.on("response",response_received)
     try:
@@ -213,27 +287,32 @@ async def _read(page,path,account,allowed,session):
                 return stop
             if not douyin_panel.page_ok(page.url):
                 return outcome("auth_required","verification")
-            if await page.get_by_text(re.compile(r"^(?:请完成安全验证|请完成下方验证|扫码登录|登录后查看消息)$")).first.is_visible():
+            if await login_prompt():
                 return outcome("auth_required","verification")
-            if detail.is_set():
+            if not awaiting_list():
                 break
             entry=await control(page,"通知")
             if entry:
                 break
             await asyncio.sleep(.35)
-        if entry and ready() and not detail.is_set():
+        if entry and ready() and awaiting_list():
             await entry.hover(timeout=1400)
             await settle(1.4)
             # Some layouts open on hover. Do not close an already open panel.
-            if ready() and not detail.is_set() and not await page.get_by_text("互动消息",exact=True).first.is_visible():
-                if await entry.evaluate(CONTROL,"通知") and ready():
+            if ready() and awaiting_list() and not await page.get_by_text("互动消息",exact=True).first.is_visible():
+                if await entry.evaluate(CONTROL,"通知") and ready() and awaiting_list():
                     await entry.click(timeout=1400)
                     await settle(1.2)
-        if ready() and not detail.is_set():
+        if ready() and awaiting_list():
             tab=await control(page,"互动消息")
-            if tab and await tab.get_attribute("aria-selected")!="true" and ready():
+            if tab and await tab.get_attribute("aria-selected")!="true" and ready() and awaiting_list():
                 await tab.click(timeout=1300)
                 await settle(1.5)
+        if not detail.is_set() and ready():
+            if "douyin_read_source" in evidence:
+                await settle(2.5)
+            elif entry or "count" in seen:
+                await supplement()
         if pending:
             await asyncio.wait(tuple(pending),timeout=3)
         if not ready():
@@ -246,13 +325,19 @@ async def _read(page,path,account,allowed,session):
             if rows and ready():
                 douyin_panel.store(path,account,"rows",rows,require_auto=True)
                 return outcome("partial","panel_only",panel_rows=len(rows))
-        if "empty" in seen and "rows" not in seen:
+        if seen.intersection({"empty","rows","invalid","oversized","timeout"})=={"empty"}:
             return outcome("ok",categories=1,verified_rows=0)
+        if "oversized" in seen:
+            return outcome("no_detail","list_oversized")
+        if "timeout" in seen:
+            return outcome("no_detail","list_timeout")
+        if "invalid" in seen:
+            return outcome("no_detail","list_invalid")
         if "rows" in seen or detail.is_set():
             return outcome("no_detail","schema_unknown")
-        if "count" in seen:
-            return outcome("no_detail","count_only")
-        return outcome("no_detail","detail_missing") if entry else outcome("selector_missing","entry_missing")
+        if "douyin_read_source" in evidence:
+            return outcome("no_detail","supplement_failed" if evidence["douyin_read_source"]=="supplement" else "list_timeout")
+        return outcome("selector_missing","entry_missing")
     finally:
         page.remove_listener("response",response_received)
         for task in tuple(pending):

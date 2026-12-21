@@ -252,6 +252,11 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(req(HOME,kind="document"))
         self.assertTrue(req(endpoint+"?cursor=0"))
         self.assertTrue(req(endpoint+"count/"))
+        self.assertTrue(req(endpoint+"?is_mark_read=0"))
+        for query in ("is_mark_read=1","is_mark_read=0&is_mark_read=1","%69s_mark_read=true",
+                      "MARK_READ=1","is_read=","mark_as_read=yes"):
+            self.assertFalse(req(endpoint+"?"+query))
+            self.assertFalse(req(endpoint+"?"+query,kind="image"))
         for method in ("POST","PUT","DELETE"):
             self.assertFalse(req(endpoint,method))
         for url in (endpoint+"read/",endpoint+"clear/",HOME+"aweme/v1/web/comment/publish/",
@@ -328,14 +333,113 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
                 for i in (2,4,6,2):
                     temp=await ctx.new_page()
                     res=await dy.collect_page(temp,self.path,i,lambda:True)
-                    self.assertEqual(res,{"state":"ok","categories":1,"verified_rows":1})
+                    self.assertEqual(res,{"state":"ok","categories":1,"verified_rows":1,"douyin_read_source":"page"})
                     self.assertTrue(temp.is_closed())
                 self.assertEqual(ctx.pages,[manual])
                 self.assertEqual(manual.url,"about:blank")
                 self.assertTrue(all(m=="GET" and "mark_read" not in u for m,u in visited))
+                self.assertEqual(sum("cursor=0" in u for m,u in visited),4)
                 data=self.probe.list(None,"douyin",include_work_comments=False)
                 self.assertEqual(data["pending"],3)
                 self.assertEqual({row["account_id"] for row in data["rows"]},{2,4,6})
                 self.assertFalse(panel.AUTO_PAGES)
+            finally:
+                await browser.close()
+
+    def test_supplement_scope_and_numeric_times(self):
+        from mediahub import douyin_auto_notifications as dy
+        from mediahub.interaction_probe import douyin_events
+        from urllib.parse import parse_qs,urlsplit
+        from mediahub.diagnostics import task_detail
+        query=urlsplit(dy.FIRST_PAGE)
+        self.assertEqual((query.netloc,query.path),("","/aweme/v1/web/notice/"))
+        params=parse_qs(query.query)
+        self.assertEqual(params["notice_group"],["700"])
+        self.assertEqual(params["is_mark_read"],["0"])
+        item={"nid_str":"30","create_time":"1797500000000","digg_notice":{"users":[{"nickname":"甲"}]}}
+        self.assertEqual(douyin_events([item],1797500001)[0][:4],("30","likes",1797500000,"甲"))
+        item["digg_notice"]["users"].append({"nickname":"乙"})
+        self.assertEqual(douyin_events([item],1797500001),[])
+        logger=Mock()
+        for evidence in ("supplement","page","private"):
+            task_detail(logger,"interaction_collect","finished",interaction_phase="automation",
+                        platform="douyin",douyin_read_source=evidence)
+        self.assertIn("supplement",str(logger.info.call_args_list))
+        self.assertNotIn("private",str(logger.info.call_args_list))
+
+    async def test_missing_native_detail_triggers_one_read_only_list_request(self):
+        from mediahub import douyin_auto_notifications as dy
+        from mediahub import xhs_auto_notifications as auto
+        from urllib.parse import urlsplit,parse_qs
+        import time
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("optional: Playwright")
+        async with async_playwright() as pw:
+            engine=os.getenv("MEDIAHUB_TEST_CHROMIUM") or pw.chromium.executable_path
+            if not Path(engine).is_file():
+                self.skipTest("optional: install Playwright Chromium first")
+            browser=await pw.chromium.launch(executable_path=engine)
+            try:
+                ctx=await browser.new_context()
+                html="""<html><meta charset="utf-8"><header><button id="open">通知</button></header>
+                <div id="panel"></div>
+                <script>
+                 document.getElementById('open').onmouseenter=()=>{
+                   document.getElementById('panel').textContent='互动消息';
+                   fetch('/aweme/v1/web/notice/?is_mark_read=1').catch(()=>{});
+                 };
+                </script></html>"""
+                seen=[]
+                async def fixture(route):
+                    req=route.request
+                    if req.url==dy.HOME:
+                        await route.fulfill(content_type="text/html; charset=utf-8",body=body)
+                        return
+                    seen.append((req.method,req.url))
+                    if "/notice/count/" in req.url:
+                        await route.fulfill(json={"interactive_group":[{"type":3,"count":1}]})
+                    elif mode=="limited":
+                        await route.fulfill(status=429,body="limited")
+                    elif mode=="reject":
+                        await route.fulfill(json={"status_code":5,"notice_list":[]})
+                    elif mode=="empty":
+                        await route.fulfill(json={"status_code":0,"notice_list_v2":[]})
+                    else:
+                        await route.fulfill(json={"status_code":0,"notice_list":[],"notice_list_v2":[
+                            {"nid_str":"2701","create_time":str(int(time.time())),
+                             "digg_notice":{"users":[{"nickname":"示例用户"}]}}]})
+                await ctx.route("**/*",fixture)
+                for mode in ("no_detail","count_only","empty","limited","reject","login"):
+                    seen.clear()
+                    body=html
+                    if mode=="count_only":
+                        body=html.replace("notice/?is_mark_read=1","notice/count/")
+                    elif mode in ("empty","limited"):
+                        body=html.replace("notice/?is_mark_read=1","notice/?cursor=0")
+                    elif mode=="login":
+                        body=html.replace("互动消息","登录后查看消息")
+                    with self.subTest(mode=mode):
+                        page=await ctx.new_page()
+                        res=await dy.collect_page(page,self.path,2,lambda:auto.enabled(self.path,"douyin"))
+                        self.assertTrue(page.is_closed())
+                        self.assertTrue(all(method=="GET" and "is_mark_read=1" not in url for method,url in seen))
+                        extra=[url for _,url in seen if parse_qs(urlsplit(url).query).get("is_mark_read")==["0"]]
+                        self.assertEqual(len(extra),int(mode in ("no_detail","count_only","reject")))
+                        if mode in ("no_detail","count_only"):
+                            self.assertEqual(res,{"state":"ok","categories":1,"verified_rows":1,
+                                                  "douyin_read_source":"supplement"})
+                        if mode=="limited":
+                            self.assertEqual(res["blocked_status"],429)
+                        if mode=="empty":
+                            self.assertEqual(res["verified_rows"],0)
+                        if mode=="reject":
+                            self.assertEqual(res["reason"],"platform_rejected")
+                        if mode=="login":
+                            self.assertEqual(res["state"],"auth_required")
+                data=self.probe.list(None,"douyin",include_work_comments=False)
+                self.assertEqual(data["pending"],1)
+                self.assertEqual(data["rows"][0]["event_id"],"2701")
             finally:
                 await browser.close()
