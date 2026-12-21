@@ -364,13 +364,13 @@ async function interactionLoad(){
   if(signature!==interactionRowsSignature){
   interactionRowsSignature=signature;body.replaceChildren();
   for(const x of data.rows||[]){
-   const line=tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+   const line=tr(body,[(x.deleted_origin?"已删除 · ":"")+(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
    const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);check.setAttribute("aria-label","选择互动消息 "+(x.actor||x.title||""));check.disabled=!x.event_id;check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
    if(x.event_id){line.firstElementChild.prepend(check,document.createTextNode(" "));}
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
    button.onclick=async()=>{if(interactionMarkPending)return;interactionMarkPending=true;button.disabled=true;interactionRevision++;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});}catch(e){$("interaction-status").textContent="处理失败："+e.message;}finally{interactionMarkPending=false;button.disabled=false;interactionRevision++;interactionLoad();}};
    td.append(button);
-   if(x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
+   if(!x.deleted_origin&&x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
     const reply=el("button","回复草稿");reply.type="button";reply.onclick=()=>openCommentDraft(x);td.append(reply);
    }
    line.append(td);

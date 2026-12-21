@@ -716,7 +716,12 @@ class InteractionProbe:
             filtered= pending if state=="pending" else total-pending if state=="handled" else total
             offset=min(offset,max(0,((filtered-1)//100)*100))
             condition={"":"", "pending":" AND e.handled_at IS NULL", "handled":" AND e.handled_at IS NOT NULL"}[state]
-            rows=db.execute("SELECT e.*"+scope+condition+
+            deletion=""
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
+                deletion=""", (SELECT origin FROM comment_deleted z WHERE z.platform=e.platform
+                    AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id
+                    AND e.category='mentions') AS deleted_origin"""
+            rows=db.execute("SELECT e.*"+deletion+scope+condition+
                 " ORDER BY e.event_time DESC,e.event_id DESC,e.platform,e.account_id LIMIT 101 OFFSET ?",(*params,offset)).fetchall()
             rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]} for row in rows]
             status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}

@@ -88,7 +88,7 @@ class CommentInbox:
         with self.worker_lock:
             if self.running or wb.stop_event.is_set() or time.monotonic()<self.next_tick:
                 return
-            self.next_tick=time.monotonic()+300
+            self.next_tick=time.monotonic()+30
             if not self.enabled():
                 return
             self.running=True
@@ -104,8 +104,15 @@ class CommentInbox:
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            candidate=self.next_work(wb.source,time.time())
+            now=time.time()
+            candidate=self.next_work(wb.source,now,rotate=True)
             if candidate and not wb.stop_event.is_set() and self.enabled():
+                # Persist account admission before dispatch. Separate accounts
+                # can progress while this one waits for its five-minute slot.
+                with closing(self.connect()) as db,db:
+                    db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                               "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
+                               (candidate["platform"],candidate["account_id"],now+300))
                 self.sync(wb,candidate["work_id"])
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
@@ -118,7 +125,7 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
-    def next_work(self,source,now):
+    def next_work(self,source,now,*,rotate=False):
         """Select from the full local catalog, not the 200 rows displayed in UI."""
         source=Path(source).resolve()
         if not source.is_file():
@@ -143,13 +150,14 @@ class CommentInbox:
                   AND (s.state IS NULL OR s.state<>'collected'
                        OR s.seen_count<>w.comment_count
                        OR (w.create_time>=? AND s.due<=?))
-                ORDER BY CASE
+                ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
+                    WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now,now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+                ("","",now,now,now-7*86400,now-6*3600,rotate,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -430,13 +438,17 @@ class CommentInbox:
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
-            due=time.time()+(300 if state=="collected" else 3600)
+            from .native_gateway import safe_dm_defer_reason
+            metrics=result if isinstance(result,dict) else {}
+            defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
+            wait=300 if state=="collected" or defer_reason in ("kind_gap","operation_pacing") else 3600
+            retry=metrics.get("retry_after_seconds")
+            if state=="deferred" and type(retry) is int:
+                wait=max(wait,retry)
+            due=time.time()+wait
             with closing(self.connect()) as db,db:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
-            metrics=result if isinstance(result,dict) else {}
-            from .native_gateway import safe_dm_defer_reason
-            defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
             added=metrics.get("added")
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
