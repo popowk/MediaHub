@@ -327,12 +327,15 @@ MAC_WINDOWING_SUFFIX_724=MAC_WINDOWING_SUFFIX.replace(b", *, target_pids=None",b
 
 
 def repair_dm_channels_reply(source: Path) -> str:
-    from mediahub.xhs_realtime_patch import transform
+    from mediahub.source_patch import transform_staged
+    from mediahub.douyin_reply import EDITS
     target=source_file(source,"app/engine/action_jobs.py")
     if target is None:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
-    changed,status=transform(raw,"94c9573402116af603aa71b33078b005a84eefb2",[["                elif platform == \"xhs\":\n                    ok, err = await send_dm(","                elif platform == \"shipinhao\":\n                    from mediahub.shipinhao_reply import send_existing\n                    ok, err = await send_existing(self.browser, identity, account_id,\n                        dm_conv_id, target_uid, content,\n                        on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id))\n                elif platform == \"xhs\":\n                    ok, err = await send_dm("]])
+    channels=[["                elif platform == \"xhs\":\n                    ok, err = await send_dm(","                elif platform == \"shipinhao\":\n                    from mediahub.shipinhao_reply import send_existing\n                    ok, err = await send_existing(self.browser, identity, account_id,\n                        dm_conv_id, target_uid, content,\n                        on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id))\n                elif platform == \"xhs\":\n                    ok, err = await send_dm("]]
+    changed,status=transform_staged(raw,"94c9573402116af603aa71b33078b005a84eefb2",
+                                    (channels,EDITS),str(target))
     if changed is None:
         return status
     return replace_source(target,raw,changed)
@@ -423,6 +426,7 @@ def main() -> int:
                         state.set("starting", "正在检查 CreatorHub 源码；首次运行需要联网下载")
                         stage = "准备源码"
                         try:
+                            workbench.douyin_reply_ready=False
                             source = prepare()
                             # Personal local compatibility repair, after the pinned revision
                             # is verified. No upstream data or user settings are changed.
@@ -468,7 +472,8 @@ def main() -> int:
                                 exact_reply_result=repair_exact_reply(source)
                                 workbench.logger.info("CreatorHub exact comment reply adapter: %s",exact_reply_result)
                                 reply_result=repair_dm_channels_reply(source)
-                                workbench.logger.info("CreatorHub video-channel reply repair: %s",reply_result)
+                                workbench.douyin_reply_ready=reply_result in ("applied","already_fixed")
+                                workbench.logger.info("CreatorHub Douyin and Channels reply repair: %s",reply_result)
                                 if sys.platform=="darwin":
                                     windowing_result=repair_mac_windowing(source)
                                     workbench.logger.info("CreatorHub macOS background window repair: %s",windowing_result)

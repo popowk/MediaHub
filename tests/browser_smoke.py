@@ -647,8 +647,54 @@ def main():
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(10)
                 expect(page.locator("#inbox-thread .inbox-message").first).to_contain_text("消息 26")
                 expect(page.locator("#inbox-thread .inbox-message").last).to_contain_text("消息 35")
-                page.locator("#inbox-text").fill("测试回复")
-                page.locator("#inbox-send").click()
+                # Hold history and a manual reply open independently. The editor
+                # and other conversations must stay usable, including identical
+                # conversation IDs under a different account.
+                field=page.locator("#inbox-text")
+                page.evaluate("""()=>{
+                  window.originalPost=postJSON;
+                  window.testReplies=[];
+                  postJSON=(url,payload)=>{
+                    if(url==="/api/inbox/history")return new Promise(resolve=>window.resolveHistory=resolve);
+                    if(url==="/api/inbox/reply"){
+                      testReplies.push(payload);
+                      return new Promise(resolve=>window.resolveReply=resolve);
+                    }
+                    return originalPost(url,payload);
+                  };
+                  void inboxHistory();
+                }""")
+                expect(field).to_be_enabled()
+                field.fill("输入法")
+                field.dispatch_event("compositionstart")
+                field.press("Enter")
+                field.dispatch_event("compositionend")
+                field.fill("第一行")
+                field.press("Shift+Enter")
+                field.press("End")
+                field.press("a")
+                expect(field).to_have_value("第一行\na")
+                assert page.evaluate("()=>testReplies.length")==0
+                field.press("Enter")
+                expect(field).to_have_value("")
+                expect(field).to_be_enabled()
+                field.fill("下一条草稿")
+                field.press("Enter")
+                assert page.evaluate("()=>testReplies.map(r=>[r.account_id,r.text])")==[[1,"第一行\na"]]
+                page.locator("#inbox-conversations button").filter(has_text="客户 B").click()
+                expect(page.locator("#inbox-peer")).to_contain_text("运营账号 B")
+                expect(field).to_be_enabled()
+                field.fill("另一账号的草稿")
+                page.evaluate("""async()=>{
+                  resolveHistory({fetched:30});resolveReply({id:14,status:"done",sent:true});
+                  postJSON=originalPost;await Promise.resolve();
+                }""")
+                expect(field).to_have_value("另一账号的草稿")
+                page.locator("#inbox-conversations button").filter(has_text="客户 A").click()
+                expect(field).to_be_enabled()
+                expect(field).to_have_value("下一条草稿")
+                field.fill("测试回复")
+                field.press("Enter")
                 expect(page.locator("#inbox-thread-status")).to_contain_text("已提交发送任务")
                 expect(page.locator("#inbox-reply-status")).to_have_text("最近回复：等待发送")
                 receipts[0]["status"]="done"
