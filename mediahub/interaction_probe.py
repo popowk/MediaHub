@@ -152,14 +152,19 @@ def douyin_events(rows,now=None):
         body=clean(comment.get("text"),2000)
         if kind=="comment_notice" and not body:
             continue
-        user=notice.get("from_user") or notice.get("fromUser") or notice.get("user") or comment.get("user")
-        if isinstance(user,list) and len(user)==1:
-            user=user[0]
-        if not isinstance(user,dict):
+        actors=set()
+        for user in (notice.get("from_user"),notice.get("fromUser"),notice.get("user"),comment.get("user")):
+            if user is None:
+                continue
+            if isinstance(user,list) and len(user)==1:
+                user=user[0]
+            if not isinstance(user,dict):
+                actors.clear()
+                break
+            actors.add(clean(user.get("nickname"),100))
+        if len(actors)!=1 or "" in actors:
             continue
-        actor=clean(user.get("nickname"),100)
-        if not actor:
-            continue
+        actor=actors.pop()
         aweme=notice.get("aweme") or notice.get("item")
         work=identifier(aweme,"aweme_id","item_id") if isinstance(aweme,dict) else ""
         caption=clean(aweme.get("desc"),160) if isinstance(aweme,dict) else ""

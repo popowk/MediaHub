@@ -147,6 +147,8 @@ class DouyinNoticeCoverage(unittest.IsolatedAsyncioTestCase):
         for change in ({"nid":None},{"notice_id_str":"124"},{"create_time":now+601},
                        {"create_time":now-31*86400},{"digg_notice":{"user":actor}},
                        {"follow_notice":{"user":[actor,actor]}},{"follow_notice":{}},
+                       {"follow_notice":{"from_user":actor,"user":[actor,actor]}},
+                       {"follow_notice":{"from_user":actor,"user":{"nickname":"其他人"}}},
                        {"follow_notice":{"user":{"nickname":"bad\x00name"}}}):
             self.assertEqual(douyin_events([{**row,**change}]),[])
         self.assertEqual(douyin_events([{"nid":"123","create_time":now,"type":2,"count":12}]),[])
