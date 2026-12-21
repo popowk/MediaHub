@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from mediahub.interaction_probe import (
-    InteractionProbe, MAX_PENDING, attach, detach, douyin_description, douyin_shape, save_observation,
+    InteractionProbe, MAX_PENDING, attach, detach, douyin_description, douyin_events, douyin_shape, save_observation,
 )
 from mediahub.logs import log_issue_summary
 
@@ -101,6 +101,61 @@ class DouyinNoticeCoverage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r["reason"],r["count"]) for r in issues["issues"]],[("仅见未读分组，未确认总数或通知明细",1)])
         self.probe.configure(False)
         self.assertFalse(self.probe.list(None,"douyin")["douyin_sources"])
+
+    async def test_verified_notice_response_reaches_the_inbox_once_per_account(self):
+        self.probe.configure(True)
+        stamp=self.clock.return_value
+        actor={"nickname":"测试用户"}
+        rows=[{"nid":100,"create_time":stamp,"comment_notice":{"from_user":actor,
+                 "aweme":{"aweme_id":"77","desc":"标题"},"comment":{"cid":"55","text":"问题"}}},
+              {"notice_id_str":"101","createTime":stamp*1000,"diggNotice":{"user":[actor]}},
+              {"nid_str":"102","create_time":stamp,"follow_notice":{"user":actor}},
+              {"notice_id":"103","create_time":stamp,"mention_notice":{"from_user":actor}}]
+        payload={"notice_list":[],"data":{"notice_list_v2":rows}}
+        async def observe():
+            detail=SimpleNamespace(request=self.request(),url=self.request().url,status=200,
+                header_value=AsyncMock(return_value=None),body=AsyncMock(return_value=json.dumps(payload).encode()))
+            self.ctx.handlers["response"](detail)
+            for _ in range(80):
+                if self.read("SELECT 1 FROM interaction_probe WHERE stamp="+str(self.clock.return_value)):
+                    return
+                await asyncio.sleep(.005)
+            self.fail("missing notification observation")
+        await observe()
+        def inbox(**options):
+            return self.probe.list(None,"douyin",include_work_comments=False,**options)
+        self.assertEqual(inbox(account="2")["pending"],4)
+        self.assertEqual(inbox(account="4")["total"],0)
+        self.assertEqual([r["actor"] for r in inbox(category="likes")["rows"]],["测试用户"])
+        event=next(r for r in inbox(category="mentions")["rows"] if r["event_id"]=="100")
+        self.assertEqual((event["note_id"],event["comment_id"],event["body"]),("77","55","问题"))
+        self.probe.mark(None,"douyin",2,"100",True)
+        self.clock.return_value+=1
+        await observe()
+        self.assertEqual(inbox()["total"],4)
+        self.assertEqual(inbox(state="handled")["rows"][0]["event_id"],"100")
+        self.assertEqual(inbox(state="pending")["total"],3)
+        self.probe.configure(False)
+        self.assertFalse(save_observation(self.path,"douyin",4,"notifications",200,"notice_list",4,
+                                          douyin_events(rows)))
+        self.assertEqual(inbox(account="4")["total"],0)
+
+    def test_ambiguous_notices_and_count_payloads_do_not_become_events(self):
+        now=self.clock.return_value
+        actor={"nickname":"测试用户"}
+        row={"nid":"123","create_time":now,"follow_notice":{"user":actor}}
+        for change in ({"nid":None},{"notice_id_str":"124"},{"create_time":now+601},
+                       {"create_time":now-31*86400},{"digg_notice":{"user":actor}},
+                       {"follow_notice":{"user":[actor,actor]}},{"follow_notice":{}},
+                       {"follow_notice":{"from_user":actor,"user":[actor,actor]}},
+                       {"follow_notice":{"from_user":actor,"user":{"nickname":"其他人"}}},
+                       {"follow_notice":{"user":{"nickname":"bad\x00name"}}}):
+            self.assertEqual(douyin_events([{**row,**change}]),[])
+        self.assertEqual(douyin_events([{"nid":"123","create_time":now,"type":2,"count":12}]),[])
+        self.assertEqual(douyin_events([{"nid":12,"create_time":now,"comment_notice":{"user":actor}}]),[])
+        self.probe.configure(True)
+        save_observation(self.path,"douyin",2,"unread_count",200,"count_shape",1,douyin_events([row]))
+        self.assertFalse(self.read("SELECT 1 FROM interaction_event"))
 
     async def test_count_burst_leaves_room_for_detail_and_short_lived_shape(self):
         self.probe.configure(True)
