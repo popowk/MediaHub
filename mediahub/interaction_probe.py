@@ -1,7 +1,7 @@
 """Passive, opt-in discovery of native account notification responses.
 
 No navigation, extra HTTP requests or platform read-marking calls.
-Recognized XHS events and bounded Douyin visible-panel snapshots remain
+Verified native events and bounded Douyin visible-panel snapshots remain
 separate. Unknown Douyin network payloads are only schema diagnostics.
 """
 from __future__ import annotations
@@ -106,6 +106,66 @@ def douyin_description(payload):
                     if isinstance(rows,list) and rows:
                         return key,min(len(rows),100000),rows
     return schema,count,[]
+
+
+def douyin_events(rows,now=None):
+    """Read explicit, single-actor notices only. No count or type inference."""
+    now=int(time.time()) if now is None else now
+    kinds=(("comment_notice","commentNotice","mentions","评论"),
+           ("digg_notice","diggNotice","likes","点赞"),
+           ("follow_notice","followNotice","connections","关注"),
+           ("mention_notice","mentionNotice","mentions","提到了你"))
+
+    def identifier(obj,*fields):
+        values={str(obj[k]) for k in fields if type(obj.get(k)) in (str,int)}
+        if len(values)!=1:
+            return ""
+        value=values.pop()
+        return value if 0<len(value)<=80 and value.isascii() and value.isdecimal() and value.strip("0") else ""
+
+    def clean(value,limit):
+        if not isinstance(value,str) or any(
+                not c.isprintable() and c not in "\r\n\t" for c in value):
+            return ""
+        return " ".join(value.split())[:limit]
+
+    events={}
+    for row in rows[:500]:
+        if not isinstance(row,dict):
+            continue
+        key=identifier(row,"nid","nid_str","notice_id","notice_id_str")
+        stamp=row.get("create_time",row.get("createTime"))
+        if not key or type(stamp) is not int:
+            continue
+        if stamp>=10**12:
+            stamp//=1000
+        if not now-30*86400<=stamp<=now+300:
+            continue
+        matches=[(row[k],category,title,snake) for snake,camel,category,title in kinds
+                 for k in (snake,camel) if isinstance(row.get(k),dict) and row[k]]
+        if len(matches)!=1:
+            continue
+        notice,category,title,kind=matches[0]
+        comment=notice.get("comment") if kind=="comment_notice" else {}
+        if not isinstance(comment,dict):
+            continue
+        body=clean(comment.get("text"),2000)
+        if kind=="comment_notice" and not body:
+            continue
+        user=notice.get("from_user") or notice.get("fromUser") or notice.get("user") or comment.get("user")
+        if isinstance(user,list) and len(user)==1:
+            user=user[0]
+        if not isinstance(user,dict):
+            continue
+        actor=clean(user.get("nickname"),100)
+        if not actor:
+            continue
+        aweme=notice.get("aweme") or notice.get("item")
+        work=identifier(aweme,"aweme_id","item_id") if isinstance(aweme,dict) else ""
+        caption=clean(aweme.get("desc"),160) if isinstance(aweme,dict) else ""
+        cid=identifier(comment,"cid","comment_id") if work else ""
+        events.setdefault(key,(key,category,stamp,actor,title,body,work,caption,cid))
+    return list(events.values())
 
 
 def douyin_shape(payload):
@@ -645,7 +705,7 @@ class InteractionProbe:
             has_history=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_inbox_handled'").fetchone())
             for key,row in selected:
                 platform,account,_=key
-                if (has_history and source is not None and platform=="xhs" and row[1]=="mentions"
+                if (has_history and source is not None and platform in ("xhs","douyin") and row[1]=="mentions"
                         and row[2] and row[3] and row[4]):
                     works=catalog.rows(source,WORK_SQL+" AND a.status='active' AND w.account_id=? AND w.item_id=?",
                                        (platform,platform,account,row[2]))
@@ -819,7 +879,7 @@ class InteractionProbe:
     def tick(self,logger):
         if time.monotonic()<self.next_tick:
             return
-        self.next_tick=time.monotonic()+15
+        self.next_tick=time.monotonic()+5
         if time.monotonic()>=self.next_maintenance:
             self.maintain()
             self.next_maintenance=time.monotonic()+3600
@@ -1355,7 +1415,8 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
                     db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES('xhs',?,?,?,'platform')",
                         [(account,note,cid) for note,cid in events.deleted])
-            if platform=="xhs" and status in (None,200) and events:
+            verified_douyin=(platform=="douyin" and category=="notifications" and status==200 and schema in LIST_SCHEMAS)
+            if events and (verified_douyin or (platform=="xhs" and status in (None,200))):
                 before=db.total_changes
                 db.executemany("""INSERT INTO interaction_event
                     (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
@@ -1473,7 +1534,9 @@ def attach(context,identity):
                                 schema,count="invalid",None
                             else:
                                 if platform=="douyin":
-                                    schema,count,_=douyin_description(payload)
+                                    schema,count,notices=douyin_description(payload)
+                                    if category=="notifications" and notices:
+                                        events=douyin_events(notices)
                                 else:
                                     schema,count=describe(payload)
                                 if platform=="xhs" and schema not in ("invalid","rejected","unknown"):

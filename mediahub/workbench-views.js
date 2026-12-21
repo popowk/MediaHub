@@ -257,7 +257,7 @@ function interactionSourceHint(platform,state){
   douyin_count_panel_closed:"只收到未读分组；请在该账号抖音网页右上角打开「通知」里的互动面板。",
   douyin_panel_empty:"当前面板为空",
   douyin_panel_unverified:"面板条目暂未识别",
-  douyin_preview:"已收到列表，明细格式尚未确认",
+  douyin_preview:"已收到通知列表，仅展示可核实的明细",
   douyin_request_failed:"通知列表请求失败",
   douyin_count_unknown:"未读数和明细均未确认",
   douyin_cached:"上次运行的快照，本次尚无响应",
@@ -406,7 +406,7 @@ for(const id of ["interaction-platform","interaction-account","interaction-categ
  $(id).addEventListener("change",()=>{dyPanelSection.hidden=true;});
 }
 // Read the local inbox only. Never reload a platform tab or open a notification.
-setInterval(()=>{if(visibleView("view-interaction-view")&&networkConfigurable&&!interactionOpenBusy)interactionLoad();},15000);
+setInterval(()=>{if(!document.hidden&&visibleView("view-interaction-view")&&networkConfigurable&&!interactionOpenBusy)interactionLoad();},5000);
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
  interactionSaving=true;interactionRevision++;$("interaction-auto").disabled=true;
