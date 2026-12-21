@@ -90,7 +90,7 @@ def main(root):
     namespace={"asyncio":asyncio,"asynccontextmanager":asynccontextmanager}
     exec("from __future__ import annotations\n"+ast.unparse(ast.Module(body=selected,type_ignores=[])),namespace)
 
-    async def creator_read():
+    async def creator_read(endpoint):
         from mediahub.xhs_stats_patch import read_xhs_own_works
         own,other="a"*24,"b"*24
         page=Mock()
@@ -103,7 +103,7 @@ def main(root):
             assert page.on.call_count==1
             event,callback=page.on.call_args.args
             assert event=="response"
-            callback(SimpleNamespace(url="https://creator.xiaohongshu.com/api/galaxy/creator/note/user/posted",
+            callback(SimpleNamespace(url="https://creator.xiaohongshu.com"+endpoint,
                 status=200,json=AsyncMock(return_value={"data":{"notes":[{"id":own,"videoPlayCount":0},
                                                                             {"id":other,"videoPlayCount":42}]}})))
         page.goto=AsyncMock(side_effect=navigate)
@@ -118,7 +118,11 @@ def main(root):
         assert list(observed)==[own] and observed[own][1]=={"plays":0}
         assert diagnostic["list_status"]=="matched" and diagnostic["matched_notes"]==1
         page.goto.assert_awaited_once()
-    asyncio.run(creator_read())
+    # Exercise the pinned client's current manager route as well as its legacy route.
+    client=(root/"app/platforms/xhs/creator_api.py").read_text(encoding="utf-8")
+    for endpoint in ("/api/galaxy/creator/note/user/posted", "/api/galaxy/v2/creator/note/user/posted"):
+        assert endpoint in client
+        asyncio.run(creator_read(endpoint+"?tab=0&page=0"))
 
     work_sync=transform("app/engine/work_sync.py",(root/"app/engine/work_sync.py").read_bytes())[0]
     tree=ast.parse(work_sync)

@@ -4,14 +4,30 @@ from __future__ import annotations
 import re
 
 from .xhs_stats_patch import (
-    collect_creator_pages, creator_note_rows, is_creator_detail_response,
+    collect_creator_pages, creator_list_version, creator_note_rows, is_creator_detail_response,
     is_creator_manager, is_creator_note_response, merge_creator_details,
-    merge_creator_note, note_id, note_metrics, probe_creator_note_detail,
+    merge_creator_note, note_metrics, probe_creator_note_detail,
     read_visible_creator_metrics, remember_creator_detail,
 )
 
 _MANAGER = "https://creator.xiaohongshu.com/new/note-manager"
-_BLOCKED = {401: "logged_out", 403: "verification_required", 429: "rate_limited"}
+_BLOCKED = {401: "logged_out", 403: "verification_required", 429: "rate_limited",
+            461: "verification_required", 471: "verification_required"}
+
+
+def manager_note_id(row):
+    """Match a note, never a tag, statistic, media ID or conflicting wrapper."""
+    if not isinstance(row, dict):
+        return ""
+    candidates = set()
+    for node in (row, *(row.get(k) for k in ("note","noteInfo","note_info","noteCard","note_card"))):
+        if not isinstance(node, dict):
+            continue
+        for key in ("noteId","note_id","id"):
+            value = node.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{24}", value.strip()):
+                candidates.add(value.strip())
+    return next(iter(candidates)) if len(candidates)==1 else ""
 
 
 async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_failure, inbox):
@@ -33,7 +49,10 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
 
     def capture(response):
         nonlocal failure
-        listing = is_creator_note_response(response.url)
+        version = creator_list_version(response.url)
+        listing = bool(version)
+        if listing:
+            traffic["list_version"] = version
         if not listing and not is_creator_detail_response(response.url):
             return False
         status = response.status
@@ -74,13 +93,14 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
             found_container = True
             nonempty |= bool(batch)
             for row in batch:
-                ident = note_id(row)
-                if not re.fullmatch(r"[0-9a-fA-F]{24}", ident):
+                ident = manager_note_id(row)
+                if not ident:
                     continue
                 has_id = True
                 if not restricted or ident in own:
                     listed_ids.add(ident)
-                    rows[ident] = merge_creator_note(rows.get(ident), row)
+                    # Canonical ID must survive a wrapper with its own row ID.
+                    rows[ident] = merge_creator_note(rows.get(ident), {**row, "noteId": ident})
         traffic[field] = ("matched" if rows else "id_mismatch" if has_id else
                           "empty" if found_container and not nonempty else "unparsed")
 
