@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import closing
 import sqlite3
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,14 @@ DEFAULT_HOURS=1
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
+
+def ks_business_code(task):
+    error=task.get("error")
+    if isinstance(error,str):
+        found=re.search(r"ks_(?:rest|graphql)_business:code=(-?[0-9]{1,6})(?=$|[（(\s])",error[:2000])
+        if found:
+            return int(found[1])
+    return None
 
 def failure_reason(task,platform):
     # Return fixed descriptions only; upstream errors may contain URLs or secrets.
@@ -237,6 +246,7 @@ class AccountSync:
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
                         failure_code=work_failure_code(detail) if status=="failed" else None,
+                        business_code=ks_business_code(task) if status=="failed" and row["platform"]=="kuaishou" else None,
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
                         added=result.get("added") if isinstance(result,dict) else None,
                         **({k:traffic.get(v) for k,v in (

@@ -114,6 +114,14 @@ class ProfileFeed:
             # Stop pagination. Only independently successful responses from
             # this same page may contribute, never the rejected body/cache.
             self.business_error="ks_"+kind+"_business"
+            # Carry a bounded integer only, never a platform message or identifier.
+            for key in ("errorCode","code","result"):
+                codes={int(str(v)) for obj in objects if isinstance(obj,dict)
+                       if isinstance((v:=obj.get(key)),(str,int))
+                       and re.fullmatch(r"-?[0-9]{1,6}",str(v)) and int(v)!=(1 if key=="result" else 0)}
+                if len(codes)==1:
+                    self.business_error+=":code="+str(codes.pop())
+                    break
             self.interrupted=True
 
     async def rendered(self,page,uid):

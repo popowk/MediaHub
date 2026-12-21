@@ -117,6 +117,19 @@ class VisibleTableTests(IsolatedAsyncioTestCase):
                         fetch,object(),object(),creator_login=False,observations=seen,diagnostics=diagnostic)
                 self.assertEqual((error,used,calls),("",True,[0,1]))
                 self.assertEqual(diagnostic["list_version"],"v2")
+                from mediahub.xhs_stats_patch import collect_creator_pages
+                await page.set_content("""<div class="d-pagination"><button aria-current="page">1</button>
+                    <button onclick="this.textContent='ok'">2</button></div>""")
+                collected={ids[0]:{}}
+                async def wait(*args,**kwargs):
+                    if await page.get_by_text("ok",exact=True).count():
+                        collected[ids[1]]={}
+                await collect_creator_pages(page,mock.Mock(wait=wait),None,collected,max_pages=2)
+                self.assertEqual(set(collected),set(ids))
+                await page.set_content(f'<div style="height:120px;overflow:auto"><div data-note-id="{ids[0]}" style="height:650px"></div></div>')
+                collected={ids[0]:{}}
+                await collect_creator_pages(page,mock.Mock(wait=wait),None,collected,max_pages=2)
+                self.assertGreater(await page.locator("div").first.evaluate("el=>el.scrollTop"),0)
                 views=(Path(__file__).resolve().parents[1]/"mediahub"/"workbench-views.js").read_text(encoding="utf-8")
                 render=next(line for line in views.splitlines() if line.startswith("function catalogTraffic("))
                 for key,expected in zip(ids,(0,42)):

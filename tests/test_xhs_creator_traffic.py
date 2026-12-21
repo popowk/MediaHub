@@ -90,19 +90,19 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         def batch(start):
             notes=[{"id":"wrapper","note_info":{"note_id":ident,"title":"same","type":"video"},
                     "note_stats":{"video_play_count":i,"view_count":i+50,"impl_count":i+60}}
-                   for i,ident in enumerate(ids[start:start+20],start)]
+                   for i,ident in enumerate(ids[start:start+7],start)]
             notes.append({"note_id":OTHER,"title":"same","play_count":99999})
             return response({"success":True,"code":0,"data":{"note_infos":notes,
                              "tags":[{"id":"special.note_time_desc","notes_count":999}]}},
-                            V2[:-1]+str(start//20))
-        pages=iter(range(20,len(ids),20))
+                            V2[:-1]+str(start//7))
+        pages=iter(range(7,len(ids),7))
         button=self.page.get_by_role.return_value.first
         button.is_visible=AsyncMock(return_value=True)
-        button.is_enabled=AsyncMock(side_effect=[True]*8+[False])
+        button.is_enabled=AsyncMock(side_effect=[True]*24+[False])
         button.get_attribute=AsyncMock(return_value=None)
         button.click=AsyncMock(side_effect=lambda **kw:self.page.enqueue(batch(next(pages))))
         rows,err,used=await self.run_read(batch(0),own_ids=ids)
-        self.assertEqual((len(rows),err,used,button.click.await_count),(174,"",True,8))
+        self.assertEqual((len(rows),err,used,button.click.await_count),(174,"",True,24))
         self.assertEqual(self.requested,[])
         self.assertEqual(set(self.observed),set(ids))
         self.assertEqual(self.observed[ids[0]][1],{"plays":0,"reads":50,"impressions":60})
@@ -146,6 +146,7 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         await self.run_read(response({"data":{"notes":[{"id":OWN,"type":"video","view_count":81,
                                                         "impl_count":399}]}},V2))
         self.assertEqual(self.observed[OWN][1],{"reads":81,"impressions":399})
+        self.assertEqual(self.requested,[])
         self.assertIn("未单独返回播放量",xhs_traffic_detail(self.diagnostic))
 
     async def test_native_list_uses_one_confirmed_id_and_rotates(self):

@@ -634,7 +634,7 @@ class NotificationAuto:
         details={reason_key:"bridge_invalid"}
         try:
             result=catalog.call(workbench.upstream_port,self.route+"?account_id="+str(account),{},
-                                timeout=35,xhs_auto_token=workbench.xhs_auto_token)
+                                timeout=50 if self.platform=='douyin' else 35,xhs_auto_token=workbench.xhs_auto_token)
             if isinstance(result,dict) and isinstance(result.get("state"),str) and result["state"] in OUTCOMES:
                 state=result["state"]
                 count=result.get("categories")
@@ -668,7 +668,7 @@ class NotificationAuto:
         # A single local navigation failure should not suppress a whole
         # half-hour of Douyin notifications. Never shorten a platform guard.
         load_failure=(self.platform=="douyin" and state=="browser_error"
-                      and details.get(reason_key)=="page_load" and "remote_http" not in details)
+                      and details.get(reason_key) in ("page_load","bridge_failed") and "remote_http" not in details)
         if state in ("ok","partial"):
             self._load_failed.discard(account)
         if load_failure and account not in self._load_failed:

@@ -137,7 +137,8 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
         await read_visible_creator_metrics(page, rows)
         await collect_creator_pages(page, responses, consume, rows,
                                     visible_reader=read_visible_creator_metrics,
-                                    may_continue=allowed)
+                                    may_continue=allowed,
+                                    max_pages=25 if not restricted or len(rows)<len(own) else 1)
     if not await allowed():
         return [], failure
     if not rows and own:
@@ -170,7 +171,7 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     # creator detail API is available. On the real absent-list/406 path, use
     # only native responses and labelled visible rows; make no direct request.
     if traffic["list_status"] == "matched" and not traffic.get("detail_status"):
-        pending = {i: row for i, row in rows.items() if "plays" not in note_metrics(row)}
+        pending = {i: row for i, row in rows.items() if not {"reads", "plays"}.intersection(note_metrics(row))}
         if pending:
             detail_error = await probe_creator_note_detail(page, pending, account_id=account_id,
                                                             diagnostics=traffic)
