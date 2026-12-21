@@ -196,8 +196,9 @@ def call(port, path, payload=None, method="POST", *, timeout=25, idempotency_key
             raise ValueError("invalid private reply bridge")
         headers[TOKEN_HEADER]=reply_token
     if xhs_auto_token is not None:
-        from .xhs_auto_notifications import ROUTE,TOKEN_HEADER
-        if (method!="POST" or not re.fullmatch(re.escape(ROUTE)+r"\?account_id=[1-9]\d{0,15}",path)
+        from .xhs_auto_notifications import ROUTE,DOUYIN_ROUTE,TOKEN_HEADER
+        if (method!="POST" or not any(re.fullmatch(re.escape(route)+r"\?account_id=[1-9]\d{0,15}",path)
+                                     for route in (ROUTE,DOUYIN_ROUTE))
                 or not isinstance(xhs_auto_token,str) or not re.fullmatch(r"[a-f0-9]{64}",xhs_auto_token)):
             raise ValueError("invalid private notification bridge")
         headers[TOKEN_HEADER]=xhs_auto_token

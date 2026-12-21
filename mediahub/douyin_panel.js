@@ -34,7 +34,8 @@
  }
  if (visits>12000) return missing("incomplete");
  const roots=new Set();
- const atoms=new Map([["赞了你的作品","likes"],["关注了你","connections"],["在发布作品时提到了你","mentions"]]);
+ const atoms=new Map([["评论了你的作品","mentions"],["回复了你的评论","mentions"],
+  ["赞了你的评论","likes"],["收藏了你的作品","likes"],["赞了你的作品","likes"],["关注了你","connections"],["在发布作品时提到了你","mentions"]]);
  const date= /^(?:刚刚|昨天|前天|今天|\d{1,3}\s*(?:分钟|小时|天)前|(?:今天|昨天|前天)\s*(?:[01]?\d|2[0-3]):[0-5]\d|(?:[01]?\d|2[0-3]):[0-5]\d|(?:\d{4}[-./年])?\d{1,2}[-./月]\d{1,2}日?(?:\s+(?:[01]?\d|2[0-3]):[0-5]\d)?)$/u;
  const act = s => {
   for(const [label,category] of atoms){
@@ -102,7 +103,8 @@
    if(!actor || actor.length>80 || date.test(actor)||/^[#@「]/u.test(actor))continue;
    const times=[...new Set([m.tail,...parts.filter(s=>date.test(s))].filter(Boolean))];
    if(times.length!==1)continue;
-   const body=m.category==="mentions"?parts.slice(1,action).filter(s=>!date.test(s)).join(" ").slice(0,360):"";
+   const content=action===1?parts.slice(action+1):parts.slice(1,action);
+   const body=m.category==="mentions"?content.filter(s=>!date.test(s)).join(" ").slice(0,360):"";
    rows.push({actor,action:m.label,body,category:m.category,time_label:times[0]});
    used.add(n);break;
   }

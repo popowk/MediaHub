@@ -158,6 +158,21 @@ async def test_push_list_refresh(browser_source):
 
 
 def main(root):
+    from mediahub import xhs_auto_notifications as auto
+    from mediahub.source_patch import transform_staged
+    source=(root/auto.PATH).read_bytes()
+    for ending in (b"\n",b"\r\n"):
+        raw=source.replace(b"\r\n",b"\n").replace(b"\n",ending)
+        previous,state=transform_staged(raw,auto.SHA,(((auto.FASTAPI_IMPORT,auto.FASTAPI_IMPORT+", Request"),
+                                         (auto.ANCHOR,auto.HANDLER+auto.ANCHOR)),))
+        assert state=="applied"
+        changed,state=auto.transform(previous)
+        assert state=="applied"
+        assert auto.transform(raw)==(changed,"applied")
+        assert auto.transform(changed)==(None,"already_fixed")
+        assert auto.transform(previous+b"# local edit")== (None,"skipped_unrecognized_source")
+        assert changed.count(auto.DOUYIN_ROUTE.encode())==changed.count(auto.ROUTE.encode())==1
+        compile(changed,auto.PATH,"exec")
     for relative,sha,edits in PATCHES:
         raw=(root/relative).read_bytes()
         changed,status=transform(raw,sha,edits)

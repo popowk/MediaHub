@@ -203,3 +203,139 @@ class VisiblePanelChromium(unittest.TestCase):
                             workbench.logger.removeHandler(handler);handler.close()
             finally:
                 browser.close()
+
+
+class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path=Path(tmp.name)/"auto.sqlite"
+        self.probe=InteractionProbe(self.path)
+        self.probe.configure(True)
+        self.enterContext(patch("mediahub.catalog.accounts",return_value=[
+            {"id":i,"status":"active","platform":"douyin"} for i in (2,4,6)]))
+
+    def test_switches_and_three_account_rotation(self):
+        from mediahub import xhs_auto_notifications as auto
+        scheduler=auto.DouyinAuto()
+        wb=Mock(xhs_auto_token="token",upstream_port=1,source=None,interaction_probe=self.probe)
+        self.assertTrue(auto.enabled(self.path,"douyin"))
+        self.assertFalse(auto.enabled(self.path,"xhs"))
+        with patch.object(auto.time,"monotonic",return_value=100) as clock,patch("mediahub.catalog.call",
+                side_effect=[{"state":"no_detail","reason":"count_only"},
+                             {"state":"ok","verified_rows":1,"categories":1},
+                             {"state":"guarded","reason":"platform_http","blocked_status":429}]) as call:
+            for t in (100,120,140,160,180):
+                clock.return_value=t
+                scheduler.tick(wb)
+            self.assertEqual([c.args[1] for c in call.call_args_list],
+                             [auto.DOUYIN_ROUTE+"?account_id="+str(i) for i in (2,4,6)])
+            self.assertEqual(scheduler.latest[2]["reason"],"count_only")
+            self.assertEqual(scheduler.due[6],180+auto.READ_GUARD)
+            wb.interaction_notify_wake.set.assert_called_once()
+            self.probe.configure(True,douyin_auto=False,xhs_auto=True)
+            self.assertTrue(auto.enabled(self.path))
+            self.assertFalse(auto.enabled(self.path,"douyin"))
+            clock.return_value=600
+            scheduler.tick(wb)
+            self.assertEqual(call.call_count,3)
+            self.assertFalse(scheduler.latest)
+            self.probe.configure(False,douyin_auto=True)
+            self.assertFalse(auto.enabled(self.path,"douyin"))
+
+    def test_only_site_read_requests(self):
+        from types import SimpleNamespace
+        from mediahub.douyin_auto_notifications import read_request_ok,HOME
+        def req(url,method="GET",kind="fetch"):
+            return read_request_ok(SimpleNamespace(url=url,method=method,resource_type=kind))
+        endpoint=HOME+"aweme/v1/web/notice/"
+        self.assertTrue(req(HOME,kind="document"))
+        self.assertTrue(req(endpoint+"?cursor=0"))
+        self.assertTrue(req(endpoint+"count/"))
+        for method in ("POST","PUT","DELETE"):
+            self.assertFalse(req(endpoint,method))
+        for url in (endpoint+"read/",endpoint+"clear/",HOME+"aweme/v1/web/comment/publish/",
+                    "https://www.douyin.com.invalid/aweme/v1/web/notice/"):
+            self.assertFalse(req(url))
+
+    async def test_account_lease_and_opt_out(self):
+        from mediahub import xhs_auto_notifications as auto
+        from mediahub import douyin_auto_notifications as dy
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import sys
+        lease=Mock()
+        account=SimpleNamespace(platform="douyin",status="active",storage_state="local")
+        page=Mock(is_closed=Mock(return_value=False),close=AsyncMock())
+        ctx=Mock(new_page=AsyncMock(return_value=page))
+        runtime=Mock(open_browsers={})
+        runtime.browser.context_for=AsyncMock(return_value=ctx)
+        runtime.engine.operation_guard.return_value=nullcontext("guarded")
+        runtime.browser.visible_action.return_value=nullcontext()
+        runtime.engine.risk.preflight.return_value=SimpleNamespace(allowed=True)
+        async def run():
+            return await auto.read_account(2,runtime,lambda:nullcontext(SimpleNamespace(get=lambda *_:account)),
+                object,Mock(),lease,"READ_LIGHT",platform="douyin")
+        with patch.dict(os.environ,{"MEDIAHUB_NOTIFICATION_DB":str(self.path)}),patch.dict(
+                sys.modules,{"app.windowing":Mock()}),patch.object(dy,"collect_page",return_value={"state":"ok","categories":1}) as read:
+            lease._lease_is_alive.return_value=True
+            self.assertEqual((await run())["state"],"manual_window")
+            ctx.new_page.assert_not_awaited()
+            lease._lease_is_alive.return_value=False
+            self.assertEqual((await run())["state"],"ok")
+            read.assert_awaited_once()
+            page.close.assert_awaited_once()
+            self.probe.configure(True,douyin_auto=False)
+            self.assertEqual((await run())["state"],"disabled")
+            ctx.new_page.assert_awaited_once()
+
+    async def test_temporary_tab_opens_notice_receives_list_and_blocks_writes(self):
+        from mediahub import douyin_auto_notifications as dy
+        import time
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("optional: Playwright")
+        async with async_playwright() as pw:
+            engine=os.getenv("MEDIAHUB_TEST_CHROMIUM") or pw.chromium.executable_path
+            if not Path(engine).is_file():
+                self.skipTest("optional: install Playwright Chromium first")
+            browser=await pw.chromium.launch(executable_path=engine)
+            try:
+                ctx=await browser.new_context()
+                visited=[]
+                html="""<html><meta charset="utf-8"><header><button id="open">通知</button></header>
+                <div id="preview"></div><script>
+                document.getElementById("open").onmouseenter=()=>{
+                  fetch('/aweme/v1/web/notice/mark_read/',{method:'POST'}).catch(()=>{});
+                  fetch('/aweme/v1/web/notice/count/');
+                  fetch('/aweme/v1/web/notice/?cursor=0');
+                };
+                </script></html>"""
+                async def fixture(route):
+                    req=route.request
+                    visited.append((req.method,req.url))
+                    if req.url==dy.HOME:
+                        await route.fulfill(content_type="text/html; charset=utf-8",body=html)
+                    elif "count/" in req.url:
+                        await route.fulfill(json={"interactive_group":[]})
+                    else:
+                        await route.fulfill(json={"notice_list_v2":[{"nid":"99","create_time":int(time.time()),
+                            "comment_notice":{"comment":{"text":"测试评论","user":{"nickname":"客户"}}}}]})
+                await ctx.route("**/*",fixture)
+                manual=await ctx.new_page()
+                for i in (2,4,6,2):
+                    temp=await ctx.new_page()
+                    res=await dy.collect_page(temp,self.path,i,lambda:True)
+                    self.assertEqual(res,{"state":"ok","categories":1,"verified_rows":1})
+                    self.assertTrue(temp.is_closed())
+                self.assertEqual(ctx.pages,[manual])
+                self.assertEqual(manual.url,"about:blank")
+                self.assertTrue(all(m=="GET" and "mark_read" not in u for m,u in visited))
+                data=self.probe.list(None,"douyin",include_work_comments=False)
+                self.assertEqual(data["pending"],3)
+                self.assertEqual({row["account_id"] for row in data["rows"]},{2,4,6})
+                self.assertFalse(panel.AUTO_PAGES)
+            finally:
+                await browser.close()

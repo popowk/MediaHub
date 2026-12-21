@@ -1,4 +1,4 @@
-"""Opt-in, bounded browser reads of the three observed XHS notification lists."""
+"""XHS notification reads and the shared, account-scoped notification scheduler."""
 from __future__ import annotations
 
 import asyncio
@@ -21,6 +21,7 @@ from .interaction_probe import classify, notification_page, page_kind, describe,
 from .source_patch import blob_sha, source_file, replace_source, transform_staged
 
 ROUTE="/api/mediahub/xhs-notification-read"
+DOUYIN_ROUTE="/api/mediahub/douyin-notification-read"
 TOKEN_ENV="MEDIAHUB_XHS_AUTO_TOKEN"
 TOKEN_HEADER="X-MediaHub-XHS-Auto"
 INTERVAL=300
@@ -67,12 +68,14 @@ AUTO_ISSUES={
 }
 
 
-def enabled(path):
+def enabled(path,platform="xhs"):
     if not path:
         return False
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.25)) as db:
-            return db.execute("SELECT enabled,xhs_auto FROM interaction_config WHERE id=1").fetchone()==(1,1)
+            if platform=="douyin":
+                return db.execute("SELECT enabled,douyin_auto FROM interaction_config WHERE id=1").fetchone()==(1,1)
+            return platform=="xhs" and db.execute("SELECT enabled,xhs_auto FROM interaction_config WHERE id=1").fetchone()==(1,1)
     except (OSError,ValueError,sqlite3.Error):
         return False
 
@@ -424,6 +427,19 @@ async def mediahub_xhs_notification_read(account_id: int, request: Request):
 '''
 
 
+DOUYIN_HANDLER='''@router.post("/api/mediahub/douyin-notification-read")
+async def mediahub_douyin_notification_read(account_id: int, request: Request):
+    from mediahub.xhs_auto_notifications import read_account, token_matches, TOKEN_HEADER
+    if not token_matches(request.headers.get(TOKEN_HEADER)):
+        raise HTTPException(403, "MediaHub bridge only")
+    return await read_account(account_id,app_runtime,get_session,DouyinAccount,
+                              account_profiles_service,login_sessions_service,OperationKind.READ_LIGHT,
+                              platform="douyin")
+
+
+'''
+
+
 def pacing_delay(decision,now=None):
     """Only a known ordinary pacing decision has a short retry time.
     The pinned upstream uses naive UTC; never reinterpret it in local time.
@@ -443,7 +459,7 @@ def pacing_delay(decision,now=None):
         return None
 
 
-async def read_account(account_id,runtime,get_session,model,profiles,leases,kind):
+async def read_account(account_id,runtime,get_session,model,profiles,leases,kind,*,platform="xhs"):
     path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
     def outcome(state,reason=""):
         return {"state":state,"categories":0,**({"reason":reason} if reason else {})}
@@ -457,12 +473,12 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
         return leases._lease_is_alive(runtime.open_browsers.get(account_id))
 
     def allowed():
-        return enabled(path) and not manual()
+        return enabled(path,platform) and not manual()
 
     def stopped():
         return outcome("manual_window" if manual() else "disabled")
 
-    if not enabled(path):
+    if not enabled(path,platform):
         return outcome("disabled")
     if runtime.browser is None or runtime.engine is None:
         return outcome("unsupported","runtime_unavailable")
@@ -471,8 +487,9 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
     try:
         with get_session() as session:
             account=session.get(model,account_id)
-            if (not account or account.platform!="xhs" or account.status!="active" or
-                    not profiles._xhs_has_read_login_state(account.storage_state)):
+            if (not account or account.platform!=platform or account.status!="active" or
+                    not account.storage_state or
+                    (platform=="xhs" and not profiles._xhs_has_read_login_state(account.storage_state))):
                 return outcome("auth_required","login_missing")
             identity=runtime.browser.identity_for(account)
         if manual():
@@ -481,7 +498,7 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
         if not decision.allowed:
             return deferred(decision)
         async with runtime.engine.operation_guard(
-                account_id,kind,f"xhs-notifications:{account_id}",operation_target=identity) as guarded:
+                account_id,kind,f"{platform}-notifications:{account_id}",operation_target=identity) as guarded:
             if not allowed():
                 return stopped()
             decision=risk.preflight(account_id,kind)
@@ -494,7 +511,7 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                 context=await runtime.browser.context_for(guarded)
                 if not allowed():
                     return stopped()
-                if live_workers(context) is None:
+                if platform=="xhs" and live_workers(context) is None:
                     return outcome("unsupported","service_worker_unknown")
                 from app.windowing import CHROMIUM_WINDOW_CLASSES, capture_window_snapshot, send_window_to_back
                 snapshot=capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
@@ -504,7 +521,11 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                 try:
                     stage="page_load"
                     await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
-                    result=await collect_page(page,path,account_id,allowed,private_tab=True)
+                    if platform=="douyin":
+                        from .douyin_auto_notifications import collect_page as collect_douyin
+                        result=await asyncio.wait_for(collect_douyin(page,path,account_id,allowed),timeout=24)
+                    else:
+                        result=await collect_page(page,path,account_id,allowed,private_tab=True)
                 finally:
                     if not page.is_closed():
                         with suppress(Exception):
@@ -514,7 +535,7 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                     risk.record_success(account_id,kind)
                 elif type(result.get("blocked_status")) is int:
                     status=result["blocked_status"]
-                    risk.record_failure(account_id,kind,RuntimeError("XHS notification read HTTP "+str(status)),
+                    risk.record_failure(account_id,kind,RuntimeError(platform+" notification read HTTP "+str(status)),
                                         status_code=status)
                 return result
     except Exception:
@@ -528,7 +549,10 @@ def transform(raw):
         canonical=lf[:start]+lf[lf.index(ANCHOR.encode(),start):]
         canonical=canonical.replace((FASTAPI_IMPORT+", Request").encode(),FASTAPI_IMPORT.encode(),1)
         raw=canonical.replace(b"\n",b"\r\n") if b"\r\n" in raw else canonical
-    return transform_staged(raw,SHA,(((FASTAPI_IMPORT,FASTAPI_IMPORT+", Request"),(ANCHOR,HANDLER+ANCHOR)),),PATH)
+    return transform_staged(raw,SHA,(
+        ((FASTAPI_IMPORT,FASTAPI_IMPORT+", Request"),(ANCHOR,HANDLER+ANCHOR)),
+        ((ANCHOR,DOUYIN_HANDLER+ANCHOR),),
+    ),PATH)
 
 
 def repair(source):
@@ -539,10 +563,11 @@ def repair(source):
     changed,status=transform(raw)
     return replace_source(target,raw,changed) if status=="applied" else status
 
-class XHSAuto:
+class NotificationAuto:
     """One scoped account per tick. Never runs in or blocks the inbox loop."""
     def __init__(self):
         self.due={}
+        self.latest={}
         self._passive={}  # fixed reason, local monotonic expiry; never page or account credentials
         self.next_tick=0
         self.next_account_gap=0
@@ -561,40 +586,43 @@ class XHSAuto:
         if now<self.next_tick:
             return
         self.next_tick=now+15
-        if not workbench.xhs_auto_token or not enabled(workbench.interaction_probe.path):
+        if not workbench.xhs_auto_token or not enabled(workbench.interaction_probe.path,self.platform):
             self._passive.clear()
+            self.latest.clear()
             return
         if now<self.next_account_gap:
             return
         try:
             workbench.upstream_status.require()
-            accounts=catalog.accounts(workbench.source,"xhs")
+            accounts=catalog.accounts(workbench.source,self.platform)
         except (OSError,UpstreamUnavailable):
             return
         current={a["id"] for a in accounts if a["status"]=="active" and type(a["id"]) is int and a["id"]>0}
         self.due={key:value for key,value in self.due.items() if key in current}
         self._passive={key:value for key,value in self._passive.items() if key in current}
+        self.latest={k:v for k,v in self.latest.items() if k in current}
         ready=sorted((a for a in current if self.due.get(a,0)<=now),key=lambda a:(self.due.get(a,0),a))
         if not ready:
             return
         account=ready[0]
         self.due[account]=now+INTERVAL
         self.next_account_gap=now+30
-        if not enabled(workbench.interaction_probe.path):
+        if not enabled(workbench.interaction_probe.path,self.platform):
             return
         state="browser_error";categories=0;retry_after=None
-        details={"xhs_auto_reason":"bridge_invalid"}
+        reason_key=self.platform+"_auto_reason"
+        details={reason_key:"bridge_invalid"}
         try:
-            result=catalog.call(workbench.upstream_port,ROUTE+"?account_id="+str(account),{},
+            result=catalog.call(workbench.upstream_port,self.route+"?account_id="+str(account),{},
                                 timeout=35,xhs_auto_token=workbench.xhs_auto_token)
             if isinstance(result,dict) and isinstance(result.get("state"),str) and result["state"] in OUTCOMES:
                 state=result["state"]
                 count=result.get("categories")
                 categories=count if type(count) is int and 0<=count<=3 else 0
-                details={"xhs_auto_reason":result.get("reason"),"defer_reason":result.get("defer_reason"),
+                details={reason_key:result.get("reason"),"defer_reason":result.get("defer_reason"),
                          "worker_scope":result.get("worker_scope")}
                 delay=result.get("retry_after_seconds")
-                if (state=="guarded" and details["xhs_auto_reason"]=="preflight" and
+                if (state=="guarded" and details[reason_key]=="preflight" and
                         details["defer_reason"] in PACING_SIGNALS and type(delay) is int
                         and LOCAL_RECHECK<=delay<=7*86400):
                     retry_after=delay
@@ -605,30 +633,46 @@ class XHSAuto:
                     if type(value) is int and lo<=value<=hi:
                         details[out]=value
         except HTTPError as exc:
-            details={"http_status":exc.code,"xhs_auto_reason":{403:"bridge_forbidden",
+            details={"http_status":exc.code,reason_key:{403:"bridge_forbidden",
                      404:"bridge_missing"}.get(exc.code,"bridge_http")}
             if exc.code in (401,403,404,429,503):
                 state="unsupported" if exc.code in (403,404) else "guarded"
         except OSError:
-            details={"xhs_auto_reason":"bridge_failed"}
+            details={reason_key:"bridge_failed"}
         except ValueError:
             pass
         if state=="manual_window":
             self.due[account]=time.monotonic()+LOCAL_RECHECK
         elif retry_after is not None:
             self.due[account]=time.monotonic()+retry_after
-        elif state=="unsupported" and details.get("xhs_auto_reason") in (COVERED,CHANGED):
+        elif state=="unsupported" and details.get(reason_key) in (COVERED,CHANGED):
             # A browser-local worker change is not a platform risk rejection.
             self.due[account]=time.monotonic()+INTERVAL
         elif state in ("auth_required","unsupported","guarded","selector_missing","browser_error"):
             self.due[account]=time.monotonic()+READ_GUARD
         if details.get("verified_rows",0)>0:
             workbench.interaction_notify_wake.set()
-        if state=="unsupported" and details.get("xhs_auto_reason")==COVERED:
+        if state=="unsupported" and details.get(reason_key)==COVERED:
             self._passive[account]=self.due[account]+60
         elif state!="manual_window" and retry_after is None:
             self._passive.pop(account,None)
-        task_detail(workbench.logger,"interaction_collect","finished",platform="xhs",account_id=account,
+        if self.platform=="douyin":
+            from .douyin_auto_notifications import ISSUES
+            reason=details.get(reason_key)
+            self.latest[account]={"state":state,"at":int(time.time()),"verified":details.get("verified_rows",0),
+                "reason":reason if isinstance(reason,str) and reason in ISSUES else "",
+                "next_at":int(time.time()+max(0,self.due[account]-time.monotonic()))}
+        task_detail(workbench.logger,"interaction_collect","finished",platform=self.platform,account_id=account,
                     interaction_phase="automation",interaction_auto=state,verified_categories=categories,
                     elapsed_ms=max(0,int((time.monotonic()-now)*1000)),delay_seconds=int(self.due[account]-now),
                     source="browser",**details)
+
+
+class XHSAuto(NotificationAuto):
+    platform="xhs"
+    route=ROUTE
+
+
+class DouyinAuto(NotificationAuto):
+    platform="douyin"
+    route=DOUYIN_ROUTE
