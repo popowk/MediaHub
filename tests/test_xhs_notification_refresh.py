@@ -203,6 +203,21 @@ class BackgroundWindowTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await minimize(browser,identity,context,page))
             browser._set_chromium_window_state.assert_awaited_once()
 
+    async def test_background_task_respects_manual_handoff(self):
+        from mediahub import xhs_window
+        page=Mock()
+        page.is_closed.return_value=False
+        ctx=SimpleNamespace(pages=[page])
+        with patch.object(xhs_window,"unattended",side_effect=[False,True,False,True,True]), \
+                patch.object(xhs_window,"minimize",new_callable=AsyncMock) as minimize, \
+                patch.object(xhs_window,"background_tab",new_callable=AsyncMock) as create:
+            self.assertIsNone(await xhs_window.background_task_tab(None,None,ctx))
+            minimize.assert_not_awaited()
+            self.assertIsNone(await xhs_window.background_task_tab(None,None,ctx))
+            create.assert_not_awaited()
+            self.assertIs(await xhs_window.background_task_tab(None,None,ctx),create.return_value)
+            create.assert_awaited_once_with(ctx,page)
+
     async def test_exact_disposable_tab_in_resident_browser(self):
         from mediahub.xhs_window import background_tab
         try:

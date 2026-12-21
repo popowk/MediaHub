@@ -588,6 +588,7 @@ class NotificationAuto:
         self._passive={}  # fixed reason, local monotonic expiry; never page or account credentials
         self.next_tick=0
         self.next_account_gap=0
+        self._load_failed=set()
 
     def passive_accounts(self,accounts,selected=""):
         now=time.monotonic()
@@ -606,6 +607,7 @@ class NotificationAuto:
         if not workbench.xhs_auto_token or not enabled(workbench.interaction_probe.path,self.platform):
             self._passive.clear()
             self.latest.clear()
+            self._load_failed.clear()
             return
         if now<self.next_account_gap:
             return
@@ -615,6 +617,7 @@ class NotificationAuto:
         except (OSError,UpstreamUnavailable):
             return
         current={a["id"] for a in accounts if a["status"]=="active" and type(a["id"]) is int and a["id"]>0}
+        self._load_failed.intersection_update(current)
         self.due={key:value for key,value in self.due.items() if key in current}
         self._passive={key:value for key,value in self._passive.items() if key in current}
         self.latest={k:v for k,v in self.latest.items() if k in current}
@@ -662,7 +665,16 @@ class NotificationAuto:
             details={reason_key:"bridge_failed"}
         except ValueError:
             pass
-        if state=="manual_window":
+        # A single local navigation failure should not suppress a whole
+        # half-hour of Douyin notifications. Never shorten a platform guard.
+        load_failure=(self.platform=="douyin" and state=="browser_error"
+                      and details.get(reason_key)=="page_load" and "remote_http" not in details)
+        if state in ("ok","partial"):
+            self._load_failed.discard(account)
+        if load_failure and account not in self._load_failed:
+            self._load_failed.add(account)
+            self.due[account]=time.monotonic()+INTERVAL
+        elif state=="manual_window":
             self.due[account]=time.monotonic()+LOCAL_RECHECK
         elif retry_after is not None:
             self.due[account]=time.monotonic()+retry_after

@@ -215,6 +215,25 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("mediahub.catalog.accounts",return_value=[
             {"id":i,"status":"active","platform":"douyin"} for i in (2,4,6)]))
 
+    def test_transient_load_failure_does_not_silence_one_account_for_half_an_hour(self):
+        from mediahub import xhs_auto_notifications as auto
+        worker=auto.DouyinAuto()
+        wb=Mock(xhs_auto_token="token",upstream_port=1,source=None,interaction_probe=self.probe)
+        transient={"state":"browser_error","reason":"page_load"}
+        replies=[transient,{"state":"guarded","reason":"preflight","defer_reason":"kind_gap",
+                           "retry_after_seconds":60},transient,{"state":"ok","categories":1},
+                 transient,{**transient,"blocked_status":429}]
+        with patch("mediahub.catalog.accounts",return_value=[{"id":4,"status":"active","platform":"douyin"}]), \
+                patch.object(auto.time,"monotonic") as clock,patch("mediahub.catalog.call",side_effect=replies):
+            now=100
+            for delay in (auto.INTERVAL,60,auto.READ_GUARD,auto.INTERVAL,auto.INTERVAL,auto.READ_GUARD):
+                clock.return_value=now
+                worker.tick(wb)
+                now+=delay
+                self.assertEqual(worker.due[4],now)
+                if now==100+auto.INTERVAL:
+                    self.assertEqual(worker.latest[4]["reason"],"page_load")
+
     def test_switches_and_three_account_rotation(self):
         from mediahub import xhs_auto_notifications as auto
         scheduler=auto.DouyinAuto()

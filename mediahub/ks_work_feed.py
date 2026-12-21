@@ -5,8 +5,9 @@ existing logged-in reader and responses already delivered to its own-work tab.
 """
 from __future__ import annotations
 
+import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 ID_RE=re.compile(r"3x[A-Za-z0-9]{1,126}\Z")
 PROFILE_OPS=("visionProfilePhotoList","visionProfilePhotoListV2")
@@ -17,6 +18,8 @@ ERRORS={
     "ks_feed_rejected":"快手作品列表请求未成功",
     "ks_feed_forbidden":"快手作品列表拒绝访问，请在主站确认账号授权或验证状态",
     "ks_feed_business":"快手主站返回业务失败，请在本人主页确认作品是否正常显示",
+    "ks_graphql_business":"快手主页的 GraphQL 作品列表返回业务失败，请确认本人主页能正常展示作品",
+    "ks_rest_business":"快手主页的 REST 作品列表返回业务失败，请确认本人主页能正常展示作品",
     "ks_feed_server":"快手作品列表服务异常，本轮已停止翻页",
     "ks_feed_shape":"快手作品列表结构未识别",
     "ks_feed_empty":"快手作品列表返回空数组，未确认账号没有作品",
@@ -42,6 +45,7 @@ class ProfileFeed:
         self.reason="ks_feed_absent"
         self.stop_reason=""
         self.interrupted=False
+        self.business_error=""
 
     def mark(self,code):
         # A rejected response is never reclassified as an empty list. A list
@@ -60,19 +64,66 @@ class ProfileFeed:
         self.stop_reason={401:"logged_out",403:"ks_feed_forbidden",429:"rate_limit",
                           0:"ks_feed_business"}.get(status,"ks_feed_rejected")
 
-    def accepts(self,resp):
-        # Redirect hops and OPTIONS are not the result of a list read.
-        return (getattr(resp.request,"method","GET") in ("GET","POST") and
-                resp.status not in (204,301,302,303,307,308))
+    def accepts(self,resp,uid=""):
+        # A profile tab can also load a different user's list. Never let
+        # that list contribute works or invalidate a successful own read.
+        if (getattr(resp.request,"method","GET") not in ("GET","POST") or
+                resp.status in (204,301,302,303,307,308)):
+            return False
+        if not uid:
+            return True
+        keys=("userId","user_id","eid","encryptedUserId")
+        try:
+            ids=[v for k,v in parse_qsl(urlsplit(resp.url).query,max_num_fields=100) if k in keys]
+            raw=resp.request.post_data or ""
+            if len(raw)>262144:
+                return False
+            if raw.lstrip().startswith("{"):
+                data=json.loads(raw)
+                for obj in (data,data.get("variables")):
+                    if isinstance(obj,dict):
+                        ids.extend(obj.get(k) for k in keys)
+            else:
+                ids.extend(v for k,v in parse_qsl(raw,max_num_fields=100) if k in keys)
+        except (ValueError,TypeError,RecursionError):
+            return False
+        return all(v==uid for v in ids if isinstance(v,str) and ID_RE.fullmatch(v))
+
+    def reject_business(self,kind,objects):
+        # Classify locally. Never persist platform messages or request bodies.
+        values=[]
+        for obj in objects:
+            entries=[obj]
+            errors=obj.get("errors")
+            if isinstance(errors,list):
+                for error in errors[:20]:
+                    if isinstance(error,dict):
+                        entries.extend((error,error.get("extensions")))
+            for entry in entries:
+                if isinstance(entry,dict):
+                    values.extend(str(entry.get(k,""))[:256] for k in
+                        ("result","code","errorCode","error_msg","errorMsg","msg","message"))
+        detail=" ".join(values).lower()
+        if re.search(r"\b401\b|unauthenticated|not.?login|登录|登陆",detail):
+            self.reject(401)
+        elif re.search(r"\b429\b|rate.?limit|too many requests|频繁|限流",detail):
+            self.reject(429)
+        elif re.search(r"\b403\b|forbidden|captcha|verify|verification|风控|验证|无权|权限|禁止",detail):
+            self.reject(403)
+        else:
+            # Stop pagination. Only independently successful responses from
+            # this same page may contribute, never the rejected body/cache.
+            self.business_error="ks_"+kind+"_business"
+            self.interrupted=True
 
     async def rendered(self,page,uid):
-        if self.stop_reason or not self.on_own_page(page.url,uid):
+        if self.stop_reason or self.business_error or not self.on_own_page(page.url,uid):
             return []
         try:
             data=await page.evaluate(PROFILE_SNAPSHOT,uid)
         except Exception:
             return []
-        if not isinstance(data,list) or self.stop_reason or not self.on_own_page(page.url,uid):
+        if not isinstance(data,list) or self.stop_reason or self.business_error or not self.on_own_page(page.url,uid):
             return []
         return [row for row in data[:100] if isinstance(row,dict) and row.get("author_id")==uid
                 and isinstance(row.get("photo"),dict) and isinstance(row["photo"].get("id"),str)
@@ -114,7 +165,7 @@ class ProfileFeed:
         else:return []
         if any(v.get("success") is False or v.get("errors") or
                v.get("result") not in (None,1,"1") for v in (data,*containers)):
-            self.reject()
+            self.reject_business(kind,(data,*containers))
             return []
         seen=[v.get(k) for v in containers for k in keys if isinstance(v.get(k),list)]
         # Empty optional aliases must not hide a populated known list below.
@@ -217,3 +268,13 @@ PROFILE_RECOVERY=(
         if not collected:"""),
 )
 EDITS["app/browser/ks_fetcher.py"]+=PROFILE_RECOVERY
+
+# Append stages to permit exact upgrades from both 730 and 731.
+PROFILE_SCOPE=(
+    ("not own_evidence.accepts(resp)", "not own_evidence.accepts(resp,user_id)"),
+    ('            if not collected and own_evidence.interrupted:',
+     """            if not collected and own_evidence.business_error:
+                return [], None, own_evidence.business_error
+            if not collected and own_evidence.interrupted:"""),
+)
+EDITS["app/browser/ks_fetcher.py"]+=PROFILE_SCOPE

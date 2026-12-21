@@ -28,6 +28,7 @@ READ_LIST=r"""async path => {
 }"""
 READ_SOURCES=("page","supplement")
 ISSUES={
+    "page_load":"抖音临时通知页加载失败",
     "entry_missing":"未找到抖音网页顶部的通知入口",
     "count_only":"抖音本轮只返回了未读分组",
     "panel_only":"已读取抖音面板预览，缺少可核实的通知编号或时间",

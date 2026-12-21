@@ -16,6 +16,26 @@ class ChannelsCommentScopeTest(unittest.TestCase):
             self.assertEqual(capture.error(),expected)
             self.assertEqual(capture.verified,0)
 
+    def test_post_index_cannot_verify_comments_or_leak_preview(self):
+        post=URL.replace("comment/list","post/post_list")
+        cover="https://example.invalid/cover?private=secret"
+        row={"objectId":"A","objectDesc":{"description":"test   title","media":[{"coverUrl":cover}]}}
+        payload={"data":{"objectList":[row]}}
+        cap=CommentCapture("A")
+        cap.ingest(post.replace("channels.","other."),200,None,payload)
+        cap.ingest(post,200,None,dict(payload,errCode=1))
+        self.assertIsNone(cap.preview())
+        cap.ingest(post,200,None,payload)
+        self.assertEqual(cap.preview(),[cover,"test title"])
+        cap.ingest(URL,200,None,{"data":{"list":[{"commentId":"c"}]}})
+        self.assertFalse(cap.verified or cap.rows)
+        for token in ("secret","title"):
+            self.assertNotIn(token,str(cap.summary()))
+        cap.ingest(post,200,None,{"data":{"list":[dict(row,objectId="B")]}})
+        self.assertIsNone(cap.preview())
+        cap.ingest(post,403,None,payload)
+        self.assertTrue(cap.hard_error)
+
     def test_scoped_valid_empty_and_replies(self):
         capture=CommentCapture("A")
         capture.ingest(URL,200,'{"objectId":"A"}',{"errCode":0,"data":{"list":[]}})
