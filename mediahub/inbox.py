@@ -233,6 +233,10 @@ def reply_status(source,ident,conv_id):
 
 def reply_payload(source,ident,conv_id,content):
     a,c=conversation(source,ident,conv_id,experimental=True)
+    return _reply_payload(a,c,ident,content)
+
+
+def _reply_payload(a,c,ident,content):
     if a["platform"]=="shipinhao" and not c["peer_uid"]:
         raise ValueError("视频号会话接收方未确认，请重新同步")
     if a["status"]!="active":
@@ -262,13 +266,15 @@ def history(wb,ident,conv_id):
     return {"skipped":result.get("skipped") is True,"fetched":result.get("fetched",0)}
 
 def reply(wb,ident,conv_id,text,key):
-    payload=reply_payload(wb.source,ident,conv_id,text)
+    a,c=conversation(wb.source,ident,conv_id,experimental=True)
+    payload=_reply_payload(a,c,ident,text)
+    if a["platform"]=="douyin" and getattr(wb,"douyin_reply_ready",False) is not True:
+        raise ValueError("抖音会话适配未就绪，已停止发送，请检查更新并重启")
     if not (payload["target_uid"] or payload["target_sec_uid"]):
         raise ValueError("会话缺少接收方信息，请重新同步")
     if not isinstance(key,str) or not re.fullmatch(r"[a-f0-9]{32}",key):
         raise ValueError("无效发送编号")
     wb.upstream_status.require()
-    a=account(wb.source,ident,experimental=True)
     logger=getattr(wb,"logger",None) or logging.getLogger("mediahub.workbench")
     context={"platform":a["platform"],"account_id":ident}
     started=time.perf_counter()

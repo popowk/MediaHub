@@ -157,6 +157,52 @@ async def test_push_list_refresh(browser_source):
     await asyncio.gather(*(one(mode) for mode in ("regular","fresh","stale","limited","rejected")))
 
 
+async def check_existing_reply(changed):
+    """Run the actual repaired task method with a fake authorized client."""
+    import json
+    from contextlib import nullcontext
+    from datetime import datetime
+    from unittest.mock import Mock, AsyncMock
+    method=next(n for n in ast.walk(ast.parse(changed)) if getattr(n,"name","")=="_execute_action_task_locked")
+    for mode,scenario in (("browser","ok"),("hybrid","rejected"),("api","timeout"),
+                          ("browser","wrong_peer"),("browser","deferred")):
+        task=SimpleNamespace(status="pending",account_id=5,platform="douyin",action="send_dm",
+                conv_id="selected",source_rule_id=None,target_uid="peer",target_sec_uid="sec",
+                target_nick="fixture",content="offline",min_gap_seconds=60,done_at=None)
+        account=SimpleNamespace(platform="douyin",status="active",storage_state="fixture",uid="self",
+                                sec_uid="",identity_mode="legacy",proxy="")
+        conv=SimpleNamespace(peer_uid="other" if scenario=="wrong_peer" else "peer",peer_sec_uid="sec",
+                             raw_json="{}",conv_short_id="2",ticket="fixture")
+        db=Mock()
+        db.get.side_effect=lambda model,pk:account if model==2 else task
+        db.exec.return_value.all.return_value=[conv]
+        client=Mock()
+        client.session_scope.return_value=nullcontext()
+        client.send_dm=AsyncMock(return_value=(scenario=="ok","" if scenario=="ok" else "rejected"))
+        if scenario=="timeout":client.send_dm.side_effect=TimeoutError()
+        ns=dict(get_session=lambda:nullcontext(db),AccountActionTask=1,DouyinAccount=2,DmConversation=Mock(),
+                OperationKind=Mock(),select=Mock(),_loads=json.loads,datetime=datetime,
+                douyin_client_environment=lambda _: {},dy_cookie_from_state=lambda _: "fixture",
+                DouyinClient=Mock(return_value=client),send_dm=AsyncMock())
+        exec("from __future__ import annotations\n"+ast.unparse(method),ns)
+        engine=Mock()
+        engine._douyin_write_mode.return_value=mode
+        engine._task_deferral.return_value=None
+        engine._native_write_environment_error.return_value=""
+        engine._proxy_bad.return_value=False
+        engine._action_gate_error.return_value="wait" if scenario=="deferred" else ""
+        engine.risk.record_failure.return_value=None
+        await ns["_execute_action_task_locked"](engine,7)
+        ns["send_dm"].assert_not_awaited()
+        engine.browser.identity_for.assert_not_called()
+        if scenario in ("wrong_peer","deferred"):
+            client.send_dm.assert_not_awaited()
+        else:
+            client.send_dm.assert_awaited_once_with("selected","2","fixture","offline")
+        assert task.status=={"ok":"done","rejected":"failed","timeout":"uncertain",
+                            "wrong_peer":"failed","deferred":"pending"}[scenario],scenario
+
+
 def main(root):
     from mediahub import xhs_auto_notifications as auto
     from mediahub.source_patch import transform_staged
@@ -411,7 +457,15 @@ def main(root):
         compile(changed,str(copy),"exec")
         assert b"await send_existing(self.browser, identity, account_id," in changed
         assert b"on_submit=lambda: self._mark_write_submit(AccountActionTask, task_id)" in changed
+        asyncio.run(check_existing_reply(changed))
         assert repair_dm_channels_reply(Path(tmp))=="already_fixed"
+        from mediahub.douyin_reply import EDITS as dm_edits
+        released733=changed
+        for before,after in reversed(dm_edits):
+            assert released733.count(after.encode())==1
+            released733=released733.replace(after.encode(),before.encode(),1)
+        copy.write_bytes(released733)
+        assert repair_dm_channels_reply(Path(tmp))=="applied" and copy.read_bytes()==changed
         copy.write_bytes(original+b"\n# modified\n")
         assert repair_dm_channels_reply(Path(tmp))=="skipped_unrecognized_source"
     with tempfile.TemporaryDirectory() as tmp:

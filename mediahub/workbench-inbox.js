@@ -1,4 +1,6 @@
 let inboxAccounts=[],inboxConvs=[],inboxConv="",inboxGeneration=0,inboxBusy=false,inboxReading=false,inboxListGeneration=0,inboxAccountGeneration=0,inboxDrafts=new Map(),inboxKeys=new Map(),inboxReceipts=new Map(),inboxReplyGeneration=0,inboxSelectedAccount=0,inboxSearchTimer=null,inboxArchived=false,inboxCanReply=false,inboxListFingerprint=null,inboxMessageFingerprint=null;
+const inboxSending=new Map(),inboxHistoryReads=new Map(),inboxOutgoing=new Map();
+let inboxThreadVersion=0,inboxNewestRecord=0;
 const inboxScope=()=>$("inbox-account").value;
 const inboxAccount=()=>inboxScope()==="all"?inboxSelectedAccount:Number(inboxScope());
 const inboxSame=c=>c.account_id===inboxAccount()&&c.conv_id===inboxConv;
@@ -14,7 +16,7 @@ const inboxContext=()=>inboxAccount()+"|"+inboxConv;
 function inboxRememberDraft(){if(!inboxConv)return;const context=inboxContext(),value=$("inbox-text").value;if(value.trim())inboxDrafts.set(context,value);else inboxDrafts.delete(context);}
 const inboxStamp=t=>Number.isFinite(t)&&t>0?new Date(t*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}):"";
 function inboxActions(){const active=inboxAccounts.some(a=>a.id===inboxAccount()&&a.status==="active"&&a.supported!==false),selected=!!inboxConv,channelReply=inboxCanReply&&inboxAccounts.some(a=>a.id===inboxAccount()&&a.platform==="shipinhao"&&a.status==="active"),preview=inboxAccounts.some(a=>a.id===inboxAccount()&&a.experimental===true),previewActive=preview&&inboxAccounts.some(a=>a.id===inboxAccount()&&a.status==="active");
- setChanged($("inbox-sync-now"),"disabled",inboxBusy||!(inboxScope()==="all"?inboxAccounts.some(a=>a.status==="active"&&a.supported!==false):active||previewActive));setChanged($("inbox-history"),"disabled",inboxBusy||!active||!selected||inboxArchived);setChanged($("inbox-mark-read"),"disabled",inboxBusy||!selected||preview||inboxArchived);setChanged($("inbox-limit"),"disabled",false);setChanged($("inbox-send"),"disabled",inboxBusy||!(inboxCanReply&&(active||channelReply))||!selected||inboxArchived||!$("inbox-text").value.trim());setChanged($("inbox-text"),"disabled",inboxBusy||!(inboxCanReply&&(active||channelReply))||!selected||inboxArchived);setChanged($("inbox-account"),"disabled",inboxBusy);setChanged($("inbox-archive-only"),"disabled",inboxBusy);setChanged($("inbox-leads-only"),"disabled",inboxBusy);
+ setChanged($("inbox-sync-now"),"disabled",inboxBusy||!(inboxScope()==="all"?inboxAccounts.some(a=>a.status==="active"&&a.supported!==false):active||previewActive));setChanged($("inbox-history"),"disabled",inboxBusy||inboxHistoryReads.has(inboxContext())||inboxSending.has(inboxContext())||!active||!selected||inboxArchived);setChanged($("inbox-mark-read"),"disabled",inboxBusy||!selected||preview||inboxArchived);setChanged($("inbox-limit"),"disabled",false);setChanged($("inbox-send"),"disabled",inboxBusy||inboxSending.has(inboxContext())||!(inboxCanReply&&(active||channelReply))||!selected||inboxArchived||!$("inbox-text").value.trim());setChanged($("inbox-text"),"disabled",inboxBusy||!(inboxCanReply&&(active||channelReply))||!selected||inboxArchived);setChanged($("inbox-account"),"disabled",inboxBusy);setChanged($("inbox-archive-only"),"disabled",inboxBusy);setChanged($("inbox-leads-only"),"disabled",inboxBusy);
 }
 async function inboxCopyPhone(number,button){if(!/^1[3-9][0-9]{9}$/.test(number))return;try{if(!navigator.clipboard)throw Error("clipboard");await navigator.clipboard.writeText(number);button.textContent="已复制";}catch(_){const field=document.createElement("textarea");field.value=number;field.readOnly=true;field.style.position="fixed";field.style.opacity="0";document.body.append(field);field.select();try{button.textContent=document.execCommand("copy")?"已复制":"复制失败";}catch(_){button.textContent="复制失败";}finally{field.remove();}}}
 function inboxContactPhones(phones=[]){const node=$("inbox-contact-phones"),key=JSON.stringify(phones);if(node.dataset.key===key)return;node.dataset.key=key;node.replaceChildren();node.hidden=!phones.length;if(!phones.length)return;node.append(el("span","当前消息中的手机号："));for(const p of phones){const item=el("span",p.number+"（"+(p.region||"归属地未知")+"） ","small");const b=el("button","复制","");b.type="button";b.setAttribute("aria-label","复制手机号");b.onclick=()=>inboxCopyPhone(p.number,b);item.append(b);node.append(item);}}
@@ -27,7 +29,7 @@ async function inboxLoadContactHistory(){
  finally{if(seq===inboxContactEpoch)button.disabled=!inboxConv;}
 }
 $("inbox-contact-history").onclick=inboxLoadContactHistory;
-function inboxResetThread(){inboxClearContactHistory();$("inbox-contact-history").disabled=true;inboxContactPhones();inboxGeneration++;inboxReplyGeneration++;inboxMessageFingerprint=null;$("inbox-reply-status").hidden=true;$("inbox-reply-status").dataset.state="";$("inbox-reply-status").textContent="";inboxConv="";inboxSelectedAccount=0;inboxArchived=false;inboxCanReply=false;$("inbox-peer").textContent="选择会话";$("inbox-thread").replaceChildren();$("inbox-thread-status").textContent="";$("inbox-text").value="";inboxActions();}
+function inboxResetThread(){inboxThreadVersion++;inboxNewestRecord=0;inboxClearContactHistory();$("inbox-contact-history").disabled=true;inboxContactPhones();inboxGeneration++;inboxReplyGeneration++;inboxMessageFingerprint=null;$("inbox-reply-status").hidden=true;$("inbox-reply-status").dataset.state="";$("inbox-reply-status").textContent="";inboxConv="";inboxSelectedAccount=0;inboxArchived=false;inboxCanReply=false;$("inbox-peer").textContent="选择会话";$("inbox-thread").replaceChildren();$("inbox-thread-status").textContent="";$("inbox-text").value="";inboxActions();}
 let inboxUnreadPending=false;
 const inboxPollRead={pending:null,saving:false},inboxDouyinRead={pending:null,saving:false};
 // A settings write invalidates any older GET. Coalesce concurrent reads,
@@ -164,16 +166,141 @@ function inboxRealtimeStatus(){return Promise.all([inboxDouyinRealtimeStatus(),i
 $("inbox-realtime").onchange=async()=>{if(!inboxBeginSettingsWrite(inboxDouyinRead))return;const enabled=$("inbox-realtime").checked;$("inbox-realtime").disabled=true;let error="";try{await postJSON("/api/inbox-realtime",{enabled});}catch(e){error=e.message;}finally{inboxDouyinRead.saving=false;await inboxDouyinRealtimeStatus();if(error)$("inbox-realtime-status").textContent="保存失败："+error;}};
 async function inboxLoad(){const seq=++inboxAccountGeneration;try{const rows=await readInboxAccounts();if(seq!==inboxAccountGeneration)return;inboxAccounts=rows;inboxNativeSubscriptions(rows);inboxUnreadSummary(rows);const old=$("inbox-account").value;$("inbox-account").replaceChildren(new Option("全部支持账号","all"),...rows.map(a=>{const option=new Option(inboxAccountLabel(a),String(a.id));option.disabled=a.supported===false&&!a.experimental;return option;}));if(old==="all"||rows.some(a=>String(a.id)===old&&(a.supported!==false||a.experimental===true)))$("inbox-account").value=old;else{inboxResetThread();$("inbox-account").value="all";}inboxActions();await inboxList();await inboxStatusRefresh();}catch(e){$("inbox-status").textContent=e.message;}}
 async function inboxList(){const scope=inboxScope(),search=$("inbox-search").value.trim(),unread=$("inbox-unread-only").checked?"1":"0",archived=$("inbox-archive-only").checked?"1":"0",leads=$("inbox-leads-only").checked?"1":"0",listScope=inboxListScope();cancelInboxList();const seq=inboxListGeneration,box=$("inbox-conversations");if(!scope){box.replaceChildren();return;}const controller=new AbortController();inboxListRead=controller;box.setAttribute("aria-busy","true");try{const rows=await request("/api/inbox/aggregate?"+new URLSearchParams({account:scope,search,unread,archived,leads}),{signal:controller.signal});if(seq!==inboxListGeneration||listScope!==inboxListScope())return;const fingerprint=JSON.stringify([listScope,inboxAccount(),inboxConv,rows]);if(fingerprint===inboxListFingerprint)return rows;inboxListFingerprint=fingerprint;const focused=box.contains(document.activeElement)?inboxConvs[[...box.querySelectorAll("button")].indexOf(document.activeElement)]:null,oldTop=box.scrollTop;inboxConvs=rows;box.replaceChildren();let restoreFocus=null;for(const c of rows){const b=el("button","","inbox-conversation");if(focused&&c.account_id===focused.account_id&&c.conv_id===focused.conv_id)restoreFocus=b;b.type="button";b.setAttribute("aria-pressed",String(inboxSame(c)));const heading=el("strong",c.peer_nickname||"未知联系人","inbox-conversation-name");if(c.unread_count>0){const badge=el("span",c.unread_count>99?"99+":String(c.unread_count),"inbox-conversation-badge");badge.setAttribute("aria-label",c.unread_count+" 条未读消息");heading.append(badge);}b.append(heading,el("span",(platforms[c.platform]||c.platform)+" · "+c.account_name+(c.archived?" · 本地历史":""),"inbox-meta"),el("span",c.last_text||"非文本消息","small muted"),el("span",inboxStamp(c.last_time),"inbox-meta"));b.onclick=()=>{if(listScope===inboxListScope())inboxOpen(c);};box.append(b);}if(!rows.length)box.append(el("p",archived==="1"?"暂无匹配的本地历史会话":search||unread==="1"||leads==="1"?"暂无匹配会话":"暂无会话，请等待后台同步","muted"));box.scrollTop=oldTop;restoreFocus?.focus({preventScroll:true});if(!inboxBusy)$("inbox-status").textContent=rows.length+(rows.length===200?"+":"")+" 个会话";return rows;}catch(e){if(seq===inboxListGeneration&&!controller.signal.aborted)$("inbox-status").textContent="会话读取失败："+e.message;}finally{if(inboxListRead===controller){inboxListRead=null;box.setAttribute("aria-busy","false");}}}
-async function inboxMessages(){const account=inboxAccount(),conv=inboxConv,seq=++inboxGeneration;if(!conv)return;try{const data=await request("/api/inbox/messages?"+new URLSearchParams({account,conv,limit:$("inbox-limit").value}));if(seq!==inboxGeneration||account!==inboxAccount()||conv!==inboxConv)return;const box=$("inbox-thread");if(data.archived){if(!inboxArchived)inboxReplyGeneration++;inboxArchived=true;inboxActions();$("inbox-reply-status").hidden=true;$("inbox-thread-status").textContent="本地历史，仅供查看；当前平台会话不可用。";}inboxContactPhones(Array.isArray(data.contact_phones)?data.contact_phones:[]);if(data.peer_nickname){const selected=inboxConvs.find(c=>c.account_id===account&&c.conv_id===conv);if(selected)$("inbox-peer").textContent=data.peer_nickname+" · "+selected.account_name;}const fingerprint=JSON.stringify([account,conv,data.messages]);if(fingerprint!==inboxMessageFingerprint){inboxMessageFingerprint=fingerprint;const nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<50,oldTop=box.scrollTop;box.replaceChildren();for(const m of data.messages){const bubble=el("div",m.text||"["+ (m.msg_type||"非文本消息")+"]","inbox-message"+(m.direction==="out"?" out":""));bubble.append(el("div",(m.summary_only?"会话摘要 · 方向未确认":m.direction==="out"?"我":m.direction==="in"?"对方":"方向未确认")+" · "+inboxStamp(m.create_time),"inbox-meta"));for(const p of m.phones||[])bubble.append(el("div","手机号 "+p.number+" · 号段归属地："+(p.region||"未知"),"inbox-meta"));box.append(bubble);}if(!data.messages.length)box.append(el("p","暂无消息记录","muted"));box.scrollTop=nearBottom?box.scrollHeight:oldTop;}const real=Number.isInteger(data.real_count)?data.real_count:data.messages.filter(m=>!m.summary_only).length;const initial=!inboxCanReply;inboxCanReply=data.can_reply===true;inboxActions();if(inboxAccounts.some(a=>a.id===account&&a.platform==="shipinhao")){if(initial||data.read_only)$("inbox-thread-status").textContent=(inboxCanReply?"视频号试验性收发":"视频号接收方待确认，仅可查看")+" · "+real+" 条真实消息"+(real<10?"（不足10条）":"");}return real;}catch(e){if(seq===inboxGeneration)$("inbox-thread-status").textContent="读取失败，保留已有消息："+e.message;}}
-async function inboxHistory(){if(inboxBusy||!inboxConv||inboxArchived)return;const account=inboxAccount(),conv=inboxConv;inboxBusy=true;inboxActions();$("inbox-thread-status").textContent="正在拉取历史…";try{const r=await postJSON("/api/inbox/history",{account_id:account,conv_id:conv});if(account===inboxAccount()&&conv===inboxConv){const n=await inboxMessages();$("inbox-thread-status").textContent=r.busy?"后台正在采集，已显示本地记录":r.skipped?"平台采集间隔保护，已显示本地记录":(n===undefined?"历史读取失败":"已显示最近 "+n+" 条真实消息"+(n<10?"（平台或本地记录不足10条）":""));}}catch(e){if(account===inboxAccount()&&conv===inboxConv)$("inbox-thread-status").textContent="历史同步失败，保留本地消息："+e.message;}finally{inboxBusy=false;inboxActions();}}
-async function inboxOpen(c){if(inboxBusy)return;inboxClearContactHistory();$("inbox-contact-history").disabled=false;inboxContactPhones();inboxReplyGeneration++;inboxMessageFingerprint=null;$("inbox-reply-status").hidden=true;$("inbox-reply-status").dataset.state="";$("inbox-reply-status").textContent="";inboxRememberDraft();inboxSelectedAccount=c.account_id;inboxConv=c.conv_id;inboxArchived=!!c.archived;inboxCanReply=false;$("inbox-peer").textContent=(c.peer_nickname||"未知联系人")+" · "+c.account_name;$("inbox-thread").replaceChildren();$("inbox-thread-status").textContent="正在读取本地记录…";$("inbox-text").value=inboxDrafts.get(inboxContext())||"";inboxActions();for(const [i,b] of [...$("inbox-conversations").querySelectorAll("button")].entries())b.setAttribute("aria-pressed",String(inboxConvs[i]&&inboxSame(inboxConvs[i])));const account=inboxAccount(),n=await inboxMessages();if(inboxConv!==c.conv_id||inboxAccount()!==account)return;if(inboxArchived)return;inboxReplyStatus();if(inboxAccounts.some(a=>a.id===account&&a.platform==="shipinhao"))return;if(inboxAccounts.some(a=>a.id===inboxAccount()&&a.status==="active"))await inboxHistory();else $("inbox-thread-status").textContent="账号需登录，显示本地记录 "+(n??0)+" 条";}
+async function inboxMessages(){const account=inboxAccount(),conv=inboxConv,seq=++inboxGeneration;if(!conv)return;try{const data=await request("/api/inbox/messages?"+new URLSearchParams({account,conv,limit:$("inbox-limit").value}));if(seq!==inboxGeneration||account!==inboxAccount()||conv!==inboxConv)return;const box=$("inbox-thread");if(data.archived){if(!inboxArchived)inboxReplyGeneration++;inboxArchived=true;inboxActions();$("inbox-reply-status").hidden=true;$("inbox-thread-status").textContent="本地历史，仅供查看；当前平台会话不可用。";}inboxContactPhones(Array.isArray(data.contact_phones)?data.contact_phones:[]);if(data.peer_nickname){const selected=inboxConvs.find(c=>c.account_id===account&&c.conv_id===conv);if(selected)$("inbox-peer").textContent=data.peer_nickname+" · "+selected.account_name;}const fingerprint=JSON.stringify([account,conv,data.messages]);if(fingerprint!==inboxMessageFingerprint){inboxMessageFingerprint=fingerprint;const nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<50,oldTop=box.scrollTop;box.replaceChildren();for(const m of data.messages){const bubble=el("div",m.text||"["+ (m.msg_type||"非文本消息")+"]","inbox-message"+(m.direction==="out"?" out":""));bubble.append(el("div",(m.summary_only?"会话摘要 · 方向未确认":m.direction==="out"?"我":m.direction==="in"?"对方":"方向未确认")+" · "+inboxStamp(m.create_time),"inbox-meta"));for(const p of m.phones||[])bubble.append(el("div","手机号 "+p.number+" · 号段归属地："+(p.region||"未知"),"inbox-meta"));box.append(bubble);}if(!data.messages.length)box.append(el("p","暂无消息记录","muted"));box.scrollTop=nearBottom?box.scrollHeight:oldTop;}const real=Number.isInteger(data.real_count)?data.real_count:data.messages.filter(m=>!m.summary_only).length;inboxNewestRecord=data.messages.reduce((v,m)=>m.summary_only?v:Math.max(v,Number(m.create_time)||0),0);const initial=!inboxCanReply;inboxCanReply=data.can_reply===true;inboxActions();if(inboxAccounts.some(a=>a.id===account&&a.platform==="shipinhao")){if(initial||data.read_only)$("inbox-thread-status").textContent=(inboxCanReply?"视频号试验性收发":"视频号接收方待确认，仅可查看")+" · "+real+" 条真实消息"+(real<10?"（不足10条）":"");}return real;}catch(e){if(seq===inboxGeneration)$("inbox-thread-status").textContent="读取失败，保留已有消息："+e.message;}}
+// History is a read. It never owns the composer or blocks another thread.
+async function inboxHistory({quiet=false}={}){
+ if(inboxBusy||!inboxConv||inboxArchived)return;
+ const context=inboxContext(),account=inboxAccount(),conv=inboxConv,version=inboxThreadVersion;
+ if(inboxHistoryReads.has(context)||inboxSending.has(context))return;
+ const current=()=>context===inboxContext()&&!inboxArchived&&version===inboxThreadVersion;
+ inboxHistoryReads.set(context,true);inboxActions();
+ if(!quiet)$("inbox-thread-status").textContent="正在拉取历史…";
+ try{
+  const r=await postJSON("/api/inbox/history",{account_id:account,conv_id:conv});
+  if(!current())return;
+  const n=await inboxMessages();
+  if(!quiet&&current())$("inbox-thread-status").textContent=r.busy?"后台正在采集，已显示本地记录":r.skipped?"平台采集间隔保护，已显示本地记录":(n===undefined?"历史读取失败":"已显示最近 "+n+" 条真实消息"+(n<10?"（平台或本地记录不足10条）":""));
+ }catch(e){if(!quiet&&current())$("inbox-thread-status").textContent="历史同步失败，保留本地消息："+e.message;}
+ finally{inboxHistoryReads.delete(context);inboxActions();}
+}
+async function inboxOpen(c){if(inboxBusy)return;const version=++inboxThreadVersion;inboxNewestRecord=0;inboxClearContactHistory();$("inbox-contact-history").disabled=false;inboxContactPhones();inboxReplyGeneration++;inboxMessageFingerprint=null;$("inbox-reply-status").hidden=true;$("inbox-reply-status").dataset.state="";$("inbox-reply-status").textContent="";inboxRememberDraft();inboxSelectedAccount=c.account_id;inboxConv=c.conv_id;inboxArchived=!!c.archived;inboxCanReply=false;$("inbox-peer").textContent=(c.peer_nickname||"未知联系人")+" · "+c.account_name;$("inbox-thread").replaceChildren();$("inbox-thread-status").textContent="正在读取本地记录…";$("inbox-text").value=inboxDrafts.get(inboxContext())||"";inboxActions();for(const [i,b] of [...$("inbox-conversations").querySelectorAll("button")].entries())b.setAttribute("aria-pressed",String(inboxConvs[i]&&inboxSame(inboxConvs[i])));const account=inboxAccount(),n=await inboxMessages();if(version!==inboxThreadVersion||inboxConv!==c.conv_id||inboxAccount()!==account||inboxArchived)return;
+ const context=inboxContext();
+ inboxShowReceipt(inboxReceipts.get(context));inboxReplyStatus();
+ if(inboxSending.has(context)){$("inbox-thread-status").textContent="正在发送…";return;}
+ if(inboxAccounts.some(a=>a.id===account&&a.platform==="shipinhao"))return;
+ if(!inboxAccounts.some(a=>a.id===account&&a.status==="active")){
+  $("inbox-thread-status").textContent="账号需登录，显示本地记录 "+(n??0)+" 条";return;
+ }
+ if(n!==undefined)$("inbox-thread-status").textContent="已显示最近 "+n+" 条真实消息"+(n<10?"（平台或本地记录不足10条）":"");
+ if(n===undefined||n<10||!inboxNewestRecord||inboxNewestRecord<c.last_time)void inboxHistory();
+}
 async function inboxSync(){if(inboxBusy||!inboxScope())return;const scope=inboxScope(),account=scope==="all"?"all":Number(scope),experimental=inboxAccounts.some(a=>a.id===account&&a.experimental===true);if(experimental&&!confirm("视频号只读同步尚属试验性，将读取已登录账号的近期私信，不发送消息。继续？"))return;inboxBusy=true;inboxActions();$("inbox-status").textContent="同步中…";try{let r=await postJSON("/api/inbox/sync",{account_id:account,experimental});if(scope===inboxScope()&&r.state==="deferred"&&Number.isFinite(r.force_retry_at)&&confirm("上次采集失败："+(inboxPollStates[r.previous_state]||r.previous_state)+inboxDiagnostic(r)+"\n仍在本地采集间隔内，是否立即重试？平台风控限制仍然有效。")){$("inbox-status").textContent="正在重试…";r=await postJSON("/api/inbox/sync",{account_id:account,experimental,force_retry_at:r.force_retry_at});}if(scope===inboxScope()){await inboxList();if(inboxConv)await inboxMessages();$("inbox-status").textContent=r.state==="queued"?"已启动全部账号同步，完成后自动刷新":r.state==="collected"?(experimental?"试验性采集返回 ":"同步完成：")+r.fetched+" 个会话"+(Number.isInteger(r.messages)?" / "+r.messages+" 条消息":"")+(r.partial?"（采集范围有限）":"")+(r.under_ten?" · "+r.under_ten+" 个会话本轮不足10条":""):r.state==="empty"?"平台未返回会话":r.state==="deferred"?(r.cooldown_scope==="local"?"本地采集间隔 · "+(r.previous_state?"上次："+(inboxPollStates[r.previous_state]||r.previous_state)+inboxDiagnostic(r)+" · ":"")+"可手动重试 "+inboxStamp(r.next_due):"平台采集暂缓，保留本地会话"+inboxDiagnostic(r)+(r.next_due?" · 下次 "+inboxStamp(r.next_due):"")):r.state==="busy"?"后台正在采集，稍后自动刷新":"同步未完成："+(inboxPollStates[r.state]||r.state)+inboxDiagnostic(r);}}catch(e){if(scope===inboxScope())$("inbox-status").textContent="同步失败："+e.message;}finally{inboxBusy=false;inboxActions();}}
 const inboxReplyLabels={draft:"待审核",pending:"等待发送",doing:"发送中",done:"发送成功",failed:"发送失败",uncertain:"发送结果未确认",canceled:"已取消",unknown:"状态未知"};
 function inboxShowReceipt(row){const box=$("inbox-reply-status");box.dataset.state=row?.status||"";box.hidden=!row;box.textContent=row?"最近回复："+(inboxReplyLabels[row.status]||"状态未知")+(row.status==="uncertain"?"，请先核对平台会话，勿重复发送":""):"";}
-async function inboxReplyStatus(){const account=inboxAccount(),conv=inboxConv,seq=++inboxReplyGeneration;if(!account||!conv||inboxArchived)return;const box=$("inbox-reply-status");try{const rows=await request("/api/inbox/reply-status?"+new URLSearchParams({account,conv}));if(seq!==inboxReplyGeneration||account!==inboxAccount()||conv!==inboxConv)return;const key=inboxContext(),known=inboxReceipts.get(key),latest=rows[0];const receipt=known&&(!latest||latest.id<known.id||(latest.id===known.id&&known.status==="done"&&latest.status!=="done"))?known:latest;if(receipt)inboxReceipts.set(key,receipt);inboxShowReceipt(receipt);}catch(e){if(seq===inboxReplyGeneration&&account===inboxAccount()&&conv===inboxConv){const known=inboxReceipts.get(inboxContext());if(known)inboxShowReceipt(known);else{box.hidden=false;box.textContent="回复状态暂不可用";}}}}
+function inboxFinishReply(context,row){
+ const pending=inboxOutgoing.get(context);
+ if(!pending||pending.id!==row.id||["pending","doing","draft"].includes(row.status))return;
+ inboxOutgoing.delete(context);
+ const current=context===inboxContext()&&!inboxArchived;
+ if(row.status!=="done"){
+  if(["uncertain","unknown"].includes(row.status))inboxKeys.set(context,pending);
+  if(!inboxDrafts.has(context)){
+   inboxDrafts.set(context,pending.text);
+   if(current&&!$("inbox-text").value)$("inbox-text").value=pending.text;
+  }
+  if(current){
+   $("inbox-thread-status").textContent=row.status==="uncertain"?"发送结果未确认，请先核对平台会话":"发送任务未完成，请检查任务队列";
+   inboxActions();
+  }
+  return;
+ }
+ if(inboxKeys.get(context)?.key===pending.key)inboxKeys.delete(context);
+ if(!current)return;
+ $("inbox-thread-status").textContent="发送成功";
+ const version=inboxThreadVersion;
+ void inboxMessages();
+ // Coalesce back-to-back sends and allow push delivery to update the local cache.
+ if(!inboxAccounts.some(a=>a.id===inboxAccount()&&a.platform==="shipinhao")){
+  setTimeout(()=>{
+   if(version===inboxThreadVersion&&context===inboxContext()&&!inboxArchived&&
+       inboxReceipts.get(context)?.id===row.id)void inboxHistory({quiet:true});
+  },800);
+ }
+}
+async function inboxReplyStatus(){
+ const account=inboxAccount(),conv=inboxConv,context=inboxContext();
+ if(!account||!conv||inboxArchived||inboxSending.has(context))return;
+ const seq=++inboxReplyGeneration,box=$("inbox-reply-status");
+ const current=()=>seq===inboxReplyGeneration&&context===inboxContext()&&!inboxArchived;
+ try{
+  const rows=await request("/api/inbox/reply-status?"+new URLSearchParams({account,conv}));
+  if(!current())return;
+  const known=inboxReceipts.get(context),latest=rows[0];
+  const receipt=known&&(!latest||latest.id<known.id||(latest.id===known.id&&known.status==="done"&&latest.status!=="done"))?known:latest;
+  if(receipt)inboxReceipts.set(context,receipt);
+  inboxShowReceipt(receipt);
+  const pending=inboxOutgoing.get(context);
+  if(pending){
+   const match=rows.find(r=>r.id===pending.id);
+   if(match)inboxFinishReply(context,match);
+  }
+ }catch(e){if(current()){
+  const known=inboxReceipts.get(context);
+  if(known)inboxShowReceipt(known);
+  else{box.hidden=false;box.textContent="回复状态暂不可用";}
+ }}
+}
 async function inboxCachedRefresh({thread=true,reply=true}={}){if(inboxBusy||inboxReading||!inboxScope())return;inboxReading=true;try{await inboxList();if(inboxConv){const tasks=[];if(thread)tasks.push(inboxMessages());if(reply)tasks.push(inboxReplyStatus());await Promise.all(tasks);}}finally{inboxReading=false;}}
 $("inbox-account").onchange=()=>{inboxInvalidateList();inboxResetThread();inboxNativeSubscriptions(inboxAccounts);inboxList().then(inboxStatusRefresh);};$("inbox-unread-only").onchange=()=>{if($("inbox-unread-only").checked)$("inbox-archive-only").checked=false;inboxInvalidateList();inboxList();};$("inbox-archive-only").onchange=()=>{if($("inbox-archive-only").checked)$("inbox-unread-only").checked=false;inboxInvalidateList();inboxResetThread();inboxList();};$("inbox-leads-only").onchange=()=>{inboxInvalidateList();inboxResetThread();inboxList();};$("inbox-search").oninput=()=>{inboxInvalidateList();clearTimeout(inboxSearchTimer);inboxSearchTimer=setTimeout(inboxList,250);};$("inbox-mark-read").onclick=async()=>{if(inboxBusy||!inboxConv||inboxArchived)return;const account=inboxAccount(),conv=inboxConv;inboxBusy=true;inboxActions();try{await postJSON("/api/inbox/mark-read",{account_id:account,conv_id:conv});if(account===inboxAccount()&&conv===inboxConv)$("inbox-thread-status").textContent="已标记本地已读";await inboxList();}catch(e){$("inbox-thread-status").textContent="标记已读失败："+e.message;}finally{inboxBusy=false;inboxActions();inboxUnreadRefresh();}};$("inbox-reload").onclick=inboxLoad;$("inbox-sync-now").onclick=inboxSync;$("inbox-history").onclick=inboxHistory;$("inbox-limit").onchange=inboxMessages;$("inbox-text").oninput=()=>{inboxRememberDraft();inboxActions();};
-$("inbox-compose").onsubmit=async e=>{e.preventDefault();if(inboxBusy||!inboxConv||inboxArchived)return;const account=inboxAccount(),conv=inboxConv,context=inboxContext(),text=$("inbox-text").value.trim();if(!text)return;if($("inbox-reply-status").textContent.includes("发送结果未确认")&&!confirm("最近一条回复发送结果未确认，请先核对平台会话。确定仍要提交？"))return;let receipt=inboxKeys.get(context);if(!receipt||receipt.text!==text){receipt={text,key:newSubmissionKey()};inboxKeys.set(context,receipt);}inboxBusy=true;inboxActions();$("inbox-thread-status").textContent="正在发送…";try{const r=await postJSON("/api/inbox/reply",{account_id:account,conv_id:conv,text,key:receipt.key});if(r.id){inboxReceipts.set(context,r);inboxKeys.delete(context);if(!["failed","canceled","uncertain"].includes(r.status))inboxDrafts.delete(context);}if(account===inboxAccount()&&conv===inboxConv){inboxShowReceipt(r);if(r.id&&!["failed","canceled","uncertain"].includes(r.status))$("inbox-text").value="";$("inbox-thread-status").textContent=r.sent?"发送成功":r.status==="pending"||r.status==="doing"?"已提交发送任务，进度见最近回复状态":"发送任务状态："+r.status+"（任务 "+r.id+"），请查看任务队列";await Promise.all([inboxMessages(),inboxReplyStatus()]);if(r.sent&&!inboxAccounts.some(a=>a.id===account&&a.platform==="shipinhao")){try{await postJSON("/api/inbox/history",{account_id:account,conv_id:conv});}catch(_){/* send receipt is independent of a later read */}if(account===inboxAccount()&&conv===inboxConv)await inboxMessages();}}}catch(e){if(account===inboxAccount()&&conv===inboxConv)$("inbox-thread-status").textContent="发送结果未确认，保留草稿；同一内容再次提交使用原编号："+e.message;}finally{inboxBusy=false;inboxActions();}};
+const inboxInput=$("inbox-text");
+inboxInput.placeholder="输入回复，回车发送，Shift + 回车换行";
+let inboxComposing=false;
+inboxInput.addEventListener("compositionstart",()=>{inboxComposing=true;});
+inboxInput.addEventListener("compositionend",()=>{inboxComposing=false;});
+inboxInput.addEventListener("keydown",e=>{
+ if(e.key!=="Enter"||e.isComposing||inboxComposing||e.keyCode===229||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey)return;
+ e.preventDefault();
+ if(!e.repeat&&!$("inbox-send").disabled)$("inbox-compose").requestSubmit();
+});
+$("inbox-compose").onsubmit=async e=>{
+ e.preventDefault();
+ const account=inboxAccount(),conv=inboxConv,context=inboxContext(),text=inboxInput.value.trim();
+ if(!text||!conv||inboxBusy||inboxArchived||!inboxCanReply||inboxComposing||$("inbox-send").disabled||inboxSending.has(context))return;
+ if(inboxOutgoing.get(context)?.text===text){
+  $("inbox-thread-status").textContent="相同内容正在等待发送，请先核对任务状态";return;
+ }
+ let receipt=inboxKeys.get(context);
+ if((receipt||$("inbox-reply-status").dataset.state==="uncertain")&&!confirm("最近一条回复发送结果未确认，请先核对平台会话。确定仍要提交？"))return;
+ if(!receipt||receipt.text!==text)receipt={text,key:newSubmissionKey()};
+ inboxKeys.set(context,receipt);inboxSending.set(context,receipt);
+ inboxReplyGeneration++;inboxThreadVersion++;
+ inboxDrafts.delete(context);inboxInput.value="";inboxActions();inboxInput.focus({preventScroll:true});
+ $("inbox-thread-status").textContent="正在发送…";
+ const current=()=>context===inboxContext()&&!inboxArchived;
+ let result;
+ try{
+  result=await postJSON("/api/inbox/reply",{account_id:account,conv_id:conv,text,key:receipt.key});
+  if(!Number.isInteger(result?.id)||result.id<=0)throw Error("缺少任务回执");
+ }catch(err){
+  if(!inboxDrafts.has(context)){
+   inboxDrafts.set(context,text);
+   if(current()&&!inboxInput.value)inboxInput.value=text;
+  }
+  if(current())$("inbox-thread-status").textContent="发送结果未确认，请先核对会话。同一内容重试使用原编号。"+err.message;
+  return;
+ }finally{inboxSending.delete(context);inboxActions();}
+ inboxReceipts.set(context,result);
+ if(!["uncertain","unknown"].includes(result.status))inboxKeys.delete(context);
+ inboxOutgoing.set(context,{id:result.id,text,key:receipt.key});
+ if(current()){
+  inboxShowReceipt(result);
+  $("inbox-thread-status").textContent="已提交发送任务，进度见最近回复状态";
+  if(["pending","doing"].includes(result.status)){
+   setTimeout(()=>{if(current()&&inboxOutgoing.get(context)?.id===result.id)void inboxReplyStatus();},600);
+  }
+ }
+ inboxFinishReply(context,result);
+};
 // Native XHS SSE is the primary trigger. Keep a low-frequency local fallback
 // for reconnects, unsupported accounts, and platform reads without events.
 setInterval(()=>{if(!document.hidden&&visibleView("view-inbox-view")&&!inboxBusy&&inboxConv&&["pending","doing"].includes($("inbox-reply-status").dataset.state))inboxReplyStatus();},3000);

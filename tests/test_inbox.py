@@ -43,8 +43,15 @@ class InboxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             inbox.messages(self.source,1,"c:1",1)
 
+    def test_unpatched_douyin_never_submits_a_browser_task(self):
+        wb=SimpleNamespace(source=self.source,upstream_status=Mock())
+        with patch("mediahub.inbox.catalog.call") as call:
+            with self.assertRaisesRegex(ValueError,"适配未就绪"):
+                inbox.reply(wb,1,"c:1","hello","a"*32)
+            call.assert_not_called()
+
     def test_reply_uses_selected_recipient_and_original_submission_key(self):
-        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),douyin_reply_ready=True)
         with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"id":15,"status":"pending","ran":False,"execution_error":"private"}) as call:
             result=inbox.reply(wb,1,"c:1","hello","a"*32)
             self.assertFalse(result["sent"])
@@ -305,7 +312,7 @@ class InboxTest(unittest.TestCase):
 
     def test_manual_reply_diagnostics_confirm_done_receipt_and_redact_content(self):
         import json
-        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),logger=Mock())
+        wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock(),logger=Mock(),douyin_reply_ready=True)
         with patch("mediahub.inbox.catalog.call",return_value={"ok":True,"id":27,"status":"done","ran":False,
                 "method":"browser","execution_error":"private upstream body"}):
             result=inbox.reply(wb,1,"c:1","private reply","a"*32)
