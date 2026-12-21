@@ -460,6 +460,13 @@ def main(root):
     raw=(root/PROBE_PATH).read_bytes()
     patched,status=transform_probe(raw)
     assert status=="applied"
+    from mediahub.interaction_probe import SHA,EDITS,RESIDENT_EDITS
+    from mediahub.source_patch import transform_staged
+    previous,_=transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS),PROBE_PATH)
+    assert transform_probe(previous)==(patched,"applied")
+    assert b'quiet_xhs = await minimize(self, identity, context, page)' in patched
+    assert b'if not foreground and not is_adspower and not quiet_xhs:' in patched
+    assert b'await page.bring_to_front()' in patched
     assert patched.count(b"attach(ctx, identity)")==2
     assert b"detach(self._contexts[old_key])" in patched
     assert transform_probe(patched)==(None,"already_fixed")

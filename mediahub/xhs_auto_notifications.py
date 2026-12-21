@@ -508,19 +508,36 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
             async with runtime.browser.visible_action(guarded,keep_context=True):
                 if not allowed():
                     return stopped()
+                from app.windowing import CHROMIUM_WINDOW_CLASSES, capture_window_snapshot, send_window_to_back
+                snapshot=capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
                 context=await runtime.browser.context_for(guarded)
                 if not allowed():
                     return stopped()
                 if platform=="xhs" and live_workers(context) is None:
                     return outcome("unsupported","service_worker_unknown")
-                from app.windowing import CHROMIUM_WINDOW_CLASSES, capture_window_snapshot, send_window_to_back
-                snapshot=capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
-                # Never navigate, reuse or close a DM/manual account page.
+                # Do not activate, navigate or close a resident chat/manual tab.
                 stage="page_create"
-                page=await context.new_page()
+                from .xhs_window import background_tab,minimize,unattended
+                quiet=platform=="xhs" and unattended(runtime.browser,guarded,context)
+                page=None
+                if quiet and context.pages:
+                    anchor=context.pages[0]
+                    await minimize(runtime.browser,guarded,context,anchor)
+                    if not allowed():
+                        return stopped()
+                    try:
+                        page=await background_tab(context,anchor)
+                    except Exception:
+                        if not allowed():
+                            return stopped()
+                if page is None:
+                    page=await context.new_page()
                 try:
+                    if not allowed():
+                        return stopped()
                     stage="page_load"
-                    await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
+                    if not quiet or not await minimize(runtime.browser,guarded,context,page):
+                        await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
                     if platform=="douyin":
                         from .douyin_auto_notifications import collect_page as collect_douyin
                         result=await asyncio.wait_for(collect_douyin(page,path,account_id,allowed),timeout=24)

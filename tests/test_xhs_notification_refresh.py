@@ -174,3 +174,56 @@ class RealBrowserFixture(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(await auto.find_label(page,auto.LABELS["likes"]))
                     await ctx.close()
             finally:await browser.close()
+
+
+class BackgroundWindowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_automatic_local_account_windows_are_minimized(self):
+        import sys
+        from mediahub.xhs_window import minimize
+        context=object()
+        page=object()
+        identity=SimpleNamespace(platform="xhs",key="test",account_id=5)
+        browser=SimpleNamespace(_contexts={"test":context},_backend_by_key={"test":"cdp"},
+            _chromium_window_state=AsyncMock(return_value="normal"),
+            _set_chromium_window_state=AsyncMock(return_value=True))
+        manual={}
+        services=SimpleNamespace(login_sessions=SimpleNamespace(_lease_is_alive=bool))
+        with patch.dict(sys.modules,{"app":SimpleNamespace(runtime=SimpleNamespace(open_browsers=manual)),
+                                     "app.services":services}):
+            self.assertTrue(await minimize(browser,identity,context,page))
+            browser._set_chromium_window_state.assert_awaited_once_with(context,page,"minimized")
+            browser._chromium_window_state.return_value="minimized"
+            self.assertTrue(await minimize(browser,identity,context,page))
+            browser._chromium_window_state.return_value="normal"
+            manual[5]=True
+            self.assertFalse(await minimize(browser,identity,context,page))
+            manual.clear()
+            self.assertFalse(await minimize(browser,identity,object(),page))
+            browser._backend_by_key["test"]="adspower"
+            self.assertFalse(await minimize(browser,identity,context,page))
+            browser._set_chromium_window_state.assert_awaited_once()
+
+    async def test_exact_disposable_tab_in_resident_browser(self):
+        from mediahub.xhs_window import background_tab
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("Playwright unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            async with async_playwright() as driver:
+                exe=os.environ.get("MEDIAHUB_TEST_CHROMIUM") or driver.chromium.executable_path
+                if not Path(exe).is_file():
+                    self.skipTest("Chromium unavailable")
+                ctx=await driver.chromium.launch_persistent_context(tmp,executable_path=exe,headless=True,
+                                                                     args=["--disable-background-networking"])
+                try:
+                    anchor=ctx.pages[0]
+                    await anchor.set_content("<title>resident</title>")
+                    tab=await background_tab(ctx,anchor)
+                    self.assertIsNot(tab,anchor)
+                    self.assertEqual(tab.url,"about:blank")
+                    await tab.close()
+                    self.assertEqual(ctx.pages,[anchor])
+                    self.assertEqual(await anchor.title(),"resident")
+                finally:
+                    await ctx.close()

@@ -1725,7 +1725,8 @@ def attach(context,identity):
         return
 
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS),PATH)
+    from .xhs_window import WINDOW_EDITS
+    return transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS,WINDOW_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
