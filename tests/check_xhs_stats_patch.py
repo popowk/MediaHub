@@ -124,6 +124,29 @@ def main(root):
         assert endpoint in client
         asyncio.run(creator_read(endpoint+"?tab=0&page=0"))
 
+    dy_path="app/browser/fetcher.py"
+    dy=transform(dy_path,(root/dy_path).read_bytes())[0]
+    fetch=next(n for n in ast.parse(dy).body if getattr(n,"name","")=="fetch_comments")
+    from urllib.parse import urlsplit
+    ns=dict(urlsplit=urlsplit,COMMENT_API="aweme/v1/web/comment/list",
+            human_wait=AsyncMock(),_douyin_scroll_box=AsyncMock(),_FIND_COMMENT_SCROLL_BOX_JS="")
+    exec("from __future__ import annotations\n"+ast.unparse(fetch),ns)
+    async def read_comments(data,query="aweme_id=123",status=200):
+        page=Mock(close=AsyncMock())
+        async def goto(*args,**kwargs):
+            await page.on.call_args.args[1](Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?"+query,
+                                                  status=status,json=AsyncMock(return_value=data)))
+        page.goto=goto
+        return await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set())
+    empty=dict(status_code=0,comments=[],total=0,has_more=0)
+    assert asyncio.run(read_comments(empty))==([],"")
+    for wrong in ("aweme_id=456","aweme_id=123&cursor=20","aweme_id=123&aweme_id=456",""):
+        assert asyncio.run(read_comments(empty,wrong))[1]
+    for key in empty:
+        assert asyncio.run(read_comments({k:v for k,v in empty.items() if k!=key}))[1]
+    assert asyncio.run(read_comments(empty,status=429))[1].startswith("risk_http:")
+    good=dict(cid="c",aweme_id="123")
+    assert asyncio.run(read_comments(dict(empty,comments=[good,dict(cid="b",aweme_id="456")])))==([good],"")
     work_sync=transform("app/engine/work_sync.py",(root/"app/engine/work_sync.py").read_bytes())[0]
     tree=ast.parse(work_sync)
     method=next(n for n in ast.walk(tree) if isinstance(n,ast.AsyncFunctionDef) and n.name=="_sync_work_comments_locked")

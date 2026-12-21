@@ -280,6 +280,17 @@ class CommentInboxTests(unittest.TestCase):
             db.execute("UPDATE commentrecord SET aweme_id='1234',comment_id='5678' WHERE id IN (1,2)")
         self.wb.exact_reply_token="a"*64
         key="b"*32
+        from urllib.error import HTTPError
+        from mediahub.catalog import EXACT_REPLY_CONFLICTS
+        conflict=HTTPError("http://localhost",409,"secret",{},None)
+        conflict.creatorhub_route="POST "+ROUTE
+        conflict.creatorhub_reason=EXACT_REPLY_CONFLICTS["Existing reply reservation or task; reconcile before further sending"]
+        with patch("mediahub.comment_inbox.catalog.call",side_effect=conflict) as call:
+            result=self.inbox.send_reply(self.wb,1,"5678","reply",key)
+            self.assertEqual(result["status"],"uncertain")
+            self.assertIn("已有回复任务",result["message"])
+            self.assertNotIn("secret",result["message"])
+            self.assertEqual(call.call_count,1)
         with patch("mediahub.comment_inbox.catalog.call",return_value={"task_id":1,"status":"done","reply_id":"ok"}) as call:
             self.assertEqual(self.inbox.send_reply(self.wb,1,"5678","reply",key)["status"],"uncertain")
             self.assertEqual(self.inbox.list(self.source,"douyin")["comments"][0]["status"],"history")
@@ -527,6 +538,12 @@ class CommentInboxTests(unittest.TestCase):
             error.creatorhub_route=route
             return error
         route="POST /api/account-works/3/comments/sync"
+        self.assertIn("未收到可核实",upstream_error_reason(exc("抓评论失败:未拦截到评论(secret)",route)))
+        self.assertEqual(upstream_error_reason(exc("抓评论失败:打开作品页失败: secret",route)),"作品页打开或加载失败")
+        conflict=exc("Exact reply requires configured Douyin API mode","POST /api/mediahub/exact-comment-reply")
+        conflict.code=409
+        self.assertIn("抖音 API",upstream_error_reason(conflict))
+        self.assertEqual(upstream_error_reason(exc("Exact reply requires configured Douyin API mode",route)),"")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:未拦截到评论响应 secret",route)),
                          "未捕获评论接口响应")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:视频号评论入口缺少明确作品标识 secret",route)),

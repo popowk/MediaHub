@@ -143,7 +143,10 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertEqual([r["status"] for r in service.public()["runs"]],["running","completed"])
 
     def test_failure_reason_classification_does_not_expose_raw_data(self):
-        from mediahub.account_sync import failure_reason
+        from mediahub.account_sync import failure_reason,ks_business_code
+        self.assertEqual(ks_business_code({"error":"未抓到作品:ks_rest_business:code=2(详情)"}),2)
+        self.assertIsNone(ks_business_code({"error":"ks_rest_business:code=12345678"}))
+        self.assertIsNone(ks_business_code({"error":"ks_rest_business:code=321secret"}))
         reason=failure_reason({"error":"未抓到作品:logged_out: private-cookie"},"kuaishou")
         self.assertIn("快手主站",reason)
         self.assertNotIn("private-cookie",reason)

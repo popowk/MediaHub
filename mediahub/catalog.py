@@ -118,6 +118,16 @@ UPSTREAM_DETAILS = {
     "请从 CreatorHub 同源页面发起请求": "CreatorHub 拒绝非同源请求",
     "当前工作台仅供本机使用，请通过 127.0.0.1 或 localhost 访问": "CreatorHub 仅允许本机访问",
 }
+
+EXACT_REPLY_CONFLICTS = {
+    "Own-work comment identity not confirmed": "未能核实作品或评论归属，请刷新评论后核对",
+    "XHS API mode or note session unavailable": "请检查小红书评论 API 模式和笔记登录状态",
+    "Exact reply requires configured Douyin API mode": "精确回复需要在 CreatorHub 中启用抖音 API 写入模式",
+    "Existing reply reservation or task; reconcile before further sending": "这条评论已有回复任务，请先在平台核对",
+    "该提交编号已用于其他内容，请核对原任务后新建提交": "该提交编号已用于其他内容，请先核对原回复任务",
+    "Original reply task cannot be verified": "无法核实原回复任务，请在平台核对",
+}
+
 def upstream_error_reason(exc):
     try:
         raw=exc.read(16385)
@@ -126,6 +136,8 @@ def upstream_error_reason(exc):
         data=json.loads(raw)
         value=data.get("detail") if isinstance(data,dict) else None
         if isinstance(value,str):
+            if exc.code==409 and getattr(exc,"creatorhub_route","")=="POST /api/mediahub/exact-comment-reply":
+                return EXACT_REPLY_CONFLICTS.get(value,"")
             if value in UPSTREAM_DETAILS:
                 return UPSTREAM_DETAILS[value]
             if (exc.code==400 and re.fullmatch(r"POST /api/account-works/[0-9]+/comments/sync",
@@ -137,6 +149,8 @@ def upstream_error_reason(exc):
                     (("douyin_api_comments:api_missing_cookie",),"抖音评论接口缺少登录信息"),
                     (("douyin_api_comments:verification_required","douyin_api_comments:risk_"),"抖音评论接口需要验证或处于冷却期"),
                     (("douyin_api_comments:",),"抖音评论接口读取失败"),
+                    (("未拦截到评论(",),"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"),
+                    (("打开作品页失败:",),"作品页打开或加载失败"),
                     (("未拦截到评论响应",),"未捕获评论接口响应"),
                     (("视频号评论作品归属未确认",),"视频号评论作品归属未确认"),
                     (("视频号评论管理页复查：有带作品标识的候选，未确认目标入口",),"视频号管理页有作品候选，未确认目标入口"),

@@ -412,6 +412,81 @@ MANAGER_TRAFFIC_EDITS = {
     ),
 }
 
+# Only a first-page, successful, work-scoped zero total confirms no comments.
+PATCHES["app/browser/fetcher.py"] = ("206647bed8a5f0f3c2b110a4e5e0457d974537c0", (
+    ('''    async def on_response(resp):
+        nonlocal detail_item
+        url = resp.url or ""
+        if COMMENT_API in url:
+            try:
+                data = await resp.json()
+            except Exception:
+                return
+            for c in (data.get("comments") or []):
+                cid = str(c.get("cid") or "")
+                if cid:
+                    collected[cid] = c
+            return
+''',
+     '''    from urllib.parse import parse_qs
+    verified_empty = False
+    comment_failure = ""
+
+    async def on_response(resp):
+        nonlocal detail_item, verified_empty, comment_failure
+        url = resp.url or ""
+        if COMMENT_API in url:
+            try:
+                u = urlsplit(url)
+                if (u.scheme != "https" or u.netloc not in ("www.douyin.com", "douyin.com")
+                        or u.path.rstrip("/") != "/" + COMMENT_API):
+                    return
+                query = parse_qs(u.query, keep_blank_values=True, max_num_fields=256)
+                if query.get("aweme_id") != [str(aweme_id)]:
+                    return
+                if resp.status in (401, 403, 429):
+                    comment_failure = ("logged_out:" if resp.status == 401 else "risk_http:") + "抖音评论接口受限"
+                    return
+                if resp.status != 200:
+                    return
+                data = await resp.json()
+                rows = data.get("comments")
+                code = data.get("status_code")
+                if type(code) not in (int, str) or code not in (0, "0") or not isinstance(rows, list):
+                    return
+                if any(str(data[k]) != str(aweme_id) for k in ("aweme_id","item_id") if k in data):
+                    return
+                def zero(v):
+                    return type(v) in (str, int) and v in (0, "0")
+                if (not rows and zero(data.get("total")) and zero(data.get("has_more"))
+                        and query.get("cursor", ["0"]) == ["0"]):
+                    verified_empty = True
+                for c in rows:
+                    if not isinstance(c, dict) or str(c.get("aweme_id", aweme_id)) != str(aweme_id):
+                        continue
+                    cid = str(c.get("cid") or "")
+                    if cid:
+                        collected[cid] = c
+            except Exception:
+                return
+            return
+'''),
+    ('''        for _ in range(max_scrolls):
+            before = len(collected)
+            await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)''',
+     '''        for _ in range(max_scrolls):
+            if comment_failure or verified_empty:
+                break
+            before = len(collected)
+            await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)'''),
+    ('''    if not collected and not error:
+        error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"''',
+     '''    if comment_failure:
+        return [], comment_failure
+    if not collected and not error and not verified_empty:
+        error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"'''),
+))
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
@@ -1156,8 +1231,58 @@ def own_profile_metrics(author, expected_uid):
         return {}
     return profile_counts(author)
 
-async def collect_creator_pages(page, responses, handler, collected, *, max_pages=12, visible_reader=None, may_continue=None):
-    """Collect further pages only via the explicit next-page button in the current session."""
+_PAGERS=".el-pagination,.ant-pagination,.d-pagination,.reds-pagination,.pagination,[role=navigation][aria-label=分页]"
+_NEXT_BUTTONS=('.el-pagination button.btn-next, .ant-pagination-next button, '
+               '.d-pagination button.d-pagination-next, .reds-pagination button.next, '
+               'button[title="下一页"], [role="button"][aria-label="下一页"], button[aria-label="Next page"]')
+
+async def _native_page_control(page):
+    """Only a single next button or an explicit successor in one visible pager."""
+    controls=page.locator(_NEXT_BUTTONS).filter(visible=True)
+    if await controls.count():
+        return controls.first if await controls.count()==1 else False
+    pagers=page.locator(_PAGERS).filter(visible=True)
+    if not await pagers.count():
+        return None
+    if await pagers.count()!=1:
+        return False
+    active=pagers.first.locator('[aria-current=page],.is-active,.active,.ant-pagination-item-active,.d-pagination-item-active')
+    if await active.count()!=1:
+        return False
+    number=(await active.first.inner_text(timeout=600)).strip()
+    if not re.fullmatch("[0-9]{1,4}",number):
+        return False
+    next_item=pagers.first.locator('button,[role=button],li:not(:has(button,[role=button],a))').filter(
+        has_text=re.compile(r"^\s*"+str(int(number)+1)+r"\s*$"),visible=True)
+    if await next_item.count()!=1 or await next_item.first.evaluate(
+            "el=>!!el.closest('a,form,[disabled],[aria-disabled=true],.disabled,.is-disabled')"):
+        return False
+    return next_item.first
+
+
+_SCROLL_MANAGER_LIST=r"""ids=>{
+    if(location.origin!=='https://creator.xiaohongshu.com'||location.pathname.replace(/\/$/,'')!=='/new/note-manager')return false;
+    const known=new Set(ids), containers=new Set();
+    for(const el of document.querySelectorAll('[data-note-id],a[href*="/explore/"]')){
+        if(!el.getClientRects().length)continue;
+        const id=el.dataset.noteId||el.pathname?.split('/')[2];
+        if(!known.has(id))continue;
+        for(let n=el.parentElement;n;n=n.parentElement){
+            if(n.scrollHeight<=n.clientHeight+1||n.clientHeight<100)continue;
+            if(n===document.scrollingElement||/^(auto|scroll)$/.test(getComputedStyle(n).overflowY)){
+                containers.add(n);break;
+            }
+        }
+    }
+    if(containers.size!==1)return false;
+    const [list]=containers;
+    if(list.scrollTop+list.clientHeight>=list.scrollHeight-1)return false;
+    list.scrollTop=list.scrollHeight;
+    return true;
+}"""
+
+async def collect_creator_pages(page, responses, handler, collected, *, max_pages=25, visible_reader=None, may_continue=None):
+    """Follow the native manager, stopping at the first page without new IDs."""
     for _ in range(max_pages-1):
         if may_continue is not None and not await may_continue():
             break
@@ -1169,18 +1294,24 @@ async def collect_creator_pages(page, responses, handler, collected, *, max_page
                 # generic arrow or a link directing the account to another page.
                 if not is_creator_manager(page):
                     break
-                controls=page.locator('.el-pagination button.btn-next, .ant-pagination-next button, '
-                                      'button[title="下一页"], [role="button"][aria-label="下一页"]')
-                if await controls.count()!=1:
+                button=await _native_page_control(page)
+                if button is None:
+                    # Network responses often precede the first pager render.
+                    await page.wait_for_timeout(450)
+                    if not is_creator_manager(page):
+                        break
+                    button=await _native_page_control(page)
+                if button is False or not is_creator_manager(page):
                     break
-                button=controls.first
-                if not await button.is_visible():
+                if may_continue is not None and not await may_continue():
                     break
-            if not await button.is_enabled():
-                break
-            if await button.get_attribute("aria-disabled")=="true":
-                break
-            await button.click(timeout=3000)
+            if button is None:
+                if await page.evaluate(_SCROLL_MANAGER_LIST,list(collected)[-200:]) is not True:
+                    break
+            else:
+                if not await button.is_enabled() or await button.get_attribute("aria-disabled")=="true":
+                    break
+                await button.click(timeout=3000)
             await responses.wait(5000,handler,ready=lambda:len(collected)>before)
             if visible_reader is not None:
                 await visible_reader(page,collected)

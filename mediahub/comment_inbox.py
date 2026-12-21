@@ -346,6 +346,10 @@ class CommentInbox:
                 "content":content.strip()},timeout=90,idempotency_key=submission_id,reply_token=wb.exact_reply_token)
         except Exception as exc:
             record(wb.logger,exc,"CreatorHub","精确评论回复")
+            if isinstance(exc,HTTPError) and exc.code==409 and getattr(exc,"creatorhub_route","")=="POST "+ROUTE:
+                reason=getattr(exc,"creatorhub_reason","")
+                if reason in catalog.EXACT_REPLY_CONFLICTS.values():
+                    return {"status":"uncertain","message":reason+"。勿重复发送。"}
             return {"status":"uncertain","message":"未取得明确发送结果，请在平台核对。勿重复发送。"}
         if (not isinstance(result,dict) or type(result.get("task_id")) is not int
                 or result["task_id"]<=0 or result.get("status")!="done"

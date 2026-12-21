@@ -326,7 +326,7 @@ function renderDyPanels(panels,previews){
 }
 function douyinReadHint(info){
  if(!info)return "等待轮询";
- const reasons={page_load:"通知页加载失败",entry_missing:"未找到通知入口",detail_missing:"已打开通知，未收到明细",
+ const reasons={bridge_failed:"本机通知接口不可用或超时",page_load:"通知页加载失败",entry_missing:"未找到通知入口",detail_missing:"已打开通知，未收到明细",
   panel_only:"已读取面板预览",schema_unknown:"收到列表，未识别单条消息",isolation:"临时页未就绪",
   supplement_failed:"补读未收到有效响应",list_timeout:"等待通知列表超时",list_invalid:"列表响应格式无效",
   list_oversized:"通知列表超出读取上限",platform_rejected:"平台拒绝读取",platform_http:"平台返回错误",

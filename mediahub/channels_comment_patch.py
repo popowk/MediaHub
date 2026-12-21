@@ -73,12 +73,18 @@ def post_identity(row):
 
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
-    const {target,preview}=evidence;
-    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.weui-desktop-table__tr';
+    const {target,preview,aliases=[]}=evidence;
+    const accepted=new Set([target,...aliases]);
+    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr';
     const isTargetRow = row => {
         if(!preview || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
         const images=[...row.querySelectorAll('img')];
-        if(images.length>12||!images.some(img=>[img.src,img.currentSrc,img.dataset.src].includes(preview[0])))return false;
+        if(images.length>12)return false;
+        if(!images.some(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(preview[0]))){
+            const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
+            if(covers.length>12||![...covers].some(el=>getComputedStyle(el).backgroundImage===
+                'url("'+preview[0]+'")'))return false;
+        }
         const labels=row.querySelectorAll('[title],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
         return labels.length<=100 && [...labels].some(el=>[el.title,el.innerText].some(
             v=>typeof v==='string' && v.trim().replace(/\s+/g,' ')===preview[1]));
@@ -89,8 +95,10 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
         if(el.matches(rowSelector)){
-            const key=el.getAttribute('data-row-key');
-            if(key)out.add(key);
+            for(const attr of ['data-row-key','data-rowkey']){
+                const key=el.getAttribute(attr);
+                if(key)out.add(key);
+            }
         }
         const href=el.getAttribute('href');
         if(href)try{
@@ -128,7 +136,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         for(let depth=0;scope&&depth<10;depth++,scope=scope.parentElement){
             if(scope.matches('body,html,main,table,tbody,ul,ol,header,nav'))break;
             const ids=objectIds(scope);
-            const descendants=scope.querySelectorAll('a[href],[data-row-key],'+attrs.map(a=>'['+a+']').join(','));
+            const descendants=scope.querySelectorAll('a[href],[data-row-key],[data-rowkey],'+attrs.map(a=>'['+a+']').join(','));
             if(descendants.length>60)break;
             for(const child of descendants)for(const v of objectIds(child))ids.add(v);
             // Include the enclosing row even for a button with its own ID.
@@ -139,7 +147,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             if(!ids.size && row)break;
             if(ids.size){
                 scoped=true;
-                if(ids.size===1&&ids.has(target))indexes.push(i);
+                if([...ids].every(id=>accepted.has(id)))indexes.push(i);
                 else conflicts++;
                 break;
             }
@@ -156,7 +164,10 @@ async def open_scoped_entry(page, target, click, probe=None):
     # Only the official top-level page and its own HTTPS frames are evidence.
     if not _channels_frame(page):
         return "missing"
-    evidence={"target":target,"preview":probe.preview() if probe else None}
+    if probe and (probe.object_id!=target or probe.hard_error or probe.verified):
+        return "changed"
+    evidence={"target":target,"preview":probe.preview() if probe else None,
+              "aliases":probe.entry_aliases() if probe else []}
     matches=[]
     controls=unscoped=conflicts=0
     incomplete=len(page.frames)>12
@@ -191,7 +202,8 @@ async def open_scoped_entry(page, target, click, probe=None):
         # Recheck identity immediately before clicking, since list DOM can move.
         if not await _trusted_frame(page,frame):
             return "changed"
-        if probe and (probe.hard_error or probe.verified or probe.preview()!=evidence["preview"]):
+        if probe and (probe.hard_error or probe.verified or probe.preview()!=evidence["preview"]
+                      or probe.entry_aliases()!=evidence["aliases"]):
             return "changed"
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
             return "changed"
@@ -205,7 +217,7 @@ async def open_scoped_entry(page, target, click, probe=None):
 async def open_scoped_entry_when_ready(page, target, click, probe=None):
     """Give a late-rendering comment control one bounded second scan."""
     status=await open_scoped_entry(page, target, click, probe)
-    if status!="no_control":
+    if status!="no_control" and not (status=="unscoped" and probe is not None):
         return status
     await asyncio.sleep(0.6)
     return await open_scoped_entry(page, target, click, probe)
@@ -350,6 +362,7 @@ class CommentCapture:
         self.object_id=scalar(object_id)
         self._post_keys={}
         self._target_keys=set()
+        self._entry_owners={}
         self._index_invalid=False
         self.rows={}
         self.seen=0
@@ -380,13 +393,21 @@ class CommentCapture:
         # Use ONLY the already-budgeted management-page scrolls. Stop on
         # ambiguity, a failed click, changed scope, or any verified response.
         if (self.management_rescans>=2 or self.hard_error or self.verified or
-                self.entry_status not in ("no_control","missing","identity_mismatch") or
+                (self.entry_status=="unscoped" and not (self.preview() or self.entry_aliases())) or
+                self.entry_status not in ("no_control","missing","identity_mismatch","unscoped") or
                 not on_management_page(page.url)):
             return False
         self.management_rescanned=True
         self.management_rescans+=1
         self.record_entry(await open_comment_work_when_ready(page,target,click,self))
         return True
+
+    def entry_aliases(self):
+        # Only a unique exportId paired with this objectId in this tab can
+        # identify a control. It never certifies a comment response by itself.
+        if self._index_invalid or self._entry_owners.get(self.object_id)!=self.object_id:
+            return []
+        return sorted(k for k,v in self._entry_owners.items() if v==self.object_id and k!=v)
 
     def preview(self):
         if self._index_invalid or len(self._target_keys)!=1:
@@ -414,6 +435,13 @@ class CommentCapture:
             if not isinstance(row,dict):
                 continue
             work,key=post_identity(row)
+            for identifier in {scalar(row.get("objectId")),scalar(row.get("exportId"))}-{"0",""}:
+                if len(self._entry_owners)>=1000:
+                    self._index_invalid=True
+                    return
+                owner=work if scalar(row.get("objectId"))==work else None
+                if self._entry_owners.setdefault(identifier,owner)!=owner:
+                    self._entry_owners[identifier]=None
             if not key:
                 continue
             if len(self._post_keys)>=500:

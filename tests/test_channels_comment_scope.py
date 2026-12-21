@@ -36,6 +36,16 @@ class ChannelsCommentScopeTest(unittest.TestCase):
         cap.ingest(post,403,None,payload)
         self.assertTrue(cap.hard_error)
 
+    def test_alternate_entry_id_expires_on_conflict_and_is_not_a_receipt(self):
+        post=URL.replace("comment/list","post/post_list")
+        cap=CommentCapture("A")
+        for owner,aliases in (("A",["alternate"]),("B",[])):
+            cap.ingest(post,200,None,{"data":{"list":[{"objectId":owner,"exportId":"alternate"}]}})
+            self.assertEqual(cap.entry_aliases(),aliases)
+            cap.ingest(URL,200,'{"exportId":"alternate"}',{"data":{"list":[]}})
+            self.assertFalse(cap.verified)
+            self.assertNotIn("alternate",str(cap.summary()))
+
     def test_scoped_valid_empty_and_replies(self):
         capture=CommentCapture("A")
         capture.ingest(URL,200,'{"objectId":"A"}',{"errCode":0,"data":{"list":[]}})

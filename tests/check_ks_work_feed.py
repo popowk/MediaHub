@@ -159,7 +159,7 @@ def verify(root):
     asyncio.run(run([server],snapshot=[{"author_id":"3xother",**item}],expected="ks_feed_server"))
     asyncio.run(run([("/rest/v/profile/feed",403,{})],snapshot=cached,expected="ks_feed_forbidden"))
     failed=("/rest/v/profile/feed",200,{"result":2,"feeds":[{"photo":{"id":"discard"}}]})
-    asyncio.run(run([failed],snapshot=cached,expected="ks_rest_business"))
+    asyncio.run(run([failed],snapshot=cached,expected="ks_rest_business:code=2"))
     asyncio.run(run([good,failed]))
     asyncio.run(run([failed,("/graphql",200,g,"visionProfilePhotoList")]))
     asyncio.run(run([good,("/rest/v/profile/feed",200,{"result":2,"error_msg":"需要验证"})],

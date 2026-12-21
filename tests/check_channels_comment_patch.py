@@ -249,5 +249,17 @@ async def check_entry():
         await page.locator("#bound").evaluate("e=>delete e.dataset.objectId")
         probe.ingest(post,200,None,{"data":{"list":[{"objectId":"B","title":"完整 标题","coverUrl":cover}]}})
         assert await open_scoped_entry(page,"A",click,probe)=="unscoped" and len(clicked)==count
+        probe=CommentCapture("A")
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","exportId":"E"}]}})
+        await page.set_content('<div class="feed-item" data-rowkey="E"><button id="alternate">评论</button></div>')
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="alternate"
+        await page.locator("button").evaluate("e=>e.dataset.objectId='B'")
+        assert await open_scoped_entry(page,"A",click,probe)!="opened"
+        await page.set_content('<div><button id="hydrating">评论</button></div>')
+        async def late_identity(seconds):
+            await page.locator("button").evaluate("e=>e.dataset.objectId='A'")
+        with patch("mediahub.channels_comment_patch.asyncio", SimpleNamespace(sleep=late_identity)):
+            assert await open_scoped_entry_when_ready(page,"A",click,probe)=="opened"
+            assert clicked[-1]=="hydrating"
         await browser.close()
 asyncio.run(check_entry())
