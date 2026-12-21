@@ -12,6 +12,18 @@ def day(n):
 
 
 class ReportTest(unittest.TestCase):
+    def test_read_subtotal_and_playback_have_separate_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"metrics.sqlite")
+            store.observe_batch([("xhs","5",str(n),day(1),{"likes":None},"creatorhub_accountwork")
+                                 for n in range(174)])
+            for n,count in enumerate((0,4,5,6,7,8,24)):
+                store.observe("xhs","5",str(n),day(2),{"reads":count},"xhs_creator_note_manager")
+            data=build_report(store,day(1),day(3))["platforms"][0]["metrics"]
+            self.assertEqual((data["reads"]["end"],data["reads"]["end_covered"],data["reads"]["total"]),(54,7,174))
+            self.assertIsNone(data["plays"]["end"])
+            self.assertEqual(data["reads"]["covered"],0)
+
     def test_coverage_filter_and_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "m.db")

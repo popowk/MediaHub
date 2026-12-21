@@ -158,6 +158,7 @@ class AccountSyncTest(unittest.TestCase):
         from mediahub.account_sync import xhs_traffic_detail
         text=xhs_traffic_detail({"notes":9,"reads":0,"impressions":7,"reason":"exposure_only"})
         self.assertIn("阅读量 0 条",text)
+        self.assertIn("7/174",xhs_traffic_detail({"expected_notes":174,"matched_notes":7}))
         self.assertIn("仅有曝光量",text)
         self.assertIn("未确认创作者中心读取授权",xhs_traffic_detail({"reason":"creator_not_authorized"}))
         self.assertEqual(xhs_traffic_detail({"reason":"secret"}),"")

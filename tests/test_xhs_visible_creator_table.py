@@ -117,6 +117,19 @@ class VisibleTableTests(IsolatedAsyncioTestCase):
                         fetch,object(),object(),creator_login=False,observations=seen,diagnostics=diagnostic)
                 self.assertEqual((error,used,calls),("",True,[0,1]))
                 self.assertEqual(diagnostic["list_version"],"v2")
+                # A second manager has no clickable controls. Its own first page
+                # establishes the V2 list and the same listener handles page 1.
+                page=await browser.new_page()
+                calls.clear()
+                async def no_pager(route):
+                    if route.request.url==manager:
+                        return await route.fulfill(content_type="text/html",body=
+                            "<script>fetch('/api/galaxy/v2/creator/note/user/posted?tab=0&page=0')</script>")
+                    await fixture(route)
+                await page.route("**/*",no_pager)
+                traffic={}
+                rows,error=await read_manager_traffic(page,5,ids,traffic,mock.AsyncMock(return_value=""),Inbox)
+                self.assertEqual((error,len(rows),calls,traffic.get("pages")),("",2,[0,1],2))
                 from mediahub.xhs_stats_patch import collect_creator_pages
                 await page.set_content("""<div class="d-pagination"><button aria-current="page">1</button>
                     <button onclick="this.textContent='ok'">2</button></div>""")
@@ -128,6 +141,9 @@ class VisibleTableTests(IsolatedAsyncioTestCase):
                 self.assertEqual(set(collected),set(ids))
                 await page.set_content(f'<div style="height:120px;overflow:auto"><div data-note-id="{ids[0]}" style="height:650px"></div></div>')
                 collected={ids[0]:{}}
+                await collect_creator_pages(page,mock.Mock(wait=wait),None,collected,max_pages=2)
+                self.assertGreater(await page.locator("div").first.evaluate("el=>el.scrollTop"),0)
+                await page.set_content('<div class="note-list" style="height:120px;overflow:auto"><div class="note-card" style="height:650px"></div></div>')
                 await collect_creator_pages(page,mock.Mock(wait=wait),None,collected,max_pages=2)
                 self.assertGreater(await page.locator("div").first.evaluate("el=>el.scrollTop"),0)
                 views=(Path(__file__).resolve().parents[1]/"mediahub"/"workbench-views.js").read_text(encoding="utf-8")

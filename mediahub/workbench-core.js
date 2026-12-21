@@ -66,7 +66,35 @@ function renderFollowers(f){const panel=$("followers-panel");panel.hidden=!f||!f
 function render(r){current=r;page=0;renderWeekly(r.weekly,r.calendar);renderFollowers(r.followers);const cards=$("cards");cards.replaceChildren();for(const [k,v] of Object.entries(r.totals)){const card=el("div","","kpi"),delta=reportPeriod!=="total"&&reportPeriod!=="custom",covered=delta?v.covered:(v.end_covered??0);const coverage=el("div",covered+" / "+v.total,"small muted");const track=el("span","","coverage-track"),fill=el("div","","coverage-fill");fill.style.width=(v.total?100*covered/v.total:0)+"%";track.append(fill);coverage.prepend(track);const change=el("div",delta?"期末累计：":"区间增量：","period-change");change.append(el("strong",fmt(delta?v.end:v.delta)));change.title="有效区间对比 "+v.covered+" / "+v.total+" 个作品";card.append(el("div",names[k]+(delta?"增量":"累计"),"kpi-label"),el("div",fmt(delta?v.delta:v.end),"number"));if(reportPeriod!=="total")card.append(change);card.append(coverage);cards.append(card);}renderAccounts();renderWorks();renderComparison(r);renderRanking();renderPlatformChart();const state=$("report-state");state.dataset.state="ready";const workCount=r.work_count??r.works?.length??0;const hasGrowth=Object.values(r.totals).some(v=>v.covered>0);const hasTotals=Object.values(r.totals).some(v=>v.end_covered>0);const scopeLabel=periodLabels[reportPeriod]+" · "+(reportPeriod==="total"?"截至当前累计":$("start").value.replace("T"," ")+" 至 "+$("end").value.replace("T"," ")+"（北京时间）")+" · ";state.textContent=scopeLabel+(!workCount?"当前筛选范围内暂无快照，请先同步作品；已有快照后会自动刷新。":workCount+" 个作品 · "+(r.account_count??r.accounts?.length??0)+" 个账号"+(!hasTotals?" · 暂无有效指标":reportPeriod==="total"?" · 最新有效快照累计":!hasGrowth?" · 区间增量缺少可比较快照":" · 累计与区间增量分别统计"));}
 function reportTab(ai){$("overview-pane").hidden=ai;$("ai-pane").hidden=!ai;$("tab-overview").setAttribute("aria-pressed",String(!ai));$("tab-ai").setAttribute("aria-pressed",String(ai));if(ai){historyLoad();schedulesLoad();}refreshReport();}
 $("tab-overview").onclick=()=>reportTab(false);$("tab-ai").onclick=()=>reportTab(true);
-function renderPlatformChart(){const box=$("platform-chart"),metric=$("platform-chart-metric").value,basis=$("platform-chart-basis").value;box.replaceChildren();$("platform-chart-note").textContent=(basis==="end"?"各平台期末有效快照累计，缺失指标不计为零。":"有效快照区间增量；红色表示累计数据回落。")+(metric==="plays"?" 小红书未提供播放时单独标注阅读量，不参与播放柱形或合计。":"");const rows=(current?.platforms||[]).map(p=>({platform:p.platform,value:p.metrics[metric][basis],read:metric==="plays"&&p.platform==="xhs"?p.metrics.reads?.[basis]:null})).sort((a,b)=>(b.value??-Infinity)-(a.value??-Infinity));const max=Math.max(1,...rows.filter(r=>r.value!=null).map(r=>Math.abs(r.value)));for(const r of rows){const row=el("div","","chart-row"),track=el("div","","chart-track"),fill=el("div","","chart-fill"+(r.value<0?" negative":""));fill.style.width=(r.value==null?0:100*Math.abs(r.value)/max)+"%";track.append(fill);row.append(el("div",platforms[r.platform]||r.platform,"chart-label"),track,el("div",r.value==null&&r.read!=null?fmt(r.read)+" 阅读":fmt(r.value),"chart-value"));box.append(row);}if(!rows.length)box.append(el("div","暂无有效数据","chart-empty"));}
+function renderPlatformChart(){
+ const box=$("platform-chart"),metric=$("platform-chart-metric").value,basis=$("platform-chart-basis").value;
+ box.replaceChildren();
+ $("platform-chart-note").textContent=(basis==="end"?"按期末有效快照累计。":"按区间内可比较的快照计算增量。红色表示累计数据回落。")+
+   "覆盖不足时仅显示已采集作品的小计。"+(metric==="plays"?" 小红书观看/阅读量单独列出，不计入播放合计。":"");
+ const rows=(current?.platforms||[]).map(p=>({platform:p.platform,metricData:p.metrics[metric],value:p.metrics[metric][basis],reads:p.metrics.reads})).sort((a,b)=>(b.value??-Infinity)-(a.value??-Infinity));
+ const max=Math.max(1,...rows.filter(r=>r.value!=null).map(r=>Math.abs(r.value)));
+ const coverage=m=>{
+  const n=basis==="end"?m.end_covered:m.covered;
+  return Number.isInteger(n)&&Number.isInteger(m.total)&&n<m.total?"覆盖 "+n+"/"+m.total+" 条作品":"";
+ };
+ for(const r of rows){
+  const row=el("div","","chart-row"),track=el("div","","chart-track"),fill=el("div","","chart-fill"+(r.value<0?" negative":""));
+  fill.style.width=(r.value==null?0:100*Math.abs(r.value)/max)+"%";
+  track.append(fill);
+  const fallback=r.platform==="xhs"&&metric==="plays"&&r.value==null&&r.reads?.[basis]!=null;
+  const part=coverage(fallback?r.reads:r.metricData);
+  let label=fmt(r.value);
+  if(fallback)label=basis==="end"?"暂无播放量":"暂无播放增量";
+  else if(part&&r.value!=null)label="小计 "+label;
+  row.append(el("div",platforms[r.platform]||r.platform,"chart-label"),track,el("div",label,"chart-value"));
+  let note="";
+  if(fallback)note="观看/阅读"+(basis==="end"?"":"增量")+(part?"小计 ":" ")+fmt(r.reads[basis])+(part?" · "+part:"");
+  else if(part&&r.value!=null)note=part;
+  if(note)row.append(el("div",note,"chart-coverage muted"));
+  box.append(row);
+ }
+ if(!rows.length)box.append(el("div","暂无有效数据","chart-empty"));
+}
 $("platform-chart-metric").onchange=renderPlatformChart;$("platform-chart-basis").onchange=()=>{if(!current)return;renderPlatformChart();renderRanking();renderAccounts();renderComparison(current);};
 function renderRanking(){
  const metric=$("rank-metric").value,basis=metric==="interaction_rate"?"delta":$("platform-chart-basis").value,box=$("rank-rows"),works=current?.works||[],trafficMetric=["reads","impressions"].includes(metric)?metric:"plays";
