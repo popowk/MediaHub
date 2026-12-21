@@ -1274,6 +1274,19 @@ _SCROLL_MANAGER_LIST=r"""ids=>{
             }
         }
     }
+    // Some virtual lists have cards with JS handlers and no note links.
+    // Scroll only a single visible note-list viewport on the verified manager.
+    if(!containers.size){
+        for(const el of document.querySelectorAll('.note-item,.note-card,[class*="note-item"],[class*="note-card"],[class*="note-list"]')){
+            if(!el.getClientRects().length)continue;
+            for(let n=el;n;n=n.parentElement){
+                if(n.clientHeight<100||n.scrollHeight<=n.clientHeight+1)continue;
+                if(n===document.scrollingElement||/^(auto|scroll)$/.test(getComputedStyle(n).overflowY)){
+                    containers.add(n);break;
+                }
+            }
+        }
+    }
     if(containers.size!==1)return false;
     const [list]=containers;
     if(list.scrollTop+list.clientHeight>=list.scrollHeight-1)return false;

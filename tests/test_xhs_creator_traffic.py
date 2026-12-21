@@ -81,6 +81,54 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.page.goto.call_args.args[0], HOST+"/new/note-manager")
         return out
 
+    async def test_v2_no_pager_continues_verified_pages_until_174(self):
+        ids=tuple(f"{n:024x}" for n in range(174))
+        def batch(page):
+            notes=[{"note_id":i,"view_count":1} for i in ids[7*page:7*page+7]]
+            return response({"code":0,"data":{"notes":notes,"page":page+1}},V2[:-1]+str(page))
+        self.page.wait_for_timeout=AsyncMock()
+        async def evaluate(js,value):
+            if isinstance(value,list):
+                return []
+            self.requested.append(value)
+            self.page.enqueue(batch(value))
+            return 200
+        async def goto(url,**kwargs):
+            self.page.url=url
+            self.page.enqueue(batch(0))
+        self.page.goto=AsyncMock(side_effect=goto)
+        self.page.evaluate=AsyncMock(side_effect=evaluate)
+        rows,err=await read_manager_traffic(self.page,5,ids,self.diagnostic,self.auth,Inbox)
+        self.assertEqual((len(rows),err,self.diagnostic["matched_notes"],self.diagnostic["pages"]),(174,"",174,25))
+        self.assertEqual(self.requested,list(range(1,25)))
+
+    async def test_manager_stops_after_rejected_page_without_inventing_a_total(self):
+        ids=(OWN,OTHER)
+        async def goto(url,**kwargs):
+            self.page.url=url
+            self.page.enqueue(response({"data":{"notes":[{"note_id":OWN,"view_count":54}]}},V2))
+        async def evaluate(js,value):
+            if isinstance(value,list):
+                return []
+            self.requested.append(value)
+            self.page.enqueue(response({},V2[:-1]+"1",406))
+            return 406
+        self.page.goto=AsyncMock(side_effect=goto)
+        self.page.wait_for_timeout=AsyncMock()
+        self.page.evaluate=AsyncMock(side_effect=evaluate)
+        rows,err=await read_manager_traffic(self.page,5,ids,self.diagnostic,self.auth,Inbox)
+        self.assertEqual((len(rows),err,self.requested,self.diagnostic["page_http"]),(1,"",[1],406))
+        self.assertEqual((self.diagnostic["matched_notes"],self.diagnostic["expected_notes"]),(1,2))
+
+    def test_advance_only_unfiltered_v2_without_exhaustion(self):
+        from mediahub.xhs_creator_traffic import _next_list_page
+        self.assertEqual(_next_list_page(V2,{}),1)
+        self.assertEqual(_next_list_page(V2,{"nextPage":14}),14)
+        for url in (LIST,V2+"&token=private",V2+"&page=42",V2.replace("tab=0","tab=3")):
+            self.assertIsNone(_next_list_page(url,{}))
+        for body in ({"page":-1},{"hasMore":False},{"has_more":0},{"nextPage":"opaque"}):
+            self.assertIsNone(_next_list_page(V2,body))
+
     async def test_v2_manager_174_works_across_pages_to_catalog(self):
         import sqlite3
         from contextlib import closing

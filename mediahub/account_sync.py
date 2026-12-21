@@ -86,6 +86,9 @@ def xhs_traffic_detail(value):
     suffix=""
     if all(type(v) is int and 0<=v<=100000 for v in counts):
         suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
+    expected,matched=value.get("expected_notes"),value.get("matched_notes")
+    if type(expected) is int and type(matched) is int and 0<=matched<expected<=100000:
+        suffix+=f"；笔记列表仅匹配 {matched}/{expected} 条作品，流量为部分作品小计"
     if value.get("list_version")=="v2":
         suffix+="；已收到新版笔记列表响应"
     plays=value.get("plays")
@@ -250,6 +253,7 @@ class AccountSync:
                         fetched=result.get("fetched") if isinstance(result,dict) else None,
                         added=result.get("added") if isinstance(result,dict) else None,
                         **({k:traffic.get(v) for k,v in (
+                            ("traffic_pages","pages"),("traffic_expected_notes","expected_notes"),("traffic_page_http","page_http"),
                             ("traffic_notes","notes"),("traffic_reads","reads"),("traffic_plays","plays"),
                             ("traffic_impressions","impressions"),("traffic_saved_notes","saved_notes"),
                             ("traffic_list_status","list_status"),("traffic_list_version","list_version"),("traffic_detail_status","detail_status"),

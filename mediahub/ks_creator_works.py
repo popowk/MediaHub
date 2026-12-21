@@ -1,0 +1,245 @@
+"""Read the logged-in creator's own video manager after a profile feed 109.
+
+Use only native responses from the account's temporary tab. Do not replay a
+rejected request, infer identity from a nickname, or copy authentication data.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from urllib.parse import urlsplit
+
+from .ks_work_feed import ID_RE, ProfileFeed
+
+MANAGER = "https://cp.kuaishou.com/article/manage/video"
+_OWNER_KEYS = ("eid","encryptedUserId","authorId","author_id","userId","user_id","ownerId")
+_LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
+_NUM = re.compile(r"[0-9]{1,18}\Z")
+
+
+def _kind(url):
+    try:
+        u=urlsplit(url)
+    except (TypeError,ValueError):
+        return ""
+    if u.scheme!="https" or u.netloc!="cp.kuaishou.com":
+        return ""
+    path=u.path.lower().rstrip("/")
+    if not path.startswith(("/rest/","/api/")):
+        return ""
+    if re.search(r"/(recommend|search|draft|comment|fans|favorite|music|template|ad)(/|$)",path):
+        return ""
+    if re.search(r"/(user|account|creator|profile)/(info|profile|current|base|self|get)$",path):
+        return "profile"
+    if (re.search(r"/(works?|photos?|videos?|article|publish)(/|$)",path)
+            and re.search(r"(list|manage|published|/page|/query|/feed)",path)):
+        return "list"
+    return ""
+
+
+def _ids(row):
+    out=set()
+    for key in _OWNER_KEYS:
+        value=str(row.get(key,""))
+        if ID_RE.fullmatch(value) or re.fullmatch(r"[1-9][0-9]{0,19}",value):
+            out.add(value)
+    return out
+
+
+def _work(row):
+    photo=next((row[k] for k in ("photo","photoInfo","videoInfo","workInfo") if isinstance(row.get(k),dict)),row)
+    ident=next((str(photo[k]) for k in ("encryptedPhotoId","photoIdStr","photoId","photo_id","id")
+                if type(photo.get(k)) in (str,int) and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(photo[k]))),"")
+    if not ident or ident=="0" or not any(k in photo for k in ("caption","title","photoCaption","createTime","timestamp","publishTime","coverUrl")):
+        return None
+    work={"item_id":ident}
+    for field,aliases in (("desc",("caption","photoCaption","title")),("cover_url",("coverUrl","photoCoverUrl","cover_url"))):
+        val=next((photo[k] for k in aliases if isinstance(photo.get(k),str) and photo[k].strip()),"")
+        if field=="desc" and val:
+            work[field]=val.strip()[:2000]
+        elif field=="cover_url" and val.startswith("https://") and len(val)<=2048:
+            work[field]=val
+    scopes=[photo,row]+[n[k] for n in (photo,row) for k in ("stats","photoStats","statistics","photoData","dataInfo")
+                        if isinstance(n.get(k),dict)]
+    for field,aliases in (("create_time",("publishTime","timestamp","createTime","photoCreateTime","create_time")),
+                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt")),
+                          ("like_count",("realLikeCount","likeCount","photoLikeCount","likeCnt")),
+                          ("comment_count",("commentCount","photoCommentCount","commentCnt")),
+                          ("share_count",("shareCount","photoShareCount","shareCnt")),
+                          ("collect_count",("collectCount","favoriteCount"))):
+        count=next((int(n[k]) for n in scopes for k in aliases if _NUM.fullmatch(str(n.get(k,"")))),None)
+        if count is not None:
+            if field=="create_time":
+                if count>10**12:
+                    count//=1000
+                if not 0<count<10**10:
+                    continue
+            work[field]=count
+    return work if len(work)>1 else None
+
+
+def _previous_works(identity):
+    """Anonymous manager rows can only update IDs already owned by this account."""
+    account=getattr(identity,"account_id",None)
+    if type(account) is not int or account<=0:
+        return set()
+    from app.db import get_session
+    from app.models import AccountWork
+    from sqlmodel import select
+    with get_session() as session:
+        return set(session.exec(select(AccountWork.item_id).where(
+            AccountWork.account_id==account,AccountWork.platform=="kuaishou")).all())
+
+
+class ManagerFeed:
+    def __init__(self,uid,original):
+        self.expected={uid}
+        if re.fullmatch(r"[1-9][0-9]{0,19}",original):
+            self.expected.add(original)
+        self.existing=set()
+        self.verified=False
+        self.error=""
+        self.batches=[]
+
+    def consume(self,kind,body):
+        if not isinstance(body,dict) or self.error:
+            return
+        data=body.get("data",body)
+        envelope=[body]+([data] if isinstance(data,dict) and data is not body else [])
+        if any(n.get("success") is False or n.get("result") not in (None,1,"1") or
+               n.get("code") not in (None,0,"0",200,"200") or n.get("errors") for n in envelope):
+            failure=ProfileFeed()
+            failure.reject_business("rest",envelope)
+            self.error=failure.stop_reason or "ks_manager_rejected"
+            return
+        owners=set()
+        for node in envelope:
+            owners.update(_ids(node))
+            for k in ("profile","userInfo","user","creatorInfo","owner"):
+                if isinstance(node.get(k),dict):
+                    owners.update(_ids(node[k]))
+        if owners:
+            if not self.match(owners):
+                self.error="ks_manager_owner"
+                return
+            self.verified=True
+            self.expected.update(owners)
+        if kind!="list":
+            return
+        batch=data if isinstance(data,list) else next((n[k] for n in reversed(envelope)
+                      for k in _LISTS if isinstance(n.get(k),list) and n[k]),[])
+        if len(batch)>200:
+            self.error="ks_manager_shape"
+            return
+        self.batches.append(batch)
+
+    def match(self,ids):
+        return bool(self.expected & ids) and all(
+            len({x for x in self.expected|ids if x.isdecimal()==numeric})<=1 for numeric in (True,False))
+
+    def works(self):
+        out={}
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                owners=_ids(row)
+                for key in ("author","photo","photoInfo","videoInfo","workInfo"):
+                    obj=row.get(key)
+                    if isinstance(obj,dict):
+                        owners.update(_ids(obj))
+                        if key=="author":
+                            owners.update(_ids({"userId":obj.get("id")}))
+                if owners and not self.match(owners):
+                    continue
+                work=_work(row)
+                if work and (owners or self.verified or work["item_id"] in self.existing):
+                    out.setdefault(work["item_id"],work)
+        return list(out.values())
+
+
+async def read_creator_works(mgr,identity,uid,original):
+    """Only called on 109 without a login/verification/rate-limit indication."""
+    if not ID_RE.fullmatch(uid):
+        return [],"ks_manager_owner"
+    page=None
+    feed=ManagerFeed(uid,original)
+    queue=asyncio.Queue(maxsize=64)
+
+    def capture(resp):
+        kind=_kind(resp.url)
+        if kind and resp.request.resource_type in ("xhr","fetch") and resp.request.method in ("GET","POST"):
+            if resp.status in (401,403,429):
+                feed.error={401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}[resp.status]
+            elif resp.status==200 and not queue.full():
+                queue.put_nowait((kind,resp))
+
+    async def drain(previous):
+        loop=asyncio.get_running_loop()
+        end=loop.time()+6
+        while not feed.error and loop.time()<end:
+            try:
+                changed=len(feed.batches)>previous and (feed.verified or feed.works())
+                kind,resp=await asyncio.wait_for(queue.get(),min(.35 if changed else 6,end-loop.time()))
+            except asyncio.TimeoutError:
+                break
+            try:
+                payload=await asyncio.wait_for(resp.json(),3)
+            except (ValueError,asyncio.TimeoutError):
+                continue
+            feed.consume(kind,payload)
+
+    async def check():
+        if feed.error:
+            return feed.error
+        if page.url.split("?",1)[0].split("#",1)[0].rstrip("/")!=MANAGER:
+            return "ks_manager_login" if "login" in page.url or "passport" in page.url else "ks_manager_route"
+        if await page.get_by_text(re.compile(r"^(扫码登录|立即登录|登录快手|请先登录|登录)$")).first.is_visible():
+            return "ks_manager_login"
+        if await page.get_by_text(re.compile(r"^(安全验证|请完成验证|操作频繁|滑动验证)")).first.is_visible():
+            return "ks_feed_forbidden"
+        return ""
+
+    try:
+        feed.existing=_previous_works(identity)
+        page=await mgr.new_page(identity,True)
+        page.on("response",capture)
+        nav=await page.goto(MANAGER,wait_until="domcontentloaded",timeout=20000)
+        if nav and nav.status>=400:
+            return [],{401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}.get(nav.status,"ks_manager_route")
+        if error:=await check():
+            return [],error
+        await drain(0)
+        before=0
+        for index in range(20):
+            if error:=await check():
+                return [],error
+            works=feed.works()
+            if not works:
+                return [],"ks_manager_owner" if any(feed.batches) and not feed.verified else "ks_manager_shape"
+            if len(works)<=before or index==19:
+                break
+            before=len(works)
+            buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
+            if await buttons.count()!=1 or not await buttons.first.is_visible() or not await buttons.first.is_enabled():
+                break
+            if await buttons.first.evaluate("el=>!!el.closest('a,form,[aria-disabled=true],.disabled,.is-disabled,.ant-pagination-disabled')"):
+                break
+            previous=len(feed.batches)
+            await buttons.first.click(timeout=2500)
+            await drain(previous)
+        if error:=await check():
+            return [],error
+        return feed.works(),""
+    except Exception:
+        return [],feed.error or "ks_manager_route"
+    finally:
+        if page is not None:
+            try:
+                page.remove_listener("response",capture)
+            except Exception:
+                pass
+            try:
+                await page.close()
+            except Exception:
+                pass

@@ -211,6 +211,12 @@ def main():
                       metric.value="plays";renderPlatformChart();
                       const row=document.querySelector("#platform-chart .chart-row");
                       if(!row.textContent.includes("阅读")||row.querySelector(".chart-fill").style.width!=="0%")throw Error("reading fallback mixed with playback");
+                      const data=current.platforms[0].metrics;
+                      const basis=document.querySelector("#platform-chart-basis").value;
+                      data.reads={end:54,delta:18,total:174,end_covered:7,covered:4};renderPlatformChart();
+                      const text=document.querySelector("#platform-chart .chart-coverage").textContent;
+                      if(!text.includes(basis==="end"?"小计 54 · 覆盖 7/174":"小计 18 · 覆盖 4/174"))throw Error(text);
+                      if(!document.querySelector("#platform-chart .chart-value").textContent.includes("暂无播放"))throw Error("subtotal reported as plays");
                       current.platforms[0].metrics.plays.end=500;current.platforms[0].metrics.plays.delta=50;renderPlatformChart();
                       if(document.querySelector("#platform-chart .chart-value").textContent.includes("阅读"))throw Error("explicit playback hidden");
                     }finally{current=saved;metric.value=old;renderPlatformChart();}}""")

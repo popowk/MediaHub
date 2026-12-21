@@ -15,6 +15,50 @@ _BLOCKED = {401: "logged_out", 403: "verification_required", 429: "rate_limited"
             461: "verification_required", 471: "verification_required"}
 
 
+# The native manager sometimes renders only seven cards and no pager. Only
+# advance a successfully observed, unfiltered V2 list in that very same tab.
+_NEXT_LIST = r"""async page=>{
+ if(location.origin!=="https://creator.xiaohongshu.com"||
+    location.pathname.replace(/\/$/,"")!=="/new/note-manager"||
+    !Number.isInteger(page)||page<1||page>10000)return 0;
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),5500);
+ try{
+   const r=await fetch("/api/galaxy/v2/creator/note/user/posted?tab=0&page="+page,
+     {credentials:"same-origin",redirect:"error",signal:ctl.signal});
+   return r.status;
+ }catch{return 0}finally{clearTimeout(timer)}
+}"""
+
+
+def _next_list_page(url,data):
+    from urllib.parse import urlsplit, parse_qs
+    if creator_list_version(url)!="v2" or not isinstance(data,dict):
+        return None
+    try:
+        params=parse_qs(urlsplit(url).query,keep_blank_values=True,max_num_fields=32)
+    except ValueError:
+        return None
+    if set(params)-{"tab","page"} or params.get("tab")!=["0"]:
+        return None
+    pages=params.get("page",["0"])
+    if len(pages)!=1 or not re.fullmatch("[0-9]{1,4}",pages[0]):
+        return None
+    if any(data.get(k) in (False,"false","0") for k in ("has_more","hasMore")):
+        return None
+    current=int(pages[0])
+    for key in ("next_page","nextPage","page"):
+        if key not in data:
+            continue
+        n=str(data[key])
+        if not re.fullmatch("[0-9]{1,4}",n):
+            return None
+        if int(n)>current:
+            return int(n)
+        if key!="page" or int(n)!=current:
+            return None
+    return current+1
+
+
 def manager_note_id(row):
     """Match a note, never a tag, statistic, media ID or conflicting wrapper."""
     if not isinstance(row, dict):
@@ -46,6 +90,8 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     rows, details, listed_ids = {}, {}, set()
     traffic["list_status"] = "absent"
     failure = ""
+    next_page = None
+    list_responses = 0
 
     def capture(response):
         nonlocal failure
@@ -65,7 +111,12 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
         return True
 
     async def consume(response):
+        nonlocal next_page, list_responses
         listing = is_creator_note_response(response.url)
+        before=len(listed_ids)
+        if listing:
+            next_page=None
+            list_responses+=1
         field = "list_status" if listing else "detail_status"
         if response.status != 200:
             traffic[field] = "guarded" if failure else "http_error"
@@ -101,6 +152,8 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
                     listed_ids.add(ident)
                     # Canonical ID must survive a wrapper with its own row ID.
                     rows[ident] = merge_creator_note(rows.get(ident), {**row, "noteId": ident})
+        if len(listed_ids)>before:
+            next_page=_next_list_page(response.url,body.get("data"))
         traffic[field] = ("matched" if rows else "id_mismatch" if has_id else
                           "empty" if found_container and not nonempty else "unparsed")
 
@@ -156,7 +209,35 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     await responses.wait(150, consume, ready=lambda: bool(failure))
     if not await allowed():
         return [], failure
+    # Once UI paging stalls, continue through the official list only for
+    # known own IDs. Reuse the listener and the same validation for all pages.
+    attempted=set()
+    while (restricted and 0<len(listed_ids)<len(own) and next_page is not None
+           and next_page not in attempted and list_responses<30
+           and traffic.get("list_status")=="matched" and not traffic.get("detail_status")):
+        page_no=next_page
+        attempted.add(page_no)
+        try:
+            await page.wait_for_timeout(1000)
+            if not await allowed():
+                return [],failure
+            previous=list_responses
+            status=await page.evaluate(_NEXT_LIST,page_no)
+            if type(status) is not int or not 100<=status<=599:
+                traffic["page_http"]=0
+                break
+            traffic["page_http"]=status
+            await responses.wait(6000,consume,ready=lambda: list_responses>previous or bool(failure))
+            if not await allowed():
+                return [],failure
+            if status!=200 or list_responses==previous:
+                break
+        except Exception:
+            break
+    traffic["pages"]=list_responses
     traffic["matched_notes"] = len(listed_ids)
+    if restricted:
+        traffic["expected_notes"]=len(own)
     if restricted:
         for i in details.keys() & own.keys():
             rows.setdefault(i, {"noteId": i})
@@ -170,7 +251,8 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     # Public work IDs only establish identity. They do not establish that the
     # creator detail API is available. On the real absent-list/406 path, use
     # only native responses and labelled visible rows; make no direct request.
-    if traffic["list_status"] == "matched" and not traffic.get("detail_status"):
+    if (traffic["list_status"] == "matched" and not traffic.get("detail_status")
+            and traffic.get("page_http",200)==200):
         pending = {i: row for i, row in rows.items() if not {"reads", "plays"}.intersection(note_metrics(row))}
         if pending:
             detail_error = await probe_creator_note_detail(page, pending, account_id=account_id,

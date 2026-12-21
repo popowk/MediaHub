@@ -20,6 +20,11 @@ ERRORS={
     "ks_feed_business":"快手主站返回业务失败，请在本人主页确认作品是否正常显示",
     "ks_graphql_business":"快手主页的 GraphQL 作品列表返回业务失败，请确认本人主页能正常展示作品",
     "ks_rest_business":"快手主页的 REST 作品列表返回业务失败，请确认本人主页能正常展示作品",
+    "ks_manager_login":"快手主站未返回作品，请在 CreatorHub 重新登录该账号的快手创作者中心",
+    "ks_manager_route":"快手创作者中心的作品管理页未能正常打开",
+    "ks_manager_rejected":"快手创作者中心未允许读取作品列表，请检查该账号的登录和授权",
+    "ks_manager_owner":"无法核对快手创作者中心的作品归属，请确认主站与创作者中心为同一账号",
+    "ks_manager_shape":"快手创作者中心未返回可识别的作品列表，已保留原作品",
     "ks_feed_server":"快手作品列表服务异常，本轮已停止翻页",
     "ks_feed_shape":"快手作品列表结构未识别",
     "ks_feed_empty":"快手作品列表返回空数组，未确认账号没有作品",
@@ -104,11 +109,11 @@ class ProfileFeed:
                     values.extend(str(entry.get(k,""))[:256] for k in
                         ("result","code","errorCode","error_msg","errorMsg","msg","message"))
         detail=" ".join(values).lower()
-        if re.search(r"\b401\b|unauthenticated|not.?login|登录|登陆",detail):
+        if re.search(r"\b401\b|unauthenticated|login|sign.?in|登录|登陆",detail):
             self.reject(401)
         elif re.search(r"\b429\b|rate.?limit|too many requests|频繁|限流",detail):
             self.reject(429)
-        elif re.search(r"\b403\b|forbidden|captcha|verify|verification|风控|验证|无权|权限|禁止",detail):
+        elif re.search(r"\b403\b|forbidden|captcha|verify|verification|风控|验证|无权|权限|禁止|访问受限|请求异常|安全检查",detail):
             self.reject(403)
         else:
             # Stop pagination. Only independently successful responses from
@@ -286,3 +291,16 @@ PROFILE_SCOPE=(
             if not collected and own_evidence.interrupted:"""),
 )
 EDITS["app/browser/ks_fetcher.py"]+=PROFILE_SCOPE
+
+
+# Keep the existing profile reader and its 736 patch stage intact. Only a
+# non-auth, non-rate-limited REST 109 can select the logged-in video manager.
+EDITS["app/browser/hub_works.py"]+=(
+    ('    open_url = ""\n    if platform == "xhs":',
+     '    open_url = ""\n    original_uid = uid\n    if platform == "xhs":'),
+    ('            norm = _norm_ks_work',
+     """            if not items and err == "ks_rest_business:code=109":
+                from mediahub.ks_creator_works import read_creator_works
+                return await read_creator_works(mgr, identity, uid, original_uid)
+            norm = _norm_ks_work"""),
+)

@@ -318,7 +318,7 @@ def task_detail(logger,task,stage,**fields):
         if fields.get("interaction_phase")=="page" and fields.get("xhs_auto_enabled") is True:
             data["xhs_auto_enabled"]=True
     if task=="work_sync" and fields.get("platform")=="xhs":
-        for key in ("traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes","traffic_visible_ids"):
+        for key in ("traffic_pages","traffic_expected_notes","traffic_page_http","traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes","traffic_visible_ids"):
             value=fields.get(key)
             if type(value) is int and (100<=value<=599 if key.endswith("_http") else 0<=value<=100000):
                 data[key]=value
