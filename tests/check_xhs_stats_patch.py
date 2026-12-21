@@ -26,7 +26,7 @@ def main(root):
         crlf = raw.replace(b"\n", b"\r\n")
         assert transform(relative, crlf) == (changed.replace(b"\n", b"\r\n"), "applied"), relative
 
-    extract=transform("app/platforms/xhs/extract.py",(root/"app/platforms/xhs/extract.py").read_bytes())[0]
+    extract=(root/"app/platforms/xhs/extract.py").read_bytes()
     tree=ast.parse(extract)
     names={"_first","_num","_interaction","parse_self_user"}
     selected=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
@@ -40,9 +40,9 @@ def main(root):
 
     fetcher=(root/"app/browser/xhs_fetcher.py").read_bytes()
     changed=transform("app/browser/xhs_fetcher.py",fetcher)[0]
-    assert b'"follower_count": (' in changed and b'"note_count": (' in changed
+    assert b'"fans_count"' in changed and b'"note_count"' in changed
     profile=(root/"app/services/account_profiles.py").read_bytes()
-    changed=transform("app/services/account_profiles.py",profile)[0]
+    changed=profile
     assert b"work_health_stat_snapshots" in changed and b"AccountStatSnapshot" in changed
     works=(root/"app/api/account_works.py").read_bytes()
     changed=transform("app/api/account_works.py",works)[0]
@@ -84,10 +84,10 @@ def main(root):
     # Exercise the actual async response queue and transformed fetcher without
     # a real site, browser profile or network. The native response arrives
     # during page navigation, before .wait() starts.
-    names={"fetch_creator_published","_visible_page_scope","_ResponseInbox","_xhs_page_failure"}
+    names={"fetch_creator_published","_visible_page_scope","_scoped_media_block","_ResponseInbox","_xhs_page_failure"}
     selected=[n for n in ast.parse(fetcher).body if getattr(n,"name",None) in names]
     assert {n.name for n in selected}==names
-    namespace={"asyncio":asyncio}
+    namespace={"asyncio":asyncio,"asynccontextmanager":asynccontextmanager}
     exec("from __future__ import annotations\n"+ast.unparse(ast.Module(body=selected,type_ignores=[])),namespace)
 
     async def creator_read():

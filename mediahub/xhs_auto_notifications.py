@@ -33,7 +33,7 @@ LABELS={"mentions":("评论和@","评论和＠","评论和@消息"),
         "likes":("赞和收藏","赞与收藏"),"connections":("新增关注","新增粉丝")}
 OUTCOMES={"ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error"}
 PATH="app/api/account_browser.py"
-SHA="15a4b16c6fad9a679bb7daaaa9496937eed8cf38"
+SHA="f8b29664710569963bbda2aa9a0acb9d5005c383"
 
 # All user-visible detail is selected from fixed labels. Neither WebView
 # errors nor response text, hostnames or worker URLs belong in exported logs.
@@ -176,12 +176,24 @@ async def find_label(page,labels):
     return None
 
 
-async def collect_page(page,path,account,allowed):
+async def collect_page(page,path,account,allowed,*,private_tab=False):
     if not allowed():
         return {"state":"disabled","categories":0}
     guard=WorkerScopeGuard(page.context)
     try:
         await guard.prepare(page.main_frame)
+        # Only a blank tab created and closed by read_account can opt in.
+        # Route all requests through the existing GET-only page filter even
+        # where the site's worker would otherwise intercept navigation.
+        if (private_tab and page.url=="about:blank" and allowed()
+                and guard.reason=="service_worker_scope_match" and guard.session is not None):
+            try:
+                ack=await asyncio.wait_for(guard.session.send(
+                    "Network.setBypassServiceWorker",{"bypass":True}),timeout=2)
+                if ack=={} and guard.reason=="service_worker_scope_match":
+                    guard.reason=""
+            except Exception:
+                pass
         result=await _collect_guarded_page(page,path,account,allowed,guard)
         if guard.disjoint and not result.get("reason","").startswith("service_worker"):
             result["worker_scope"]="disjoint"
@@ -276,7 +288,7 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 read_problem="schema_unknown"
                 return
             rows=xhs_events(category,payload)
-            if count and not rows:
+            if count and not rows and not getattr(rows,"deleted",()):
                 read_problem="schema_unknown"
                 return
             persist(category,rows,200,schema,count)
@@ -327,7 +339,7 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
         for name in LABELS:
             if name not in observed:
                 rows=xhs_events(name,snapshot.get(name))
-                if rows:
+                if rows or getattr(rows,"deleted",()):
                     persist(name,rows)
 
     if not ready():
@@ -501,7 +513,7 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                 try:
                     stage="page_load"
                     await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
-                    result=await collect_page(page,path,account_id,allowed)
+                    result=await collect_page(page,path,account_id,allowed,private_tab=True)
                 finally:
                     if not page.is_closed():
                         with suppress(Exception):

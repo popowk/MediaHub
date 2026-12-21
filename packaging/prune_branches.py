@@ -5,13 +5,13 @@ from prune_releases import REPO,api,git
 from auto_merge import pages,PREFIXES
 
 # Legacy feature branches are eligible for cleanup only, not automatic merge.
-CLEANUP_PREFIXES=PREFIXES+("feature/",)
+CLEANUP_PREFIXES=PREFIXES+("feature/","review/")
 
 # Reviewed exact historical heads, including #26 (reapplied in #27),
 # #32 (superseded by #38 and the indexed batch lookup in #75), and #19's
 # later commit (WAL change detection and both regressions now on main).
 # Require the reviewed main snapshot to remain an ancestor.
-INTEGRATION_SHA="14d0298651e4fd9eb2ddd0c5bfc2c7eeb63c85b2"
+INTEGRATION_SHA="e41a2cb315a49147cff8f230010fa3598b959591"
 ADVANCED_MERGED={
     19:("fix/realtime-inbox-notification-latency",
         "020c525703480ecfde8d93860cadfcd6a77ae158",
@@ -19,6 +19,16 @@ ADVANCED_MERGED={
         "40f35b02db81d66b642081b0f2553418686f9387"),
 }
 SUPERSEDED={
+    # Reviewed successors #117, #119, #123, #124, #130, #176 and #182.
+    127:("compat/creatorhub-v0.13.0","6a503cd861e816eabb5ff801415c8bd360e3670e"),
+    118:("feature/dm-task-diagnostics","0689146a21414be6dac851ec8f4b3c7b4b723c81"),
+    112:("fix/comment-collection-coverage","fecb6c2abc321a0a0ed2830ab1a7980ee08d2f46"),
+    114:("fix/comment-coverage-rebase","f7357194adb354eefba29cf9d1ad5733943b909c"),
+    121:("fix/comment-notice-dedup-latency","710bce230c516c4cc3418cab3485de27c84a5c9e"),
+    122:("fix/manual-dm-reply-receipts","ff5315a2d751f4e660399c8d6ea8abc6e82f8afb"),
+    173:("fix/native-notification-count-and-source-state","e42bdb9e87b8d346e2575b405cd53dcba7f608c5"),
+    180:("fix/report-work-details-page-size","1fdf5ce81ed1cd91ee0b9fa741ee602704c69904"),
+    179:("fix/xhs-observed-traffic-overview","2d9b87ab5f0050814bd2c5d4b8943031ff2dadb0"),
     # #9 and #153 are covered by #159; #149 is covered by #151.
     9:("feat/inbox-historical-contacts","41b5a7724abdc780a57eb5f2fa149192e50118a3"),
     149:("feat/xhs-passive-notification-counts","8ad7de5ce0c31e3b73c31ccd6ccfbdcccdaa09d0"),

@@ -527,7 +527,7 @@ def transform_push_list(raw, original_sha, edits, relative):
 
 # Separate native maintenance from the long-running general monitor loop.
 MONITOR_PATH = "app/engine/monitor.py"
-MONITOR_SHA = "19d7ab292acf8223617b5160eb8282c87daa0994"
+MONITOR_SHA = "9ab4681926c03e008c8418fea2af80756cf279bd"
 MONITOR_EDITS = [
   [
     "        self._task: Optional[asyncio.Task] = None\n",

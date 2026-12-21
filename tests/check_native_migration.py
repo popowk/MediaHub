@@ -9,10 +9,6 @@ import tempfile
 from mediahub import catalog
 from mediahub.upstream import sync
 import bootstrap
-from mediahub.xhs_stats_patch import transform as transform_stats
-from mediahub.xhs_realtime_patch import transform_monitor
-from mediahub.douyin_realtime_patch import transform as transform_douyin
-
 INIT = """
 import sys
 from datetime import datetime
@@ -52,25 +48,11 @@ def run_schema(root, db, mode):
                    cwd=root.resolve(), check=True, timeout=90)
 
 def check_previous_patches(old):
-    # Actual previous upstream blobs, both pristine and locally repaired.
-    files={"app/api/messages.py","app/engine/monitor.py","app/engine/im_receiver.py",*bootstrap.PREVIOUS_STATS_SHA}
-    for relative in files:
+    for relative, hashes in bootstrap.MIGRATION_BLOBS.items():
         raw=(old/relative).read_bytes()
+        assert bootstrap.blob_sha(raw)==hashes[0],relative
         assert bootstrap.migration_patch_status(relative,raw),relative
-        if relative=="app/api/messages.py":
-            patched=raw.replace(bootstrap.DM_SCOPE_OLD,bootstrap.DM_SCOPE_NEW,1)
-            assert patched!=raw,relative
-        elif relative=="app/engine/monitor.py":
-            patched,status=transform_monitor(raw,expected=bootstrap.PREVIOUS_MONITOR_SHA)
-            assert status=="applied",relative
-        elif relative=="app/engine/im_receiver.py":
-            patched,status=transform_douyin(raw,expected=bootstrap.PREVIOUS_DOUYIN_SHA)
-            assert status=="applied",relative
-        else:
-            patched,status=transform_stats(relative,raw,expected=bootstrap.PREVIOUS_STATS_SHA[relative])
-            assert status=="applied",relative
-        assert bootstrap.migration_patch_status(relative,patched),relative
-        assert not bootstrap.migration_patch_status(relative,patched+b"\n# unknown local edit\n"),relative
+        assert not bootstrap.migration_patch_status(relative,raw+b"\n# local edit\n"),relative
 
 
 def main(old, new):

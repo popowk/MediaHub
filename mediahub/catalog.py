@@ -134,6 +134,9 @@ def upstream_error_reason(exc):
                 # Preserve only known failure categories, never the raw suffix.
                 reason=value[len("抓评论失败:"):]
                 for prefixes,label in (
+                    (("douyin_api_comments:api_missing_cookie",),"抖音评论接口缺少登录信息"),
+                    (("douyin_api_comments:verification_required","douyin_api_comments:risk_"),"抖音评论接口需要验证或处于冷却期"),
+                    (("douyin_api_comments:",),"抖音评论接口读取失败"),
                     (("未拦截到评论响应",),"未捕获评论接口响应"),
                     (("视频号评论作品归属未确认",),"视频号评论作品归属未确认"),
                     (("视频号评论管理页复查：有带作品标识的候选，未确认目标入口",),"视频号管理页有作品候选，未确认目标入口"),

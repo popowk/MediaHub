@@ -18,21 +18,23 @@ from mediahub.source_patch import blob_sha, source_file, replace_source
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = ROOT / ".upstream" / "creatorhub"
 SOURCE = "https://github.com/3441293738/creatorhub.git"
-# CreatorHub v0.13.0: exact commit behind the annotated release tag.
-REVISION = "0d8441e22a23be1274afbbefdaadd40221761fb3"
-PREVIOUS_REVISION = "32b03213f783374133927a4d0da178322f6ad36e"
-PREVIOUS_DM_SHA = "2bb3a4ea8434a1f6ef397b2e0b0e90cc8d816ca6"
-DM_SCOPE_ORIGINAL_SHA = "268a65d0b0c56292ec54999a9cc6e1aca548345f"
-PREVIOUS_STATS_SHA = {
-    "app/browser/xhs_fetcher.py": "f965b23f242510862f55490eada68e68494ff726",
-    "app/platforms/xhs/extract.py": "cc246de24bdd437e4b8a29716d250c9d49c5f537",
-    "app/services/account_profiles.py": "67cd8a5660e40c9168827c8d2d54bd5a61969ce2",
-    "app/engine/health_probes.py": "111dd88600066b0ad31cfe3c7ee36d02a642542a",
-    "app/api/account_works.py": "e8979c70a434e53248897361e997320bc2b2d463",
-    "app/browser/ks_fetcher.py": "c9c9a15645e5877f945b615dd2b5c2350dd5a25f"
+# CreatorHub v0.14.1 annotated release.
+REVISION = "dc56a6b7226d52cdfe0a86236d263d9863664085"
+PREVIOUS_REVISION = "0d8441e22a23be1274afbbefdaadd40221761fb3"
+PREVIOUS_DM_SHA = DM_SCOPE_ORIGINAL_SHA = "268a65d0b0c56292ec54999a9cc6e1aca548345f"
+# Reviewed pristine and MediaHub-patched v0.13.0 files changed upstream.
+MIGRATION_BLOBS = {
+    'app/browser/xhs_fetcher.py': ('dadc0345bca8666d0b9892fd07cfc82ad6746d53', '537675afe437aac1087a39c66026d516738aa5f3'),
+    'app/platforms/xhs/extract.py': ('8988bf908b52aebde81e3ddc7de307c12a406023', 'aafdd0e5ef6be04356209e1ddb8e6bd7d2bd420c'),
+    'app/platforms/xhs/creator_api.py': ('bf38e35fdb6aef0df5b6e830cb007f9825f1d45a', '72a9899d385a09db110f6a513c21bbec187ad33e'),
+    'app/services/account_profiles.py': ('530d86cd825bbad44eef4605c3de4038f8161b0e', '52cd237fa2e8df193f43cf6f73eaa0a59d9557da'),
+    'app/engine/health_probes.py': ('18f00eba4e6721874bd72a519014756fbb729210', 'd96e5119559d5b38d951380f84092b1ffc438f00'),
+    'app/engine/work_sync.py': ('c25446fad2df079c5f9f0ad866d4b1ec44db68b0', '2aa55f0727f13ab5dd70dbd84128e95513711493'),
+    'app/browser/manager.py': ('e4e068395993d2f29009dd953f7420b2a59b3d07', 'fe88ff6d28d014c45eca6a73be5b38c3a716c681'),
+    'app/api/account_browser.py': ('15a4b16c6fad9a679bb7daaaa9496937eed8cf38', '39c367d667586198e89a5b8f29ae1b7f9635e8f0'),
+    'app/engine/monitor.py': ('19d7ab292acf8223617b5160eb8282c87daa0994', '57c41f64422dbab621d82d78ffeee919980c90a6'),
+    'app/windowing.py': ('603ce0b77144d17e09b6b3d21ae50d5681b48bd2', '8656ecaaf93ebcfec06c36f0677d065a33e3c922'),
 }
-PREVIOUS_MONITOR_SHA = "b0bde1c1075fefb666996557c1d1b03ef13b76df"
-PREVIOUS_DOUYIN_SHA = "a06cbfb39ce2bf2f72d84b2f4205f4d8408c9625"
 DM_SCOPE_OLD = b"    async def _fetch_conversations():\n        nonlocal source\n"
 DM_SCOPE_NEW = b"    async def _fetch_conversations():\n        nonlocal source, effective_mode\n"
 DM_HISTORY_OLD = (b'        if msgs and platform != "xhs":\n'
@@ -212,16 +214,7 @@ def migration_patch_status(relative, raw):
     """Recognize only the previous release's original or known patched blobs."""
     if relative=="app/api/messages.py":
         return blob_sha(canonical_dm_source(raw))==PREVIOUS_DM_SHA
-    if relative in PREVIOUS_STATS_SHA:
-        from mediahub.xhs_stats_patch import transform
-        return transform(relative,raw,expected=PREVIOUS_STATS_SHA[relative])[1] in ("applied","already_fixed")
-    if relative=="app/engine/monitor.py":
-        from mediahub.xhs_realtime_patch import transform_monitor
-        return transform_monitor(raw,expected=PREVIOUS_MONITOR_SHA)[1] in ("applied","already_fixed")
-    if relative=="app/engine/im_receiver.py":
-        from mediahub.douyin_realtime_patch import transform
-        return transform(raw,expected=PREVIOUS_DOUYIN_SHA)[1] in ("applied","already_fixed")
-    return False
+    return blob_sha(raw.replace(b"\r\n",b"\n")) in MIGRATION_BLOBS.get(relative,())
 
 
 def upgrade_source(source):
@@ -234,7 +227,7 @@ def upgrade_source(source):
     # Restore only recognized MediaHub modifications in upstream files that
     # actually change. Unchanged patches survive checkout byte-for-byte.
     changed=set(git("diff","--name-only","HEAD",REVISION,cwd=source,capture=True).splitlines())
-    patched={"app/api/messages.py","app/engine/monitor.py","app/engine/im_receiver.py",*PREVIOUS_STATS_SHA}
+    patched={"app/api/messages.py",*MIGRATION_BLOBS}
     originals={}
     for relative in sorted(changed & patched):
         target=source_file(source,relative)
@@ -317,7 +310,7 @@ def repair_dm_stream_limit(source: Path) -> str:
 def repair_dm_nickname(source: Path) -> str:
     return repair_current_dm(source, current_dm_edits()[-2:])
 
-MAC_WINDOWING_SHA="603ce0b77144d17e09b6b3d21ae50d5681b48bd2"
+MAC_WINDOWING_SHA="86cb293d9bad8f5f29c7678ed8087a4f6fb5eca3"
 MAC_WINDOWING_SUFFIX=b"""
 # MediaHub: restore the prior application after background browser launch on macOS.
 if sys.platform == "darwin":

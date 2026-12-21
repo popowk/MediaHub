@@ -1,4 +1,4 @@
-"""Apply exact reply support only to the three verified CreatorHub v0.13.0 files."""
+"""Apply exact reply support only to the three verified CreatorHub v0.14.1 files."""
 from .source_patch import source_file,transform_staged,replace_source
 
 API="app/api/comment_rules.py"

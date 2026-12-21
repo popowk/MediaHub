@@ -21,12 +21,12 @@ function styleMessageRow(row,fields){
 }
 async function commentsLoad(){
  if(commentsPending||commentsBusy)return;
- const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,offset=commentOffset,seq=++commentsGeneration;
+ const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,search=$("comment-search").value,offset=commentOffset,seq=++commentsGeneration;
  commentsPending=true;
- const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&offset===commentOffset;
+ const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&search===$("comment-search").value&&offset===commentOffset;
  try{
   if(!networkConfigurable){$("comment-status").textContent="仅本机可管理评论通知";return;}
-  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,offset:String(offset)}));
+  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,search,offset:String(offset)}));
   if(seq!==commentsGeneration||!current())return;
   const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
@@ -34,13 +34,25 @@ async function commentsLoad(){
   $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
   const box=$("comment-rows"),works=$("comment-works");box.replaceChildren();works.replaceChildren();
   const rows=data.comments||[];
+  const items=rows.filter(c=>c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
+  $("comment-handle-page").disabled=!items.length;
+  $("comment-handle-page").onclick=()=>{
+   if(!current()||commentsPending||commentsBusy||!confirm("将本页 "+items.length+" 条未处理评论标记为已处理？"))return;
+   commentReview("handle-page",{items});
+  };
   if(!rows.length&&offset>0){commentOffset=Math.max(0,offset-200);return;}
   $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
   $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
   for(const c of rows){
-   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
+   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
    styleMessageRow(row,["content","author","account","work","time","status-cell","actions"]);
-   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);row.lastElementChild.append(reply,mark);
+   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin)row.lastElementChild.append(reply);
+   row.lastElementChild.append(mark);
+   if(c.deleted_origin!=="platform"){
+    const review=el("button",c.deleted_origin?"撤销删除标记":"标为已删除");
+    review.type="button";review.onclick=()=>{if(c.deleted_origin||confirm("已在平台核实评论删除？仅更改本地标记。"))commentReview("deleted",{work_id:c.work_id,comment_id:c.comment_id,deleted:!c.deleted_origin});};
+    row.lastElementChild.append(review);
+   }
   }
   if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
   for(const w of data.works||[]){
@@ -138,6 +150,15 @@ $("comment-draft-done").onclick=async()=>{
  catch(e){$("comment-draft-status").textContent="更新状态失败："+e.message;}
  finally{commentDraftControls(false);}
 };
+let commentSearchTimer;
+$("comment-search").oninput=()=>{clearTimeout(commentSearchTimer);commentOffset=0;commentSearchTimer=setTimeout(commentsLoad,250);};
+async function commentReview(action,data){
+ if(commentsBusy)return;
+ commentsBusy=true;let error="";
+ try{await postJSON("/api/comment-inbox/"+action,data);}
+ catch(e){error=e.message;}
+ finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
+}
 async function commentMark(c,handled){
  if(commentsBusy)return;commentsBusy=true;let error="";
  try{await postJSON("/api/comment-inbox/mark",{work_id:c.work_id,comment_id:c.comment_id,handled});}
@@ -343,13 +364,13 @@ async function interactionLoad(){
   if(signature!==interactionRowsSignature){
   interactionRowsSignature=signature;body.replaceChildren();
   for(const x of data.rows||[]){
-   const line=tr(body,[(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+   const line=tr(body,[(x.deleted_origin?"已删除 · ":"")+(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
    const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);check.setAttribute("aria-label","选择互动消息 "+(x.actor||x.title||""));check.disabled=!x.event_id;check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
    if(x.event_id){line.firstElementChild.prepend(check,document.createTextNode(" "));}
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
    button.onclick=async()=>{if(interactionMarkPending)return;interactionMarkPending=true;button.disabled=true;interactionRevision++;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});}catch(e){$("interaction-status").textContent="处理失败："+e.message;}finally{interactionMarkPending=false;button.disabled=false;interactionRevision++;interactionLoad();}};
    td.append(button);
-   if(x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
+   if(!x.deleted_origin&&x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
     const reply=el("button","回复草稿");reply.type="button";reply.onclick=()=>openCommentDraft(x);td.append(reply);
    }
    line.append(td);

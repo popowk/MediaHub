@@ -69,7 +69,7 @@ class BranchCleanupTest(unittest.TestCase):
     def test_superseded_allowlist_contains_full_commit_hashes(self):
         for number,(name,sha) in cleanup.SUPERSEDED.items():
             with self.subTest(pr=number):
-                self.assertTrue(name.startswith(cleanup.PREFIXES))
+                self.assertTrue(name.startswith(cleanup.CLEANUP_PREFIXES))
                 self.assertRegex(sha,r"^[0-9a-f]{40}$")
         self.assertEqual(cleanup.SUPERSEDED[37],
                          ("fix/resume-interrupted-update-download",
@@ -77,7 +77,7 @@ class BranchCleanupTest(unittest.TestCase):
 
     def test_followup_integration_allowlist_is_exact(self):
         self.assertEqual(cleanup.INTEGRATION_SHA,
-                         "14d0298651e4fd9eb2ddd0c5bfc2c7eeb63c85b2")
+                         "e41a2cb315a49147cff8f230010fa3598b959591")
         self.assertEqual(cleanup.SUPERSEDED[39],
                          ("fix/xhs-status-request-scope",
                           "567076dea068ce9828178676952d9a512d09027d"))

@@ -732,7 +732,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response({"error":"评论通知仅限本机访问"},403)
                     else:
                         q=parse_qs(parts.query)
-                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0],q.get("status",[""])[0],int(q.get("offset",["0"])[0])))
+                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0],q.get("status",[""])[0],int(q.get("offset",["0"])[0]),q.get("search",[""])[0]))
                 elif parts.path.startswith("/api/catalog/"):
                     q = parse_qs(parts.query)
                     def param(key, default=""):
@@ -982,7 +982,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"作品评论","保存评论通知设置")
                     self.response({"error":error_text(detail)},500)
                 return
-            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark","/api/comment-inbox/draft","/api/comment-inbox/send"):
+            if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark","/api/comment-inbox/deleted","/api/comment-inbox/handle-page","/api/comment-inbox/draft","/api/comment-inbox/send"):
                 if access.lan:
                     self.response({"error":"评论通知仅限本机访问"},403)
                     return
@@ -993,6 +993,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         raise ValueError("无效请求")
                     if parts.path.endswith("/configure"):
                         result=workbench.comment_inbox.configure(data.get("enabled"))
+                    elif parts.path.endswith("/deleted"):
+                        result=workbench.comment_inbox.review_deleted(workbench.source,data.get("work_id"),data.get("comment_id"),data.get("deleted"))
+                    elif parts.path.endswith("/handle-page"):
+                        result=workbench.comment_inbox.handle_page(workbench.source,data.get("items"))
                     elif parts.path.endswith("/mark"):
                         result=workbench.comment_inbox.mark(workbench.source,data.get("work_id"),data.get("comment_id"),data.get("handled"))
                     elif parts.path.endswith("/draft"):

@@ -15,108 +15,11 @@ log = logging.getLogger("mediahub.xhs_stats_patch")
 
 PATCHES = {
     "app/browser/xhs_fetcher.py": (
-        "dadc0345bca8666d0b9892fd07cfc82ad6746d53",
-        (
-            ('''                            "fans_count", "fansCount", "note_count", "noteCount"):''',
-             '''                            "fans_count", "fansCount", "fansNum", "fans",
-                            "followerCount", "follower_count", "note_count",
-                            "noteCount", "notesCount", "notes", "publishNoteCount"):'''),
-            ('''        "images": str(creator_data.get("avatar") or creator_data.get("head_img") or ""),
-        "ok": 1,''',
-             '''        "images": str(creator_data.get("avatar") or creator_data.get("head_img") or ""),
-        "follower_count": (creator_data.get("fansCount") or creator_data.get("fans_count")
-                           or creator_data.get("fansNum") or creator_data.get("fans")
-                           or creator_data.get("followerCount") or creator_data.get("follower_count") or ""),
-        "note_count": (creator_data.get("noteCount") or creator_data.get("note_count")
-                       or creator_data.get("notesCount") or creator_data.get("notes")
-                       or creator_data.get("publishNoteCount") or ""),
-        "ok": 1,'''),
-        ),
-    ),
-    "app/platforms/xhs/extract.py": (
-        "8988bf908b52aebde81e3ddc7de307c12a406023",
-        (
-            ('''    fans = _num(_first(u, "fans", "follower_count", default=0)) or \\
-        _interaction(u, "fans", "follower")
-    notes = _num(_first(u, "notes", "note_count", "ndiscovery", default=0)) or \\
-        _interaction(u, "notes", "note")''',
-             '''    fans = _num(_first(u, "fans", "follower_count", "fans_count", "fansCount",
-                         "fansNum", "followerCount", default=0)) or \\
-        _interaction(u, "fans", "follower")
-    notes = _num(_first(u, "notes", "note_count", "noteCount", "notesCount",
-                          "publishNoteCount", "aweme_count", "ndiscovery", default=0)) or \\
-        _interaction(u, "notes", "note")'''),
-        ),
-    ),
-    "app/platforms/xhs/creator_api.py": (
-        "bf38e35fdb6aef0df5b6e830cb007f9825f1d45a",
-        (
-            ('''        "follower_count": _cnum(f("fansCount", "fans", "fansNum", "followerCount")),
-        "aweme_count": _cnum(f("noteCount", "notesCount", "notes", "publishNoteCount")),''',
-             '''        "follower_count": _cnum(f("fansCount", "fans_count", "fans", "fansNum", "followerCount", "follower_count")),
-        "aweme_count": _cnum(f("noteCount", "note_count", "notesCount", "notes", "publishNoteCount", "aweme_count")),'''),
-        ),
-    ),
-    "app/services/account_profiles.py": (
-        "530d86cd825bbad44eef4605c3de4038f8161b0e",
-        (
-            ('''        if prof and (prof.get("nickname") or prof.get("douyin_id")):
-            with get_session() as s:
-                acc = s.get(DouyinAccount, account_id)
-                if not acc or acc.login_revision != expected_revision:
-                    return _done("deferred", stale)
-                now_utc = datetime.utcnow()
-                if prof.get("nickname"):
-                    acc.nickname = prof["nickname"]
-                acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                acc.avatar = prof.get("avatar") or acc.avatar
-                acc.follower_count = prof.get("follower_count") or acc.follower_count
-                acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                acc.status = "active"
-                acc.last_active_at = now_utc
-                acc.last_keepalive_at = now_utc
-                acc.keepalive_note = "小红书创作者登录态有效"
-                acc.xhs_creator_expired = False
-                s.add(acc); s.commit()
-            return _done("ok")''',
-             '''        if prof and (prof.get("nickname") or prof.get("douyin_id")
-                     or prof.get("follower_count") or prof.get("aweme_count")):
-            with get_session() as s:
-                acc = s.get(DouyinAccount, account_id)
-                if not acc or acc.login_revision != expected_revision:
-                    return _done("deferred", stale)
-                now_utc = datetime.utcnow()
-                if prof.get("nickname"):
-                    acc.nickname = prof["nickname"]
-                acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                acc.avatar = prof.get("avatar") or acc.avatar
-                acc.follower_count = prof.get("follower_count") or acc.follower_count
-                acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                acc.status = "active"
-                acc.last_active_at = now_utc
-                acc.last_keepalive_at = now_utc
-                acc.keepalive_note = "小红书创作者登录态有效"
-                acc.xhs_creator_expired = False
-                s.add(acc)
-                if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
-                    day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
-                    snap = s.exec(select(AccountStatSnapshot).where(
-                        AccountStatSnapshot.account_id == account_id,
-                        AccountStatSnapshot.date == day,
-                    )).first()
-                    if not snap:
-                        snap = AccountStatSnapshot(platform="xhs", account_id=account_id, date=day)
-                    snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
-                    snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
-                    s.add(snap)
-                s.commit()
-            return _done("ok")'''),
-        ),
+        "5d9532a68448c520ddb1a5818c26afc642848db1",
+        (),
     ),
     "app/engine/health_probes.py": (
-        "18f00eba4e6721874bd72a519014756fbb729210",
+        "78864a4e5c8773f84bd99daaf2274c7659f96652",
         (
             ('''            if items:
                 snap.total_like = sum((w.get("like_count") or 0) for w in items)
@@ -233,12 +136,6 @@ RECOVERY_EDITS = {
       "                from mediahub.xhs_stats_patch import note_id\n                for x in arr:\n                    nid = note_id(x)\n                    if nid:\n                        collected[nid] = x\n                api_seen.append(f\"{url.split('?')[0].split('xiaohongshu.com')[-1]} n={len(arr)}\")\n                if collected:\n                    break"
     ]
   ],
-  "app/services/account_profiles.py": [
-  [
-    "                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)\n                    if u and await _sync_browser_state(",
-    "                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)\n                    if u and not err and creator_state and not parse_xhs_self_user(u).get(\"follower_count\"):\n                        from mediahub.xhs_stats_patch import merge_creator_profile_counts\n                        creator_u, creator_err = await fetch_xhs_creator_profile(app_runtime.browser, identity)\n                        if creator_u and not creator_err:\n                            u = merge_creator_profile_counts(u, creator_u)\n                    if u and await _sync_browser_state("
-  ]
-],
   "app/api/account_works.py": [
     [
       "        if platform == \"xhs\" and items and xhs_creator_login and identity is not None:",
@@ -279,32 +176,6 @@ NATIVE_EDITS = {
       "                await responses.wait(\n                    10000, on_response, ready=lambda: bool(collected))\n                if collected:\n                    break\n                await _scroll_collection(mgr, page, collected, 4)\n                if collected:\n                    break",
       "                await responses.wait(\n                    10000, on_response, ready=lambda: bool(collected))\n                if not collected:\n                    await _scroll_collection(mgr, page, collected, 4)\n                if collected:\n                    # Follow the native UI pagination only, with a bounded page budget.\n                    from mediahub.xhs_stats_patch import collect_creator_pages\n                    await collect_creator_pages(page, responses, on_response, collected)\n                    break"
     ],
-    [
-      "            \"/api/galaxy/creator/home/personal_info\",\n            \"/api/galaxy/creator/note/user/posted\",\n        )):\n            return",
-      "            \"/api/galaxy/creator/home/personal_info\",\n        )):\n            return"
-    ],
-    [
-      "            if isinstance(data, dict):\n                for key in (\"user_id\", \"userId\", \"red_id\", \"redId\", \"nickname\",",
-      "            if isinstance(data, dict):\n                from mediahub.xhs_stats_patch import flatten_creator_profile\n                data = flatten_creator_profile(data)\n                for key in (\"user_id\", \"userId\", \"red_id\", \"redId\", \"nickname\","
-    ],
-    [
-      "                            \"nick_name\", \"nickName\", \"name\", \"avatar\", \"head_img\",",
-      "                            \"nick_name\", \"nickName\", \"name\", \"userName\", \"avatar\", \"head_img\", \"userImage\","
-    ],
-    [
-      "            or creator_data.get(\"name\")\n            or \"\"",
-      "            or creator_data.get(\"name\")\n            or creator_data.get(\"userName\")\n            or \"\""
-    ],
-    [
-      "        \"images\": str(creator_data.get(\"avatar\") or creator_data.get(\"head_img\") or \"\"),",
-      "        \"images\": str(creator_data.get(\"avatar\") or creator_data.get(\"head_img\") or creator_data.get(\"userImage\") or \"\"),"
-    ]
-  ],
-  "app/platforms/xhs/extract.py": [
-    [
-      "                          \"publishNoteCount\", \"aweme_count\", \"ndiscovery\", default=0)) or \\\n        _interaction(u, \"notes\", \"note\")\n    return {",
-      "                          \"publishNoteCount\", \"aweme_count\", \"ndiscovery\", default=0)) or \\\n        _interaction(u, \"notes\", \"note\")\n    from mediahub.xhs_stats_patch import profile_counts\n    counts = profile_counts(u)\n    fans = counts.get(\"follower_count\", fans)\n    notes = counts.get(\"aweme_count\", notes)\n    return {"
-    ]
   ],
   "app/engine/health_probes.py": [
     [
@@ -422,7 +293,7 @@ DETAIL_CREATOR_EDITS = {
 
 
 # Own-work collection repair for the exact pinned CreatorHub revision.
-PATCHES["app/engine/work_sync.py"] = ("c25446fad2df079c5f9f0ad866d4b1ec44db68b0", (
+PATCHES["app/engine/work_sync.py"] = ("debe1544480ae75507faca3de011b3a1e72e6b5a", (
     ("                if not cli_used and (mode == \"browser\" or (mode == \"hybrid\" and api_error)):",
      "                if mode == \"browser\" or (mode == \"hybrid\" and api_error):"),
     ("                if not cli_used:\n                    fresh = [c for c in (parse_comment(rc) for rc in raw)\n                             if c and c[\"comment_id\"] not in known]",
@@ -474,57 +345,6 @@ OWN_COMMENT_EDITS = {
                 "configured_mode": configured_mode, "partial": partial}'''),
     ),
 }
-
-# Keep the exact v0.12 profile replacement for safe migration recognition.
-PREVIOUS_PROFILE_SHA = "67cd8a5660e40c9168827c8d2d54bd5a61969ce2"
-PREVIOUS_PROFILE_EDITS = (('''        if prof and (prof.get("nickname") or prof.get("douyin_id")):
-            with get_session() as s:
-                acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    if prof.get("nickname"):
-                        acc.nickname = prof["nickname"]
-                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                    acc.avatar = prof.get("avatar") or acc.avatar
-                    acc.follower_count = prof.get("follower_count") or acc.follower_count
-                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者登录态有效"
-                    s.add(acc); s.commit()
-            return _done("ok")''', '''        if prof and (prof.get("nickname") or prof.get("douyin_id")
-                     or prof.get("follower_count") or prof.get("aweme_count")):
-            with get_session() as s:
-                acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    if prof.get("nickname"):
-                        acc.nickname = prof["nickname"]
-                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                    acc.avatar = prof.get("avatar") or acc.avatar
-                    acc.follower_count = prof.get("follower_count") or acc.follower_count
-                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者登录态有效"
-                    s.add(acc)
-                    if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
-                        day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
-                        snap = s.exec(select(AccountStatSnapshot).where(
-                            AccountStatSnapshot.account_id == account_id,
-                            AccountStatSnapshot.date == day,
-                        )).first()
-                        if not snap:
-                            snap = AccountStatSnapshot(platform="xhs", account_id=account_id, date=day)
-                        snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
-                        snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
-                        s.add(snap)
-                    s.commit()
-            return _done("ok")'''),)
 
 # Native detail responses can arrive during ordinary creator-center loading.
 # Retain only verified details for notes already present in the own-work list.
@@ -593,7 +413,7 @@ MANAGER_TRAFFIC_EDITS = {
 }
 
 def all_edits(relative, expected=None):
-    base = PREVIOUS_PROFILE_EDITS if relative=="app/services/account_profiles.py" and expected==PREVIOUS_PROFILE_SHA else PATCHES[relative][1]
+    base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
     return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ()))
 

@@ -43,6 +43,9 @@ class CommentInbox:
         self.next_tick=0.0
         self.running=False
         with closing(self.connect()) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_deleted(
+                platform TEXT,account_id INTEGER,item_id TEXT,comment_id TEXT,origin TEXT,
+                PRIMARY KEY(platform,account_id,item_id,comment_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS comment_inbox_scan(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
                 due REAL NOT NULL,seen_count INTEGER,state TEXT NOT NULL,
@@ -85,7 +88,7 @@ class CommentInbox:
         with self.worker_lock:
             if self.running or wb.stop_event.is_set() or time.monotonic()<self.next_tick:
                 return
-            self.next_tick=time.monotonic()+300
+            self.next_tick=time.monotonic()+30
             if not self.enabled():
                 return
             self.running=True
@@ -101,8 +104,15 @@ class CommentInbox:
         try:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
-            candidate=self.next_work(wb.source,time.time())
+            now=time.time()
+            candidate=self.next_work(wb.source,now,rotate=True)
             if candidate and not wb.stop_event.is_set() and self.enabled():
+                # Persist account admission before dispatch. Separate accounts
+                # can progress while this one waits for its five-minute slot.
+                with closing(self.connect()) as db,db:
+                    db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                               "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
+                               (candidate["platform"],candidate["account_id"],now+300))
                 self.sync(wb,candidate["work_id"])
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
@@ -115,7 +125,7 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
-    def next_work(self,source,now):
+    def next_work(self,source,now,*,rotate=False):
         """Select from the full local catalog, not the 200 rows displayed in UI."""
         source=Path(source).resolve()
         if not source.is_file():
@@ -140,13 +150,14 @@ class CommentInbox:
                   AND (s.state IS NULL OR s.state<>'collected'
                        OR s.seen_count<>w.comment_count
                        OR (w.create_time>=? AND s.due<=?))
-                ORDER BY CASE
+                ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
+                    WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now,now,now-7*86400,now-6*3600,now-7*86400)).fetchone()
+                ("","",now,now,now-7*86400,now-6*3600,rotate,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -155,9 +166,12 @@ class CommentInbox:
             raise ValueError("不支持的评论平台")
         return (platform,platform)
 
-    def list(self,source,platform="",account="",status="",offset=0):
+    def list(self,source,platform="",account="",status="",offset=0,search=""):
+        if not isinstance(search,str) or len(search)>150:
+            raise ValueError("搜索关键词过长")
+        search=search.strip()
         scope=self.scope(platform)
-        if status not in ("","pending","handled","history","draft") or type(offset) is not int or not 0<=offset<=1000000:
+        if status not in ("","pending","handled","history","draft","deleted","root","reply") or type(offset) is not int or not 0<=offset<=1000000:
             raise ValueError("无效评论筛选或分页")
         if not isinstance(account,str) or (account and (not account.isascii() or not account.isdigit() or len(account)>18 or int(account)<=0)):
             raise ValueError("无效账号")
@@ -184,6 +198,7 @@ class CommentInbox:
                 # so old pending comments are not hidden by recent history.
                 comments=[dict(row) for row in db.execute("""WITH ranked AS (
                     SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
+                    z.origin AS deleted_origin,
                     CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
                          WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
                          ELSE 'history' END AS status,
@@ -191,13 +206,20 @@ class CommentInbox:
                     ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
                                        ORDER BY c.create_time DESC,c.id DESC) AS rn
                     FROM ("""+work_sql+""") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                    LEFT JOIN mh.comment_deleted z ON z.platform=w.platform AND z.account_id=w.account_id
+                        AND z.item_id=w.item_id AND z.comment_id=c.comment_id
                     LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
                         AND h.item_id=w.item_id AND h.comment_id=c.comment_id
                     LEFT JOIN mh.comment_reply_draft d ON d.platform=w.platform AND d.account_id=w.account_id
                         AND d.item_id=w.item_id AND d.comment_id=c.comment_id
                     WHERE c.comment_id<>'' AND c.create_time>0)
-                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=? OR (?='draft' AND has_draft=1 AND status<>'handled'))
-                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,status,status,status,offset))]
+                    SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=? OR (?='deleted' AND deleted_origin IS NOT NULL)
+                        OR (?='root' AND coalesce(reply_to,'') IN ('','0'))
+                        OR (?='reply' AND coalesce(reply_to,'') NOT IN ('','0'))
+                        OR (?='draft' AND has_draft=1 AND status<>'handled'))
+                    AND instr(lower(coalesce(text,'')||char(10)||coalesce(user_nickname,'')||char(10)||
+                        coalesce(title,'')||char(10)||comment_id),lower(?))>0
+                    ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,*([status]*6),search,offset))]
         has_more=len(comments)>200
         comments=comments[:200]
         for c in comments:
@@ -312,6 +334,9 @@ class CommentInbox:
         target=self.target(wb.source,work_id,comment_id)
         if not platform_id(target["platform"],target["item_id"]) or not platform_id(target["platform"],comment_id):
             raise ValueError("仅支持已核实评论 ID 的抖音或小红书自有作品")
+        with closing(self.connect()) as db:
+            if db.execute("SELECT 1 FROM comment_deleted WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",self.key(target)).fetchone():
+                raise ValueError("该评论已标记删除")
         if not wb.upstream_status.status().get("ready"):
             raise ValueError("CreatorHub 尚未就绪")
         # The upstream persists a receipt before writing. Repeating the same
@@ -329,6 +354,34 @@ class CommentInbox:
         with closing(self.connect()) as db,db:
             set_comment_handled(db,self.key(target),True,time.time())
         return {"status":"done","task_id":result["task_id"],"reply_id":result["reply_id"]}
+
+    def review_deleted(self,source,work_id,comment_id,deleted):
+        if type(deleted) is not bool:
+            raise ValueError("无效核对状态")
+        key=self.key(self.target(source,work_id,comment_id))
+        with closing(self.connect()) as db,db:
+            if deleted:
+                db.execute("INSERT OR IGNORE INTO comment_deleted VALUES(?,?,?,?,'manual')",key)
+            else:
+                db.execute("DELETE FROM comment_deleted WHERE platform=? AND account_id=? AND item_id=? AND comment_id=? AND origin='manual'",key)
+        return {"ok":True}
+
+    def handle_page(self,source,items):
+        if not isinstance(items,list) or not 1<=len(items)<=200:
+            raise ValueError("请选择本页评论")
+        keys=set()
+        for item in items:
+            if not isinstance(item,dict):
+                raise ValueError("无效评论")
+            key=self.key(self.target(source,item.get("work_id"),item.get("comment_id")))
+            if key!=self.key({k:item.get(k) for k in ("platform","account_id","item_id","comment_id")}):
+                raise ValueError("评论归属已变化")
+            keys.add(key)
+        with closing(self.connect()) as db,db:
+            stamp=time.time()
+            for key in keys:
+                set_comment_handled(db,key,True,stamp)
+        return {"handled":len(keys)}
 
     def mark(self,source,work_id,comment_id,handled):
         if type(handled) is not bool:
@@ -372,7 +425,7 @@ class CommentInbox:
             try:
                 result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
             except HTTPError as exc:
-                if w["platform"]=="shipinhao" and exc.code==400:
+                if w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
                     # Repeated failures across different works can indicate a
                     # shared browser or account fault. Pause only automatic
                     # comment selection for this account; leave DM scheduling
@@ -385,13 +438,17 @@ class CommentInbox:
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc
             state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
-            due=time.time()+(300 if state=="collected" else 3600)
+            from .native_gateway import safe_dm_defer_reason
+            metrics=result if isinstance(result,dict) else {}
+            defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
+            wait=300 if state=="collected" or defer_reason in ("kind_gap","operation_pacing") else 3600
+            retry=metrics.get("retry_after_seconds")
+            if state=="deferred" and type(retry) is int:
+                wait=max(wait,retry)
+            due=time.time()+wait
             with closing(self.connect()) as db,db:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
-            metrics=result if isinstance(result,dict) else {}
-            from .native_gateway import safe_dm_defer_reason
-            defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
             added=metrics.get("added")
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
