@@ -4,7 +4,7 @@ import time
 import threading
 from contextlib import closing
 from unittest.mock import patch
-from mediahub.interaction_probe import save_observation
+from mediahub.interaction_probe import douyin_events, save_observation
 from test_interaction_douyin_entry import seed
 from pathlib import Path
 import tempfile
@@ -53,8 +53,11 @@ def seed_messages(wb):
         """)
     wb.comment_inbox.configure(True)
     wb.interaction_probe.configure(True)
-    save_observation(wb.interaction_probe.path,"douyin",1,"notifications",200,"notice_list",1,
-                     [("101","likes",now,"测试访客","测试互动","互动正文","","","")])
+    notices=[{"nid":101,"nid_str":"101","type":5,"create_time":now,
+              "comment":{"comment":{"text":"测试互动","user":{"nickname":"测试访客"}}}},
+             {"nid":102,"nid_str":"102","type":400,"aweme_id":"77","create_time":now}]
+    save_observation(wb.interaction_probe.path,"douyin",1,"notifications",200,"notice_list_v2",2,
+                     douyin_events(notices))
 
 
 class SessionTest(unittest.TestCase):

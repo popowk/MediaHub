@@ -327,7 +327,7 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
                         await route.fulfill(json={"interactive_group":[]})
                     else:
                         await route.fulfill(json={"notice_list_v2":[{"nid":"99","create_time":int(time.time()),
-                            "comment_notice":{"comment":{"text":"测试评论","user":{"nickname":"客户"}}}}]})
+                            "comment":{"comment":{"text":"测试评论","user":{"nickname":"客户"}}}}]})
                 await ctx.route("**/*",fixture)
                 manual=await ctx.new_page()
                 for i in (2,4,6,2):
