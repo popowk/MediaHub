@@ -17,6 +17,20 @@ from test_lan_session import LanUpstream, TestLan, seed_messages
 from mediahub.network import verifier
 
 
+def wait_for_idle(page, predicate):
+    # Playwright's wait_for_function re-evaluates a string after the first
+    # animation frame. Pass a fixed function once so subsequent frames keep
+    # working under the workbench's CSP without enabling unsafe-eval.
+    page.evaluate("""async () => {
+        const idle = """+predicate+""";
+        const deadline = performance.now()+10000;
+        while(!idle()){
+            if(performance.now()>deadline)throw Error("workbench did not become idle");
+            await new Promise(requestAnimationFrame);
+        }
+    }""")
+
+
 def lan_smoke(browser, root):
     upstream=ThreadingHTTPServer(("127.0.0.1",0),LanUpstream)
     upstream.received=[]
@@ -608,7 +622,7 @@ def main():
                      throw Error("unchanged inbox snapshot re-rendered");}""")
                 # An XHS push for another account must not re-read the
                 # open Douyin thread or its outgoing reply status.
-                page.wait_for_function("()=>!inboxReading&&!inboxBusy&&!inboxUnreadPending")
+                wait_for_idle(page,"()=>!inboxReading&&!inboxBusy&&!inboxUnreadPending")
                 page.evaluate("""async()=>{const original=inboxCachedRefresh,calls=[];
                   inboxCachedRefresh=async opts=>{calls.push(opts);};
                   try{
@@ -843,7 +857,7 @@ def main():
                 expect(page.locator("#dm-history-count")).to_have_text("0 条")
                 expect(page.locator("#dm-health")).to_contain_text("待发送 0 条")
                 expect(page.locator("#dm-history thead th")).to_have_count(5)
-                page.wait_for_function("()=>!activePolls.has('dmLog')")
+                wait_for_idle(page,"()=>!activePolls.has('dmLog')")
                 page.evaluate("""async()=>{const row=document.querySelector("#dm-log tr");
                     await dmLog();
                     if(row!==document.querySelector("#dm-log tr"))throw Error("unchanged push history rebuilt");}""")
@@ -982,7 +996,7 @@ def main():
                 expect(page.locator("#interaction-page")).to_have_text("第1页 / 1页 · 1条")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url and "state=pending" in response.url):
                     page.locator("#interaction-state").select_option("pending")
-                page.wait_for_function("!interactionPending")
+                wait_for_idle(page,"()=>!interactionPending")
                 expect(page.locator("#interaction-status")).to_contain_text("待处理 1")
                 row=page.locator("#interaction-rows tr").first
                 # The 390px view must read as message cards, not isolated characters
@@ -995,7 +1009,7 @@ def main():
                 row.evaluate("(node)=>node.dataset.refreshProbe='retained'")
                 with page.expect_response(lambda response:"/api/interaction-inbox?" in response.url):
                     page.locator("#interaction-refresh").click()
-                page.wait_for_function("!interactionPending")
+                wait_for_idle(page,"()=>!interactionPending")
                 expect(row).to_have_attribute("data-refresh-probe","retained")
                 expect(page.locator("#interaction-select-page")).to_be_checked()
                 page.locator("#interaction-select-page").uncheck()
