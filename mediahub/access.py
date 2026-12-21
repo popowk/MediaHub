@@ -1,4 +1,4 @@
-"""Optional authenticated TLS access to the analytics service only."""
+"""Authenticated LAN access via HTTP sessions or legacy TLS credentials."""
 from __future__ import annotations
 
 import base64

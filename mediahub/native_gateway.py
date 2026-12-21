@@ -193,7 +193,10 @@ def _native_request(handler,wb,access):
     write=handler.command not in ("GET","HEAD")
     if not handler.allowed(write=write):
         return True
-    if access.lan and not access.native_lan:
+    # The workbench subscribes to this exact read-only endpoint independently
+    # of the optional embedded CreatorHub administration console.
+    dm_stream=handler.command=="GET" and parts.path==PREFIX+"/api/dm/stream"
+    if access.lan and not access.native_lan and not dm_stream:
         handler.response({"error":"局域网 CreatorHub 原版管理未启用"},403)
         return True
     if handler.headers.get("Sec-Fetch-Site") in ("cross-site","same-site"):
@@ -207,21 +210,6 @@ def _native_request(handler,wb,access):
             or any(ord(c)<32 or ord(c)==127 for c in decoded)
             or not (relative=="/" or relative in EXACT or relative.startswith(ROOTS))):
         gateway_error(handler,wb,decoded,404,"CreatorHub 子路径无效")
-        return True
-    # The original tool remains an administrator console; even when opted into
-    # LAN, operations that open a host-side browser/login window stay local.
-    # The read-only runtime catalog is needed by the original accounts UI.
-    # Retain the host-side operation restrictions, including encoded paths.
-    runtime_catalog=decoded=="/api/browser-runtimes" and handler.command in ("GET","HEAD")
-    # AdsPower replaces BitBrowser in CreatorHub v0.11. Its profile listing,
-    # imports, connection tests and configuration writes touch the host's
-    # browser environment. Keep only the sanitized config read available.
-    external_config=decoded=="/api/external-browsers/adspower/config" and handler.command in ("GET","HEAD")
-    if access.lan and (decoded.startswith(("/api/login/","/api/browser/"))
-                       or (decoded.startswith("/api/browser-runtimes") and not runtime_catalog)
-                       or (decoded.startswith("/api/external-browsers/") and not external_config)
-                       or re.match(r"^/api/accounts/[^/]+/(?:relogin|browser|browser-backend|open-browser)(?:/|$)",decoded)):
-        gateway_error(handler,wb,decoded,403,"此操作需要在运行 MediaHub 的电脑上进行")
         return True
     if handler.headers.get("Upgrade") or handler.headers.get("Transfer-Encoding"):
         handler.response({"error":"unsupported transport"},400)
@@ -238,7 +226,6 @@ def _native_request(handler,wb,access):
         gateway_error(handler,wb,decoded,503,"CreatorHub 后台尚未就绪，请返回 MediaHub 查看状态")
         return True
     target=f"127.0.0.1:{wb.upstream_port}"
-    dm_stream=handler.command=="GET" and decoded=="/api/dm/stream"
     # The native stream emits a heartbeat every 25 seconds. Recover a silent
     # connection without shortening ordinary API or write request timeouts.
     connection=http.client.HTTPConnection("127.0.0.1",wb.upstream_port,timeout=45 if dm_stream else 120)
@@ -392,6 +379,9 @@ def _native_request(handler,wb,access):
                     chunk=response.read1(65536)
                     if not chunk:
                         break
+                    # Logout, password changes or expiry must also stop open LAN subscriptions.
+                    if access.lan and mime=="text/event-stream" and not handler.lan_access_valid():
+                        return True
                     phase="downstream_body"
                     handler.wfile.write(chunk)
                     handler.wfile.flush()

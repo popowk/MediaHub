@@ -559,11 +559,17 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 return self.access_denied("invalid origin")
             return True
 
+        def lan_access_valid(self):
+            if getattr(self.server,"lan_retired",False):
+                return False
+            if sessions:
+                return sessions.valid(self.headers.get("Cookie"))
+            return access.authenticated(self.headers.get("Authorization"))
+
         def allowed(self,write=False):
             if not self.allowed_origin(write):
                 return False
-            valid=sessions.valid(self.headers.get("Cookie")) if sessions else access.authenticated(self.headers.get("Authorization"))
-            if not valid:
+            if not self.lan_access_valid():
                 if sessions and self.command=="GET" and urlsplit(self.path).path=="/":
                     self.response(PAGE.with_name("lan_login.html").read_bytes(),content_type="text/html; charset=utf-8")
                 else:
@@ -587,20 +593,14 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.send_header("Cache-Control","no-store")
                     self.end_headers()
                 elif parts.path == "/":
-                    self.response(render_page(lan=access.lan), content_type="text/html; charset=utf-8")
+                    self.response(render_page(), content_type="text/html; charset=utf-8")
                 elif parts.path == "/favicon.ico":
                     self.response(PAGE.with_name("app.ico").read_bytes(),content_type="image/x-icon")
                 elif parts.path == "/health":
                     self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/runtime":
-                    if access.lan:
-                        self.response({"error":"仅本机可检查运行进程"},403)
-                    else:
-                        self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
+                    self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
                 elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status","/api/inbox/aggregate","/api/inbox/contact-history"):
-                    if access.lan:
-                        self.response({"error":"私信工作区仅限本机访问"},403)
-                        return
                     try:
                         q=parse_qs(parts.query)
                         param=lambda key,default="":q.get(key,[default])[0]
@@ -638,58 +638,34 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         progress["elapsed"]=max(0,int(time.monotonic()-progress.pop("started")))
                     self.response(progress or {"stage":"idle","characters":0})
                 elif parts.path == "/api/inbox-xhs-realtime":
-                    if access.lan:
-                        self.response({"error":"仅本机可管理实时私信"},403)
-                    else:
-                        account=parse_qs(parts.query).get("account",[""])[0]
-                        self.response(xhs_realtime_status(workbench,int(account) if account else None))
+                    account=parse_qs(parts.query).get("account",[""])[0]
+                    self.response(xhs_realtime_status(workbench,int(account) if account else None))
                 elif parts.path == "/api/inbox-realtime":
-                    if access.lan:
-                        self.response({"error":"仅本机可管理实时私信"},403)
-                    else:
-                        self.response(workbench.inbox_realtime.public())
+                    self.response(workbench.inbox_realtime.public())
                 elif parts.path == "/api/inbox-sync":
-                    if access.lan:
-                        self.response({"error":"仅本机可管理私信同步"},403)
-                    else:
-                        self.response(workbench.inbox_sync.public())
+                    self.response(workbench.inbox_sync.public())
                 elif parts.path == "/api/http-diagnostics":
-                    if access.lan:
-                        self.response({"error":"仅本机可查看 HTTP 诊断"},403)
-                    else:
-                        self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats(),"transport":self.server.transport_summary()})
+                    self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats(),"transport":self.server.transport_summary()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
-                                   "network_configurable":not access.lan,"session_login":bool(sessions)})
+                                   "network_configurable":True,"session_login":bool(sessions)})
                 elif parts.path == "/api/network/interfaces":
-                    if access.lan:
-                        self.response({"error":"仅本机可查看网卡地址"},403)
-                    else:
-                        self.response({"interfaces":local_interfaces()})
+                    self.response({"interfaces":local_interfaces()})
                 elif parts.path == "/api/network":
-                    if access.lan:
-                        self.response({"error":"仅本机可管理网络设置"},403)
-                    else:
-                        self.response(workbench.network.public(self.server.server_address[1]))
+                    self.response(workbench.network.public(self.server.server_address[1]))
                 elif parts.path == "/api/maintenance":
                     backups=list_backups(workbench.destination.parent,limit=None)
                     self.response({"version": current_version(), "update": workbench.last_update,
                                    "update_preferences":workbench.update_preferences.read(),
-                                   "backups": backups[:100], "backup_total":len(backups), "can_delete_backups":not access.lan, "schedule": workbench.backup_schedule.read(),
-                                   "managed": bool(workbench.supervisor_token) and not access.lan,
+                                   "backups": backups[:100], "backup_total":len(backups), "can_delete_backups":True, "schedule": workbench.backup_schedule.read(),
+                                   "managed": bool(workbench.supervisor_token),
                                    "maintenance": workbench.handoff.status()})
                 elif parts.path in ("/api/logs", "/api/logs/export"):
                     q = parse_qs(parts.query)
                     mode=q.get("mode",["all"])[0]
-                    if access.lan and mode=="detail":
-                        self.response({"error":"详细日志仅限本机访问"},403)
-                        return
-                    if access.lan and mode=="all":
-                        mode="normal"
-                        q.pop("task", None)
                     lines = workbench.logs.read(q.get("q", [""])[0], q.get("level", [""])[0],
                                                 LOG_PAGE_MAX if parts.path.endswith("/export") else page_limit(q.get("limit",[""])[0]),mode=mode,task=q.get("task",[""])[0])
                     if parts.path.endswith("/export"):
@@ -699,47 +675,32 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             lines=["# Exporting MediaHub version: "+current_version(),
                                    "# Entries may include earlier versions. Runtime markers indicate actual startup versions.",*lines]
                         self.response("\n".join(lines).encode("utf-8"), content_type="text/plain; charset=utf-8", filename="mediahub-detail.log" if mode=="detail" else "mediahub.log")
-                    elif q.get("summary",[""])[0]=="1" and not access.lan:
+                    elif q.get("summary",[""])[0]=="1":
                         self.response({"lines":lines,"summary":log_issue_summary(lines)})
                     else:
                         self.response(lines)
                 elif parts.path == "/api/interaction-inbox":
-                    if access.lan:
-                        self.response({"error":"互动通知仅限本机访问"},403)
-                    else:
-                        q=parse_qs(parts.query)
-                        platform=q.get("platform",[""])[0]
-                        selected=q.get("account",[""])[0]
-                        result=workbench.interaction_probe.list(workbench.source,platform,selected,
-                            q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
-                            include_work_comments=q.get("include_work_comments",["1"])[0]!="0")
-                        if result["enabled"] and result["douyin_auto"]:
-                            for entry in result["douyin_sources"]:
-                                entry["automatic"]=workbench.douyin_auto.latest.get(entry["account_id"])
-                        result["xhs_passive_accounts"]=workbench.xhs_auto.passive_accounts(
-                            result["accounts"],selected) if result["enabled"] and result["xhs_auto"] and platform in ("","xhs") else []
-                        self.response(result)
+                    q=parse_qs(parts.query)
+                    platform=q.get("platform",[""])[0]
+                    selected=q.get("account",[""])[0]
+                    result=workbench.interaction_probe.list(workbench.source,platform,selected,
+                        q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
+                        include_work_comments=q.get("include_work_comments",["1"])[0]!="0")
+                    if result["enabled"] and result["douyin_auto"]:
+                        for entry in result["douyin_sources"]:
+                            entry["automatic"]=workbench.douyin_auto.latest.get(entry["account_id"])
+                    result["xhs_passive_accounts"]=workbench.xhs_auto.passive_accounts(
+                        result["accounts"],selected) if result["enabled"] and result["xhs_auto"] and platform in ("","xhs") else []
+                    self.response(result)
                 elif parts.path == "/api/interaction-inbox/delivery":
-                    if access.lan:
-                        self.response({"error":"互动推送记录仅限本机访问"},403)
-                    else:
-                        self.response(workbench.interaction_probe.delivery_history())
+                    self.response(workbench.interaction_probe.delivery_history())
                 elif parts.path == "/api/comment-inbox/delivery":
-                    if access.lan:
-                        self.response({"error":"评论推送记录仅限本机访问"},403)
-                    else:
-                        self.response(workbench.comment_notifications.history())
+                    self.response(workbench.comment_notifications.history())
                 elif parts.path == "/api/comment-inbox/summary":
-                    if access.lan:
-                        self.response({"error":"评论通知仅限本机访问"},403)
-                    else:
-                        self.response(workbench.comment_inbox.summary(workbench.source))
+                    self.response(workbench.comment_inbox.summary(workbench.source))
                 elif parts.path == "/api/comment-inbox":
-                    if access.lan:
-                        self.response({"error":"评论通知仅限本机访问"},403)
-                    else:
-                        q=parse_qs(parts.query)
-                        self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0],q.get("status",[""])[0],int(q.get("offset",["0"])[0]),q.get("search",[""])[0]))
+                    q=parse_qs(parts.query)
+                    self.response(workbench.comment_inbox.list(workbench.source,q.get("platform",[""])[0],q.get("account",[""])[0],q.get("status",[""])[0],int(q.get("offset",["0"])[0]),q.get("search",[""])[0]))
                 elif parts.path.startswith("/api/catalog/"):
                     q = parse_qs(parts.query)
                     def param(key, default=""):
@@ -877,10 +838,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 def trace(stage,state,account=None):
                     task_detail(workbench.logger,"interaction_collect",stage,platform="xhs",
                                 source="browser",account_id=account,interaction_phase="open",interaction_open=state)
-                if access.lan:
-                    trace("deferred","local_required")
-                    self.response({"error":"请在运行 MediaHub 的电脑上打开账号浏览器"},403)
-                    return
                 account_id=None
                 try:
                     payload=self.json_body()
@@ -907,9 +864,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":"未能确认打开，请先查看本机账号浏览器或稍后重试"},502)
                 return
             if parts.path == "/api/interaction-inbox/draft":
-                if access.lan:
-                    self.response({"error":"仅本机可管理互动回复"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -923,9 +877,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path in ("/api/interaction-inbox/mark","/api/interaction-inbox/mark-batch"):
-                if access.lan:
-                    self.response({"error":"仅本机可管理互动消息"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -942,9 +893,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/interaction-inbox/configure":
-                if access.lan:
-                    self.response({"error":"仅本机可管理互动接收"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -959,9 +907,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/notifications/interactions":
-                if access.lan:
-                    self.response({"error":"仅本机可管理互动推送"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -975,9 +920,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path == "/api/notifications/comments":
-                if access.lan:
-                    self.response({"error":"仅本机可管理评论推送"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -990,9 +932,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},500)
                 return
             if parts.path in ("/api/comment-inbox/configure","/api/comment-inbox/sync","/api/comment-inbox/mark","/api/comment-inbox/deleted","/api/comment-inbox/handle-page","/api/comment-inbox/draft","/api/comment-inbox/send"):
-                if access.lan:
-                    self.response({"error":"评论通知仅限本机访问"},403)
-                    return
                 data=None
                 try:
                     data=self.json_body()
@@ -1024,9 +963,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},502)
                 return
             if parts.path == "/api/inbox-xhs-realtime":
-                if access.lan:
-                    self.response({"error":"仅本机可管理实时私信"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -1039,9 +975,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},502)
                 return
             if parts.path == "/api/inbox-realtime":
-                if access.lan:
-                    self.response({"error":"仅本机可管理实时私信"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -1051,9 +984,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":str(exc)},400)
                 return
             if parts.path == "/api/inbox-sync/configure":
-                if access.lan:
-                    self.response({"error":"仅本机可管理私信同步"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -1063,9 +993,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":str(exc)},400)
                 return
             if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply","/api/inbox/mark-read"):
-                if access.lan:
-                    self.response({"error":"私信工作区仅限本机访问"},403)
-                    return
                 try:
                     data=self.json_body()
                     if not isinstance(data,dict):
@@ -1094,9 +1021,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail),"uncertain":parts.path.endswith("/reply")},502)
                 return
             if parts.path == "/api/inbox-sync":
-                if access.lan:
-                    self.response({"error":"仅本机可管理私信同步"},403)
-                    return
                 try:
                     workbench.inbox_sync.start(workbench,automatic=True)
                     self.response(workbench.inbox_sync.public(),202)
@@ -1105,9 +1029,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail)},503)
                 return
             if parts.path == "/api/http-diagnostics/browser":
-                if access.lan:
-                    self.response({"error":"仅本机可上报 HTTP 诊断"},403)
-                    return
                 try:
                     payload=self.json_body()
                     if not isinstance(payload,list) or not 1<=len(payload)<=20:
@@ -1118,9 +1039,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":"invalid browser diagnostics"},400)
                 return
             if parts.path == "/api/network":
-                if access.lan:
-                    self.response({"error":"仅本机可管理网络设置"},403)
-                    return
                 try:
                     result=workbench.network.save_and_apply(self.json_body(),self.server.server_address[1])
                     self.response(result)
@@ -1161,9 +1079,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail),"detail":detail},400 if isinstance(exc,ValueError) else 500)
                 return
             if parts.path in ("/api/maintenance/backup-delete","/api/maintenance/backup-cleanup"):
-                if access.lan:
-                    self.response({"error":"仅本机可清理备份"},403)
-                    return
                 if not workbench.maintenance_lock.acquire(blocking=False):
                     self.response({"error":"已有维护任务正在运行"},409)
                     return
@@ -1198,8 +1113,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if parts.path.endswith("/schedule"):
                         self.response(workbench.backup_schedule.set_enabled(payload.get("enabled")))
                         return
-                    if access.lan or not workbench.supervisor_token:
-                        self.response({"error":"请在本机使用托盘模式启动后执行维护"},403)
+                    if not workbench.supervisor_token:
+                        self.response({"error":"请先以托盘模式启动 MediaHub 后再执行维护"},403)
                         return
                     if payload.get("confirm") is not True:
                         raise ValueError("maintenance confirmation required")
@@ -1282,9 +1197,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         self.response(catalog.account_meta(workbench.source, workbench.upstream_port, payload))
                         return
                     # The visible login window belongs to the host computer.
-                    if access.lan:
-                        self.response({"error":"请在运行 MediaHub 的主机上完成账号登录"},403)
-                        return
                     with workbench.login_lock:
                         now = time.monotonic()
                         workbench.login_tasks = {k:v for k,v in workbench.login_tasks.items() if now-v<1800}
@@ -1611,7 +1523,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             return access.wrap(server)
         workbench.shared_ai.public_port=server.server_address[1]
         if access.lan:
-            # LAN listener stays authenticated/TLS-only. Internal model traffic
+            # LAN listener stays authenticated. Internal model traffic
             # uses a separate, ephemeral loopback-only listener.
             class BridgeHandler(BaseHTTPRequestHandler):
                 def log_message(self,*args):

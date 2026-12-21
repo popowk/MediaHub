@@ -12,7 +12,52 @@ import threading
 from playwright.sync_api import sync_playwright, expect
 from mediahub.web import Workbench, create_server
 from http.server import ThreadingHTTPServer
-from test_unified_gateway import FixtureHandler
+from test_unified_gateway import FixtureHandler, running
+from test_lan_session import LanUpstream, TestLan, seed_messages
+from mediahub.network import verifier
+
+
+def lan_smoke(browser, root):
+    upstream=ThreadingHTTPServer(("127.0.0.1",0),LanUpstream)
+    upstream.received=[]
+    with running(upstream):
+        wb=Workbench(root/"lan.db",root/"lan"/"metrics.sqlite",upstream.server_address[1])
+        seed_messages(wb)
+        access=TestLan(password_verifier=verifier("test-lan"),session_login=True)
+        errors=[]
+        try:
+            with running(create_server(wb,0,access)) as base:
+                page=browser.new_page(viewport={"width":1440,"height":1000})
+                page.on("pageerror",lambda error: errors.append(str(error)))
+                page.on("response",lambda r: errors.append(r.url) if r.status in (401,403) else None)
+                # Loopback is treated as secure by Chromium. Simulate the missing HTTP API.
+                page.add_init_script("Object.defineProperty(crypto,'randomUUID',{value:undefined})")
+                page.goto(base+"/")
+                page.locator("#password").fill("test-lan")
+                page.locator("#submit").click()
+                expect(page.locator("#lan-logout")).to_be_visible()
+                assert re.fullmatch("[0-9a-f]{32}",page.evaluate("newSubmissionKey()"))
+                page.locator('.nav-button[data-tab="comments-view"]').click()
+                expect(page.locator("#comment-rows")).to_contain_text("客户留言")
+                expect(page.locator("#comment-rows")).to_contain_text("不同平台")
+                page.locator('.nav-button[data-tab="interaction-view"]').click()
+                rows=page.locator("#interaction-rows")
+                expect(rows).to_contain_text("测试互动")
+                rows.get_by_role("button",name="标记处理",exact=True).click()
+                expect(rows).to_contain_text("撤销处理")
+                page.locator('.nav-button[data-tab="inbox-view"]').click()
+                expect(page.locator("#inbox-conversations")).to_contain_text("测试访客")
+                expect(page.locator("#inbox-sync-now")).to_be_enabled()
+                page.locator('.nav-button[data-tab="settings-view"]').click()
+                expect(page.locator("#settings-tab-network")).to_be_visible()
+                assert not errors,errors
+                page.locator("#lan-logout").click()
+                expect(page.locator("#login")).to_be_visible()
+                page.close()
+        finally:
+            for handler in list(wb.logger.handlers):
+                wb.logger.removeHandler(handler)
+                handler.close()
 
 
 def main():
@@ -979,6 +1024,7 @@ def main():
                 page.evaluate("go('notify-view')")
                 expect(page.locator("#notify-feishu")).to_be_visible()
                 assert not errors, errors
+                lan_smoke(browser,root)
                 browser.close()
         finally:
             server.shutdown()
