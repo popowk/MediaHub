@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -32,7 +32,10 @@ def installed(root, path):
         old = old.replace(before.encode(), after.encode(), 1)
     if path=="app/browser/ks_fetcher.py":
         released=old
-        for before,after in EDITS[path][:-len(PROFILE_RECOVERY)]:
+        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY)]:
+            released=released.replace(before.encode(),after.encode(),1)
+        assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
+        for before,after in PROFILE_RECOVERY:
             released=released.replace(before.encode(),after.encode(),1)
         assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
     assert old != new
@@ -98,7 +101,7 @@ def verify(root):
                 for path,status,body,*ops in events:
                     response=SimpleNamespace(url=host+path,status=status,
                         request=SimpleNamespace(resource_type="xhr",post_data=json.dumps(
-                            {"operationName":ops[0]} if ops else {})),
+                            (ops[0] if isinstance(ops[0],dict) else {"operationName":ops[0]}) if ops else {})),
                         json=AsyncMock(return_value=body,side_effect=body if isinstance(body,Exception) else None))
                     await self.callback(response)
             async def evaluate(self,script,user):
@@ -155,7 +158,20 @@ def verify(root):
     asyncio.run(run([("/rest/v/profile/feed",302,{}),good]))
     asyncio.run(run([server],snapshot=[{"author_id":"3xother",**item}],expected="ks_feed_server"))
     asyncio.run(run([("/rest/v/profile/feed",403,{})],snapshot=cached,expected="ks_feed_forbidden"))
-    asyncio.run(run([("/rest/v/profile/feed",200,{"result":2})],snapshot=cached,expected="ks_feed_business"))
+    failed=("/rest/v/profile/feed",200,{"result":2,"feeds":[{"photo":{"id":"discard"}}]})
+    asyncio.run(run([failed],snapshot=cached,expected="ks_rest_business"))
+    asyncio.run(run([good,failed]))
+    asyncio.run(run([failed,("/graphql",200,g,"visionProfilePhotoList")]))
+    asyncio.run(run([good,("/rest/v/profile/feed",200,{"result":2,"error_msg":"需要验证"})],
+                    expected="ks_feed_forbidden"))
+    asyncio.run(run([("/graphql",200,{"errors":[{"message":"unknown"}]},"visionProfilePhotoList")],
+                    expected="ks_graphql_business"))
+    asyncio.run(run([good,("/graphql",200,{"errors":[{"extensions":{"code":"UNAUTHENTICATED"}}]},
+                    "visionProfilePhotoList")],expected="logged_out"))
+    asyncio.run(run([("/rest/v/profile/feed?userId=3xother",403,{}),good]))
+    asyncio.run(run([("/graphql",200,g,{"operationName":"visionProfilePhotoList","variables":{"userId":"3xother"}})],
+                    expected="ks_feed_absent"))
+    asyncio.run(run([("/rest/v/profile/feed",200,good[2],{"user_id":"3xother"})],expected="ks_feed_absent"))
     for code,label in ERRORS.items():
         detail=failure_reason({"error":f"未抓到作品:{code}(详情见服务端控制台日志)"},"kuaishou")
         assert detail==label and work_failure_code(detail)==code

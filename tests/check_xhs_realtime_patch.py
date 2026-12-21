@@ -464,6 +464,11 @@ def main(root):
     from mediahub.source_patch import transform_staged
     previous,_=transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS),PROBE_PATH)
     assert transform_probe(previous)==(patched,"applied")
+    from mediahub.xhs_window import WINDOW_EDITS
+    released731,_=transform_staged(raw,SHA,(EDITS,RESIDENT_EDITS,WINDOW_EDITS),PROBE_PATH)
+    assert transform_probe(released731)==(patched,"applied")
+    assert b'await self._visible_task_page(identity, background=not foreground)' in patched
+    assert b'page = await background_task_tab(self, identity, ctx)' in patched
     assert b'quiet_xhs = await minimize(self, identity, context, page)' in patched
     assert b'if not foreground and not is_adspower and not quiet_xhs:' in patched
     assert b'await page.bring_to_front()' in patched

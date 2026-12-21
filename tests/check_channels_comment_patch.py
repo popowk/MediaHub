@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 import os
 from mediahub.channels_comment_patch import PATH,SHA,EDITS,transform,open_scoped_entry,open_scoped_entry_when_ready,open_management_work,MANAGEMENT_ROUTE
-from mediahub.channels_comment_patch import SECOND_RENDER_EDITS, ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, RENDER_EDITS, repair
+from mediahub.channels_comment_patch import CommentCapture, DIRECT_ROUTE_EDITS, SECOND_RENDER_EDITS, ENTRY_EDITS, ENTRY_RESULT_EDITS, MANAGEMENT_EDITS, RENDER_EDITS, repair
 from mediahub.source_patch import blob_sha, transform_staged
 from tempfile import TemporaryDirectory
 import asyncio
@@ -25,7 +25,7 @@ previous,previous_status=transform_staged(raw,SHA,(EDITS,),PATH)
 assert previous_status=="applied"
 assert transform(previous)==(fixed,"applied")
 assert b"capture.record_entry(await open_comment_work_when_ready(" in fixed
-assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))" in fixed
+assert b"page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))" in fixed
 
 # #132 (063a5ea) and #142 (eea527b) had identical on-disk output.
 # Pin its git blob independently, not just a substring/reversed edit.
@@ -36,7 +36,8 @@ prior,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS),PATH)
 released704,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS),PATH)
 released706,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
 released730,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS),PATH)
-for source in (legacy,early,prior,released704,released706,released730):
+released731,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS),PATH)
+for source in (legacy,early,prior,released704,released706,released730,released731):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -230,5 +231,23 @@ async def check_entry():
         assert clicked[-1]=="counter"
         await page.set_content('<a href="https://example.invalid/" data-objectid="A">评论</a>')
         assert await open_scoped_entry(page,"A",click)=="no_control"
+        await page.set_content('<table><tr data-row-key="A"><td><button id="row-key">评论</button></td></tr></table>')
+        assert await open_scoped_entry(page,"A",click)=="opened" and clicked[-1]=="row-key"
+        probe=CommentCapture("A")
+        post="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+        cover="https://channels.weixin.qq.com/cover.jpg"
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","title":"完整 标题","coverUrl":cover}]}})
+        await page.set_content(f'<ul><li><img src="{cover}"><span>其他标题</span><button>评论</button></li>'
+                               f'<li id="work"><img src="{cover}"><span>完整   标题</span><button id="bound">评论</button></li></ul>')
+        assert await open_scoped_entry(page,"A",click)=="unscoped"
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="bound"
+        count=len(clicked)
+        await page.locator("#work").evaluate("e=>e.dataset.rowKey='B'")
+        await page.locator("#bound").evaluate("e=>e.dataset.objectId='A'")
+        assert await open_scoped_entry(page,"A",click,probe)!="opened"
+        await page.locator("#work").evaluate("e=>delete e.dataset.rowKey")
+        await page.locator("#bound").evaluate("e=>delete e.dataset.objectId")
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"B","title":"完整 标题","coverUrl":cover}]}})
+        assert await open_scoped_entry(page,"A",click,probe)=="unscoped" and len(clicked)==count
         await browser.close()
 asyncio.run(check_entry())

@@ -44,15 +44,54 @@ def request_ids(url, body):
             out.update(ids(payload.get("data")))
     return out
 
-# Locate a read-only comment entry only inside a uniquely identified work.
-# Never infer an ID from visible text, a substring, list position or a title.
+# Never rely on a title, list position or substring alone. Fallback evidence
+# comes only from the current tab's official post list and expires with it.
+def post_list(url):
+    try:
+        u=urlsplit(url)
+        return (u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and
+                u.path.rstrip("/") in ("/cgi-bin/mmfinderassistant-bin/post/post_list",
+                                       "/mmfinderassistant-bin/post/post_list"))
+    except (ValueError,TypeError):
+        return False
+
+
+def post_identity(row):
+    work=next((v for k in ("objectId","exportId","id") if (v:=scalar(row.get(k))) and v!="0"),"")
+    desc=row.get("objectDesc") or row.get("desc")
+    desc=desc if isinstance(desc,dict) else {}
+    media=desc.get("media") or row.get("media")
+    item=media[0] if isinstance(media,list) and media and isinstance(media[0],dict) else {}
+    cover=item.get("coverUrl") or item.get("thumbUrl") or row.get("coverUrl")
+    title=desc.get("description") or desc.get("shortTitle") or row.get("title") or row.get("description")
+    if not (isinstance(cover,str) and cover.startswith("https://") and len(cover)<=4096
+            and isinstance(title,str) and 0<len(title.strip())<=512):
+        return work,None
+    return work,(cover," ".join(title.split()))
+
+
+
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
-ENTRY_MATCH=r"""(nodes, target) => {
+ENTRY_MATCH=r"""(nodes, evidence) => {
+    const {target,preview}=evidence;
+    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.weui-desktop-table__tr';
+    const isTargetRow = row => {
+        if(!preview || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
+        const images=[...row.querySelectorAll('img')];
+        if(images.length>12||!images.some(img=>[img.src,img.currentSrc,img.dataset.src].includes(preview[0])))return false;
+        const labels=row.querySelectorAll('[title],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
+        return labels.length<=100 && [...labels].some(el=>[el.title,el.innerText].some(
+            v=>typeof v==='string' && v.trim().replace(/\s+/g,' ')===preview[1]));
+    };
     const keys = ['objectId','exportId','object_id','export_id'];
     const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
+        if(el.matches(rowSelector)){
+            const key=el.getAttribute('data-row-key');
+            if(key)out.add(key);
+        }
         const href=el.getAttribute('href');
         if(href)try{
             const u=new URL(href,document.baseURI);
@@ -86,12 +125,18 @@ ENTRY_MATCH=r"""(nodes, target) => {
         }
         controls++;
         let scope=node, scoped=false;
-        for(let depth=0;scope&&depth<6;depth++,scope=scope.parentElement){
-            if(scope.matches('body,html,main,table,tbody,ul,ol'))break;
+        for(let depth=0;scope&&depth<10;depth++,scope=scope.parentElement){
+            if(scope.matches('body,html,main,table,tbody,ul,ol,header,nav'))break;
             const ids=objectIds(scope);
-            const descendants=scope.querySelectorAll('a[href],'+attrs.map(a=>'['+a+']').join(','));
+            const descendants=scope.querySelectorAll('a[href],[data-row-key],'+attrs.map(a=>'['+a+']').join(','));
             if(descendants.length>60)break;
             for(const child of descendants)for(const v of objectIds(child))ids.add(v);
+            // Include the enclosing row even for a button with its own ID.
+            // A nested link must not override conflicting row evidence.
+            const row=scope.closest(rowSelector);
+            if(row && row!==scope)continue;
+            if(!ids.size && isTargetRow(scope))ids.add(target);
+            if(!ids.size && row)break;
             if(ids.size){
                 scoped=true;
                 if(ids.size===1&&ids.has(target))indexes.push(i);
@@ -105,12 +150,13 @@ ENTRY_MATCH=r"""(nodes, target) => {
         nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false};
 }"""
 
-async def open_scoped_entry(page, target, click):
+async def open_scoped_entry(page, target, click, probe=None):
     if not scalar(target):
         return "missing"
     # Only the official top-level page and its own HTTPS frames are evidence.
     if not _channels_frame(page):
         return "missing"
+    evidence={"target":target,"preview":probe.preview() if probe else None}
     matches=[]
     controls=unscoped=conflicts=0
     incomplete=len(page.frames)>12
@@ -119,7 +165,7 @@ async def open_scoped_entry(page, target, click):
             continue
         try:
             loc=frame.locator(ENTRY_SELECTOR)
-            found=await loc.evaluate_all(ENTRY_MATCH,target)
+            found=await loc.evaluate_all(ENTRY_MATCH,evidence)
             controls+=found["controls"]
             unscoped+=found["unscoped"]
             conflicts+=found["conflicts"]
@@ -145,7 +191,9 @@ async def open_scoped_entry(page, target, click):
         # Recheck identity immediately before clicking, since list DOM can move.
         if not await _trusted_frame(page,frame):
             return "changed"
-        if await candidate.evaluate("(node,target)=>("+ENTRY_MATCH+")([node],target).indexes",target)!=[0]:
+        if probe and (probe.hard_error or probe.verified or probe.preview()!=evidence["preview"]):
+            return "changed"
+        if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
             return "changed"
         if not _channels_frame(page) or not await candidate.is_visible():
             return "changed"
@@ -154,13 +202,13 @@ async def open_scoped_entry(page, target, click):
     except Exception:
         return "click_failed"
 
-async def open_scoped_entry_when_ready(page, target, click):
+async def open_scoped_entry_when_ready(page, target, click, probe=None):
     """Give a late-rendering comment control one bounded second scan."""
-    status=await open_scoped_entry(page, target, click)
+    status=await open_scoped_entry(page, target, click, probe)
     if status!="no_control":
         return status
     await asyncio.sleep(0.6)
-    return await open_scoped_entry(page, target, click)
+    return await open_scoped_entry(page, target, click, probe)
 
 
 
@@ -290,7 +338,7 @@ async def open_management_work(page,target,click,probe=None):
         return "click_failed"
 
 async def open_comment_work_when_ready(page,target,click,probe=None):
-    status=await open_scoped_entry_when_ready(page,target,click)
+    status=await open_scoped_entry_when_ready(page,target,click,probe)
     if status in ("no_control","unscoped","identity_mismatch","missing") and on_management_page(page.url):
         work_status=await open_management_work(page,target,click,probe)
         if work_status not in ("no_control","missing"):
@@ -300,6 +348,9 @@ async def open_comment_work_when_ready(page,target,click,probe=None):
 class CommentCapture:
     def __init__(self, object_id):
         self.object_id=scalar(object_id)
+        self._post_keys={}
+        self._target_keys=set()
+        self._index_invalid=False
         self.rows={}
         self.seen=0
         self.verified=0
@@ -337,8 +388,46 @@ class CommentCapture:
         self.record_entry(await open_comment_work_when_ready(page,target,click,self))
         return True
 
+    def preview(self):
+        if self._index_invalid or len(self._target_keys)!=1:
+            return None
+        key=next(iter(self._target_keys))
+        return list(key) if self._post_keys.get(key)==self.object_id else None
+
+    def index_posts(self,status,payload):
+        if status in (401,403,429,461,471):
+            self.hard_error="logged_out:视频号作品列表认证失败" if status==401 else "risk_http:视频号作品列表受限"
+            return
+        if status!=200 or not isinstance(payload,dict):
+            return
+        data=payload.get("data")
+        data=data if isinstance(data,dict) else payload
+        if any(obj.get("success") is False or any(obj.get(k) not in (None,0,"0","") for k in
+                ("errCode","errcode","err_code")) for obj in (payload,data)):
+            return
+        rows=next((data[k] for k in ("list","post_list","object_list","objectList","object","feeds","posts")
+                   if isinstance(data.get(k),list) and data[k]),[])
+        if len(rows)>500:
+            self._index_invalid=True
+            return
+        for row in rows:
+            if not isinstance(row,dict):
+                continue
+            work,key=post_identity(row)
+            if not key:
+                continue
+            if len(self._post_keys)>=500:
+                self._index_invalid=True
+                return
+            if work==self.object_id:
+                self._target_keys.add(key)
+            if self._post_keys.setdefault(key,work)!=work:
+                self._post_keys[key]=None
+
     @staticmethod
     def matches(url):
+        if post_list(url):
+            return True
         try:
             parsed=urlsplit(url)
             return (parsed.scheme=="https" and parsed.hostname=="channels.weixin.qq.com"
@@ -349,6 +438,9 @@ class CommentCapture:
 
     def ingest(self,url,status,body,payload):
         if not self.matches(url):
+            return
+        if post_list(url):
+            self.index_posts(status,payload)
             return
         self.seen+=1
         if status!=200:
@@ -535,8 +627,13 @@ DIRECT_ROUTE_EDITS=((
                 break""",
 ),)
 
+EVIDENCE_EDITS=((
+    "                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator))",
+    "                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))",
+),)
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
