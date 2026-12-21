@@ -503,7 +503,7 @@ def note_scopes(note):
         if isinstance(child,dict):
             scopes.append(child)
     for node in list(scopes):
-        for key in ("stat","stats","statistics","metrics","interactInfo","interact_info","statInfo","stat_info","dataInfo","data_info"):
+        for key in ("stat","stats","statistics","metrics","interactInfo","interact_info","statInfo","stat_info","dataInfo","data_info","noteStats","note_stats","noteData","note_data"):
             if isinstance(node.get(key),dict):
                 scopes.append(node[key])
     return scopes
@@ -529,7 +529,7 @@ def creator_note_rows(data, *, include_empty=False):
         node,depth=pending.pop(0)
         if not isinstance(node,dict):
             continue
-        for key in ("notes","note_infos","noteList","list","items","noteInfos","records"):
+        for key in ("notes","note_infos","noteList","note_list","list","items","noteInfos","records"):
             rows=node.get(key)
             if isinstance(rows,list) and (rows or include_empty):
                 yield rows
@@ -593,6 +593,18 @@ def note_metrics(note):
                     break
             if metric in result:
                 break
+    # A video subobject may carry its own media ID. Only read explicit
+    # playback fields here, never that ID, duration, progress or a view proxy.
+    if "plays" not in result:
+        for scope in scopes:
+            for field in ("video","videoInfo","video_info"):
+                video=scope.get(field)
+                if isinstance(video,dict):
+                    for key in PLAY_KEYS:
+                        count=_xhs_metric_count(video.get(key))
+                        if count is not None:
+                            result["plays"]=count
+                            return result
     return result
 
 
@@ -1152,7 +1164,19 @@ async def collect_creator_pages(page, responses, handler, collected, *, max_page
         before=len(collected)
         try:
             button=page.get_by_role("button",name="下一页",exact=True).first
-            if not await button.is_visible() or not await button.is_enabled():
+            if not await button.is_visible():
+                # Icon-only pagination on the creator manager. Never click a
+                # generic arrow or a link directing the account to another page.
+                if not is_creator_manager(page):
+                    break
+                controls=page.locator('.el-pagination button.btn-next, .ant-pagination-next button, '
+                                      'button[title="下一页"], [role="button"][aria-label="下一页"]')
+                if await controls.count()!=1:
+                    break
+                button=controls.first
+                if not await button.is_visible():
+                    break
+            if not await button.is_enabled():
                 break
             if await button.get_attribute("aria-disabled")=="true":
                 break
@@ -1166,17 +1190,25 @@ async def collect_creator_pages(page, responses, handler, collected, *, max_page
             break
 
 
-def is_creator_note_response(url):
-    """Accept only HTTPS creator-center note list responses, never arbitrary hosts."""
+def creator_list_version(url):
+    """Match the manager routes in the pinned CreatorHub creator client."""
     from urllib.parse import urlsplit
     try:
         parts=urlsplit(url)
-    except (ValueError,TypeError):
-        return False
+    except (ValueError,TypeError,AttributeError):
+        return ""
     if parts.scheme!="https" or parts.netloc!="creator.xiaohongshu.com":
-        return False
+        return ""
     path=parts.path.lower().rstrip("/")
-    return path.startswith("/api/galaxy/creator/note/") and path.rsplit("/",1)[-1] in {"posted","list","notes","page","records"}
+    if path=="/api/galaxy/v2/creator/note/user/posted":
+        return "v2"
+    if path.startswith("/api/galaxy/creator/note/") and path.rsplit("/",1)[-1] in {"posted","list","notes","page","records"}:
+        return "legacy"
+    return ""
+
+
+def is_creator_note_response(url):
+    return bool(creator_list_version(url))
 
 
 def normalize_ks_feed(feed):

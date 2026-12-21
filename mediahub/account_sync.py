@@ -77,6 +77,8 @@ def xhs_traffic_detail(value):
     suffix=""
     if all(type(v) is int and 0<=v<=100000 for v in counts):
         suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
+    if value.get("list_version")=="v2":
+        suffix+="；已收到新版笔记列表响应"
     plays=value.get("plays")
     if type(plays) is int and 0<=plays<=100000:
         suffix+=f"；播放量 {plays} 条笔记"
@@ -87,7 +89,7 @@ def xhs_traffic_detail(value):
         suffix+="；流量快照写入失败，作品同步成功不代表统计已保存"
     messages={
         "play_observed":"已取得明确播放量",
-        "read_observed":"已取得阅读量",
+        "read_observed":"已取得观看或阅读量，平台未单独返回播放量",
         "exposure_only":"仅有曝光量，未取得阅读量",
         "no_read_fields":"笔记接口未返回可识别的阅读量字段",
         "creator_not_authorized":"未确认创作者中心读取授权",
@@ -240,7 +242,7 @@ class AccountSync:
                         **({k:traffic.get(v) for k,v in (
                             ("traffic_notes","notes"),("traffic_reads","reads"),("traffic_plays","plays"),
                             ("traffic_impressions","impressions"),("traffic_saved_notes","saved_notes"),
-                            ("traffic_list_status","list_status"),("traffic_detail_status","detail_status"),
+                            ("traffic_list_status","list_status"),("traffic_list_version","list_version"),("traffic_detail_status","detail_status"),
                             ("traffic_list_http","list_http"),("traffic_detail_http","detail_http"),
                             ("traffic_matched_notes","matched_notes"),("traffic_visible_notes","visible_notes"),("traffic_visible_ids","visible_ids"),
                             ("traffic_save_status","save_status"),("traffic_reason","reason"))}

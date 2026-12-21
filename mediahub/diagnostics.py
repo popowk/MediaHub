@@ -322,6 +322,8 @@ def task_detail(logger,task,stage,**fields):
             value=fields.get(key)
             if type(value) is int and (100<=value<=599 if key.endswith("_http") else 0<=value<=100000):
                 data[key]=value
+        if fields.get("traffic_list_version") in ("legacy","v2"):
+            data["traffic_list_version"]=fields["traffic_list_version"]
         for key,allowed in (("traffic_list_status",LIST_STATUS),("traffic_detail_status",DETAIL_STATUS)):
             value=fields.get(key)
             if isinstance(value,str) and value in allowed:

@@ -65,3 +65,65 @@ class VisibleTableTests(IsolatedAsyncioTestCase):
                                          {"plays":17,"reads":12})
             finally:
                 await browser.close()
+
+    async def test_native_v2_icon_pagination_and_catalog_rendering(self):
+        import asyncio
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("Playwright unavailable")
+        manager="https://creator.xiaohongshu.com/new/note-manager"
+        endpoint="https://creator.xiaohongshu.com/api/galaxy/v2/creator/note/user/posted"
+        ids=["a"*24,"b"*24]
+        class Inbox:
+            def __init__(self,page,capture):
+                self.queue=asyncio.Queue()
+                page.on("response",lambda r:self.queue.put_nowait(r) if capture(r) else None)
+            async def wait(self,ms,handler,ready):
+                while True:
+                    try:
+                        response=await asyncio.wait_for(self.queue.get(),min(ms/1000,3))
+                    except asyncio.TimeoutError:
+                        return
+                    await handler(response)
+                    if ready():
+                        return
+        async with async_playwright() as driver:
+            binary=os.environ.get("MEDIAHUB_TEST_CHROMIUM") or shutil.which("google-chrome") or driver.chromium.executable_path
+            if not Path(binary).is_file():
+                self.skipTest("Chromium unavailable")
+            browser=await driver.chromium.launch(executable_path=binary,args=["--disable-background-networking"])
+            try:
+                page=await browser.new_page()
+                calls=[]
+                async def fixture(route):
+                    url=route.request.url
+                    if url==manager:
+                        return await route.fulfill(content_type="text/html",body="""
+                          <div class="el-pagination"><button class="btn-next" onclick="this.disabled=true;load(1)">&gt;</button></div>
+                          <script>function load(n){return fetch('/api/galaxy/v2/creator/note/user/posted?tab=0&page='+n)}
+                          load(0)</script>""")
+                    if url in [endpoint+"?tab=0&page="+str(n) for n in (0,1)]:
+                        n=int(url[-1])
+                        calls.append(n)
+                        return await route.fulfill(json={"code":0,"data":{"notes":[
+                            {"note_id":ids[n],"type":"video","video_play_count":42*n,"view_count":98}]}})
+                    await route.abort()
+                await page.route("**/*",fixture)
+                seen,diagnostic={},{}
+                async def fetch(browser,identity,*,traffic=None,own_note_ids=(),**opts):
+                    return await read_manager_traffic(page,5,own_note_ids,traffic,mock.AsyncMock(return_value=""),Inbox)
+                _,error,used=await read_xhs_own_works(mock.AsyncMock(return_value=([{"item_id":i} for i in ids],"")),
+                        fetch,object(),object(),creator_login=False,observations=seen,diagnostics=diagnostic)
+                self.assertEqual((error,used,calls),("",True,[0,1]))
+                self.assertEqual(diagnostic["list_version"],"v2")
+                views=(Path(__file__).resolve().parents[1]/"mediahub"/"workbench-views.js").read_text(encoding="utf-8")
+                render=next(line for line in views.splitlines() if line.startswith("function catalogTraffic("))
+                for key,expected in zip(ids,(0,42)):
+                    counts=seen[key][1]
+                    label=await page.evaluate("row=>{const fmt=String;"+render+";return catalogTraffic(row)}",
+                                  {"platform":"xhs","media_type":"video","observed_plays":counts["plays"],
+                                   "observed_reads":counts["reads"]})
+                    self.assertEqual(label,f"{expected} 播放 / 98 观看")
+            finally:
+                await browser.close()

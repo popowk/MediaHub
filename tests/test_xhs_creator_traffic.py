@@ -16,6 +16,7 @@ from mediahub.xhs_creator_traffic import read_manager_traffic
 
 HOST = "https://creator.xiaohongshu.com"
 LIST = HOST + "/api/galaxy/creator/note/user/posted?private=secret"
+V2 = HOST + "/api/galaxy/v2/creator/note/user/posted?tab=0&page=0"
 DETAIL = HOST + "/api/galaxy/creator/datacenter/note/base?note_id="
 OWN, OTHER = "a" * 24, "b" * 24
 
@@ -79,6 +80,73 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         self.page.goto.assert_awaited_once()
         self.assertEqual(self.page.goto.call_args.args[0], HOST+"/new/note-manager")
         return out
+
+    async def test_v2_manager_174_works_across_pages_to_catalog(self):
+        import sqlite3
+        from contextlib import closing
+        from mediahub.metrics import Store
+        from mediahub.work_labels import WorkLabels
+        ids=tuple(f"{n:024x}" for n in range(174))
+        def batch(start):
+            notes=[{"id":"wrapper","note_info":{"note_id":ident,"title":"same","type":"video"},
+                    "note_stats":{"video_play_count":i,"view_count":i+50,"impl_count":i+60}}
+                   for i,ident in enumerate(ids[start:start+20],start)]
+            notes.append({"note_id":OTHER,"title":"same","play_count":99999})
+            return response({"success":True,"code":0,"data":{"note_infos":notes,
+                             "tags":[{"id":"special.note_time_desc","notes_count":999}]}},
+                            V2[:-1]+str(start//20))
+        pages=iter(range(20,len(ids),20))
+        button=self.page.get_by_role.return_value.first
+        button.is_visible=AsyncMock(return_value=True)
+        button.is_enabled=AsyncMock(side_effect=[True]*8+[False])
+        button.get_attribute=AsyncMock(return_value=None)
+        button.click=AsyncMock(side_effect=lambda **kw:self.page.enqueue(batch(next(pages))))
+        rows,err,used=await self.run_read(batch(0),own_ids=ids)
+        self.assertEqual((len(rows),err,used,button.click.await_count),(174,"",True,8))
+        self.assertEqual(self.requested,[])
+        self.assertEqual(set(self.observed),set(ids))
+        self.assertEqual(self.observed[ids[0]][1],{"plays":0,"reads":50,"impressions":60})
+        self.assertEqual(self.diagnostic["matched_notes"],174)
+        self.assertEqual(self.diagnostic["list_version"],"v2")
+        self.assertIn("新版笔记列表",xhs_traffic_detail(self.diagnostic))
+        self.assertEqual(stats.save_xhs_observations(5,self.observed)["saved_notes"],174)
+        labels=WorkLabels(Store(upstream.DEFAULT_STORE))
+        source=upstream.DEFAULT_STORE.parent/"works.sqlite"
+        with closing(sqlite3.connect(source)) as db,db:
+            db.execute("""CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform,account_id,item_id,
+                         desc,media_type,create_time,fetched_at,status,play_count,like_count,comment_count,
+                         share_count,collect_count)""")
+            db.executemany("INSERT INTO accountwork(platform,account_id,item_id,media_type,play_count) VALUES('xhs',5,?,'video',?)",
+                           [(r["item_id"],r["play_count"]) for r in rows])
+        result=labels.list_works(source,platform="xhs",sort="plays")
+        self.assertEqual((result[0]["observed_plays"],result[0]["observed_reads"]),(173,223))
+        self.assertEqual(labels.list_works(source,platform="xhs",sort="plays",offset=100)[-1]["observed_plays"],0)
+
+    async def test_v2_no_conflicting_ids_and_no_other_hosts(self):
+        for url in (V2.replace(HOST,HOST+".invalid"),V2.replace("posted","preview"),
+                    V2.replace("https:","http:"),V2.replace("v2/","v3/")):
+            self.assertFalse(stats.is_creator_note_response(url))
+        await self.run_read(response({"data":{"noteList":[
+            {"noteId":OWN,"note_info":{"id":OTHER},"playCount":1000},
+            {"stat":{"id":OWN,"playCount":111}},
+            {"noteId":OWN,"video":{"id":OTHER,"play_count":"1.2万"}}]}},V2))
+        self.assertEqual(self.observed[OWN][1],{"plays":12000})
+        self.assertFalse(self.requested)
+        logger=Mock()
+        task_detail(logger,"work_sync","finished",platform="xhs",traffic_list_version="v2")
+        self.assertEqual(json.loads(logger.info.call_args.args[1])["traffic_list_version"],"v2")
+
+    async def test_v2_verification_stops_before_read_or_pagination(self):
+        await self.run_read(response({"data":{"notes":[{"id":OWN,"playCount":10}]}},V2,461))
+        self.assertEqual(self.diagnostic["list_status"],"guarded")
+        self.assertFalse(self.observed or self.requested)
+
+    async def test_v2_video_only_views_with_unavailable_detail_keeps_watch_count(self):
+        self.result={"status":406}
+        await self.run_read(response({"data":{"notes":[{"id":OWN,"type":"video","view_count":81,
+                                                        "impl_count":399}]}},V2))
+        self.assertEqual(self.observed[OWN][1],{"reads":81,"impressions":399})
+        self.assertIn("未单独返回播放量",xhs_traffic_detail(self.diagnostic))
 
     async def test_native_list_uses_one_confirmed_id_and_rotates(self):
         ids = tuple(f"{i:024x}" for i in range(170))
