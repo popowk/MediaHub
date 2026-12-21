@@ -1,4 +1,4 @@
-"""Read Chromium registration metadata; never stop, bypass or modify a worker."""
+"""Inspect worker registrations and isolate only the temporary notification tab."""
 from __future__ import annotations
 
 import asyncio
@@ -64,7 +64,8 @@ def scope_relation(scope,target=HOME):
 class WorkerScopeGuard:
     """One temporary tab/round. The first event inventories stored + live
     registrations in its partition; subsequent events update the guard. A
-    new worker, missing evidence or lost session stops this pass. No worker
+    new worker stops shared reads. Missing evidence or a lost session always
+    stops this pass. No worker
     scope/script URL or registration ID is saved, logged or sent upstream.
     """
     def __init__(self,context,target=HOME):
@@ -74,6 +75,25 @@ class WorkerScopeGuard:
         self.reason=""
         self.disjoint=False
         self.session=None
+        self.network_only=False
+
+    async def isolate_blank_tab(self,page):
+        """Keep the GET-only route in control even if a registration wakes up.
+        CDP state belongs to this target/session, never the account context.
+        """
+        if (self.session is None or self.reason not in ("",COVERED)
+                or page.url!="about:blank" or page.context is not self.context):
+            return
+        async def activate():
+            await self.session.send("Network.enable")
+            return await self.session.send("Network.setBypassServiceWorker",{"bypass":True})
+        try:
+            ack=await asyncio.wait_for(activate(),timeout=2)
+        except Exception:
+            return  # Retain ordinary scope checks, including a covered scope.
+        if ack=={} and self.reason in ("",COVERED) and page.url=="about:blank":
+            self.network_only=True
+            self.reason=""
 
     def block(self):
         if self.reason:
@@ -81,7 +101,7 @@ class WorkerScopeGuard:
         live=live_workers(self.context,self.target)
         if live is None:
             return UNKNOWN
-        if any(not any(w is k for k in self.known) for w in live):
+        if not self.network_only and any(not any(w is k for k in self.known) for w in live):
             return CHANGED
         return ""
 
@@ -111,15 +131,15 @@ class WorkerScopeGuard:
                     value=scope_relation(row["scopeURL"],self.target)
                     if value=="unknown":
                         raise ValueError()
-                    if value=="covered":
+                    if value=="covered" and not self.network_only and not self.reason:
                         self.reason=COVERED
                     if value=="disjoint":
                         self.disjoint=True
             except (KeyError,ValueError,TypeError,AttributeError):
-                self.reason=self.reason or UNVERIFIED
+                self.reason=UNVERIFIED
             initial.set()
         def closed(*_):
-            self.reason=self.reason or UNVERIFIED
+            self.reason=UNVERIFIED
 
         async def inspect():
             self.session=await connect(frame)
@@ -138,10 +158,10 @@ class WorkerScopeGuard:
                 # a stopped/replaced worker is uncertain, never allowlisted.
                 scopes=await asyncio.gather(*(w.evaluate("() => self.registration.scope") for w in live))
                 relations=[scope_relation(scope,self.target) for scope in scopes]
-                if "covered" in relations:
-                    self.reason=COVERED
-                elif any(r!="disjoint" for r in relations):
+                if any(r not in ("covered","disjoint") for r in relations):
                     self.reason=UNVERIFIED
+                elif "covered" in relations and not self.reason:
+                    self.reason=COVERED
         try:
             await asyncio.wait_for(inspect(),timeout=2)
             self.known=live

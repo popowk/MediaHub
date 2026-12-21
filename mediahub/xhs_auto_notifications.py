@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .xhs_worker_scope import HOME, WorkerScopeGuard, live_workers
+from .xhs_worker_scope import HOME, COVERED, CHANGED, WorkerScopeGuard, live_workers
 from .diagnostics import task_detail
 from .interaction_probe import classify, notification_page, page_kind, describe, xhs_events, save_observation, MAX_BYTES, XHS_AUTOMATED_PAGES, XHS_STATE_JS
 from .source_patch import blob_sha, source_file, replace_source, transform_staged
@@ -182,20 +182,11 @@ async def collect_page(page,path,account,allowed,*,private_tab=False):
     guard=WorkerScopeGuard(page.context)
     try:
         await guard.prepare(page.main_frame)
-        # Only a blank tab created and closed by read_account can opt in.
-        # Route all requests through the existing GET-only page filter even
-        # where the site's worker would otherwise intercept navigation.
-        if (private_tab and page.url=="about:blank" and allowed()
-                and guard.reason=="service_worker_scope_match" and guard.session is not None):
-            try:
-                ack=await asyncio.wait_for(guard.session.send(
-                    "Network.setBypassServiceWorker",{"bypass":True}),timeout=2)
-                if ack=={} and guard.reason=="service_worker_scope_match":
-                    guard.reason=""
-            except Exception:
-                pass
+        # A worker can first register during navigation, after the inventory.
+        if private_tab and allowed():
+            await guard.isolate_blank_tab(page)
         result=await _collect_guarded_page(page,path,account,allowed,guard)
-        if guard.disjoint and not result.get("reason","").startswith("service_worker"):
+        if guard.disjoint and not guard.network_only and not result.get("reason","").startswith("service_worker"):
             result["worker_scope"]="disjoint"
         return result
     finally:
@@ -626,9 +617,14 @@ class XHSAuto:
             self.due[account]=time.monotonic()+LOCAL_RECHECK
         elif retry_after is not None:
             self.due[account]=time.monotonic()+retry_after
+        elif state=="unsupported" and details.get("xhs_auto_reason") in (COVERED,CHANGED):
+            # A browser-local worker change is not a platform risk rejection.
+            self.due[account]=time.monotonic()+INTERVAL
         elif state in ("auth_required","unsupported","guarded","selector_missing","browser_error"):
             self.due[account]=time.monotonic()+READ_GUARD
-        if state=="unsupported" and details.get("xhs_auto_reason")=="service_worker_scope_match":
+        if details.get("verified_rows",0)>0:
+            workbench.interaction_notify_wake.set()
+        if state=="unsupported" and details.get("xhs_auto_reason")==COVERED:
             self._passive[account]=self.due[account]+60
         elif state!="manual_window" and retry_after is None:
             self._passive.pop(account,None)

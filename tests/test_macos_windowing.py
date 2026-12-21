@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock,patch
 
-from bootstrap import repair_mac_windowing,MAC_WINDOWING_SUFFIX
+from bootstrap import repair_mac_windowing,MAC_WINDOWING_SUFFIX,MAC_WINDOWING_SUFFIX_724
 from mediahub import macos_windowing as focus
 
 
@@ -41,5 +41,12 @@ class MacWindowingTest(unittest.TestCase):
                     self.assertEqual(repair_mac_windowing(root),"applied")
                     self.assertTrue(target.read_bytes().endswith(MAC_WINDOWING_SUFFIX.replace(b"\n",ending)))
                     self.assertEqual(repair_mac_windowing(root),"already_fixed")
-                    target.write_bytes(target.read_bytes()+b"# user change"+ending)
+                    clean=target.read_bytes()
+                    target.write_bytes((fixture+MAC_WINDOWING_SUFFIX_724).replace(b"\n",ending))
+                    self.assertEqual(repair_mac_windowing(root),"applied")
+                    self.assertEqual(target.read_bytes(),clean)
+                    self.assertEqual(repair_mac_windowing(root),"already_fixed")
+                    target.write_bytes((fixture+b"# user change\n"+MAC_WINDOWING_SUFFIX_724).replace(b"\n",ending))
+                    self.assertEqual(repair_mac_windowing(root),"skipped_unrecognized_source")
+                    target.write_bytes(clean+b"# user change"+ending)
                     self.assertEqual(repair_mac_windowing(root),"skipped_unrecognized_source")

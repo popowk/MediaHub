@@ -38,19 +38,64 @@ class WorkerScope(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sw.scope_relation(malformed),"unknown")
 
     async def test_read_only_private_tab_with_site_worker(self):
+        base="https://www.xiaohongshu.com/"
         class Session(RegistrationSession):
             async def send(self,name,params=None):
+                if name=="Network.enable":
+                    self.sent.append(name)
+                    return {}
                 if name=="Network.setBypassServiceWorker" and params=={"bypass":True}:
+                    self.sent.append(name)
                     return {}
                 return await super().send(name)
-        p=Page()
-        p.context.new_cdp_session=AsyncMock(return_value=Session([row("https://www.xiaohongshu.com/")]))
-        with tempfile.TemporaryDirectory() as tmp:
-            db=Path(tmp)/"test.sqlite"
-            InteractionProbe(db).configure(True,xhs_auto=True)
-            result=await auto.collect_page(p,db,5,lambda:True,private_tab=True)
-            self.assertEqual(result["categories"],3)
-            self.assertEqual(result["state"],"ok")
+        for rows in ([],[row(base)]):
+            p=Page()
+            session=Session(rows)
+            p.context.new_cdp_session=AsyncMock(return_value=session)
+            emit=p.emit
+            def refresh(*args):
+                # The registration may first appear or be reported again
+                # while opening the notification page.
+                session.callbacks["ServiceWorker.workerRegistrationUpdated"]({"registrations":[row(base)]})
+                p.context.service_workers=[worker(base)]
+                emit(*args)
+            p.emit=refresh
+            with tempfile.TemporaryDirectory() as tmp:
+                db=Path(tmp)/"test.sqlite"
+                InteractionProbe(db).configure(True,xhs_auto=True)
+                result=await auto.collect_page(p,db,5,lambda:True,private_tab=True)
+                self.assertEqual(result["categories"],3)
+                self.assertEqual(result["state"],"ok")
+                self.assertEqual(session.sent,["ServiceWorker.enable","Network.enable","Network.setBypassServiceWorker"])
+                session.detach.assert_awaited_once()
+
+    async def test_private_tab_never_overrides_missing_evidence(self):
+        base="https://www.xiaohongshu.com/"
+        for case in ("no_ack","malformed","lost","not_blank","worker_response"):
+            p=Page()
+            session=RegistrationSession([row(base)])
+            original=session.send
+            async def send(name,params=None):
+                if name=="ServiceWorker.enable":
+                    return await original(name)
+                if case=="lost":
+                    session.callbacks["close"]()
+                if case=="malformed":
+                    session.callbacks["ServiceWorker.workerRegistrationUpdated"]({"registrations":[{}]})
+                return None if case=="no_ack" else {}
+            session.send=send
+            p.context.new_cdp_session=AsyncMock(return_value=session)
+            if case=="not_blank":
+                p.url=base
+            if case=="worker_response":
+                p.emit=lambda *_:p.handlers["response"](SimpleNamespace(request=SimpleNamespace(
+                    method="GET",frame=p.main_frame),from_service_worker=True))
+            with patch.object(auto,"save_observation") as save:
+                result=await auto.collect_page(p,"unused",5,lambda:True,private_tab=True)
+                self.assertEqual(result["reason"],sw.UNVERIFIED if case in ("lost","malformed") else sw.COVERED)
+                save.assert_not_called()
+                if case!="worker_response":
+                    p.route.assert_not_awaited()
 
     async def test_disjoint_worker_allows_three_native_lists_without_manual_page(self):
         p=Page(); base="https://www.xiaohongshu.com"
@@ -126,7 +171,7 @@ class WorkerScope(unittest.IsolatedAsyncioTestCase):
             def do_GET(self):
                 self.send_response(200); js=self.path=="/worker.js"
                 self.send_header("Content-Type","application/javascript" if js else "text/html")
-                self.end_headers();self.wfile.write(b'self.addEventListener("fetch",()=>{});' if js else b'fixture')
+                self.end_headers();self.wfile.write(b'self.addEventListener("fetch",e=>e.respondWith(new Response("from worker")));' if js else b'fixture')
             def log_message(self,*_):pass
         async with async_playwright() as driver:
             binary=os.environ.get("MEDIAHUB_TEST_CHROMIUM") or shutil.which("google-chrome") or driver.chromium.executable_path
@@ -159,6 +204,22 @@ class WorkerScope(unittest.IsolatedAsyncioTestCase):
                             await g.prepare(temporary.main_frame);self.assertEqual(g.block(),sw.COVERED)
                         finally:await g.close()
                         self.assertEqual(len(await setup.evaluate("navigator.serviceWorker.getRegistrations().then(r=>r.map(x=>x.scope))")),2)
+                        await setup.evaluate("navigator.serviceWorker.ready.then(()=>true)")
+                        regular=await ctx.new_page()
+                        self.assertTrue((await regular.goto(origin+"/notification")).from_service_worker)
+                        g=sw.WorkerScopeGuard(ctx,origin+"/notification")
+                        try:
+                            await g.prepare(temporary.main_frame)
+                            await g.isolate_blank_tab(temporary)
+                            self.assertTrue(g.network_only)
+                            await temporary.route("**/*",lambda route:route.continue_())
+                            response=await temporary.goto(origin+"/notification")
+                            self.assertFalse(response.from_service_worker)
+                            self.assertEqual(await response.text(),"fixture")
+                            self.assertEqual(g.block(),"")
+                            self.assertTrue((await regular.reload()).from_service_worker)
+                        finally:
+                            await g.close()
                         await ctx.close()
                     finally:
                         await asyncio.to_thread(site.shutdown);thread.join()

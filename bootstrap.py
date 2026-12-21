@@ -319,9 +319,11 @@ if sys.platform == "darwin":
     def capture_window_snapshot(class_names):
         return WindowSnapshot(foreground_pid(), frozenset())
 
-    def send_window_to_back(snapshot, class_names, title_hint="", timeout=1.0):
+    def send_window_to_back(snapshot, class_names, title_hint="", timeout=1.0, *, target_pids=None):
         return restore_previous_app(snapshot.foreground)
 """
+# The previous installation may already have patched this same upstream blob.
+MAC_WINDOWING_SUFFIX_724=MAC_WINDOWING_SUFFIX.replace(b", *, target_pids=None",b"")
 
 
 def repair_dm_channels_reply(source: Path) -> str:
@@ -342,15 +344,15 @@ def repair_mac_windowing(source: Path) -> str:
         return "skipped_missing_or_unsafe"
     raw=target.read_bytes()
     lf=raw.replace(b"\r\n",b"\n")
-    fixed=lf.endswith(MAC_WINDOWING_SUFFIX)
-    canonical=lf[:-len(MAC_WINDOWING_SUFFIX)] if fixed else lf
+    suffix=next((v for v in (MAC_WINDOWING_SUFFIX,MAC_WINDOWING_SUFFIX_724) if lf.endswith(v)),b"")
+    canonical=lf.removesuffix(suffix)
     sha=blob_sha(canonical)
     if sha!=MAC_WINDOWING_SHA:
         return "skipped_unrecognized_source"
-    if fixed:
+    if suffix==MAC_WINDOWING_SUFFIX:
         return "already_fixed"
     ending=b"\r\n" if b"\r\n" in raw else b"\n"
-    updated=raw+MAC_WINDOWING_SUFFIX.replace(b"\n",ending)
+    updated=(canonical+MAC_WINDOWING_SUFFIX).replace(b"\n",ending)
     return replace_source(target,raw,updated)
 
 
