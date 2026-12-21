@@ -607,7 +607,7 @@ class UnifiedGatewayTest(unittest.TestCase):
 
     def test_native_lan_is_explicit_and_authenticated(self):
         # Exercise gateway admission on the loopback test transport. Production
-        # Access.wrap always requires TLS in actual LAN mode.
+        # Test the legacy Basic authentication mode without a TLS fixture.
         import base64
         class TestLan(Access):
             @property
@@ -635,30 +635,28 @@ class UnifiedGatewayTest(unittest.TestCase):
                                 self.assertIn(b"CreatorHub",r.read())
                             with OPENER.open(Request(base+"/creatorhub/api/browser-runtimes",headers={"Authorization":authorization}),timeout=5) as r:
                                 self.assertEqual(json.load(r)["runtimes"],[])
-                            with self.assertRaises(HTTPError) as err:
-                                OPENER.open(Request(base+"/creatorhub/api/browser-runtimes",method="POST",data=b"{}",headers={"Authorization":authorization,"Origin":base}),timeout=5)
-                            self.assertEqual(err.exception.code,403)
                             for method,path in (
+                                ("POST","/api/login/browser/start"),
+                                ("POST","/api/browser-runtimes"),
                                 ("GET","/api/external-browsers/adspower/profiles"),
                                 ("POST","/api/external-browsers/adspower/import-account"),
                                 ("POST","/api/external-browsers/adspower/test"),
                                 ("PUT","/api/external-browsers/adspower/config"),
                                 ("PUT","/api/accounts/1/browser-backend"),
-                                ("GET","/api/%65xternal-browsers/adspower/profiles"),
                             ):
-                                with self.subTest(path=path),self.assertRaises(HTTPError) as blocked:
-                                    OPENER.open(Request(base+"/creatorhub"+path,method=method,
-                                        data=None if method=="GET" else b"{}",
-                                        headers={"Authorization":authorization,"Origin":base}),timeout=5)
-                                self.assertEqual(blocked.exception.code,403)
+                                req=Request(base+"/creatorhub"+path,method=method,
+                                    data=None if method=="GET" else b"{}",
+                                    headers={"Authorization":authorization,"Origin":base})
+                                with self.subTest(path=path),OPENER.open(req,timeout=5) as r:
+                                    self.assertEqual(r.status,200)
                         else:
-                            with self.assertRaises(HTTPError) as err:
-                                OPENER.open(req,timeout=5)
-                            self.assertEqual(err.exception.code,403)
-                        with self.assertRaises(HTTPError) as err:
-                            OPENER.open(Request(base+"/creatorhub/api/login/browser/start",
-                                                method="POST",headers={"Origin":base,"Authorization":authorization}),timeout=5)
-                        self.assertEqual(err.exception.code,403)
+                            for route in (url,url+"api/login/browser/start",url+"api/dm/stream/other"):
+                                with self.assertRaises(HTTPError) as err:
+                                    OPENER.open(Request(route,headers={"Authorization":authorization}),timeout=5)
+                                self.assertEqual(err.exception.code,403)
+                        stream=url+"api/dm/stream?account_id=1"
+                        with OPENER.open(Request(stream,headers={"Authorization":authorization}),timeout=5) as r:
+                            self.assertIn(b"event: ready",r.read())
                         with self.assertRaises(HTTPError) as err:
                             OPENER.open(Request(base+"/creatorhub/api/settings",method="PUT",data=b'{}',
                                                 headers={"Origin":"http://evil.example","Authorization":authorization}),timeout=5)

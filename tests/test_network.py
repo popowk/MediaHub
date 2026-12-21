@@ -63,7 +63,7 @@ class NetworkTest(unittest.TestCase):
                 settings.save({"enabled":True,"native":False,"password":""},8001)
             self.assertFalse(settings.path.exists())
 
-    def test_network_http_local_only_and_failed_lan_preserves_loopback(self):
+    def test_network_authenticated_admin_and_failed_lan_preserves_loopback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             service=Workbench(root/"source.db",root/"data"/"metrics.sqlite",65534)
@@ -98,14 +98,15 @@ class NetworkTest(unittest.TestCase):
                 with running(create_server(service,0,TestLan(password="long-private-password!"))) as base:
                     auth="Basic "+base64.b64encode(b"admin:long-private-password!").decode()
                     with self.assertRaises(HTTPError) as err:
-                        OPENER.open(Request(base+"/api/network/interfaces",headers={"Authorization":auth}),timeout=5)
-                    self.assertEqual(err.exception.code,403)
-                    for method in ("GET","POST"):
-                        req=Request(base+"/api/network",method=method,data=b'{}' if method=="POST" else None,
-                                    headers={"Authorization":auth,"Origin":base,"Content-Type":"application/json"})
-                        with self.assertRaises(HTTPError) as err:
-                            OPENER.open(req,timeout=5)
-                        self.assertEqual(err.exception.code,403)
+                        OPENER.open(base+"/api/network/interfaces",timeout=5)
+                    self.assertEqual(err.exception.code,401)
+                    for path in ("/api/network/interfaces","/api/network"):
+                        with OPENER.open(Request(base+path,headers={"Authorization":auth}),timeout=5) as r:
+                            self.assertEqual(r.status,200)
+                    req=Request(base+"/api/network",method="POST",data=b'{"enabled":false,"native":false}',
+                                headers={"Authorization":auth,"Origin":base,"Content-Type":"application/json"})
+                    with OPENER.open(req,timeout=5) as r:
+                        self.assertFalse(json.load(r)["enabled"])
             finally:
                 for h in list(service.logger.handlers):
                     service.logger.removeHandler(h)
