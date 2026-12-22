@@ -35,21 +35,22 @@ def failure_reason(task,platform):
             if code in error:
                 return label
     if "missing_uid" in error or "缺自身 uid" in error or "刷新资料" in error:
+        if platform=="kuaishou":return "未取得快手创作者账号 ID，请在创作者中心刷新账号资料后重试"
         return "未取得本人主页 ID，请在 CreatorHub 刷新账号资料后重试"
     if "logged_out" in error or "登录态失效" in error or "登录态已失效" in error:
-        return ("快手主站读取登录态失效；创作者中心登录正常不代表主站授权，请检查主站登录"
+        return ("快手创作者平台登录态失效，请重新登录该账号的创作者平台"
                 if platform=="kuaishou" else "平台读取登录态失效，请重新登录对应读取端")
     if "verification_required" in error or "验证码" in error or "验证" in error:
         return "平台要求安全验证，请在 CreatorHub 处理后重试"
     if "empty_feed" in error or "未拦截到作品数据" in error:
-        return ("快手主页未返回可识别的作品；请检查主站本人主页是否显示作品"
+        return ("快手创作者平台未返回可识别的作品，请检查作品管理页"
                 if platform=="kuaishou" else "作品接口未返回可识别的数据")
     if "rate_limit" in error or "风控" in error or "频率" in error:
         return "平台限流或风控，等待正常同步间隔后重试"
     if "timeout" in error or "超时" in error:
         return "作品读取超时，请检查浏览器、代理与网络"
     if "未抓到作品" in error or error in ("empty","no_data"):
-        return ("未抓到快手主站作品；账号状态正常仍可能缺少主站读取授权或本人主页 ID"
+        return ("未抓到快手作品，请检查创作者平台的作品管理页与登录状态"
                 if platform=="kuaishou" else "未抓到作品，不能确认是空账号还是读取失败")
     if "代理" in error or "proxy" in error:
         return "账号代理或网络连接异常"
@@ -63,10 +64,11 @@ def work_failure_code(detail):
         if detail==label:return code
     for prefix,code in (
         ("未取得本人主页 ID","missing_identity"),
-        ("快手主站读取登录态失效","auth_required"),
+        ("未取得快手创作者账号 ID","missing_identity"),
+        ("快手创作者平台登录态失效","auth_required"),
         ("平台读取登录态失效","auth_required"),
         ("平台要求安全验证","verification_required"),
-        ("快手主页未返回","empty_feed"),
+        ("快手创作者平台未返回","empty_feed"),
         ("作品接口未返回","empty_feed"),
         ("平台限流或风控","rate_limited"),
         ("作品读取超时","timeout"),
