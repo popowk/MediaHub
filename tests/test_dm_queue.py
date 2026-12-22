@@ -213,7 +213,12 @@ class QueueTest(unittest.TestCase):
             with closing(sqlite3.connect(source)) as db,db:
                 db.execute("INSERT INTO dmconversation VALUES(1,'douyin',1,?,'650558','MS4wfixture','客户乙')",(conv,))
             with patch("mediahub.dm_queue.time.time",return_value=now+12),patch("mediahub.dm_queue.deliver") as send:
-                self.assertEqual(queue.drain_live(n,source=source),2)
+                with self.assertLogs("mediahub.workbench",level="INFO") as logs:
+                    self.assertEqual(queue.drain_live(n,source=source),2)
+                trace=" ".join(logs.output)
+                self.assertEqual(trace.count('"nickname_status":"conversation"'),1)
+                for private in ("0558","客户乙","第一条","第二条","MS4wfixture"):
+                    self.assertNotIn(private,trace)
                 send.assert_called_once()
                 body=send.call_args.args[1]
                 self.assertIn("客户：客户乙\n",body)

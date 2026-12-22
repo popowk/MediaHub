@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .xhs_worker_scope import HOME, COVERED, CHANGED, WorkerScopeGuard, live_workers
+from .xhs_worker_scope import HOME, COVERED, CHANGED, UNKNOWN, WorkerScopeGuard, live_workers
 from .diagnostics import task_detail
 from .interaction_probe import classify, notification_page, page_kind, describe, xhs_events, save_observation, MAX_BYTES, XHS_AUTOMATED_PAGES, XHS_STATE_JS
 from .source_patch import blob_sha, source_file, replace_source, transform_staged
@@ -671,7 +671,10 @@ class NotificationAuto:
                       and details.get(reason_key) in ("page_load","bridge_failed") and "remote_http" not in details)
         if state in ("ok","partial"):
             self._load_failed.discard(account)
-        if load_failure and account not in self._load_failed:
+        # Startup may expose a worker before its origin is available. One
+        # ordinary cycle later check the guard again, never skip the guard.
+        worker_unknown=(self.platform=="xhs" and state=="unsupported" and details.get(reason_key)==UNKNOWN)
+        if (load_failure or worker_unknown) and account not in self._load_failed:
             self._load_failed.add(account)
             self.due[account]=time.monotonic()+INTERVAL
         elif state=="manual_window":

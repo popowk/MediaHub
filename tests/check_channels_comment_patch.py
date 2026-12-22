@@ -121,6 +121,9 @@ async def check_entry():
         await page.set_content('<button data-e2e="feed-comment-icon" onclick="this.innerText=1">评论</button>')
         assert await open_douyin_comments(page,"123",lambda:False)
         assert await page.locator("button").inner_text()=="1"
+        await page.set_content("""<script>setTimeout(()=>document.body.innerHTML=
+            '<button data-e2e="comment-icon">查看评论</button>',120)</script>""")
+        assert await open_douyin_comments(page,"123",lambda:False)
         for markup in ('<form><button data-e2e="comment-icon">发送</button></form>',
                        '<div data-aweme-id="456"><button aria-label="查看评论">其他作品</button></div>',
                        '<button aria-label="查看评论">评论</button><button aria-label="查看评论">评论</button>',
@@ -262,6 +265,12 @@ async def check_entry():
         assert await open_scoped_entry(page,"A",click)=="opened" and clicked[-1]=="row-key"
         probe=CommentCapture("A")
         post="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+        await page.set_content('<div class="post-item" data-id="A"><button id="new-row">评论</button></div>')
+        assert await open_scoped_entry(page,"A",click,probe)=="unscoped"
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A"}]}})
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="new-row"
+        await page.locator(".post-item").evaluate("e=>e.dataset.objectId='B'")
+        assert await open_scoped_entry(page,"A",click,probe)=="identity_mismatch"
         cover="https://channels.weixin.qq.com/cover.jpg"
         probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","title":"完整 标题","coverUrl":cover}]}})
         await page.set_content(f'<ul><li><img src="{cover}"><span>其他标题</span><button>评论</button></li>'

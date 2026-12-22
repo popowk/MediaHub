@@ -260,6 +260,19 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
         with patch.object(auto.time,"monotonic",return_value=200+auto.INTERVAL+61):
             self.assertEqual(worker.passive_accounts(options),[])
 
+    def test_unknown_worker_has_one_normal_recheck_before_long_guard(self):
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()))
+        worker=auto.XHSAuto()
+        with patch.object(auto.time,"monotonic",return_value=100) as clock, patch("mediahub.catalog.accounts",
+                return_value=[{"id":5,"status":"active"}]), patch("mediahub.catalog.call",
+                return_value={"state":"unsupported","reason":"service_worker_unknown"}):
+            worker.tick(wb)
+            self.assertEqual(worker.due[5],100+auto.INTERVAL)
+            clock.return_value=worker.due[5]+1
+            worker.tick(wb)
+            self.assertEqual(worker.due[5],clock.return_value+auto.READ_GUARD)
+
     def test_verified_rows_wake_delivery_and_auth_keeps_long_guard(self):
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
                            source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()),

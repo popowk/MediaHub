@@ -195,6 +195,8 @@ def verify(root):
     cp_profile=("/rest/cp/user/info",200,{"result":1,"data":{"userId":123,"eid":uid}})
     number=("/rest/cp/user/info",200,{"result":1,"data":{"userId":"123"}})
     numeric_rows=(cp_list,200,{"list":[{"photoId":"work1","authorId":123,"viewCount":73}]})
+    nested=(cp_list,200,{"result":1,"data":{"pageData":{"records":cp_good[2]["data"]["photoList"]}}})
+    assert asyncio.run(run([(cp_list,200,{"list":[]}),nested,cp_profile],uid))==0
     for incoming in ("123",uid,""):
         assert asyncio.run(run([cp_good,cp_profile],incoming,saved="123" if not incoming else ""))==0
     assert asyncio.run(run([number,cp_good],uid,saved="123"))==0

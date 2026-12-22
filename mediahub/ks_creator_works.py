@@ -221,12 +221,31 @@ class ManagerFeed:
         self.anonymous=False
         self.error=""
         self.batches=[]
+        self.empty_list=False
+        self.list_seen=False
+        self.unreadable=False
+
+    def missing_list_reason(self):
+        if self.empty_list:
+            return "ks_manager_empty"
+        if self.list_seen:
+            return "ks_manager_shape"
+        return "ks_manager_unreadable" if self.unreadable else "ks_manager_absent"
 
     def consume(self,kind,body):
         if not isinstance(body,dict) or self.error:
             return
         data=body.get("data",body)
         envelope=[body]+([data] if isinstance(data,dict) and data is not body else [])
+        # CP may wrap a paginated photo list. Only follow named containers,
+        # carrying status and account evidence from every accepted level.
+        if kind=="list":
+            self.list_seen=True
+            if isinstance(data,dict):
+                for key in ("page","pageData","pageInfo","photoList","videoList","worksList"):
+                    child=data.get(key)
+                    if isinstance(child,dict) and any(isinstance(child.get(k),list) for k in _LISTS):
+                        envelope.append(child)
         if any(n.get("success") is False or n.get("result") not in (None,1,"1") or
                n.get("code") not in (None,0,"0",200,"200") or n.get("errors") for n in envelope):
             failure=ProfileFeed()
@@ -250,9 +269,14 @@ class ManagerFeed:
                 self.pending.update(owners)
         if kind!="list":
             return
-        batch=data if isinstance(data,list) else next((n[k] for n in reversed(envelope)
-                      for k in _LISTS if isinstance(n.get(k),list) and n[k]),[])
-        if len(batch)>200:
+        lists=[data] if isinstance(data,list) else [
+            n[k] for n in envelope for k in _LISTS if isinstance(n.get(k),list)]
+        populated=[rows for rows in lists if rows]
+        if not populated:
+            self.empty_list |= bool(lists)
+            return
+        batch=populated[0]
+        if len(batch)>200 or any(rows!=batch for rows in populated[1:]):
             self.error="ks_manager_shape"
             return
         self.batches.append(batch)
@@ -441,10 +465,12 @@ async def read_creator_works(mgr,identity,uid):
 
     async def drain(previous):
         loop=asyncio.get_running_loop()
-        end=loop.time()+6
+        # An empty initial response can precede the real list by seconds.
+        # Allow a slow first render but retain the short successful-page path.
+        end=loop.time()+(12 if previous==0 else 6)
         while not feed.error and loop.time()<end:
             try:
-                wait=6
+                wait=12
                 if len(feed.batches)>previous:
                     wait=.35 if feed.verified or feed.works() or (saved and initial==saved) else 1.5
                 kind,resp=await asyncio.wait_for(queue.get(),min(wait,end-loop.time()))
@@ -452,7 +478,12 @@ async def read_creator_works(mgr,identity,uid):
                 break
             try:
                 payload=await asyncio.wait_for(resp.json(),3)
-            except (ValueError,asyncio.TimeoutError):
+            except (ValueError,asyncio.TimeoutError,RuntimeError):
+                if kind=="list":
+                    feed.unreadable=True
+                continue
+            if kind=="list" and not isinstance(payload,dict):
+                feed.unreadable=True
                 continue
             feed.consume(kind,payload)
 
@@ -517,7 +548,7 @@ async def read_creator_works(mgr,identity,uid):
                     return [],"ks_manager_unlinked"
                 if any(feed.batches):
                     return [],"ks_manager_rows" if feed.verified else "ks_manager_unidentified"
-                return [],"ks_manager_shape"
+                return [],feed.missing_list_reason()
             if len(works)<=before or index==19:
                 break
             before=len(works)
