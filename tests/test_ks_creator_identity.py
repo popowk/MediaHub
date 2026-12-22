@@ -1,9 +1,10 @@
 """Offline identity tests for Kuaishou's public and creator views."""
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
-from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _confirm_web, _work
+from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _creator_number, _work
 from mediahub.ks_work_feed import ProfileFeed
 
 UID="3xowner"
@@ -49,27 +50,41 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
                 await _confirm_profile(None,None,feed)
             self.assertEqual(len(feed.works()),expected)
 
-    async def test_main_site_pair_requires_a_verified_stable_owner(self):
-        for first,last,public,error,expected in (
-            (["123"],["123"],UID,"",1),([],[],UID,"",0),
-            (["123"],["123"],"3xother","",0),(["123"],["456"],UID,"",0),
-            (["123"],["123"],UID,"logged_out",0),(["123","456"],["123","456"],UID,"",0),
-            (["456"],["456"],UID,"",0)):
-            feed=ManagerFeed(UID,UID)
-            feed.consume("list",{"userId":123,"list":[ROW]})
-            async def profile(mgr,identity,*,block_media,self_check):
-                evidence,uid=self_check
-                response=SimpleNamespace(url="https://www.kuaishou.com/rest/v/profile/get",status=200,
-                    request=SimpleNamespace(resource_type="xhr"))
-                await evidence.observe_self(response,uid,{"result":1,"eid":public})
-                evidence.confirm_web_number(first,last)
-                return {"profile":{"user_id":public}},error
-            with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_self_profile=profile)}):
-                await _confirm_web(None,None,feed,UID)
+    def test_saved_creator_number_is_scoped_to_account_and_session(self):
+        auth={"name":"kuaishou.web.cp.api_st","domain":"cp.kuaishou.com","value":"fixture"}
+        owner={"name":"userId","domain":".kuaishou.com","value":"123","expires":-1}
+        def saved(*cookies):
+            return json.dumps({"cookies":list(cookies)})
+        identity=SimpleNamespace(account_id=3,platform="kuaishou")
+        for states,expected in (
+            ((saved(auth,owner),),"123"),
+            ((saved(auth,owner),saved(auth,dict(owner,value="456"))),""),
+            ((saved(auth,dict(owner,domain="www.kuaishou.com")),),""),
+            ((saved(auth,dict(owner,domain="cp.kuaishou.com.invalid")),),""),
+            ((saved(dict(auth,expires=1),owner),),""),
+            ((saved(auth,dict(owner,expires=1)),),""),
+            ((saved(dict(auth,name="web_st"),owner),),""),
+            ((saved(auth),saved(owner)),""),
+            (("broken",saved(auth,dict(owner,name="kwaiId"))),"")):
+            identity.bridge_states=states
+            self.assertEqual(_creator_number(identity),expected)
+        identity.bridge_states=(saved(auth,owner),)
+        identity.account_id=None
+        self.assertEqual(_creator_number(identity),"")
+
+    async def test_numeric_binding_requires_live_confirmation_for_anonymous_rows(self):
+        for before,after,error,expected in (
+                ("123","123","",1),("123","456","",0),("456","456","",0),
+                ("123","123","logged_out",0),("","","",0)):
+            feed=ManagerFeed("","123")
+            feed.consume("list",{"list":[ROW]})
+            self.assertFalse(feed.works())
+            async def profile(*args,number_check,**kwargs):
+                number_check([before],[after])
+                return {"profile":{"user_name":"fixture"}},error
+            with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_creator_profile=profile)}):
+                await _confirm_profile(None,None,feed)
             self.assertEqual(len(feed.works()),expected)
-        evidence=ProfileFeed()
-        evidence.confirm_web_number(["123"],["123"])
-        self.assertFalse(evidence.account_numbers)
 
     def test_late_pair_does_not_link_unrelated_siblings(self):
         feed=ManagerFeed(UID,UID)
@@ -86,6 +101,16 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         feed.consume("list",{"list":[{**ROW,"authorId":123},dict(ROW,photoId="video2"),
                                     dict(ROW,authorId=456,photoId="video3")]})
         self.assertEqual([r["item_id"] for r in feed.works()],["video1"])
+
+    def test_existing_rows_do_not_mask_new_anonymous_works(self):
+        feed=ManagerFeed(UID,"123")
+        feed.existing={"video1"}
+        feed.consume("list",{"list":[ROW,dict(ROW,photoId="video2")]})
+        self.assertEqual(len(feed.works()),1)
+        self.assertTrue(feed.anonymous)
+        feed.consume("profile",{"userId":123})
+        self.assertEqual(len(feed.works()),2)
+        self.assertFalse(feed.anonymous)
 
     def test_split_video_fields_use_existing_public_id(self):
         video={"photoId":"public","photoInfo":{"photoId":987,"caption":"title"},"photoStats":{"playCount":0}}

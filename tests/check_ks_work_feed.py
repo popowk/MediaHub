@@ -7,7 +7,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import random
 from unittest.mock import patch
 import re
 from contextlib import nullcontext
@@ -17,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS, WEB_SELF_EDITS, CREATOR_SELF_EDITS
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, CREATOR_ONLY_HUB, WEB_SELF_EDITS, CREATOR_SELF_EDITS
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -31,7 +30,7 @@ def installed(root, path):
     for before, after in all_edits(path)[:-len(EDITS[path])]:
         assert old.count(before.encode()) == 1
         old = old.replace(before.encode(), after.encode(), 1)
-    final=CREATOR_SELF_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
+    final=CREATOR_SELF_EDITS if path=="app/browser/ks_fetcher.py" else CREATOR_ONLY_HUB
     previous=old
     for before,after in EDITS[path][:-len(final)]:
         previous=previous.replace(before.encode(),after.encode(),1)
@@ -68,35 +67,25 @@ class HttpError(Exception):
 def verify(root):
     root = Path(root)
     ns = dict(re=re, _log=Mock(), human_wait=AsyncMock(), _ks_human_scroll=AsyncMock(),
-              DEFAULT_HUMAN_ENGINE=SimpleNamespace(rng=random.Random(2)), datetime=datetime,
+              datetime=datetime,
               HTTPException=HttpError, OperationKind=Mock(), DouyinAccount=Mock(),
               AccountWork=Mock(side_effect=lambda **kwargs: kwargs), select=Mock(),
               thumb_cache=Mock(), account_profiles_service=Mock(), douyin_client_environment=Mock())
-    fetcher = installed(root, "app/browser/ks_fetcher.py")
-    # Execute the installed homepage reader; simulate only platform I/O.
-    home=dict(ns,asyncio=asyncio,json=json,_detect_ks_login_prompt=AsyncMock(return_value=False),
-              _read_ks_web_cookies=AsyncMock(return_value=([{"name":"userId","value":"123"},
-                  {"name":"web_st"}],True)),_KS_GQL_JS="",_VISION_PROFILE_QUERY="")
-    load_funcs(home,fetcher,{"fetch_ks_self_profile","_extract_rest_profile","_is_ks_web_auth_cookie","_dig_profile"})
-    # Preserve actual browser functions, endpoints and output normalizer.
-    for n in ast.parse(fetcher).body:
-        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name):
-            if n.targets[0].id in {"GRAPHQL_API", "PROFILE_URL", "PROFILE_FEED_API"}:
-                ns[n.targets[0].id] = ast.literal_eval(n.value)
-    load_funcs(ns, fetcher, {"fetch_ks_videos","_rf","_feed_id","_feed_ts","_ks_page_reaches_boundary",
-                             "_dig_profile","_dig_rest_feeds","_dig_feeds"})
+    installed(root,"app/browser/ks_fetcher.py")
+    for path in ("app/engine/health_probes.py","app/services/account_profiles.py"):
+        content,status=transform(path,(root/path).read_bytes())
+        assert status=="applied" and content.count(b"await fetch_ks_creator_profile(")==1
+        assert b"await fetch_ks_self_profile(" not in content
     load_funcs(ns, installed(root, "app/browser/hub_works.py"), {"fetch_account_works", "_norm_ks_work"})
     load_funcs(ns, (root/"app/browser/hub_common.py").read_bytes(), {"_num","_first"})
     api = "app/api/account_works.py"
     api_raw = (root/api).read_bytes()
     load_funcs(ns, transform(api,api_raw)[0] or api_raw, {"sync_account_works"})
-    host = "https://www.kuaishou.com"
-    uid = "3xfixture12345"
-    item = {"photo":{"id":"work1","caption":"fixture", "viewCount":73}}
-    profile = {"profile":{"user_id":"123", "eid":uid}}
-    good = ("/rest/v/profile/feed", 200, {"result":1,"feeds":[], "data":{"feeds":[item]}})
+    from mediahub.ks_creator_works import MANAGER, ManagerFeed, _kind
+    host="https://cp.kuaishou.com"
+    uid="3xfixture12345"
 
-    async def run(events, p=profile, incoming="123", route=None, expected="", snapshot=None, manager=(), home_profile=None):
+    async def run(events, incoming="123", route=None, expected="", saved="", profile=None):
         async def submit(account_id, operation, label, read, empty_result):
             assert (account_id,label,empty_result)==(3,"account-works:3",[])
             return await read()
@@ -110,35 +99,22 @@ def verify(root):
             async def goto(self, url, **kwargs):
                 opened.append(url)
                 self.url = host+route if route is not None else url
-                creator=url.startswith("https://cp.kuaishou.com/")
-                current=manager if creator else events
-                if url==host+"/new-reco":
-                    current=[("/rest/v/profile/get",200,home_profile)]
-                for path,status,body,*ops in current:
-                    response=SimpleNamespace(url=("https://cp.kuaishou.com" if creator else host)+path,status=status,
-                        request=SimpleNamespace(resource_type="xhr",method="GET",post_data=json.dumps(
-                            (ops[0] if isinstance(ops[0],dict) else {"operationName":ops[0]}) if ops else {})),
-                        json=AsyncMock(return_value=body,side_effect=body if isinstance(body,Exception) else None))
-                    if creator:
-                        self.callback(response)
-                    else:
-                        await self.callback(response)
+                for path,status,body in events:
+                    self.callback(SimpleNamespace(url=host+path,status=status,
+                        request=SimpleNamespace(resource_type="xhr",method="GET"),
+                        json=AsyncMock(return_value=body)))
             def remove_listener(self,*args):
                 self.callback=None
             def get_by_text(self,*args):
                 return SimpleNamespace(first=SimpleNamespace(is_visible=AsyncMock(return_value=False)))
             def locator(self,*args):
                 return SimpleNamespace(count=AsyncMock(return_value=0))
-            async def text(self):
-                return ""
-            async def evaluate(self,script,user):
-                if self.url==host+"/new-reco":
-                    return {}
-                assert user==uid and "__APOLLO_STATE__" in script
-                return snapshot
             close=AsyncMock()
 
-        mgr=SimpleNamespace(new_page=AsyncMock(side_effect=lambda *a:FakePage()),identity_for=Mock())
+        identity=SimpleNamespace(account_id=3,platform="kuaishou",bridge_states=(
+            json.dumps({"cookies":[{"name":"userId","value":saved,"domain":".kuaishou.com"},
+                {"name":"kuaishou.web.cp.api_st","value":"fixture","domain":"cp.kuaishou.com"}]}),))
+        mgr=SimpleNamespace(new_page=AsyncMock(side_effect=lambda *a:FakePage()),identity_for=Mock(return_value=identity))
         ns["app_runtime"]=SimpleNamespace(engine=SimpleNamespace(guarded_read_pair=submit,
             _proxy_bad=lambda account:False),browser=mgr,cfg=SimpleNamespace(engine=SimpleNamespace()))
         acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform="kuaishou",
@@ -147,11 +123,13 @@ def verify(root):
         db.exec.return_value.first.return_value=None
         db.add.side_effect=seen.append
         ns["get_session"]=lambda:nullcontext(db)
-        ns["fetch_ks_self_profile"]=AsyncMock(return_value=(p,""))
+        ns["fetch_ks_self_profile"]=AsyncMock(side_effect=AssertionError("main site"))
+        ns["fetch_ks_videos"]=AsyncMock(side_effect=AssertionError("main site"))
+        reader=SimpleNamespace(fetch_ks_self_profile=ns["fetch_ks_self_profile"],
+                               fetch_ks_creator_profile=AsyncMock(return_value=profile or ({},"no_profile_data")))
         try:
-            reader=SimpleNamespace(fetch_ks_self_profile=home["fetch_ks_self_profile"],
-                                   fetch_ks_creator_profile=AsyncMock(return_value=({},"no_profile_data")))
-            with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader} if home_profile else {}):
+            with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
+                    "mediahub.ks_creator_works._previous_works",return_value=set()):
                 ret=await ns["sync_account_works"](3)
         except HttpError as exc:
             assert exc.status==400 and expected and expected in exc.detail,(exc.detail,expected)
@@ -159,40 +137,13 @@ def verify(root):
         else:
             assert not expected and ret["ok"] and ret["fetched"]==ret["added"]==1,ret
             assert seen[0]["item_id"]=="work1" and seen[0]["play_count"]==73
-        if incoming.isdecimal():
-            ns["fetch_ks_self_profile"].assert_awaited_once()
-        else:
-            ns["fetch_ks_self_profile"].assert_not_awaited()
-        return opened
+        ns["fetch_ks_self_profile"].assert_not_awaited()
+        ns["fetch_ks_videos"].assert_not_awaited()
+        assert opened==[MANAGER],opened
+        FakePage.close.assert_awaited_once()
+        assert reader.fetch_ks_creator_profile.await_count<=1
+        return reader.fetch_ks_creator_profile.await_count
 
-    assert asyncio.run(run([good]))==[host+"/profile/"+uid]
-    assert asyncio.run(run([good],incoming=uid))==[host+"/profile/"+uid]
-    assert asyncio.run(run([],p={"profile":{"user_id":"123"}},expected="刷新"))==[]
-    assert asyncio.run(run([],p={"profile":{"user_id":"999","eid":uid}},expected="刷新"))==[]
-    assert asyncio.run(run([],p={"profile":{"eid":uid,"encryptedUserId":"3xelse"}},expected="刷新"))==[]
-    g={"data":{"visionProfilePhotoList":{"feeds":[item]}}}
-    asyncio.run(run([("/graphql",200,g,"visionProfilePhotoList")]))
-    search={"data":{"visionSearchPhoto":{"feeds":[item]}}}
-    asyncio.run(run([("/graphql",200,search,"visionSearchPhoto")],expected="ks_feed_absent"))
-    asyncio.run(run([("/rest/v/profile/feed",200,{"feeds":[]})],expected="ks_feed_empty"))
-    asyncio.run(run([("/rest/v/profile/feed",200,{"feeds":[{}]})],expected="ks_feed_rows"))
-    asyncio.run(run([("/rest/v/profile/feed",200,{"redacted":42})],expected="ks_feed_shape"))
-    asyncio.run(run([("/rest/v/profile/feed",200,ValueError())],expected="ks_feed_unreadable"))
-    asyncio.run(run([("/rest/v/profile/feed",403,{"feeds":[item]}),good],expected="ks_feed_forbidden"))
-    asyncio.run(run([("/rest/v/profile/feed",429,{}),good],expected="rate_limit"))
-    asyncio.run(run([("/rest/v/profile/feed",401,{}),good],expected="logged_out"))
-    asyncio.run(run([good],route="/profile/3xother",expected="ks_profile_changed"))
-    asyncio.run(run([good],route="/login",expected="logged_out"))
-    server=("/rest/v/profile/feed",503,{})
-    cached=[{"author_id":uid,**item}]
-    asyncio.run(run([server],snapshot=cached))
-    asyncio.run(run([good,server]))
-    asyncio.run(run([("/rest/v/profile/feed",302,{}),good]))
-    asyncio.run(run([server],snapshot=[{"author_id":"3xother",**item}],expected="ks_feed_server"))
-    asyncio.run(run([("/rest/v/profile/feed",403,{})],snapshot=cached,expected="ks_feed_forbidden"))
-    failed=("/rest/v/profile/feed",200,{"result":2,"feeds":[{"photo":{"id":"discard"}}]})
-    asyncio.run(run([failed],snapshot=cached,expected="ks_rest_business:code=2"))
-    from mediahub.ks_creator_works import ManagerFeed, _kind
     assert _kind("https://cp.kuaishou.com.invalid/rest/cp/works/list")==""
     assert _kind("https://cp.kuaishou.com/rest/cp/works/recommend/list")==""
     anonymous=ManagerFeed(uid,uid)
@@ -202,51 +153,26 @@ def verify(root):
         {"photoId":"work2","caption":"unknown","photoViewCount":99},
         {"photoId":"work1","caption":"wrong","eid":"3xother","photoViewCount":150}]}})
     assert anonymous.works()==[{"item_id":"work1","desc":"fixture","play_count":73}]
-    rest109=("/rest/v/profile/feed",200,{"result":109,"feeds":[{"photo":{"id":"discard"}}]})
     cp_list="/rest/cp/works/v2/video/pc/photo/list"
     cp_good=(cp_list,200,{"result":1,"data":{"photoList":[{"photoId":"work1","caption":"fixture","playCount":73}]}})
     cp_profile=("/rest/cp/user/info",200,{"result":1,"data":{"userId":123,"eid":uid}})
-    assert asyncio.run(run([rest109],manager=[cp_good,cp_profile]))==[host+"/profile/"+uid,
-                                                                     "https://cp.kuaishou.com/article/manage/video"]
-    asyncio.run(run([rest109],manager=[cp_profile,cp_good,(cp_list,403,{})],expected="ks_feed_forbidden"))
-    asyncio.run(run([rest109],manager=[cp_good,("/rest/cp/user/info",200,{"data":{"eid":"3xother"}})],
-                    expected="ks_manager_owner"))
-    # A stored 3x profile ID and a numeric-only creator response are not
-    # comparable until the signed-in page provides an exact identity pair.
     number=("/rest/cp/user/info",200,{"result":1,"data":{"userId":"123"}})
-    # Main profile tab lacks the self response; manager knows only a number.
-    own={"result":1,"eid":uid,"userName":"fixture"}
-    opened=asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good],home_profile=own))
-    assert opened[-1]==host+"/new-reco" and len(opened)==3
     numeric_rows=(cp_list,200,{"list":[{"photoId":"work1","authorId":123,"viewCount":73}]})
-    asyncio.run(run([rest109],incoming=uid,manager=[numeric_rows],home_profile=dict(own,userId=123)))
-    asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good],home_profile=dict(own,userId=456),
-                    expected="ks_manager_owner"))
-    web_self=("/rest/v/profile/get",200,{"result":1,"userId":"123","eid":uid})
-    assert asyncio.run(run([web_self,rest109],incoming=uid,manager=[number,cp_good]))[-1].endswith("/article/manage/video")
-    asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good,cp_profile]))
-    asyncio.run(run([rest109],incoming=uid,manager=[cp_good,
-        ("/rest/cp/account/userInfo",200,{"data":{"userProfile":{"profile":{"encryptedUserId":uid}}}})]))
-    other_self=("/rest/v/profile/get",200,{"result":1,"userId":"123","eid":"3xother"})
-    assert asyncio.run(run([other_self,rest109],incoming=uid,manager=[cp_good,number],
-                           expected="ks_manager_owner"))==[host+"/profile/"+uid]
-    asyncio.run(run([web_self,rest109],incoming=uid,manager=[cp_good,("/rest/cp/user/info",200,
-                    {"data":{"userId":999}})],expected="ks_manager_owner"))
-    for msg,expected in (("需登录","logged_out"),("安全验证","ks_feed_forbidden"),("频繁","rate_limit")):
-        refused=(*rest109[:2],{"result":109,"message":msg})
-        assert asyncio.run(run([refused],manager=[cp_good,cp_profile],expected=expected))==[host+"/profile/"+uid]
-    asyncio.run(run([good,failed]))
-    asyncio.run(run([failed,("/graphql",200,g,"visionProfilePhotoList")]))
-    asyncio.run(run([good,("/rest/v/profile/feed",200,{"result":2,"error_msg":"需要验证"})],
-                    expected="ks_feed_forbidden"))
-    asyncio.run(run([("/graphql",200,{"errors":[{"message":"unknown"}]},"visionProfilePhotoList")],
-                    expected="ks_graphql_business"))
-    asyncio.run(run([good,("/graphql",200,{"errors":[{"extensions":{"code":"UNAUTHENTICATED"}}]},
-                    "visionProfilePhotoList")],expected="logged_out"))
-    asyncio.run(run([("/rest/v/profile/feed?userId=3xother",403,{}),good]))
-    asyncio.run(run([("/graphql",200,g,{"operationName":"visionProfilePhotoList","variables":{"userId":"3xother"}})],
-                    expected="ks_feed_absent"))
-    asyncio.run(run([("/rest/v/profile/feed",200,good[2],{"user_id":"3xother"})],expected="ks_feed_absent"))
+    for incoming in ("123",uid,""):
+        assert asyncio.run(run([cp_good,cp_profile],incoming,saved="123" if not incoming else ""))==0
+    assert asyncio.run(run([number,cp_good],uid,saved="123"))==0
+    assert asyncio.run(run([numeric_rows],uid,saved="123"))==0
+    assert asyncio.run(run([cp_good],uid,profile=({"profile":{"user_id":uid}},"")))==1
+    asyncio.run(run([cp_good,number],uid,expected="ks_manager_unlinked"))
+    asyncio.run(run([numeric_rows],uid,expected="ks_manager_row_unlinked"))
+    asyncio.run(run([cp_good],incoming="",expected="ks_manager_unidentified"))
+    asyncio.run(run([cp_good,number],uid,saved="456",expected="ks_manager_owner"))
+    asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner"))
+    asyncio.run(run([cp_good],route="/login",expected="ks_manager_login"))
+    for status,expected in ((401,"ks_manager_login"),(403,"ks_feed_forbidden"),(429,"rate_limit")):
+        asyncio.run(run([cp_good,cp_profile,(cp_list,status,{})],expected=expected))
+    for msg,expected in (("需登录","ks_manager_login"),("安全验证","ks_feed_forbidden"),("频繁","rate_limit")):
+        asyncio.run(run([(cp_list,200,{"result":109,"message":msg})],expected=expected))
     for code,label in ERRORS.items():
         detail=failure_reason({"error":f"未抓到作品:{code}(详情见服务端控制台日志)"},"kuaishou")
         assert detail==label and work_failure_code(detail)==code

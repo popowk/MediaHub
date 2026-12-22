@@ -14,6 +14,7 @@ from .source_patch import blob_sha, replace_source, source_file
 log = logging.getLogger("mediahub.xhs_stats_patch")
 
 PATCHES = {
+    "app/services/account_profiles.py": ("4e559788c3f1be35b6cc51ab10662b497506dd6f", ()),
     "app/browser/xhs_fetcher.py": (
         "5d9532a68448c520ddb1a5818c26afc642848db1",
         (),

@@ -148,9 +148,10 @@ class AccountSyncTest(unittest.TestCase):
         self.assertIsNone(ks_business_code({"error":"ks_rest_business:code=12345678"}))
         self.assertIsNone(ks_business_code({"error":"ks_rest_business:code=321secret"}))
         reason=failure_reason({"error":"未抓到作品:logged_out: private-cookie"},"kuaishou")
-        self.assertIn("快手主站",reason)
+        self.assertIn("快手创作者平台",reason)
+        self.assertNotIn("主站",reason)
         self.assertNotIn("private-cookie",reason)
-        self.assertIn("主页 ID",failure_reason({"error":"missing_uid:private"},"kuaishou"))
+        self.assertIn("创作者中心",failure_reason({"error":"missing_uid:private"},"kuaishou"))
         self.assertIn("超时",failure_reason({"error":"TimeoutError secret"},"xhs"))
         self.assertIn("未能安全识别",failure_reason({"error":"secret"},"kuaishou"))
 

@@ -16,19 +16,19 @@ ERRORS={
     "ks_feed_absent":"快手本人主页未收到已识别的作品列表响应",
     "ks_feed_unreadable":"快手作品列表响应不可读",
     "ks_feed_rejected":"快手作品列表请求未成功",
-    "ks_feed_forbidden":"快手作品列表拒绝访问，请在主站确认账号授权或验证状态",
+    "ks_feed_forbidden":"快手创作者平台拒绝访问，请检查账号授权或完成平台验证",
     "ks_feed_business":"快手主站返回业务失败，请在本人主页确认作品是否正常显示",
     "ks_graphql_business":"快手主页的 GraphQL 作品列表返回业务失败，请确认本人主页能正常展示作品",
     "ks_rest_business":"快手主页的 REST 作品列表返回业务失败，请确认本人主页能正常展示作品",
-    "ks_web_expired":"快手主站登录已失效，无法核对数字账号。请重新登录该账号的快手主站，再刷新资料并同步",
-    "ks_manager_login":"快手主站未返回作品，请在 CreatorHub 重新登录该账号的快手创作者中心",
+    "ks_web_expired":"旧版快手主站登录已过期，新版作品同步仅使用创作者平台",
+    "ks_manager_login":"快手创作者平台登录已失效，请在 CreatorHub 重新登录该账号的创作者平台",
     "ks_manager_route":"快手创作者中心的作品管理页未能正常打开",
     "ks_manager_rejected":"快手创作者中心未允许读取作品列表，请检查该账号的登录和授权",
-    "ks_manager_unlinked":"快手只返回数字账号 ID，未能与当前主页匹配，请在 CreatorHub 刷新该账号资料",
-    "ks_manager_row_unlinked":"快手作品作者编号未与本人主页匹配，请核对快手主站和创作者中心的登录账号",
+    "ks_manager_unlinked":"快手创作者平台账号编号未能关联，请重新登录该账号的创作者平台",
+    "ks_manager_row_unlinked":"未能核实快手作品所属的创作者账号，请核对创作者平台登录账号",
     "ks_manager_unidentified":"快手作品列表缺少可核对的账号和历史作品编号，请检查创作者中心登录账号",
     "ks_manager_rows":"快手作品列表已返回，未匹配到本人作品编号或统计字段",
-    "ks_manager_owner":"无法核对快手创作者中心的作品归属，请确认主站与创作者中心为同一账号",
+    "ks_manager_owner":"快手创作者平台账号与本地绑定不一致，请核对创作者平台登录账号",
     "ks_manager_shape":"快手创作者中心未返回可识别的作品列表，已保留原作品",
     "ks_feed_server":"快手作品列表服务异常，本轮已停止翻页",
     "ks_feed_shape":"快手作品列表结构未识别",
@@ -93,8 +93,7 @@ class ProfileFeed:
             return
 
     def confirm_web_number(self,before,after):
-        # Only the active main site's stable userId is an account number.
-        # Names, display IDs and creator-only session IDs are not evidence.
+        # Only a confirmed self response and a stable userId can link aliases.
         if not self.self_seen:
             return
         first,last=set(before),set(after)
@@ -425,3 +424,185 @@ CREATOR_SELF_EDITS=(
         elif cookies_checked and not has_cp_auth:"""),
 )
 EDITS["app/browser/ks_fetcher.py"]+=CREATOR_SELF_EDITS
+
+
+# Keep old stages reversible for in-place upgrades. Installed own-work
+# readers return from the creator manager before any public UID check.
+CREATOR_ONLY_HUB=(
+    ("""    original_uid = uid
+    if platform == "xhs":
+        # 小红书:站内「我」入口拿真实主页链接(带 xsec_token);失败再退回 uid 直开
+        open_url, self_uid = await _self_profile_link(mgr, identity, "xhs")
+        uid = uid or self_uid
+    elif platform == "kuaishou" and (not uid or uid.isdigit()):
+        # 快手:header 抓链接不稳(实测 href='');/profile 只认真实 3x id(纯数字 userId 会 404)。
+        # 改用可靠法 —— cookie 数字 userId 反查本人 3x id(与「刷新资料」同一套 fetch_ks_self_profile)
+        try:
+            prof, perr = await fetch_ks_self_profile(mgr, identity)
+            if perr == "logged_out":
+                return [], "logged_out:登录态失效,请重新登录"
+            from mediahub.ks_work_feed import self_web_id
+            uid = self_web_id(prof,uid) if not perr else ""
+        except Exception as e:
+            uid = ""
+            _log.warning("快手本人主页 ID 未能确认")
+""",
+     """    if platform == "kuaishou":
+        from mediahub.ks_creator_works import read_creator_works
+        return await read_creator_works(mgr, identity, uid)
+    if platform == "xhs":
+        # 小红书:站内「我」入口拿真实主页链接(带 xsec_token);失败再退回 uid 直开
+        open_url, self_uid = await _self_profile_link(mgr, identity, "xhs")
+        uid = uid or self_uid
+"""),
+    ("""        elif platform == "kuaishou":
+            from mediahub.ks_work_feed import ID_RE, ProfileFeed
+            if not ID_RE.fullmatch(uid):
+                return [], "missing_uid:未取得本人主页 ID，请刷新资料后重试"
+            own_feed = ProfileFeed()
+            items, _author, err = await fetch_ks_videos(mgr, identity, uid, known,
+                                                        max_scrolls=max_scrolls,
+                                                        open_url=open_url, own_evidence=own_feed)
+            if not items and err == "ks_rest_business:code=109":
+                from mediahub.ks_creator_works import read_creator_works
+                ids = own_feed.account_numbers
+                if original_uid.isdecimal():
+                    ids.add(original_uid)
+                if own_feed.profile_conflict or len(ids)>1:
+                    return [], "ks_manager_owner"
+                return await read_creator_works(mgr, identity, uid, next(iter(ids),original_uid))
+            norm = _norm_ks_work
+        else:
+            items, _author, err = await fetch_videos(mgr, identity, uid, known,
+                                                     max_scrolls=max_scrolls)
+""",
+     """        else:
+            # Kuaishou own works already returned from the creator manager.
+            items, _author, err = await fetch_videos(mgr, identity, uid, known,
+                                                     max_scrolls=max_scrolls)
+"""),
+)
+EDITS["app/browser/hub_works.py"]+=CREATOR_ONLY_HUB
+
+# A manual account refresh and the background health worker must agree
+# with the works reader about which service the account is logged into.
+EDITS["app/services/account_profiles.py"]=(
+    ("""        elif platform == "kuaishou":
+            ks_has_read_state = bool(a0.storage_state) and has_required_auth_cookies(
+                "kuaishou", state, scope="read"
+            )
+            ks_has_creator_state = bool(creator_state) and has_required_auth_cookies(
+                "kuaishou", creator_state, scope="creator"
+            )
+            if not ks_has_read_state and ks_has_creator_state:
+                u, err = await fetch_ks_creator_profile(app_runtime.browser, identity)
+                if u:
+                    if await _sync_browser_state(
+                        "kuaishou", identity, state, creator_state,
+                        scope="creator", note="快手创作者浏览器登录态已同步"
+                    ):
+                        cookie_refreshed = True
+                        keepalive_note = "快手创作者登录态已同步（仅发布可用）"
+                    else:
+                        keepalive_note = "快手创作者登录态有效（仅发布可用；主站读取需主站扫码）"
+            else:
+                u, err = await fetch_ks_self_profile(app_runtime.browser, identity)
+                if u and await _sync_browser_state(
+                    "kuaishou", identity, state, creator_state,
+                    scope="read", note="快手浏览器登录态已保活同步"
+                ):
+                    cookie_refreshed = True
+                    keepalive_note = "快手登录态已同步"
+                elif not u and err == "logged_out" and creator_state:
+                    cu, cerr = await fetch_ks_creator_profile(app_runtime.browser, identity)
+                    if cu:
+                        u, err = cu, ""
+                        if await _sync_browser_state(
+                            "kuaishou", identity, state, creator_state,
+                            scope="creator", note="快手创作者浏览器登录态已同步"
+                        ):
+                            cookie_refreshed = True
+                            keepalive_note = "快手创作者登录态已同步（主站已过期）"
+                        else:
+                            keepalive_note = "快手创作者登录态有效（主站已过期；仅发布可用）"
+                    elif cerr:
+                        err = cerr
+""",
+     """        elif platform == "kuaishou":
+            u, err = await fetch_ks_creator_profile(app_runtime.browser, identity)
+            if u:
+                if await _sync_browser_state(
+                    "kuaishou", identity, state, creator_state,
+                    scope="creator", note="快手创作者浏览器登录态已同步"
+                ):
+                    cookie_refreshed = True
+                    keepalive_note = "快手创作者登录态已同步"
+                else:
+                    keepalive_note = "快手创作者登录态有效"
+"""),
+)
+EDITS["app/engine/health_probes.py"]=(
+    ("""                elif platform == "kuaishou":
+                    ks_has_read_state = bool(state) and has_required_auth_cookies(
+                        "kuaishou", state, scope="read"
+                    )
+                    ks_has_creator_state = bool(creator_state) and has_required_auth_cookies(
+                        "kuaishou", creator_state, scope="creator"
+                    )
+                    if not ks_has_read_state and ks_has_creator_state:
+                        u, err = await fetch_ks_creator_profile(self.browser, identity)
+                        if u:
+                            if await sync_browser(
+                                aid, "kuaishou", identity, state,
+                                expected_creator_state=creator_state,
+                                scope="creator",
+                                note="快手创作者浏览器登录态已保活同步",
+                            ):
+                                cookie_refreshed = True
+                                keepalive_notes.append("快手创作者登录态已同步（仅发布可用）")
+                            else:
+                                keepalive_notes.append("快手创作者登录态有效（仅发布可用；主站读取需主站扫码）")
+                    else:
+                        u, err = await fetch_ks_self_profile(self.browser, identity)
+                        if u:
+                            if await sync_browser(
+                                aid, "kuaishou", identity, state,
+                                expected_creator_state=creator_state,
+                                scope="read",
+                                note="快手浏览器登录态已保活同步",
+                            ):
+                                cookie_refreshed = True
+                                keepalive_notes.append("快手登录态已同步")
+                        elif err == "logged_out" and creator_state:
+                            cu, cerr = await fetch_ks_creator_profile(self.browser, identity)
+                            if cu:
+                                u, err = cu, ""
+                                if await sync_browser(
+                                    aid, "kuaishou", identity, state,
+                                    expected_creator_state=creator_state,
+                                    scope="creator",
+                                    note="快手创作者浏览器登录态已保活同步",
+                                ):
+                                    cookie_refreshed = True
+                                    keepalive_notes.append("快手创作者登录态已同步（主站已过期）")
+                                else:
+                                    keepalive_notes.append("快手创作者登录态有效（主站已过期；仅发布可用）")
+                            elif cerr:
+                                err = cerr
+
+""",
+     """                elif platform == "kuaishou":
+                    u, err = await fetch_ks_creator_profile(self.browser, identity)
+                    if u:
+                        if await sync_browser(
+                            aid, "kuaishou", identity, state,
+                            expected_creator_state=creator_state,
+                            scope="creator",
+                            note="快手创作者浏览器登录态已保活同步",
+                        ):
+                            cookie_refreshed = True
+                            keepalive_notes.append("快手创作者登录态已同步")
+                        else:
+                            keepalive_notes.append("快手创作者登录态有效")
+"""),
+)

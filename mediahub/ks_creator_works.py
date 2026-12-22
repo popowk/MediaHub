@@ -1,4 +1,4 @@
-"""Read the logged-in creator's own video manager after a profile feed 109.
+"""Read the logged-in creator's own video manager directly on the creator platform.
 
 Use only native responses from the account's temporary tab. Do not replay a
 rejected request, infer identity from a nickname, or copy authentication data.
@@ -6,7 +6,9 @@ rejected request, infer identity from a nickname, or copy authentication data.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import time
 from urllib.parse import urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
@@ -14,6 +16,7 @@ from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _OWNER_KEYS = ("eid","encryptedUserId","encrypted_user_id","authorId","author_id","userId","userIdStr","user_id","ownerId","principalId")
 _LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
+_OWNER_NO = re.compile(r"[1-9][0-9]{0,19}\Z")
 _NUM = re.compile(r"[0-9]{1,18}\Z")
 
 
@@ -41,7 +44,7 @@ def _ids(row):
     out=set()
     for key in _OWNER_KEYS:
         value=str(row.get(key,""))
-        if ID_RE.fullmatch(value) or re.fullmatch(r"[1-9][0-9]{0,19}",value):
+        if ID_RE.fullmatch(value) or _OWNER_NO.fullmatch(value):
             out.add(value)
     return out
 
@@ -113,16 +116,54 @@ def _previous_works(identity):
             AccountWork.account_id==account,AccountWork.platform=="kuaishou")).all())
 
 
+def _creator_number(identity):
+    """Return only an account-bound CP userId, never a token or proof of live login."""
+    aid=getattr(identity,"account_id",None)
+    if type(aid) is not int or aid<=0 or getattr(identity,"platform","")!="kuaishou":
+        return ""
+    numbers=set()
+    now=time.time()
+    for state in getattr(identity,"bridge_states",()) or ():
+        try:
+            saved=json.loads(state)
+        except (TypeError,ValueError):
+            continue
+        if not isinstance(saved,dict) or not isinstance(saved.get("cookies"),list):
+            continue
+        authenticated=False
+        ids=set()
+        for cookie in saved["cookies"]:
+            if not isinstance(cookie,dict) or cookie.get("domain") not in (
+                    ".kuaishou.com","cp.kuaishou.com",".cp.kuaishou.com"):
+                continue
+            if cookie.get("path","/")!="/" or not cookie.get("value"):
+                continue
+            try:
+                expires=float(cookie.get("expires",-1))
+            except (TypeError,ValueError):
+                continue
+            if not (expires==-1 or expires>now):
+                continue
+            name=str(cookie.get("name",""))
+            if name=="kuaishou.web.cp.api_ph" or (name.startswith("kuaishou.web.cp.") and name.endswith("_st")):
+                authenticated=True
+            if name=="userId":
+                ids.add(str(cookie["value"]))
+        if authenticated:
+            numbers.update(ids)
+    number=next(iter(numbers)) if len(numbers)==1 else ""
+    return number if _OWNER_NO.fullmatch(number) else ""
+
+
 class ManagerFeed:
-    def __init__(self,uid,original):
-        self.expected={uid}
-        if re.fullmatch(r"[1-9][0-9]{0,19}",original):
-            self.expected.add(original)
+    def __init__(self,uid,number=""):
+        self.expected={value for value in (uid,number) if ID_RE.fullmatch(value) or _OWNER_NO.fullmatch(value)}
         self.existing=set()
         self.verified=False
         self.pending=set()
         self.row_mismatch=False
         self.unlinked=False
+        self.anonymous=False
         self.error=""
         self.batches=[]
 
@@ -135,7 +176,8 @@ class ManagerFeed:
                n.get("code") not in (None,0,"0",200,"200") or n.get("errors") for n in envelope):
             failure=ProfileFeed()
             failure.reject_business("rest",envelope)
-            self.error=failure.stop_reason or "ks_manager_rejected"
+            self.error=("ks_manager_login" if failure.stop_reason=="logged_out" else
+                        failure.stop_reason or "ks_manager_rejected")
             return
         # A numeric-only response can precede the profile pairing. Preserve
         # it until the rest of this account's responses have been processed.
@@ -169,7 +211,7 @@ class ManagerFeed:
     def works(self):
         if self.error or self.pending:
             return []
-        self.row_mismatch=self.unlinked=False
+        self.row_mismatch=self.unlinked=self.anonymous=False
         out={}
         for batch in self.batches:
             for row in batch:
@@ -189,40 +231,13 @@ class ManagerFeed:
                         self.unlinked=True
                     continue
                 work=_work(row,self.existing)
-                if work and (owners or self.verified or work["item_id"] in self.existing):
-                    out.setdefault(work["item_id"],work)
+                if not work:
+                    continue
+                if not owners and not self.verified and work["item_id"] not in self.existing:
+                    self.anonymous=True
+                    continue
+                out.setdefault(work["item_id"],work)
         return list(out.values())
-
-
-async def _confirm_web(mgr,identity,feed,uid):
-    """Pair the signed-in homepage with a *separate* manager owner claim."""
-    evidence=ProfileFeed()
-    try:
-        from app.browser.ks_fetcher import fetch_ks_self_profile
-        raw,error=await fetch_ks_self_profile(mgr,identity,block_media=True,self_check=(evidence,uid))
-    except Exception:
-        return
-    if error:
-        if error.startswith("logged_out"):
-            feed.error="ks_web_expired"
-        elif error.startswith("rate_limit"):
-            feed.error="rate_limit"
-        elif error.startswith(("verification_required","risk_")):
-            feed.error="ks_feed_forbidden"
-        return
-    public=self_web_id(raw)
-    if evidence.profile_conflict or len(evidence.account_numbers)>1 or (public and public!=uid):
-        feed.error="ks_manager_owner"
-        return
-    if not evidence.self_seen or public!=uid or not evidence.account_numbers:
-        return
-    if feed.conflicts(evidence.account_numbers|feed.pending):
-        feed.error="ks_manager_owner"
-        return
-    feed.expected.update(evidence.account_numbers)
-    if feed.pending & evidence.account_numbers:
-        feed.pending.difference_update(evidence.account_numbers)
-        feed.verified=True
 
 
 async def _confirm_profile(mgr,identity,feed):
@@ -230,6 +245,12 @@ async def _confirm_profile(mgr,identity,feed):
     # The upstream normalizer discards numeric IDs. Observe only its
     # selected official self response, before normalization, in this call.
     evidence=ProfileFeed()
+    def check_number(before,after):
+        # The pinned reader calls this only on an authenticated creator profile.
+        # A stable live ID may independently confirm a saved numeric binding.
+        if any(value.isdecimal() for value in feed.expected):
+            evidence.self_seen=True
+        evidence.confirm_web_number(before,after)
     def check_profile(url,body):
         if _kind(url)=="profile":
             feed.consume("profile",body)
@@ -242,14 +263,16 @@ async def _confirm_profile(mgr,identity,feed):
     try:
         from app.browser.ks_fetcher import fetch_ks_creator_profile
         raw,error=await fetch_ks_creator_profile(mgr,identity,block_media=True,profile_check=check_profile,
-            number_check=evidence.confirm_web_number)
+            number_check=check_number)
     except Exception:
         feed.error="ks_manager_route"
         return
     if error:
         if error.startswith("logged_out"):
             feed.error="ks_manager_login"
-        elif error.startswith(("verification_required","risk_","rate_limit")):
+        elif error.startswith("rate_limit"):
+            feed.error="rate_limit"
+        elif error.startswith(("verification_required","risk_")):
             feed.error="ks_feed_forbidden"
         elif feed.verified:
             feed.error="ks_manager_unidentified"
@@ -258,17 +281,20 @@ async def _confirm_profile(mgr,identity,feed):
         feed.consume("profile",raw)
         if evidence.profile_conflict or feed.conflicts(evidence.account_numbers|feed.pending):
             feed.error="ks_manager_owner"
+        elif not feed.error and feed.match(evidence.account_numbers):
+            feed.pending.difference_update(evidence.account_numbers)
+            feed.verified=True
         elif not feed.error and evidence.self_seen and self_web_id(raw) in feed.expected:
             feed.expected.update(evidence.account_numbers)
             feed.pending.difference_update(evidence.account_numbers)
 
 
-async def read_creator_works(mgr,identity,uid,original):
-    """Only called on 109 without a login/verification/rate-limit indication."""
-    if not ID_RE.fullmatch(uid):
-        return [],"ks_manager_owner"
+async def read_creator_works(mgr,identity,uid):
+    """The manager is the first page, even if there is no public profile ID."""
     page=None
-    feed=ManagerFeed(uid,original)
+    feed=ManagerFeed(uid,_creator_number(identity))
+    if feed.conflicts(set()):
+        return [],"ks_manager_owner"
     queue=asyncio.Queue(maxsize=64)
 
     def capture(resp):
@@ -319,32 +345,23 @@ async def read_creator_works(mgr,identity,uid,original):
         await drain(0)
         if error:=await check():
             return [],error
-        checked_web=False
         checked_creator=False
         before=0
         for index in range(20):
             if error:=await check():
                 return [],error
             works=feed.works()
-            # Try at most one fresh self read per site per sync, including
+            # Try at most one fresh self read on the creator platform, including
             # when numeric author IDs first appear on a later page.
-            if any(feed.batches) and not feed.row_mismatch:
-                if not checked_creator and (feed.pending or feed.unlinked or (not works and not feed.verified)):
-                    checked_creator=True
-                    await _confirm_profile(mgr,identity,feed)
-                    if not queue.empty():
-                        await drain(0)
-                    if error:=await check():
-                        return [],error
-                    works=feed.works()
-                if not checked_web and (feed.pending or feed.unlinked):
-                    checked_web=True
-                    await _confirm_web(mgr,identity,feed,uid)
-                    if not queue.empty():
-                        await drain(0)
-                    if error:=await check():
-                        return [],error
-                    works=feed.works()
+            if (any(feed.batches) and not checked_creator and not feed.row_mismatch
+                    and (feed.pending or feed.unlinked or feed.anonymous)):
+                checked_creator=True
+                await _confirm_profile(mgr,identity,feed)
+                if not queue.empty():
+                    await drain(0)
+                if error:=await check():
+                    return [],error
+                works=feed.works()
             if not works:
                 if feed.row_mismatch:
                     return [],"ks_manager_owner"
