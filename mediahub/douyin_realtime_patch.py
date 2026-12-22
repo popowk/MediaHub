@@ -390,7 +390,8 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                 sec=_secure_id(row.get("peer_sec_uid"))
                 name=douyin_profile_name(old.peer_nickname)
                 if (old_uid and old_uid!=peer or old.peer_sec_uid and old.peer_sec_uid!=sec
-                        or old_uid==peer and name or clean_nickname(old.peer_nickname) and not sec):
+                        or old_uid==peer and name
+                        or not old_uid and not sec and clean_nickname(old.peer_nickname)):
                     continue
                 # A real existing name bound by the same secure ID stays intact.
                 # An unbound old label or a waiting placeholder can be refreshed.

@@ -628,6 +628,8 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
             session.get.return_value=acc
             cases=(
                 ("456789",sec,pending,sec,sec,True,"456789",sec,"客户乙"),
+                ("456789","",pending,"","",True,"456789","","客户乙"),
+                ("","","无凭据旧名","","",True,"","","无凭据旧名"),
                 ("","",pending,sec,sec,True,"456789",sec,"客户乙"),
                 ("","","无凭据旧名",sec,sec,True,"456789",sec,"客户乙"),
                 ("",sec,"有凭据旧名",sec,sec,True,"456789",sec,"有凭据旧名"),
