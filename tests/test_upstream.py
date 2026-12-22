@@ -24,6 +24,12 @@ class UpstreamTest(unittest.TestCase):
             original = source.read_bytes()
             self.assertEqual(sync(source, destination)["processed"], 1)
             self.assertEqual(sync(source, destination)["processed"], 1)
+            cache={}
+            self.assertEqual(sync(source,destination,cache=cache)["reused"],0)
+            self.assertEqual(sync(source,destination,cache=cache)["reused"],1)
+            with closing(sqlite3.connect(destination)) as db,db:
+                db.execute("DELETE FROM observation")
+            self.assertEqual(sync(source,destination,cache=cache)["reused"],0)
             self.assertEqual(source.read_bytes(), original)
             with closing(Store(destination).connect()) as db:
                 data = dict(db.execute("SELECT metric, value FROM observation").fetchall())

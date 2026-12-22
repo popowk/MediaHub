@@ -20,6 +20,7 @@ ERRORS={
     "ks_feed_business":"快手主站返回业务失败，请在本人主页确认作品是否正常显示",
     "ks_graphql_business":"快手主页的 GraphQL 作品列表返回业务失败，请确认本人主页能正常展示作品",
     "ks_rest_business":"快手主页的 REST 作品列表返回业务失败，请确认本人主页能正常展示作品",
+    "ks_web_expired":"快手主站登录已失效，无法核对数字账号。请重新登录该账号的快手主站，再刷新资料并同步",
     "ks_manager_login":"快手主站未返回作品，请在 CreatorHub 重新登录该账号的快手创作者中心",
     "ks_manager_route":"快手创作者中心的作品管理页未能正常打开",
     "ks_manager_rejected":"快手创作者中心未允许读取作品列表，请检查该账号的登录和授权",
@@ -406,3 +407,21 @@ WEB_SELF_EDITS=(
             # uid/passToken"""),
 )
 EDITS["app/browser/ks_fetcher.py"]+=WEB_SELF_EDITS
+
+
+# Only expose a stable numeric userId from a confirmed creator session.
+# Existing callers do not receive any extra fields or account state.
+CREATOR_SELF_EDITS=(
+    ("block_media: bool = False, *, profile_check=None",
+     "block_media: bool = False, *, profile_check=None, number_check=None"),
+    ("        if has_login_btn is True:\n            result = {}\n            logged_out = True\n        elif cookies_checked and not has_cp_auth:",
+     """        if (number_check is not None and has_login_btn is False and has_cp_auth
+                and cookies_checked_after and any(_is_ks_creator_auth_cookie(c.get("name","")) for c in cp_cks0)):
+            number_check([str(c.get("value") or "") for c in cp_cks0 if c.get("name")=="userId"],
+                         [str(c.get("value") or "") for c in cp_cks_after if c.get("name")=="userId"])
+        if has_login_btn is True:
+            result = {}
+            logged_out = True
+        elif cookies_checked and not has_cp_auth:"""),
+)
+EDITS["app/browser/ks_fetcher.py"]+=CREATOR_SELF_EDITS

@@ -152,6 +152,8 @@ class DouyinNoticeCoverage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events,[("9007199254740993","mentions",now,"留言人","评论",
                                   "这款怎么安装","77","作品标题","55")])
         self.assertEqual(events.previews,[])
+        alternate={"text":inner["text"],"user":actor,"cid_str":"55","aweme_id_str":"77"}
+        self.assertEqual(douyin_events([{**row,"comment":{**outer,"comment":alternate}}]),events)
         for change in ({"comment":{**outer,"comment":None}},{"aweme_id":"88"},
                        {"comment":{**outer,"user":{**actor,"uid":"11"}}},
                        {"digg":{"user":actor}},{"nid_str":"9"}):

@@ -67,6 +67,7 @@ class Workbench:
         self.upstream_status = UpstreamStatus(upstream_port)
         self.interval = interval
         self.store = Store(destination)
+        self.snapshot_cache = {}
         self.work_labels = WorkLabels(self.store)
         self.account_order = catalog.AccountOrder(self.store)
         self.lock = threading.Lock()
@@ -160,9 +161,9 @@ class Workbench:
             if not self.source.is_file():
                 self.state = {"status": "waiting", "time": stamp, "message": "请先在 CreatorHub 登录并同步自己的作品"}
             else:
-                result = sync(self.source, self.destination)
+                result = sync(self.source, self.destination, cache=self.snapshot_cache)
                 self.state = {"status": "ok", "time": stamp, **result}
-                self.logger.info("sync processed=%d skipped=%d", result["processed"], result["skipped"])
+                self.logger.info("sync processed=%d skipped=%d reused=%d", result["processed"], result["skipped"],result["reused"])
         except Exception as exc:
             detail = log_error(self.logger, exc, "SQLite", "同步作品快照", stage="上游数据库读取及写入")
             self.state = {"status": "error", "time": datetime.now(timezone.utc).isoformat(),

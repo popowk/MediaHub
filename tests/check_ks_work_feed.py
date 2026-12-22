@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS, WEB_SELF_EDITS
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS, WEB_SELF_EDITS, CREATOR_SELF_EDITS
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -31,14 +31,14 @@ def installed(root, path):
     for before, after in all_edits(path)[:-len(EDITS[path])]:
         assert old.count(before.encode()) == 1
         old = old.replace(before.encode(), after.encode(), 1)
-    final=WEB_SELF_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
+    final=CREATOR_SELF_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
     previous=old
     for before,after in EDITS[path][:-len(final)]:
         previous=previous.replace(before.encode(),after.encode(),1)
     assert transform(path,previous)==(new.replace(b"\r\n",b"\n"),"applied")
     if path=="app/browser/ks_fetcher.py":
         released=old
-        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY+PROFILE_ID_EDITS+WEB_SELF_EDITS)]:
+        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY+PROFILE_ID_EDITS+WEB_SELF_EDITS+CREATOR_SELF_EDITS)]:
             released=released.replace(before.encode(),after.encode(),1)
         assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
         for before,after in PROFILE_RECOVERY:
@@ -149,7 +149,8 @@ def verify(root):
         ns["get_session"]=lambda:nullcontext(db)
         ns["fetch_ks_self_profile"]=AsyncMock(return_value=(p,""))
         try:
-            reader=SimpleNamespace(fetch_ks_self_profile=home["fetch_ks_self_profile"])
+            reader=SimpleNamespace(fetch_ks_self_profile=home["fetch_ks_self_profile"],
+                                   fetch_ks_creator_profile=AsyncMock(return_value=({},"no_profile_data")))
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader} if home_profile else {}):
                 ret=await ns["sync_account_works"](3)
         except HttpError as exc:

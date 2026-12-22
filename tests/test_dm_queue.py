@@ -162,6 +162,31 @@ class QueueTest(unittest.TestCase):
                 self.assertEqual(sorted(row["target"] for row in queue.list()),["all","all","channels"])
                 self.assertEqual(queue.drain(n,source=source),0)
 
+    def test_direct_message_before_first_snapshot_resolves_only_this_accounts_peer(self):
+        from mediahub.dm_queue import douyin_customer
+        from mediahub.douyin_realtime_patch import direct_peer,matching_profile
+        conv="0:1:123456:654321"
+        self.assertEqual(direct_peer(conv,"123456"),"654321")
+        self.assertEqual(direct_peer(conv,"999"),"")
+        self.assertEqual(direct_peer(conv+":333","123456"),"")
+        row=dict(peer_uid="654321",conv_id=conv,raw_json='{"self_uid":"123456"}',peer_nickname="新客户")
+        self.assertEqual(matching_profile([row],conv,"123456","654321"),row)
+        for rows in ([row,row],[dict(row,raw_json='{"self_uid":"999"}')],[dict(row,peer_uid="999")]):
+            self.assertIsNone(matching_profile(rows,conv,"123456","654321"))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE douyinaccount(id INTEGER,uid TEXT,platform TEXT,status TEXT);
+                INSERT INTO douyinaccount VALUES(1,'123456','douyin','active');
+                CREATE TABLE dmconversation(platform TEXT,account_id INTEGER,conv_id TEXT,
+                    peer_uid TEXT,peer_sec_uid TEXT,peer_nickname TEXT);
+                CREATE TABLE followedge(platform TEXT,account_id INTEGER,uid TEXT,sec_uid TEXT,nickname TEXT);
+                INSERT INTO followedge VALUES('douyin',2,'654321','','别的账号');
+            """)
+            item=dict(account_id=1,conv_id=conv)
+            self.assertIn("尾号 4321",douyin_customer(db,item))
+            db.execute("INSERT INTO followedge VALUES('douyin',1,'654321','','联系人')")
+            self.assertEqual(douyin_customer(db,item),"联系人")
+
     def test_webhook_customer_nickname_is_scoped_and_not_persisted(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.db"

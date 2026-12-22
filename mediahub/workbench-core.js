@@ -70,8 +70,12 @@ function renderPlatformChart(){
  const box=$("platform-chart"),metric=$("platform-chart-metric").value,basis=$("platform-chart-basis").value;
  box.replaceChildren();
  $("platform-chart-note").textContent=(basis==="end"?"按期末有效快照累计。":"按区间内可比较的快照计算增量。红色表示累计数据回落。")+
-   "覆盖不足时仅显示已采集作品的小计。"+(metric==="plays"?" 小红书观看/阅读量单独列出，不计入播放合计。":"");
- const rows=(current?.platforms||[]).map(p=>({platform:p.platform,metricData:p.metrics[metric],value:p.metrics[metric][basis],reads:p.metrics.reads})).sort((a,b)=>(b.value??-Infinity)-(a.value??-Infinity));
+   "覆盖不足时仅显示已采集作品的小计。"+(metric==="plays"?" 小红书未提供播放量时，绿色条显示观看/阅读量，不计入播放合计。":"");
+ const rows=(current?.platforms||[]).map(p=>{
+  const fallback=p.platform==="xhs"&&metric==="plays"&&p.metrics.plays?.[basis]==null&&p.metrics.reads?.[basis]!=null;
+  const metricData=p.metrics[fallback?"reads":metric];
+  return {platform:p.platform,metricData,value:metricData[basis],fallback};
+ }).sort((a,b)=>(b.value??-Infinity)-(a.value??-Infinity));
  const max=Math.max(1,...rows.filter(r=>r.value!=null).map(r=>Math.abs(r.value)));
  const coverage=m=>{
   const n=basis==="end"?m.end_covered:m.covered;
@@ -81,15 +85,12 @@ function renderPlatformChart(){
   const row=el("div","","chart-row"),track=el("div","","chart-track"),fill=el("div","","chart-fill"+(r.value<0?" negative":""));
   fill.style.width=(r.value==null?0:100*Math.abs(r.value)/max)+"%";
   track.append(fill);
-  const fallback=r.platform==="xhs"&&metric==="plays"&&r.value==null&&r.reads?.[basis]!=null;
-  const part=coverage(fallback?r.reads:r.metricData);
-  let label=fmt(r.value);
-  if(fallback)label=basis==="end"?"暂无播放量":"暂无播放增量";
-  else if(part&&r.value!=null)label="小计 "+label;
+  const part=coverage(r.metricData);
+  if(r.fallback&&r.value>=0)fill.style.backgroundColor="#138579";
+  let label=(part&&r.value!=null?"小计 ":"")+fmt(r.value);
+  if(r.fallback)label+=" 观看/阅读";
   row.append(el("div",platforms[r.platform]||r.platform,"chart-label"),track,el("div",label,"chart-value"));
-  let note="";
-  if(fallback)note="观看/阅读"+(basis==="end"?"":"增量")+(part?"小计 ":" ")+fmt(r.reads[basis])+(part?" · "+part:"");
-  else if(part&&r.value!=null)note=part;
+  const note=r.value!=null?part:"";
   if(note)row.append(el("div",note,"chart-coverage muted"));
   box.append(row);
  }

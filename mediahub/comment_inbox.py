@@ -35,6 +35,29 @@ def set_comment_handled(db,key,handled,stamp):
             (int(stamp) if handled else None,*key))
 
 
+def _has_events(db):
+    return bool(db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='interaction_event'").fetchone())
+
+
+def _comment_rows(db, *, summary=False):
+    # Keep read-only platform events out of CreatorHub's reply/notification tables.
+    # A persisted comment supersedes a notice with the exact same owned identity.
+    fields="" if summary else ",text,user_nickname,reply_to,id"
+    sql=f"""SELECT platform,aweme_id,comment_id,create_time,NULL AS owner,
+        NULL AS event_id,NULL AS handled_at{fields} FROM commentrecord
+        WHERE watch_id=0 AND comment_id<>'' AND create_time>0"""
+    if _has_events(db):
+        fields="" if summary else ",body,actor,NULL,rowid"
+        sql+=f""" UNION ALL SELECT platform,note_id,comment_id,event_time,account_id,
+            event_id,handled_at{fields} FROM mh.interaction_event e
+            WHERE category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
+            AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
+            AND NOT EXISTS (SELECT 1 FROM commentrecord r WHERE r.platform=e.platform
+                AND r.aweme_id=e.note_id AND r.comment_id=e.comment_id AND r.watch_id=0
+                AND r.comment_id<>'' AND r.create_time>0)"""
+    return sql
+
+
 class CommentInbox:
     def __init__(self,path):
         self.path=Path(path)
@@ -140,24 +163,34 @@ class CommentInbox:
             # works outside the visible list. Periodically reconcile recent
             # successful works with unchanged counts (e.g. replaced comments).
             # One scheduled request per turn; preserve the persisted cooldown.
-            row=db.execute("""SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
+            # An explicit comment notification is a stronger hint than a
+            # stale work count. Respect existing account and work cooldowns.
+            hints="""SELECT NULL platform,NULL account_id,NULL note_id,NULL latest WHERE 0"""
+            if _has_events(db):
+                hints="""SELECT platform,account_id,note_id,max(event_time) latest FROM mh.interaction_event
+                    WHERE category='mentions' AND body<>'' AND note_id<>''
+                    AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
+                    GROUP BY platform,account_id,note_id"""
+            row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
+                LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
-                WHERE (w.comment_count>0 OR s.seen_count>0)
+                WHERE (w.comment_count>0 OR s.seen_count>0 OR n.latest>max(?,coalesce(s.due-300,0)))
                   AND COALESCE(s.due,0)<=?
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
-                  AND (s.state IS NULL OR s.state<>'collected'
+                  AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,s.due-300)
                        OR s.seen_count<>w.comment_count
                        OR (w.create_time>=? AND s.due<=?))
                 ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
+                    WHEN n.latest>max(?,coalesce(s.due-300,0)) THEN -1
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now,now,now-7*86400,now-6*3600,rotate,now-7*86400)).fetchone()
+                ("","",now-86400,now,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -198,23 +231,25 @@ class CommentInbox:
                 # so old pending comments are not hidden by recent history.
                 comments=[dict(row) for row in db.execute("""WITH ranked AS (
                     SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
-                    z.origin AS deleted_origin,
-                    CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
+                    c.event_id,z.origin AS deleted_origin,
+                    CASE WHEN h.comment_id IS NOT NULL OR c.handled_at IS NOT NULL THEN 'handled'
                          WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
                          ELSE 'history' END AS status,
                     CASE WHEN d.comment_id IS NULL THEN 0 ELSE 1 END AS has_draft,
-                    ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id
+                    ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id,
+                                       CASE WHEN c.comment_id='' THEN c.event_id END
                                        ORDER BY c.create_time DESC,c.id DESC) AS rn
-                    FROM ("""+work_sql+""") w JOIN commentrecord c ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
+                    FROM ("""+work_sql+""") w JOIN ("""+_comment_rows(db)+""") c
+                        ON c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                     LEFT JOIN mh.comment_deleted z ON z.platform=w.platform AND z.account_id=w.account_id
                         AND z.item_id=w.item_id AND z.comment_id=c.comment_id
                     LEFT JOIN mh.comment_inbox_handled h ON h.platform=w.platform AND h.account_id=w.account_id
                         AND h.item_id=w.item_id AND h.comment_id=c.comment_id
                     LEFT JOIN mh.comment_reply_draft d ON d.platform=w.platform AND d.account_id=w.account_id
                         AND d.item_id=w.item_id AND d.comment_id=c.comment_id
-                    WHERE c.comment_id<>'' AND c.create_time>0)
+                    )
                     SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=? OR (?='deleted' AND deleted_origin IS NOT NULL)
-                        OR (?='root' AND coalesce(reply_to,'') IN ('','0'))
+                        OR (?='root' AND event_id IS NULL AND coalesce(reply_to,'') IN ('','0'))
                         OR (?='reply' AND coalesce(reply_to,'') NOT IN ('','0'))
                         OR (?='draft' AND has_draft=1 AND status<>'handled'))
                     AND instr(lower(coalesce(text,'')||char(10)||coalesce(user_nickname,'')||char(10)||
@@ -225,6 +260,8 @@ class CommentInbox:
         for c in comments:
             c.pop("source_id",None)
             c.pop("rn",None)
+            if not c["event_id"]:
+                del c["event_id"]
         for w in works:
             due,count,state=attempts.get((w["platform"],w["account_id"],w["item_id"]),(0,None,"waiting"))
             w.update(scan_state=state,next_due=due,count_changed=count is not None and count!=w["comment_count"])
@@ -242,10 +279,11 @@ class CommentInbox:
                 return {"pending":0,"available":False}
             db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
             row=db.execute("""SELECT COUNT(*) FROM (
-                SELECT DISTINCT w.platform,w.account_id,w.item_id,c.comment_id
-                FROM ("""+WORK_SQL+""") w JOIN commentrecord c
-                ON c.watch_id=0 AND c.platform=w.platform AND c.aweme_id=w.item_id
-                WHERE c.comment_id<>'' AND c.create_time>0
+                SELECT DISTINCT w.platform,w.account_id,w.item_id,c.comment_id,
+                    CASE WHEN c.comment_id='' THEN c.event_id END
+                FROM ("""+WORK_SQL+""") w JOIN ("""+_comment_rows(db,summary=True)+""") c
+                ON c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
+                WHERE c.handled_at IS NULL
                 AND c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1)
                 AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
                     WHERE h.platform=w.platform AND h.account_id=w.account_id
