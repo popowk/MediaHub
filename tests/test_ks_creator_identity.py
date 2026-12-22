@@ -22,7 +22,7 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         fn.assert_awaited_once()
         self.assertEqual(feed.works(),[{"item_id":"video1","desc":"test","play_count":73}])
         feed.consume("profile",{"profile":{"user_id":"3xother"}})
-        self.assertEqual(feed.error,"ks_manager_owner")
+        self.assertEqual(feed.error,"ks_manager_owner_profile")
         self.assertFalse(feed.works())
 
     async def test_before_normalization_only_first_party_id_pair_is_accepted(self):
@@ -111,6 +111,34 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         feed.consume("profile",{"userId":123})
         self.assertEqual(len(feed.works()),2)
         self.assertFalse(feed.anonymous)
+
+    def test_history_only_links_consistent_explicit_authors_on_distinct_public_ids(self):
+        first=dict(ROW,authorId=123)
+        second=dict(first,photoId="video2")
+        third=dict(first,photoId="video3")
+        for other,expected in ((second,3),(first,0),(dict(second,authorId=456),0),
+                (dict(second,photoId="1234"),0),(dict(ROW,id="video2",authorId=123),0)):
+            feed=ManagerFeed(UID)
+            feed.existing={"video1","video2","1234"}
+            feed.consume("list",{"userId":123,"list":[first,other,third,dict(ROW,photoId="video4")]})
+            feed.link_historical_author()
+            self.assertEqual(len(feed.works()),expected)
+        foreign=ManagerFeed(UID,"456")
+        foreign.existing={"video1","video2"}
+        foreign.consume("list",{"list":[first,second,third]})
+        foreign.link_historical_author()
+        self.assertFalse(foreign.works())
+
+    def test_photo_and_author_ids_are_separate(self):
+        feed=ManagerFeed(UID,"123")
+        feed.consume("profile",{"userId":"123","principalId":456,"eid":UID})
+        self.assertFalse(feed.error)
+        feed.consume("list",{"list":[
+            {"workId":"w1","photoInfo":{"eid":"3xvideo","playCount":73,"authorId":123}},
+            {"photoID":"w2","photo":{"author":{"userId":"456"},"playCount":12}},
+            {"workId":"w3","authorId":123,"author":{"eid":"3xother"},"playCount":8}]})
+        self.assertEqual(feed.works(),[{"item_id":"w1","play_count":73}])
+        self.assertTrue(feed.row_mismatch)
 
     def test_split_video_fields_use_existing_public_id(self):
         video={"photoId":"public","photoInfo":{"photoId":987,"caption":"title"},"photoStats":{"playCount":0}}

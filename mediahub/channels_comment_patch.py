@@ -51,43 +51,46 @@ def post_list(url):
         u=urlsplit(url)
         return (u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and
                 u.path.rstrip("/") in ("/cgi-bin/mmfinderassistant-bin/post/post_list",
-                                       "/mmfinderassistant-bin/post/post_list"))
+                                       "/mmfinderassistant-bin/post/post_list",
+                                       "/cgi-bin/mmfinderassistant-bin/statistic/post_list",
+                                       "/mmfinderassistant-bin/statistic/post_list"))
     except (ValueError,TypeError):
         return False
 
 
 def post_identity(row):
-    work=next((v for k in ("objectId","exportId","id") if (v:=scalar(row.get(k))) and v!="0"),"")
-    desc=row.get("objectDesc") or row.get("desc")
+    work=next((v for k in ("objectId","object_id","exportId","export_id","id") if (v:=scalar(row.get(k))) and v!="0"),"")
+    desc=row.get("objectDesc") or row.get("object_desc") or row.get("desc")
     desc=desc if isinstance(desc,dict) else {}
     media=desc.get("media") or row.get("media")
     item=media[0] if isinstance(media,list) and media and isinstance(media[0],dict) else {}
-    cover=item.get("coverUrl") or item.get("thumbUrl") or row.get("coverUrl")
-    title=desc.get("description") or desc.get("shortTitle") or row.get("title") or row.get("description")
-    if not (isinstance(cover,str) and cover.startswith("https://") and len(cover)<=4096
-            and isinstance(title,str) and 0<len(title.strip())<=512):
-        return work,None
-    return work,(cover," ".join(title.split()))
-
+    # The rendered list may choose the thumbnail and the short title.
+    # Keep exact pairs for this one work, never title-only or URL prefixes.
+    covers={v for source in (item,row) for key in ("coverUrl","thumbUrl","cover_url","thumb_url")
+            if isinstance(v:=source.get(key),str) and v.startswith("https://") and len(v)<=4096}
+    titles={" ".join(v.split()) for source in (desc,row)
+            for key in ("description","shortTitle","short_title","title")
+            if isinstance(v:=source.get(key),str) and 0<len(v.strip())<=512}
+    return work,{(cover,title) for cover in covers for title in titles}
 
 
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
-    const {target,preview,aliases=[]}=evidence;
+    const {target,previews=[],aliases=[]}=evidence;
     const accepted=new Set([target,...aliases]);
-    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr';
+    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]';
     const isTargetRow = row => {
-        if(!preview || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
-        const images=[...row.querySelectorAll('img')];
-        if(images.length>12)return false;
-        if(!images.some(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(preview[0]))){
-            const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
-            if(covers.length>12||![...covers].some(el=>getComputedStyle(el).backgroundImage===
-                'url("'+preview[0]+'")'))return false;
-        }
+        if(!previews.length || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
+        const images=row.querySelectorAll('img');
+        const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
         const labels=row.querySelectorAll('[title],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
-        return labels.length<=100 && [...labels].some(el=>[el.title,el.innerText].some(
-            v=>typeof v==='string' && v.trim().replace(/\s+/g,' ')===preview[1]));
+        if(images.length>12 || covers.length>12 || labels.length>100)return false;
+        const urls=new Set([...images].flatMap(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original]));
+        const backgrounds=new Set([...covers].map(el=>getComputedStyle(el).backgroundImage));
+        const texts=new Set([...labels].flatMap(el=>[el.title,el.innerText])
+            .filter(v=>typeof v==='string').map(v=>v.trim().replace(/\s+/g,' ')));
+        return previews.some(([cover,title])=>texts.has(title) &&
+            (urls.has(cover) || backgrounds.has('url("'+cover+'")')));
     };
     const keys = ['objectId','exportId','object_id','export_id'];
     const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
@@ -142,7 +145,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             // Include the enclosing row even for a button with its own ID.
             // A nested link must not override conflicting row evidence.
             const row=scope.closest(rowSelector);
-            if(row && row!==scope)continue;
+            if(row && (row!==scope || row.parentElement?.closest(rowSelector)))continue;
             if(!ids.size && isTargetRow(scope))ids.add(target);
             if(!ids.size && row)break;
             if(ids.size){
@@ -166,7 +169,7 @@ async def open_scoped_entry(page, target, click, probe=None):
         return "missing"
     if probe and (probe.object_id!=target or probe.hard_error or probe.verified):
         return "changed"
-    evidence={"target":target,"preview":probe.preview() if probe else None,
+    evidence={"target":target,"previews":probe.previews() if probe else [],
               "aliases":probe.entry_aliases() if probe else []}
     matches=[]
     controls=unscoped=conflicts=0
@@ -202,7 +205,7 @@ async def open_scoped_entry(page, target, click, probe=None):
         # Recheck identity immediately before clicking, since list DOM can move.
         if not await _trusted_frame(page,frame):
             return "changed"
-        if probe and (probe.hard_error or probe.verified or probe.preview()!=evidence["preview"]
+        if probe and (probe.hard_error or probe.verified or probe.previews()!=evidence["previews"]
                       or probe.entry_aliases()!=evidence["aliases"]):
             return "changed"
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
@@ -414,11 +417,14 @@ class CommentCapture:
             return []
         return sorted(k for k,v in self._entry_owners.items() if v==self.object_id and k!=v)
 
+    def previews(self):
+        if self._index_invalid or len(self._target_keys)>24:
+            return []
+        return [list(k) for k in sorted(self._target_keys) if self._post_keys.get(k)==self.object_id]
+
     def preview(self):
-        if self._index_invalid or len(self._target_keys)!=1:
-            return None
-        key=next(iter(self._target_keys))
-        return list(key) if self._post_keys.get(key)==self.object_id else None
+        pairs=self.previews()
+        return pairs[0] if pairs else None
 
     def index_posts(self,status,payload):
         if status in (401,403,429,461,471):
@@ -439,23 +445,28 @@ class CommentCapture:
         for row in rows:
             if not isinstance(row,dict):
                 continue
-            work,key=post_identity(row)
-            for identifier in {scalar(row.get("objectId")),scalar(row.get("exportId"))}-{"0",""}:
+            work,keys=post_identity(row)
+            # Conflicting spellings of the same ID never identify a row.
+            object_ids={scalar(row.get(k)) for k in ("objectId","object_id")}-{"","0"}
+            export_ids={scalar(row.get(k)) for k in ("exportId","export_id")}-{"","0"}
+            if len(object_ids)>1 or len(export_ids)>1:
+                self._index_invalid=True
+                return
+            for identifier in object_ids|export_ids:
                 if len(self._entry_owners)>=1000:
                     self._index_invalid=True
                     return
-                owner=work if scalar(row.get("objectId"))==work else None
+                owner=work if work in object_ids else None
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
-            if not key:
-                continue
-            if len(self._post_keys)>=500:
-                self._index_invalid=True
-                return
-            if work==self.object_id:
-                self._target_keys.add(key)
-            if self._post_keys.setdefault(key,work)!=work:
-                self._post_keys[key]=None
+            for key in keys:
+                if len(self._post_keys)>=4000 and key not in self._post_keys:
+                    self._index_invalid=True
+                    return
+                if work==self.object_id:
+                    self._target_keys.add(key)
+                if self._post_keys.setdefault(key,work)!=work:
+                    self._post_keys[key]=None
 
     @staticmethod
     def matches(url):
