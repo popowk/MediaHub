@@ -289,6 +289,24 @@ class CreatorDataCenterSampleTests(unittest.TestCase):
 
 
 class CreatorActualSnakeCaseTests(unittest.TestCase):
+    def test_saved_subtotal_matches_175_distinct_notes_in_platform_report(self):
+        from mediahub.account_sync import xhs_traffic_detail
+        from mediahub.report import build_report
+        from datetime import timedelta
+        now=datetime.now(timezone.utc)
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"metrics.sqlite"
+            save_xhs_observations(5,{f"{1:024x}":(now-timedelta(hours=1),{"reads":54})},path)
+            seen={f"{i:024x}":(now,{"reads":i}) for i in range(175)}
+            saved=save_xhs_observations(5,seen,path)
+            self.assertIn("175 篇笔记阅读小计 15,225 次",xhs_traffic_detail(saved))
+            self.assertNotIn("小计",xhs_traffic_detail(dict(saved,saved_read_total=True)))
+            result=build_report(Store(path),now-timedelta(days=1),now+timedelta(seconds=1))
+            metrics=result["platforms"][0]["metrics"]
+            self.assertEqual(metrics["reads"]["end"],15225)
+            self.assertEqual(metrics["reads"]["end_covered"],175)
+            self.assertIsNone(metrics["plays"]["end"])
+
     def test_native_sample_saved_to_real_report(self):
         from mediahub.xhs_stats_patch import creator_detail_note,creator_work
         from mediahub.report import build_report
@@ -313,7 +331,7 @@ class CreatorActualSnakeCaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["collect_count"],1)
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/"metrics.sqlite"
-            self.assertEqual(save_xhs_observations(5,seen,path),{"saved_notes":1,"save_status":"saved"})
+            self.assertEqual(save_xhs_observations(5,seen,path),{"saved_notes":1,"save_status":"saved","saved_reads":1,"saved_read_total":4})
             now=datetime.now(timezone.utc)
             result=build_report(Store(path),now-timedelta(days=1),now+timedelta(seconds=1))
             self.assertEqual(result["totals"]["reads"]["end"],4)

@@ -97,6 +97,11 @@ def xhs_traffic_detail(value):
     saved=value.get("saved_notes")
     if type(saved) is int and 0<=saved<=100000:
         suffix+=f"；流量快照已写入 {saved} 条笔记"
+        read_count=value.get("saved_reads")
+        read_total=value.get("saved_read_total")
+        if (value.get("save_status")=="saved" and type(read_count) is int and 0<read_count<=saved
+                and type(read_total) is int and 0<=read_total<10**21):
+            suffix+=f"；本轮 {read_count} 篇笔记阅读小计 {read_total:,} 次"
     if value.get("save_status")=="failed":
         suffix+="；流量快照写入失败，作品同步成功不代表统计已保存"
     messages={

@@ -435,9 +435,25 @@ class CommentInbox:
                     # comment selection for this account; leave DM scheduling
                     # and the existing manual per-work cooldown unchanged.
                     with closing(self.connect()) as db,db:
+                        pause=900
+                        reason={"shipinhao":"视频号评论按钮缺少明确作品标识",
+                                "douyin":"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"}
+                        if (exc.code==400 and w["platform"] in reason
+                                and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
+                                and getattr(exc,"creatorhub_reason","")==reason[w["platform"]]):
+                            # Keep the one-hour cooldown for this exact work.
+                            # If another work also failed within 15 minutes,
+                            # preserve the full account-wide cooldown.
+                            recent=db.execute("""SELECT 1 FROM comment_inbox_scan
+                                WHERE platform=? AND account_id=? AND item_id<>?
+                                AND state='unverified' AND due>? LIMIT 1""",(*key,now+3600-900)).fetchone()
+                            db.execute("""UPDATE comment_inbox_scan SET state='unverified'
+                                WHERE platform=? AND account_id=? AND item_id=?""",key)
+                            if not recent:
+                                pause=300
                         db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                    "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                                   (w["platform"],w["account_id"],time.time()+900))
+                                   (w["platform"],w["account_id"],time.time()+pause))
                 raise
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc

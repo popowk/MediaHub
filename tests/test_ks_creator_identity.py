@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
-from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _work
+from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _confirm_web, _work
 from mediahub.ks_work_feed import ProfileFeed
 
 UID="3xowner"
@@ -34,6 +34,28 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_creator_profile=profile)}):
                 await _confirm_profile(None,None,feed)
             self.assertEqual(len(feed.works()),expected)
+
+    async def test_main_site_pair_requires_a_verified_stable_owner(self):
+        for first,last,public,error,expected in (
+            (["123"],["123"],UID,"",1),([],[],UID,"",0),
+            (["123"],["123"],"3xother","",0),(["123"],["456"],UID,"",0),
+            (["123"],["123"],UID,"logged_out",0),(["123","456"],["123","456"],UID,"",0),
+            (["456"],["456"],UID,"",0)):
+            feed=ManagerFeed(UID,UID)
+            feed.consume("list",{"userId":123,"list":[ROW]})
+            async def profile(mgr,identity,*,block_media,self_check):
+                evidence,uid=self_check
+                response=SimpleNamespace(url="https://www.kuaishou.com/rest/v/profile/get",status=200,
+                    request=SimpleNamespace(resource_type="xhr"))
+                await evidence.observe_self(response,uid,{"result":1,"eid":public})
+                evidence.confirm_web_number(first,last)
+                return {"profile":{"user_id":public}},error
+            with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_self_profile=profile)}):
+                await _confirm_web(None,None,feed,UID)
+            self.assertEqual(len(feed.works()),expected)
+        evidence=ProfileFeed()
+        evidence.confirm_web_number(["123"],["123"])
+        self.assertFalse(evidence.account_numbers)
 
     def test_late_pair_does_not_link_unrelated_siblings(self):
         feed=ManagerFeed(UID,UID)
