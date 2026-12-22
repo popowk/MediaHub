@@ -32,6 +32,8 @@ ERRORS={
     "ks_manager_owner_profile":"快手创作者资料与绑定的账号信息不一致，本轮未写入",
     "ks_manager_owner_list":"快手作品管理页返回的账号信息不一致，本轮未写入",
     "ks_manager_owner_session":"快手创作者登录账号发生变化或与资料不一致，本轮未写入",
+    "ks_manager_conflict_user":"快手作品中的用户编号与账号不一致，缺少可核对的历史作品",
+    "ks_manager_conflict_principal":"快手作品中的操作账号编号未能与本账号的历史作品关联",
     "ks_manager_owner_row":"快手作品作者编号与绑定的账号不一致，本轮未写入",
     "ks_manager_owner":"快手创作者平台账号与本地绑定不一致，请核对创作者平台登录账号",
     "ks_manager_shape":"快手创作者中心未返回可识别的作品列表，已保留原作品",

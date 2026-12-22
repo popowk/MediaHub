@@ -151,6 +151,7 @@ class AccountSync:
     def __init__(self,path):
         self.path=Path(path)
         self.lock=threading.RLock()
+        self.comment_readers=set()
         with closing(self.connect()) as db,db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS account_sync_plan(
@@ -283,10 +284,27 @@ class AccountSync:
                         state="uncertain",elapsed_ms=max(0,round((now-row["started"])*1000)))
         return completed
 
+    def begin_comment_read(self,account_id):
+        # Serialize admission, not the entire HTTP/browser read. A work
+        # submission outlives the submit call, so inspect persisted runs.
+        with self.lock,closing(self.connect()) as db:
+            if account_id in self.comment_readers or db.execute(
+                    "SELECT 1 FROM account_sync_run WHERE account_id=? AND status IN ('submitting','running') LIMIT 1",
+                    (account_id,)).fetchone():
+                return False
+            self.comment_readers.add(account_id)
+            return True
+
+    def end_comment_read(self,account_id):
+        with self.lock:
+            self.comment_readers.discard(account_id)
+
     def submit(self,wb,account_id,trigger="manual",now=None,progress=None,*,_accounts=None):
         now=time.time() if now is None else now
         logger=getattr(wb,"logger",None) or logging.getLogger("mediahub.workbench")
         with self.lock:
+            if type(account_id) is int and account_id in self.comment_readers:
+                return {"accepted":False,"status":"busy","message":"该账号正在读取评论，稍后再同步作品"}
             wb.upstream_status.require()
             accounts=catalog.accounts(wb.source) if _accounts is None else _accounts
             account=next((a for a in accounts if a["id"]==account_id and a["status"]=="active"),None)
@@ -343,7 +361,9 @@ class AccountSync:
             with closing(self.connect()) as db,db:
                 self._ensure_defaults(db,accounts,now)
                 pending=db.execute("SELECT 1 FROM account_sync_run WHERE status IN ('submitting','running') LIMIT 1").fetchone()
-                due=db.execute("SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id LIMIT 1",(now,)).fetchone()
+                due=next((plan for plan in db.execute(
+                    "SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id",(now,))
+                    if plan["account_id"] not in self.comment_readers),None)
             if not pending and not due:
                 return
             progress=tasks(wb.upstream_port)

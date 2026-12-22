@@ -92,8 +92,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         return previews.some(([cover,title])=>texts.has(title) &&
             (urls.has(cover) || backgrounds.has('url("'+cover+'")')));
     };
-    const keys = ['objectId','exportId','object_id','export_id'];
-    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id'];
+    const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id'];
+    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
@@ -106,8 +106,13 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         const href=el.getAttribute('href');
         if(href)try{
             const u=new URL(href,document.baseURI);
-            if(u.origin==='https://channels.weixin.qq.com'&&!u.username&&!u.password)for(const k of keys)
-                for(const v of u.searchParams.getAll(k))if(v)out.add(v);
+            if(u.origin==='https://channels.weixin.qq.com'&&!u.username&&!u.password){
+                const queries=[u.searchParams];
+                if(/^#\/platform\/(post|interaction|comment)[/?]/.test(u.hash) && u.hash.includes('?'))
+                    queries.push(new URLSearchParams(u.hash.slice(u.hash.indexOf('?')+1)));
+                for(const params of queries)for(const k of keys)
+                    for(const v of params.getAll(k))if(v)out.add(v);
+            }
         }catch(_){}
         return out;
     };
@@ -676,8 +681,37 @@ EVIDENCE_EDITS=((
     "                    page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))",
 ),)
 
+# The old loop immediately skipped both post lists if only an unscoped
+# control was visible. Give late-rendered rows a single bounded scroll.
+POST_RENDER_EDITS=((
+    """            if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!="opened":
+                continue""",
+    """            if (route in POST_LIST_URLS and max_scrolls>0 and not capture.verified
+                    and capture.entry_status in ("unscoped","identity_mismatch")
+                    and page.url.split("?",1)[0].rstrip("/")==route.rstrip("/")):
+                await _scroll_all_frames(page, 1200)
+                await human_wait(page, settle_ms)
+                await drain()
+                if _is_login_url(page.url):
+                    error = "logged_out:视频号登录态已失效,请重新登录"
+                    break
+                if capture.hard_error:
+                    break
+                if not capture.verified and page.url.split("?",1)[0].rstrip("/")==route.rstrip("/"):
+                    from mediahub.channels_comment_patch import open_scoped_entry
+                    capture.record_entry(await open_scoped_entry(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))
+                    if capture.entry_status=="opened":
+                        await human_wait(page,settle_ms)
+                        await drain()
+                if capture.hard_error:
+                    break
+            if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!="opened":
+                continue""",
+),)
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

@@ -147,6 +147,27 @@ def main(root):
     assert asyncio.run(read_comments(empty,status=429))[1].startswith("risk_http:")
     good=dict(cid="c",aweme_id="123")
     assert asyncio.run(read_comments(dict(empty,comments=[good,dict(cid="b",aweme_id="456")])))==([good],"")
+    assert asyncio.run(read_comments(dict(empty,comments=[good]),"item_id=123"))==([good],"")
+    assert asyncio.run(read_comments(empty,"aweme_id=123&item_id=456"))[1]
+    assert asyncio.run(read_comments(dict(empty,comments=[dict(good,item_id="456")] )))[1]
+    async def closed_comments(route,number=1,safe=True):
+        page=Mock(close=AsyncMock(),goto=AsyncMock(),url=route)
+        panel=Mock(count=AsyncMock(return_value=0))
+        trigger=Mock(count=AsyncMock(return_value=number))
+        trigger.first.evaluate=AsyncMock(return_value=safe)
+        def locate(selector):
+            return trigger if "feed-comment-icon" in selector else panel
+        page.locator.side_effect=locate
+        async def expand(**kwargs):
+            await page.on.call_args.args[1](Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id=123",
+                status=200,json=AsyncMock(return_value=dict(status_code=0,comments=[good]))))
+        trigger.first.click=AsyncMock(side_effect=expand)
+        result=await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set(),max_scrolls=1)
+        return result,trigger.first.click.await_count
+    route="https://www.douyin.com/video/123"
+    assert asyncio.run(closed_comments(route))==(([good],""),1)
+    for args in ((route,2),(route,1,False),(route+"4",),("https://other.invalid/video/123",)):
+        assert asyncio.run(closed_comments(*args))[1]==0
     async def delayed_comments():
         page=Mock(close=AsyncMock())
         async def decode():

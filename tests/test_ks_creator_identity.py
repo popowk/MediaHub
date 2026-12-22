@@ -140,6 +140,29 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(feed.works(),[{"item_id":"w1","play_count":73}])
         self.assertTrue(feed.row_mismatch)
 
+    def test_operator_never_displaces_an_explicit_author(self):
+        feed=ManagerFeed(UID,"123")
+        feed.consume("list",{"list":[dict(ROW,userId=999,authorId=123,user={"id":"456"}),
+            dict(ROW,photoId="video2",userId=123,authorId=999)]})
+        self.assertEqual([v["item_id"] for v in feed.works()],["video1"])
+        self.assertTrue(feed.row_mismatch)
+
+    def test_secondary_ids_are_scoped_to_authenticated_manager_and_two_prior_works(self):
+        for role in ("userId","principalId","authorId"):
+            feed=ManagerFeed(UID,"123")
+            rows=[dict(ROW,photoId="work"+str(i),**{role:999}) for i in range(3)]
+            feed.consume("list",{"list":rows})
+            feed.existing={"work0","work1"}
+            self.assertFalse(feed.works())
+            feed.session_bound=True
+            self.assertEqual(len(feed.works()),0 if role=="authorId" else 3)
+            self.assertNotIn("999",feed.expected)
+            feed.existing={"work0"}
+            self.assertFalse(feed.works())
+            feed.existing.add("work1")
+            feed.consume("list",{"list":[dict(ROW,**{role:666})]})
+            self.assertFalse(feed.works())
+
     def test_split_video_fields_use_existing_public_id(self):
         video={"photoId":"public","photoInfo":{"photoId":987,"caption":"title"},"photoStats":{"playCount":0}}
         self.assertEqual(_work(video,{"public"}),{"item_id":"public","desc":"title","play_count":0})
