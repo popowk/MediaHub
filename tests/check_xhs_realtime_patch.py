@@ -412,6 +412,10 @@ def main(root):
     assert b'notify_status("connected")' in ws_fixed
     assert b'notify_status("reconnecting")' in ws_fixed
     assert transform_ws(ws_fixed)==(None,"already_fixed")
+    from mediahub.douyin_realtime_patch import WS_EDITS,WS_SHA
+    previous_ws,_=transform_staged(ws_raw,WS_SHA,(WS_EDITS,),WS_PATH)
+    assert transform_ws(previous_ws)==(ws_fixed,"applied")
+    assert b'"sender_sec_uid": _s(_first(m, 14, b""))' in ws_fixed
     assert transform_ws(ws_raw+b"\n# unknown edit")== (None,"skipped_unrecognized_source")
     raw=(root/DOUYIN_PATH).read_bytes()
     repaired,state=transform_douyin(raw)
