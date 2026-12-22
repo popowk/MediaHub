@@ -239,7 +239,8 @@ class Workbench:
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","共享模型同步")
             try:
-                self.account_sync.tick(self)
+                # Both observers consume the same unfiltered native task snapshot on a busy tick.
+                self.account_sync.tick(self,on_snapshot=lambda rows:self.native_progress.tick(self,rows=rows))
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","定时作品同步")
                 task_detail(self.logger,"work_sync","failed",incident=detail.get("incident"),state="uncertain")
@@ -1227,6 +1228,15 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     status=exc.code if isinstance(exc,catalog.HTTPError) and exc.code in (400,401,403,404,409,422,503) else 400 if isinstance(exc,ValueError) else 502
                     self.response({"error":error_text(detail),"detail":detail},status)
                 return
+            if parts.path == "/api/account-sync/rendered":
+                try:
+                    payload=self.json_body()
+                    run_id=payload.get("run_id") if isinstance(payload,dict) else None
+                    recorded=workbench.account_sync.mark_rendered(run_id,workbench.logger)
+                    self.response({"recorded":recorded})
+                except ValueError:
+                    self.response({"error":"无效的作品同步记录"},400)
+                return
             if parts.path == "/api/account-sync/configure":
                 try:
                     payload=self.json_body()
@@ -1242,7 +1252,6 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     payload = self.json_body()
                     if not isinstance(payload, dict):
                         raise ValueError("invalid payload")
-                    workbench.upstream_status.require()
                     result = workbench.account_sync.submit(workbench, payload.get("account_id"))
                     self.response(result)
                 except UpstreamUnavailable as exc:

@@ -126,16 +126,25 @@ def main(root):
 
     dy_path="app/browser/fetcher.py"
     dy=transform(dy_path,(root/dy_path).read_bytes())[0]
+    from mediahub.xhs_stats_patch import DY_RECEIPT_EDITS
+    previous=dy
+    for before,after in reversed(DY_RECEIPT_EDITS):
+        assert previous.count(after.encode())==1
+        previous=previous.replace(after.encode(),before.encode(),1)
+    assert transform(dy_path,previous)==(dy,"applied")
+    assert transform(dy_path,previous+b"\n# local change\n")== (None,"skipped_unrecognized_source")
     fetch=next(n for n in ast.parse(dy).body if getattr(n,"name","")=="fetch_comments")
     from urllib.parse import urlsplit
     ns=dict(urlsplit=urlsplit,COMMENT_API="aweme/v1/web/comment/list",
             human_wait=AsyncMock(),_douyin_scroll_box=AsyncMock(),_FIND_COMMENT_SCROLL_BOX_JS="")
     exec("from __future__ import annotations\n"+ast.unparse(fetch),ns)
-    async def read_comments(data,query="aweme_id=123",status=200):
+    async def read_comments(data,query="aweme_id=123",status=200,*,respond=True,decode_error=False):
         page=Mock(close=AsyncMock())
         async def goto(*args,**kwargs):
-            await page.on.call_args.args[1](Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?"+query,
-                                                  status=status,json=AsyncMock(return_value=data)))
+            if respond:
+                decoder=AsyncMock(side_effect=ValueError("private value")) if decode_error else AsyncMock(return_value=data)
+                await page.on.call_args.args[1](Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?"+query,
+                                                      status=status,json=decoder))
         page.goto=goto
         return await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set())
     empty=dict(status_code=0,comments=[],total=0,has_more=0)
@@ -150,17 +159,26 @@ def main(root):
         assert asyncio.run(read_comments(empty,wrong))[1]
     for key in empty:
         assert asyncio.run(read_comments({k:v for k,v in empty.items() if k!=key}))[1]
+    for data,options,reason in (
+        (empty,{"respond":False},"no_response"),(empty,{"query":"item_id=private-work"},"scope_mismatch"),
+        (empty,{"status":503},"http_error"),(None,{"decode_error":True},"decode_failed"),
+        ({"comments":"private text"},{},"shape_invalid"),(dict(empty,status_code=5),{},"business_rejected"),
+        (dict(empty,has_more=1),{},"unverified_empty"),
+    ):
+        assert asyncio.run(read_comments(data,**options))==([],"未拦截到评论("+reason+")")
     assert asyncio.run(read_comments(empty,status=429))[1].startswith("risk_http:")
     good=dict(cid="c",aweme_id="123")
     assert asyncio.run(read_comments(dict(empty,comments=[good,dict(cid="b",aweme_id="456")])))==([good],"")
     assert asyncio.run(read_comments(dict(empty,comments=[good]),"item_id=123"))==([good],"")
     assert asyncio.run(read_comments(empty,"aweme_id=123&item_id=456"))[1]
     assert asyncio.run(read_comments(dict(empty,comments=[dict(good,item_id="456")] )))[1]
-    async def closed_comments(route,number=1,safe=True):
+    async def closed_comments(route,number=1,safe=True,decoration=False):
         page=Mock(close=AsyncMock(),goto=AsyncMock(),url=route)
         panel=Mock(count=AsyncMock(return_value=0))
         trigger=Mock(count=AsyncMock(return_value=number))
         trigger.first.evaluate=AsyncMock(return_value=safe)
+        trigger.evaluate_all=AsyncMock(return_value=decoration)
+        trigger.and_.return_value=trigger.first
         def locate(selector):
             return trigger if "feed-comment-icon" in selector else panel
         page.locator.side_effect=locate
@@ -172,6 +190,7 @@ def main(root):
         return result,trigger.first.click.await_count
     route="https://www.douyin.com/video/123"
     assert asyncio.run(closed_comments(route))==(([good],""),1)
+    assert asyncio.run(closed_comments(route,2,decoration=True))==(([good],""),1)
     for args in ((route,2),(route,1,False),(route+"4",),("https://other.invalid/video/123",)):
         assert asyncio.run(closed_comments(*args))[1]==0
     async def delayed_comments():

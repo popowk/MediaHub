@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
+from .work_timing import mark_first_verified_page
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
@@ -221,16 +222,19 @@ class ManagerFeed:
         self.anonymous=False
         self.error=""
         self.batches=[]
+        self.start_page()
+
+    def start_page(self):
         self.empty_list=False
-        self.list_seen=False
+        self.unknown_shape=False
         self.unreadable=False
 
     def missing_list_reason(self):
-        if self.empty_list:
-            return "ks_manager_empty"
-        if self.list_seen:
+        if self.unknown_shape:
             return "ks_manager_shape"
-        return "ks_manager_unreadable" if self.unreadable else "ks_manager_absent"
+        if self.unreadable:
+            return "ks_manager_unreadable"
+        return "ks_manager_empty" if self.empty_list else "ks_manager_absent"
 
     def consume(self,kind,body):
         if not isinstance(body,dict) or self.error:
@@ -239,13 +243,11 @@ class ManagerFeed:
         envelope=[body]+([data] if isinstance(data,dict) and data is not body else [])
         # CP may wrap a paginated photo list. Only follow named containers,
         # carrying status and account evidence from every accepted level.
-        if kind=="list":
-            self.list_seen=True
-            if isinstance(data,dict):
-                for key in ("page","pageData","pageInfo","photoList","videoList","worksList"):
-                    child=data.get(key)
-                    if isinstance(child,dict) and any(isinstance(child.get(k),list) for k in _LISTS):
-                        envelope.append(child)
+        if kind=="list" and isinstance(data,dict):
+            for key in ("page","pageData","pageInfo","photoList","videoList","worksList"):
+                child=data.get(key)
+                if isinstance(child,dict) and any(isinstance(child.get(k),list) for k in _LISTS):
+                    envelope.append(child)
         if any(n.get("success") is False or n.get("result") not in (None,1,"1") or
                n.get("code") not in (None,0,"0",200,"200") or n.get("errors") for n in envelope):
             failure=ProfileFeed()
@@ -269,15 +271,20 @@ class ManagerFeed:
                 self.pending.update(owners)
         if kind!="list":
             return
-        lists=[data] if isinstance(data,list) else [
-            n[k] for n in envelope for k in _LISTS if isinstance(n.get(k),list)]
+        lists=[n[k] for n in envelope for k in _LISTS if isinstance(n.get(k),list)]
+        if isinstance(data,list):
+            lists.append(data)
         populated=[rows for rows in lists if rows]
         if not populated:
             self.empty_list |= bool(lists)
+            self.unknown_shape |= not lists
             return
         batch=populated[0]
-        if len(batch)>200 or any(rows!=batch for rows in populated[1:]):
-            self.error="ks_manager_shape"
+        if any(len(rows)>200 for rows in populated):
+            self.error="ks_manager_oversize"
+            return
+        if any(rows!=batch for rows in populated[1:]):
+            self.error="ks_manager_ambiguous"
             return
         self.batches.append(batch)
 
@@ -360,15 +367,15 @@ class ManagerFeed:
                     matched.add(work["item_id"])
         return alias if len(matched)>=2 else None
 
-    def works(self):
-        if self.error or self.pending:
-            return []
+    def works(self,start=0):
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.row_error=""
+        if self.error or self.pending:
+            return []
         alias=None
         checked_alias=False
         out={}
-        for batch in self.batches:
+        for batch in self.batches[start:]:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
@@ -454,14 +461,39 @@ async def read_creator_works(mgr,identity,uid):
     if feed.conflicts(set()):
         return [],"ks_manager_owner_saved"
     queue=asyncio.Queue(maxsize=64)
+    page_number=1
+    list_requests=set()
+
+    def request_started(request):
+        if (request.resource_type in ("xhr","fetch") and request.method in ("GET","POST")
+                and _kind(request.url)=="list"):
+            list_requests.add(request)
 
     def capture(resp):
         kind=_kind(resp.url)
-        if kind and resp.request.resource_type in ("xhr","fetch") and resp.request.method in ("GET","POST"):
-            if resp.status in (401,403,429):
-                feed.error={401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}[resp.status]
-            elif resp.status==200 and not queue.full():
-                queue.put_nowait((kind,resp))
+        request=resp.request
+        if not kind or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST"):
+            return
+        if kind=="list":
+            # A slow response from the preceding page cannot acknowledge a new click.
+            current=request in list_requests
+            list_requests.discard(request)
+            if not current and resp.status not in (401,403,429):
+                return
+        if resp.status in (401,403,429):
+            feed.error={401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}[resp.status]
+        elif feed.error:
+            return
+        elif kind=="list" and resp.status>=400:
+            feed.error="ks_feed_server" if resp.status>=500 else "ks_feed_rejected"
+        elif resp.status!=200:
+            if kind=="list":
+                feed.unreadable=True
+            return
+        if queue.full():
+            feed.error=feed.error or "ks_manager_unreadable"
+        else:
+            queue.put_nowait((page_number,kind,resp))
 
     async def drain(previous):
         loop=asyncio.get_running_loop()
@@ -472,18 +504,23 @@ async def read_creator_works(mgr,identity,uid):
             try:
                 wait=12
                 if len(feed.batches)>previous:
-                    wait=.35 if feed.verified or feed.works() or (saved and initial==saved) else 1.5
-                kind,resp=await asyncio.wait_for(queue.get(),min(wait,end-loop.time()))
+                    wait=.35 if feed.verified or feed.works(previous) or (saved and initial==saved) else 1.5
+                received_page,kind,resp=await asyncio.wait_for(queue.get(),min(wait,end-loop.time()))
             except asyncio.TimeoutError:
                 break
+            if feed.error:
+                return
+            if kind=="list" and received_page!=page_number:
+                continue
             try:
                 payload=await asyncio.wait_for(resp.json(),3)
-            except (ValueError,asyncio.TimeoutError,RuntimeError):
+            except Exception:
+                # Transport and JSON decoding failures make this body unreadable.
                 if kind=="list":
                     feed.unreadable=True
                 continue
             if kind=="list" and not isinstance(payload,dict):
-                feed.unreadable=True
+                feed.unknown_shape=True
                 continue
             feed.consume(kind,payload)
 
@@ -502,6 +539,7 @@ async def read_creator_works(mgr,identity,uid):
         feed.existing=_previous_works(identity)
         page=await mgr.new_page(identity,True)
         initial=await _live_number(page) if saved else ""
+        page.on("request",request_started)
         page.on("response",capture)
         nav=await page.goto(MANAGER,wait_until="domcontentloaded",timeout=20000)
         if nav and nav.status>=400:
@@ -522,42 +560,59 @@ async def read_creator_works(mgr,identity,uid):
                 bound=feed.session_bound=True
                 feed.verified=True
         checked_creator=False
-        before=0
+        previous=0
+        seen_ids=set()
         for index in range(20):
             if error:=await check():
                 return [],error
             feed.link_historical_author()
-            works=feed.works()
+            current_works=feed.works(previous)
             # Try at most one fresh self read on the creator platform, including
             # when numeric author IDs first appear on a later page.
-            if (any(feed.batches) and not checked_creator
+            if (len(feed.batches)>previous and not checked_creator
                     and (feed.pending or feed.unlinked or feed.anonymous)):
                 checked_creator=True
                 await _confirm_profile(mgr,identity,feed)
                 if not queue.empty():
-                    await drain(0)
+                    await drain(previous)
                 if error:=await check():
                     return [],error
-                works=feed.works()
-            if not works:
+                current_works=feed.works(previous)
+            if not current_works:
                 if feed.row_mismatch:
                     return [],feed.row_error or "ks_manager_owner_row"
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
                 if feed.pending:
                     return [],"ks_manager_unlinked"
-                if any(feed.batches):
+                if len(feed.batches)>previous:
                     return [],"ks_manager_rows" if feed.verified else "ks_manager_unidentified"
-                return [],feed.missing_list_reason()
-            if len(works)<=before or index==19:
-                break
-            before=len(works)
+                reason=feed.missing_list_reason()
+                if index and reason=="ks_manager_empty":
+                    break
+                return [],reason
+            page_ids={work["item_id"] for work in current_works}
+            if page_ids<=seen_ids:
+                return [],"ks_manager_page_repeat"
+            seen_ids.update(page_ids)
+            if index==0:
+                mark_first_verified_page()
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
-            if await buttons.count()!=1 or not await buttons.first.is_visible() or not await buttons.first.is_enabled():
+            count=await buttons.count()
+            if count>1:
+                return [],"ks_manager_route"
+            if not count or not await buttons.first.is_visible() or not await buttons.first.is_enabled():
                 break
-            if await buttons.first.evaluate("el=>!!el.closest('a,form,[aria-disabled=true],.disabled,.is-disabled,.ant-pagination-disabled')"):
+            if await buttons.first.evaluate("el=>!!el.closest('[aria-disabled=true],.disabled,.is-disabled,.ant-pagination-disabled')"):
                 break
+            if await buttons.first.evaluate("el=>!!el.closest('a,form')"):
+                return [],"ks_manager_route"
+            if index==19:
+                return [],"ks_manager_page_limit"
             previous=len(feed.batches)
+            page_number+=1
+            list_requests.clear()
+            feed.start_page()
             await buttons.first.click(timeout=2500)
             await drain(previous)
         if error:=await check():
@@ -572,6 +627,7 @@ async def read_creator_works(mgr,identity,uid):
     finally:
         if page is not None:
             try:
+                page.remove_listener("request",request_started)
                 page.remove_listener("response",capture)
             except Exception:
                 pass

@@ -554,6 +554,22 @@ PATCHES[_dy_path]=(_dy_hash,_dy_edits+(
     if meta_out is not None and detail_item is not None:"""),
 ))
 
+# The marker on a button and the marker on its decorative icon can both match.
+# Only collapse nodes inside the same independently identifiable button.
+_SAME_DOUYIN_BUTTON = """(nodes,id)=>{
+    if(nodes.length<2 || nodes.length>12)return false;
+    const buttons=nodes.filter(node=>node.matches('button,[role=button]'));
+    if(buttons.length!==1)return false;
+    const button=buttons[0];
+    if(button.querySelector('a,button,form,input,textarea,select,[tabindex],[onclick],[disabled],[aria-disabled=true],'
+        +'[contenteditable]:not([contenteditable=false]),[role]:not([role=img]):not([role=none]):not([role=presentation])'))return false;
+    const scopes=button.querySelectorAll('[data-aweme-id],[data-item-id]');
+    if(scopes.length>16 || [...scopes].some(el=>['data-aweme-id','data-item-id'].some(
+        key=>el.hasAttribute(key) && el.getAttribute(key)!==id)))return false;
+    return nodes.every(node=>node===button || (node.matches('span,i,svg,path') &&
+        node.closest('button,[role=button]')===button));
+}"""
+
 async def open_douyin_comments(page,work_id,stopped):
     """Open one unambiguous disclosure on the requested detail page only."""
     from urllib.parse import urlsplit
@@ -575,9 +591,15 @@ async def open_douyin_comments(page,work_id,stopped):
         # settle. Wait once, then re-check both the page and all controls.
         if not await button.count():
             await button.first.wait_for(state="visible",timeout=1500)
-        if await button.count()!=1 or stopped() or urlsplit(page.url)!=current:
+        count=await button.count()
+        if not count or stopped() or urlsplit(page.url)!=current:
             return False
-        control=button.first
+        if count==1:
+            control=button.first
+        else:
+            if not await button.evaluate_all(_SAME_DOUYIN_BUTTON,str(work_id)):
+                return False
+            control=button.and_(page.locator('button,[role=button]'))
         safe=await control.evaluate("""(node,id)=>{
             if(node.closest('a,form,input,textarea,[contenteditable=true],[aria-disabled=true],'
                 +'[disabled],[aria-expanded=true],[data-e2e="comment-publish"],[data-e2e="recommend-list"]'))return false;
@@ -587,7 +609,13 @@ async def open_douyin_comments(page,work_id,stopped):
             const label=[node.innerText,node.title,node.getAttribute('aria-label')].filter(Boolean).join(' ');
             return !/发送|发布|提交|回复|删除|关闭|收起|分享|举报/.test(label);
         }""",str(work_id))
-        if safe is not True or await panel.count() or stopped() or urlsplit(page.url)!=current:
+        if safe is not True:
+            return False
+        if count==1 and await button.count()!=1:
+            return False
+        if count>1 and not await button.evaluate_all(_SAME_DOUYIN_BUTTON,str(work_id)):
+            return False
+        if await panel.count() or stopped() or urlsplit(page.url)!=current:
             return False
         await control.click(timeout=1200)
         return True
@@ -630,13 +658,182 @@ DY_EMPTY_EDITS=((
                     rows = []
                 code = data.get("status_code")''',
 ),)
-PATCHES[_dy_path]=(_dy_hash,_dy_edits+DY_COMMENT_EDITS+DY_EMPTY_EDITS)
+# Retain only bounded outcomes from the official work-scoped comment reader.
+# More specific observations take precedence irrespective of callback order.
+DOUYIN_COMMENT_FAILURES = {
+    "no_response":"作品页未观察到可识别的评论列表响应",
+    "scope_mismatch":"评论响应未能核对为当前作品",
+    "http_error":"评论接口返回非成功 HTTP 状态",
+    "decode_failed":"评论列表响应无法解码",
+    "shape_invalid":"评论响应缺少有效的状态、列表或评论标识",
+    "business_rejected":"评论接口返回非成功业务状态",
+    "unverified_empty":"评论列表为空，未确认首屏总数和剩余页均为零",
+}
+
+class DouyinCommentReceipt:
+    def __init__(self,work_id,collected):
+        self.work_id=str(work_id)
+        self.collected=collected
+        self.issues={"no_response"}
+        self.verified_empty=False
+        self.restriction=""
+
+    async def observe(self,resp,endpoint,pending):
+        import asyncio
+        from urllib.parse import parse_qs,urlsplit
+        try:
+            url=urlsplit(resp.url)
+            if (url.scheme!="https" or url.netloc not in ("www.douyin.com","douyin.com")
+                    or url.path.rstrip("/")!="/"+endpoint):
+                return
+        except (TypeError,ValueError):
+            return
+        try:
+            query=parse_qs(url.query,keep_blank_values=True,max_num_fields=256)
+        except ValueError:
+            self.issues.add("scope_mismatch")
+            return
+        keys=("aweme_id","item_id")
+        targets=[query[key] for key in keys if key in query]
+        if not targets or any(values!=[self.work_id] for values in targets):
+            self.issues.add("scope_mismatch")
+            return
+        if resp.status in (401,403,429):
+            self.restriction=("logged_out:" if resp.status==401 else "risk_http:")+"抖音评论接口受限"
+            return
+        if resp.status!=200:
+            self.issues.add("http_error")
+            return
+        task=asyncio.current_task()
+        pending.add(task)
+        try:
+            data=await resp.json()
+        except Exception:
+            self.issues.add("decode_failed")
+            return
+        finally:
+            pending.discard(task)
+        if not isinstance(data,dict) or type(data.get("status_code")) not in (int,str):
+            self.issues.add("shape_invalid")
+            return
+        if data["status_code"] not in (0,"0"):
+            self.issues.add("business_rejected")
+            return
+        if any(str(data[k])!=self.work_id for k in keys if k in data):
+            self.issues.add("scope_mismatch")
+            return
+        rows=data.get("comments")
+        if "comments" not in data or (rows is not None and not isinstance(rows,list)):
+            self.issues.add("shape_invalid")
+            return
+        if not rows:
+            if (query.get("cursor",["0"])==["0"] and all(
+                    type(data.get(k)) in (int,str) and data[k] in (0,"0") for k in ("total","has_more"))):
+                self.verified_empty=True
+            else:
+                self.issues.add("unverified_empty")
+            return
+        for row in rows:
+            if not isinstance(row,dict):
+                self.issues.add("shape_invalid")
+            elif any(str(row[k])!=self.work_id for k in keys if k in row):
+                self.issues.add("scope_mismatch")
+            elif cid:=str(row.get("cid") or ""):
+                self.collected[cid]=row
+            else:
+                self.issues.add("shape_invalid")
+
+    def error(self):
+        reason=next(code for code in reversed(DOUYIN_COMMENT_FAILURES) if code in self.issues)
+        return "未拦截到评论("+reason+")"
+
+# Keep the previous deployed handler as a reversible stage for installed copies.
+_dy_previous=_dy_edits+DY_COMMENT_EDITS+DY_EMPTY_EDITS
+_dy_response=_dy_previous[0][1]
+for _before,_after in _dy_previous[1:]:
+    _dy_response=_dy_response.replace(_before,_after)
+DY_RECEIPT_EDITS=((
+    _dy_response,
+    '''    import asyncio
+    from mediahub.xhs_stats_patch import DouyinCommentReceipt
+    pending_comments = set()
+    verified_empty = False
+    comment_failure = ""
+    receipt = DouyinCommentReceipt(aweme_id, collected)
+
+    async def on_response(resp):
+        nonlocal detail_item, verified_empty, comment_failure
+        url = resp.url or ""
+        if COMMENT_API in url:
+            await receipt.observe(resp, COMMENT_API, pending_comments)
+            verified_empty = receipt.verified_empty
+            comment_failure = receipt.restriction
+            return
+''',
+),(
+    '    if not collected and not error and not verified_empty:\n        error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"',
+    '    if not collected and not error and not verified_empty:\n        error = receipt.error()',
+))
+PATCHES[_dy_path]=(_dy_hash,_dy_previous+DY_RECEIPT_EDITS)
+
+
+# Keep these edits last so both published and unpatched CreatorHub files upgrade.
+WORK_TIMING_EDITS = {"app/api/account_works.py": (
+    ('''    async def _execute_sync() -> dict:
+        items, err = await app_runtime.engine.guarded_read_pair(''',
+     '''    from mediahub.work_timing import epoch_ms, track_verified_page
+    work_stages = {}
+
+    async def _execute_sync() -> dict:
+        reader = track_verified_page(_fetch, work_stages) if platform == "kuaishou" else _fetch
+        items, err = await app_runtime.engine.guarded_read_pair('''),
+    ('''            _fetch, empty_result=[])
+        if err.startswith("risk_deferred:"):''',
+     '''            reader, empty_result=[])
+        if items or err == "empty_confirmed":
+            work_stages["reader_result_ms"] = epoch_ms()
+        if err.startswith("risk_deferred:"):'''),
+    ('            return {"ok": True, "fetched": 0, "added": 0, "empty": True,',
+     '            return {"ok": True, "fetched": 0, "added": 0, "empty": True, **work_stages,'),
+    ('''            s.commit()
+        if platform == "xhs" and xhs_metric_observations:''',
+     '''            s.commit()
+            work_stages["source_db_committed_ms"] = epoch_ms()
+        if platform == "xhs" and xhs_metric_observations:'''),
+    ('        return {"ok": True, "fetched": len(items), "added": added,',
+     '        return {"ok": True, "fetched": len(items), "added": added, **work_stages,'),
+    ('''                percent=None,
+                cancelable=False,
+            )
+            raise
+        except HTTPException as exc:''',
+     '''                percent=None,
+                cancelable=False,
+                extra={"account_id": account_id, "result": work_stages.copy()},
+            )
+            raise
+        except HTTPException as exc:'''),
+    ('''                extra={"account_id": account_id},
+            )
+        except Exception as exc:''',
+     '''                extra={"account_id": account_id, "result": work_stages.copy()},
+            )
+        except Exception as exc:'''),
+    ('''                extra={"account_id": account_id},
+            )
+
+    bg_task = asyncio.create_task(_bg_works_sync())''',
+     '''                extra={"account_id": account_id, "result": work_stages.copy()},
+            )
+
+    bg_task = asyncio.create_task(_bg_works_sync())'''),
+)}
 
 
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ()))
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ())
 
 
 

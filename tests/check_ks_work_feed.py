@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+from contextvars import Context
 from unittest.mock import patch
 import re
 from contextlib import nullcontext
@@ -18,7 +19,8 @@ from unittest.mock import AsyncMock, Mock
 from mediahub.account_sync import failure_reason, work_failure_code
 from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, CREATOR_ONLY_HUB, WEB_SELF_EDITS, CREATOR_SELF_EDITS
 from mediahub.logs import log_issue_summary
-from mediahub.xhs_stats_patch import all_edits, transform
+from mediahub.xhs_stats_patch import WORK_TIMING_EDITS, all_edits, blob_sha, transform
+from mediahub.work_timing import mark_first_verified_page, track_verified_page
 
 
 def installed(root, path):
@@ -93,8 +95,35 @@ def verify_history_query():
     engine.dispose()
 
 
+async def verify_timing_scope():
+    async def record(lane,when):
+        async def read():
+            await asyncio.sleep(0)
+            with patch("mediahub.work_timing.epoch_ms",return_value=when):
+                mark_first_verified_page()
+            await asyncio.sleep(0)
+            mark_first_verified_page()
+        await track_verified_page(read,lane)()
+
+    left,right,failed={},{},{}
+    await asyncio.gather(record(left,11),record(right,22))
+    async def fail():
+        raise RuntimeError("fixture")
+    async def outer():
+        try:
+            await track_verified_page(fail,failed)()
+        except RuntimeError:
+            with patch("mediahub.work_timing.epoch_ms",return_value=33):
+                mark_first_verified_page()
+    restored={}
+    await track_verified_page(outer,restored)()
+    assert left=={"first_verified_page_ms":11} and right=={"first_verified_page_ms":22}
+    assert restored=={"first_verified_page_ms":33} and not failed
+
+
 def verify(root):
     verify_history_query()
+    asyncio.run(verify_timing_scope())
     root = Path(root)
     ns = dict(re=re, _log=Mock(), human_wait=AsyncMock(), _ks_human_scroll=AsyncMock(),
               datetime=datetime,
@@ -110,48 +139,105 @@ def verify(root):
     load_funcs(ns, (root/"app/browser/hub_common.py").read_bytes(), {"_num","_first"})
     api = "app/api/account_works.py"
     api_raw = (root/api).read_bytes()
-    load_funcs(ns, transform(api,api_raw)[0] or api_raw, {"sync_account_works"})
+    installed_api,status=transform(api,api_raw)
+    assert status=="applied"
+    # 747 and #216 installed the same account-works file, before stage instrumentation.
+    previous=api_raw.replace(b"\r\n",b"\n")
+    for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])]:
+        assert previous.count(before.encode())==1
+        previous=previous.replace(before.encode(),after.encode(),1)
+    assert blob_sha(previous)=="44dfa97affcd56bf7d60fcecdead51239e365a86"
+    assert transform(api,previous)==(installed_api.replace(b"\r\n",b"\n"),"applied")
+    assert transform(api,installed_api)==(None,"already_fixed")
+    assert transform(api,previous+b"# local edit\n")[1]=="skipped_unrecognized_source"
+    load_funcs(ns, installed_api, {"sync_account_works"})
     from mediahub.ks_creator_works import MANAGER, ManagerFeed, _kind
     host="https://cp.kuaishou.com"
     uid="3xfixture12345"
 
-    async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=()):
+    async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
+                  pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou"):
+        timeline=[]
+        landmarks={}
+        def tick():
+            value=1_900_000_000_000+len(timeline)
+            timeline.append(value)
+            return value
         async def submit(account_id, operation, label, read, empty_result):
             assert (account_id,label,empty_result)==(3,"account-works:3",[])
-            return await read()
+            # Execute the callback in a clean context, as a separately scheduled worker may.
+            value=guarded_result if guarded_result is not None else await Context().run(asyncio.create_task,read())
+            landmarks["guard_return"]=tick()
+            return value
 
-        seen=[]; opened=[]
+        seen=[]; opened=[]; clicks=[]
+        class ReplayQueue(asyncio.Queue):
+            async def get(self):
+                # Each replay step emits its recorded events before returning.
+                if self.empty():
+                    raise asyncio.TimeoutError
+                return self.get_nowait()
+
         class FakePage:
             context=object()
+            def __init__(self):
+                self.callbacks={}
+                self.pending=None
             def on(self, event, callback):
-                assert event=="response"
-                self.callback=callback
+                self.callbacks[event]=callback
+            def start_response(self, event):
+                path,status,body=event
+                request=Mock(url=host+path,resource_type="xhr",method="GET")
+                self.callbacks["request"](request)
+                read=AsyncMock(side_effect=body) if isinstance(body,Exception) else AsyncMock(return_value=body)
+                return SimpleNamespace(url=request.url,status=status,request=request,json=read)
+            def emit(self, events):
+                for event in events:
+                    self.callbacks["response"](self.start_response(event))
             async def goto(self, url, **kwargs):
                 opened.append(url)
                 self.url = host+route if route is not None else url
-                for path,status,body in events:
-                    self.callback(SimpleNamespace(url=host+path,status=status,
-                        request=SimpleNamespace(resource_type="xhr",method="GET"),
-                        json=AsyncMock(return_value=body)))
-            def remove_listener(self,*args):
-                self.callback=None
+                self.emit(events)
+                if delayed_from_first:
+                    self.pending=self.start_response(delayed_from_first)
+            async def next_page(self, **kwargs):
+                batch=pages[len(clicks)]
+                clicks.append(tick())
+                if self.pending is not None:
+                    self.callbacks["response"](self.pending)
+                    self.pending=None
+                self.emit(batch)
+            def remove_listener(self,event,callback):
+                assert self.callbacks.pop(event)==callback
             def get_by_text(self,*args):
                 return SimpleNamespace(first=SimpleNamespace(is_visible=AsyncMock(return_value=False)))
             def locator(self,*args):
-                return SimpleNamespace(count=AsyncMock(return_value=0))
+                button=SimpleNamespace(is_visible=AsyncMock(return_value=True),
+                    is_enabled=AsyncMock(return_value=len(clicks)<len(pages)),
+                    evaluate=AsyncMock(return_value=False),click=self.next_page)
+                return SimpleNamespace(count=AsyncMock(return_value=int(bool(pages))),first=button)
             close=AsyncMock()
 
         identity=SimpleNamespace(account_id=3,platform="kuaishou",bridge_states=(
             json.dumps({"cookies":[{"name":"userId","value":saved,"domain":".kuaishou.com"},
                 {"name":"kuaishou.web.cp.api_st","value":"fixture","domain":"cp.kuaishou.com"}]}),))
         mgr=SimpleNamespace(new_page=AsyncMock(side_effect=lambda *a:FakePage()),identity_for=Mock(return_value=identity))
+        ns["progress_hub"]=Mock()
+        ns["asyncio"]=asyncio
         ns["app_runtime"]=SimpleNamespace(engine=SimpleNamespace(guarded_read_pair=submit,
-            _proxy_bad=lambda account:False),browser=mgr,cfg=SimpleNamespace(engine=SimpleNamespace()))
-        acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform="kuaishou",
+            _proxy_bad=lambda account:False),browser=mgr,cfg=SimpleNamespace(engine=SimpleNamespace()),
+            _background_tasks=set())
+        acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform=platform,
                             proxy="",sec_uid=incoming,aweme_count=0)
         db=Mock(); db.get.side_effect=[acc,None]
         db.exec.return_value.first.return_value=None
         db.add.side_effect=seen.append
+        def commit():
+            landmarks["db_commit"]=tick()
+            if fail_commit:
+                raise RuntimeError("commit fixture")
+        db.commit.side_effect=commit
         ns["get_session"]=lambda:nullcontext(db)
         ns["fetch_ks_self_profile"]=AsyncMock(side_effect=AssertionError("main site"))
         ns["fetch_ks_videos"]=AsyncMock(side_effect=AssertionError("main site"))
@@ -163,17 +249,59 @@ def verify(root):
             reader._is_ks_creator_auth_cookie=lambda key:key=="kuaishou.web.cp.api_st"
         try:
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
-                    "mediahub.ks_creator_works._previous_works",return_value=set()):
-                ret=await ns["sync_account_works"](3)
+                    "mediahub.ks_creator_works._previous_works",return_value=set()), patch(
+                    "mediahub.ks_creator_works.asyncio.Queue",ReplayQueue), patch(
+                    "mediahub.work_timing.time_ns",side_effect=lambda:tick()*1_000_000):
+                ret=await ns["sync_account_works"](3,async_mode=background)
+                if background:
+                    assert ret["queued"] and ret["async"] and not any(k.endswith("_ms") for k in ret)
+                    await asyncio.gather(*ns["app_runtime"]._background_tasks)
+                    report=ns["progress_hub"].upsert.call_args.kwargs
+                    if expected:
+                        assert report["status"]=="failed" and expected in report["error"],report
+                    ret=report["extra"]["result"]
         except HttpError as exc:
             assert exc.status==400 and expected and expected in exc.detail,(exc.detail,expected)
             assert not seen
+            db.commit.assert_not_called()
         else:
-            assert not expected and ret["ok"] and ret["fetched"]==ret["added"]==1,ret
-            assert seen[0]["item_id"]=="work1" and seen[0]["play_count"]==73
+            keys={k for k in ret if k.endswith("_ms")}
+            if expected:
+                assert background and "source_db_committed_ms" not in ret
+                if fail_commit:
+                    db.commit.assert_called_once()
+                    assert keys=={"reader_result_ms","first_verified_page_ms"}
+                    assert ret["reader_result_ms"]<landmarks["db_commit"]
+                else:
+                    db.commit.assert_not_called()
+                    assert not seen and keys==({"first_verified_page_ms"} if clicks else set()),ret
+            elif ret.get("skipped"):
+                assert guarded_result and not keys and not seen
+                db.commit.assert_not_called()
+            else:
+                assert ret["ok"] and ret["fetched"]==ret["added"]==len(expected_items),ret
+                assert tuple(row["item_id"] for row in seen)==expected_items
+                assert all(row["play_count"]==73 for row in seen)
+                assert ret["reader_result_ms"]>landmarks["guard_return"]
+                expected_keys={"reader_result_ms"}
+                if expected_items:
+                    expected_keys.add("source_db_committed_ms")
+                    db.commit.assert_called_once()
+                    assert ret["reader_result_ms"]<landmarks["db_commit"]<ret["source_db_committed_ms"]
+                    if platform=="kuaishou":
+                        expected_keys.add("first_verified_page_ms")
+                        assert ret["first_verified_page_ms"]<landmarks["guard_return"]
+                        if clicks:
+                            assert ret["first_verified_page_ms"]<clicks[0]
+                else:
+                    assert ret["empty"]
+                    db.commit.assert_not_called()
+                assert keys==expected_keys
+                assert all(type(ret[k]) is int and ret[k] in timeline for k in keys)
+        assert len(clicks)==(len(pages) if expected_clicks is None else expected_clicks)
         ns["fetch_ks_self_profile"].assert_not_awaited()
         ns["fetch_ks_videos"].assert_not_awaited()
-        if expected=="ks_manager_owner_saved":
+        if expected=="ks_manager_owner_saved" or guarded_result is not None:
             assert not opened
             return 0
         assert opened==[MANAGER],opened
@@ -224,6 +352,46 @@ def verify(root):
         asyncio.run(run([cp_good,cp_profile,(cp_list,status,{})],expected=expected))
     for msg,expected in (("需登录","ks_manager_login"),("安全验证","ks_feed_forbidden"),("频繁","rate_limit")):
         asyncio.run(run([(cp_list,200,{"result":109,"message":msg})],expected=expected))
+    first=[cp_good,cp_profile]
+    def work_page(item_id, author=123):
+        return (cp_list,200,{"list":[{"photoId":item_id,"authorId":author,"playCount":73}]})
+    second=work_page("work2")
+    empty=(cp_list,200,{"data":{"photoList":[]}})
+    unknown=(cp_list,200,{"data":{"other":[{"photoId":"ignored"}]}})
+    unreadable=(cp_list,200,ValueError("invalid fixture JSON"))
+    server_error=(cp_list,503,{})
+    too_many=(cp_list,200,{"list":[{"photoId":"ignored"}]*201})
+    conflicting=(cp_list,200,{"list":cp_good[2]["data"]["photoList"],"photos":second[2]["list"]})
+    root_conflict=(cp_list,200,{"data":second[2]["list"],"list":cp_good[2]["data"]["photoList"]})
+    asyncio.run(run(first,uid,pages=[[second]],expected_items=("work1","work2")))
+    asyncio.run(run(first,uid,pages=[[empty]]))
+    asyncio.run(run(first,uid,pages=[[second]],expected_items=("work1","work2"),background=True))
+    asyncio.run(run(first,uid,pages=[[server_error]],expected="ks_feed_server",background=True))
+    asyncio.run(run([server_error],uid,expected="ks_feed_server",background=True))
+    asyncio.run(run(first,uid,background=True,fail_commit=True,expected="commit fixture"))
+    asyncio.run(run([],platform="channels",guarded_result=([],"empty_confirmed"),
+                    expected_items=(),background=True))
+    asyncio.run(run([],platform="channels",guarded_result=([],"risk_deferred:fixture"),
+                    expected_items=(),background=True))
+    asyncio.run(run([],platform="channels",guarded_result=([{"item_id":"work1","play_count":73}],""),
+                    background=True))
+    # An empty placeholder does not close the page before its populated response.
+    asyncio.run(run(first,uid,pages=[[empty,second]],expected_items=("work1","work2")))
+    for batch,reason in (([],"ks_manager_absent"),([server_error],"ks_feed_server"),
+            ([(cp_list,400,{})],"ks_feed_rejected"),([unreadable],"ks_manager_unreadable"),
+            ([empty,unreadable],"ks_manager_unreadable"),([empty,unknown],"ks_manager_shape"),
+            ([(cp_list,200,[])],"ks_manager_shape"),([too_many],"ks_manager_oversize"),
+            ([conflicting],"ks_manager_ambiguous"),([root_conflict],"ks_manager_ambiguous"),
+            ([(cp_list,401,{})],"ks_manager_login"),
+            ([(cp_list,403,{})],"ks_feed_forbidden"),([(cp_list,429,{})],"rate_limit")):
+        asyncio.run(run(batch,uid,expected=reason))
+        asyncio.run(run(first,uid,pages=[batch],expected=reason))
+    asyncio.run(run(first,uid,pages=[[work_page("foreign",456)]],expected="ks_manager_owner_row"))
+    asyncio.run(run(first,uid,pages=[[]],delayed_from_first=second,expected="ks_manager_absent"))
+    asyncio.run(run(first,uid,pages=[[cp_good]],expected="ks_manager_page_repeat"))
+    asyncio.run(run(first,uid,pages=[[cp_good],[second]],expected="ks_manager_page_repeat",expected_clicks=1))
+    capped=[[work_page("work"+str(i))] for i in range(2,22)]
+    asyncio.run(run(first,uid,pages=capped,expected="ks_manager_page_limit",expected_clicks=19))
     for code,label in ERRORS.items():
         detail=failure_reason({"error":f"未抓到作品:{code}(详情见服务端控制台日志)"},"kuaishou")
         assert detail==label and work_failure_code(detail)==code

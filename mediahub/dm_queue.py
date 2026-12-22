@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
@@ -59,58 +60,110 @@ def source_candidates(db, queued):
         (queued["platform"],queued["account"],queued["event_time"],source_id,source_id))
 
 
-def douyin_customer(db,item):
-    """Resolve only an exact, owned one-to-one thread. No raw payloads."""
+def _pending_customer(peer):
+    return "抖音用户（尾号 "+peer[-4:]+"，昵称待同步）" if len(peer)>4 else "未知客户"
+
+
+def _direct_customer(db,item):
+    """Use the signed-in participant and a consistent, account-owned peer."""
     from .douyin_realtime_patch import direct_peer
-    account=item["account_id"]
+    account,conv=item["account_id"],item["conv_id"]
     own=db.execute("SELECT uid FROM douyinaccount WHERE id=? AND platform='douyin' AND status='active'",
                    (account,)).fetchone()
-    peer=direct_peer(item["conv_id"],own[0]) if own else ""
+    peer=direct_peer(conv,own[0]) if own else ""
     if not peer:
-        return ""
+        return "未知客户","unverified","",""
+    pending=_pending_customer(peer)
+    sec=""
+    def profile_name(value):
+        name=clean_nickname(value)
+        return "" if name.startswith("抖音用户（尾号 ") and name.endswith("，昵称待同步）") else name
     try:
-        rows=db.execute("""SELECT peer_uid,peer_sec_uid FROM dmconversation
-            WHERE platform='douyin' AND account_id=? AND conv_id=? LIMIT 2""",
-            (account,item["conv_id"])).fetchall()
+        rows=db.execute("""SELECT peer_uid,peer_sec_uid,peer_nickname FROM dmconversation
+            WHERE platform='douyin' AND account_id=? AND conv_id=? LIMIT 2""",(account,conv)).fetchall()
         if len(rows)>1 or (rows and rows[0][0] and str(rows[0][0])!=peer):
-            return ""
-        sec=rows[0][1] if rows else ""
+            return pending,"conflict",peer,sec
+        if rows and str(rows[0][0] or "")==peer:
+            sec=rows[0][1] or ""
+            direct=profile_name(rows[0][2])
+            if direct:
+                return direct,"conversation",peer,sec
         for table,field,uid,secure in (("dmconversation","peer_nickname","peer_uid","peer_sec_uid"),
                                        ("followedge","nickname","uid","sec_uid")):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
                 continue
-            names={clean_nickname(r[0]) for r in db.execute(f"""SELECT {field} FROM {table}
+            names={profile_name(r[0]) for r in db.execute(f"""SELECT {field} FROM {table}
                 WHERE platform='douyin' AND account_id=? AND {uid}=?
                 AND (?='' OR COALESCE({secure},'')='' OR {secure}=?)""",(account,peer,sec,sec))}-{""}
+            if len(names)>1:
+                return pending,"conflict",peer,sec
             if names:
-                return next(iter(names)) if len(names)==1 else ""
+                return names.pop(),"linked",peer,sec
         if sec:
-            names={clean_nickname(r[0]) for r in db.execute("""SELECT c.user_nickname FROM commentrecord c
+            names={profile_name(r[0]) for r in db.execute("""SELECT c.user_nickname FROM commentrecord c
                 JOIN accountwork w ON w.platform=c.platform AND w.item_id=c.aweme_id
                 WHERE c.platform='douyin' AND c.watch_id=0 AND w.account_id=? AND c.user_sec_uid=?
                 AND NOT EXISTS (SELECT 1 FROM accountwork a WHERE a.platform=w.platform AND a.item_id=w.item_id
                                 AND a.account_id<>w.account_id)""",(account,sec))}-{""}
-            if len(names)==1:
-                return next(iter(names))
+            if len(names)>1:
+                return pending,"conflict",peer,sec
+            if names:
+                return names.pop(),"linked",peer,sec
     except sqlite3.Error:
         pass
-    return "抖音用户（尾号 "+peer[-4:]+"，昵称待同步）" if len(peer)>4 else ""
+    return pending,"pending",peer,sec
 
 
-def dm_message(source, queued, *, report=True):
+def douyin_customer(db,item):
+    customer,_,peer,_=_direct_customer(db,item)
+    return customer if peer and customer!="未知客户" else ""
+
+
+def _conversation_customer(db,item):
+    platform,account,conv=item["platform"],item["account_id"],item["conv_id"]
+    if platform=="douyin":
+        if isinstance(conv,str) and conv.startswith("0:"):
+            return _direct_customer(db,item)
+        # Old opaque threads may already contain a name on their exact local row.
+        # Without a participant pair, do not infer a name from other rows.
+        matches=db.execute("""SELECT peer_nickname FROM dmconversation WHERE platform=?
+            AND account_id=? AND conv_id=? LIMIT 2""",(platform,account,conv)).fetchall()
+        name=clean_nickname(matches[0][0]) if len(matches)==1 else ""
+        return (name,"conversation","","") if name else ("未知客户","missing","","")
+
+    row=db.execute("""SELECT peer_nickname FROM dmconversation WHERE platform=?
+        AND account_id=? AND conv_id=? ORDER BY id DESC LIMIT 1""",(platform,account,conv)).fetchone()
+    name=clean_nickname(row[0]) if row else ""
+    if name:
+        return name,"conversation","",""
+    has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
+    row=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} FROM dmconversation c
+        WHERE c.platform=? AND c.account_id=? AND c.conv_id=? ORDER BY c.id DESC LIMIT 1""",
+        (platform,account,conv)).fetchone()
+    name=clean_nickname(row[0]) if row else ""
+    return (name,"linked","","") if name else ("未知客户","missing","","")
+
+
+@dataclass(frozen=True)
+class _NoticeMember:
+    body: str
+    customer: str
+    lookup: str
+    conversation_key: str
+    peer: str
+    secure_peer: str
+
+
+def _notice_member(source, queued):
     platform,account=queued["platform"],queued["account"]
-    name=account_display(source,platform,account) if source else "未知账号"
-    customer="未知客户"
-    lookup="unverified"
+    customer,lookup,peer,secure="未知客户","unverified","",""
+    key=""
     body="正文暂不可用，请前往账号后台查看"
     phones=[]
     if source:
         try:
             with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
                 db.row_factory=sqlite3.Row
-                # CreatorHub rewrites some conversation histories, so an
-                # original row pointer may disappear or be reused. Match the
-                # stable platform message identity before displaying any text.
                 selected=None
                 text=None
                 with closing(source_candidates(db,queued)) as candidates:
@@ -126,85 +179,108 @@ def dm_message(source, queued, *, report=True):
                                 text=candidate
                                 break
                 if selected is not None:
-                    item=selected
+                    key=conversation_identity(selected)
                     lookup="missing"
                     if text is not None:
                         phones=phone_details(text)
                         body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
                     else:
                         body="非文本消息或平台未返回正文，请前往账号后台查看"
-                    # Resolve the nickname only after verifying the message
-                    # identity, and scope the conversation to the same
-                    # platform and account. Never guess from other accounts.
                     try:
-                        peer=db.execute("""SELECT peer_nickname FROM dmconversation
-                            WHERE platform=? AND account_id=? AND conv_id=?
-                            ORDER BY id DESC LIMIT 1""",
-                            (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                        if peer and isinstance(peer["peer_nickname"],str):
-                            customer=clean_nickname(peer["peer_nickname"]) or customer
-                            if customer!="未知客户":
-                                lookup="conversation"
-                        if customer=="未知客户":
-                            has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
-                            peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
-                                WHERE c.platform=? AND c.account_id=? AND c.conv_id=?
-                                ORDER BY c.id DESC LIMIT 1""",
-                                (item["platform"],item["account_id"],item["conv_id"])).fetchone()
-                            if peer:
-                                customer=clean_nickname(peer["peer_nickname"]) or customer
-                                if customer!="未知客户":
-                                    lookup="linked"
+                        customer,lookup,peer,secure=_conversation_customer(db,selected)
                     except sqlite3.Error:
-                        # Older or incomplete source databases can still
-                        # deliver the verified message without a nickname.
+                        # Old or incomplete schemas can still deliver verified message text.
                         pass
-                    if customer=="未知客户" and platform=="douyin":
-                        try:
-                            customer=douyin_customer(db,item) or customer
-                            if customer!="未知客户":
-                                lookup="pending" if customer.endswith("，昵称待同步）") else "linked"
-                        except sqlite3.Error:
-                            pass
         except (OSError,sqlite3.OperationalError):
-            # Source unavailable or temporarily locked is not an empty message.
-            # The caller can safely retry preparation before any remote send.
             raise
         except (sqlite3.Error,ValueError,TypeError):
             pass
-    if report and platform=="douyin":
-        # The first member supplies the notification heading. Record only
-        # the lookup outcome, never contact identifiers or message text.
-        try:
-            import logging
-            from .diagnostics import task_detail
-            task_detail(logging.getLogger("mediahub.workbench"),"dm_delivery","dispatch",
-                        platform=platform,account_id=int(account),nickname_status=lookup)
-        except Exception:
-            pass  # Optional diagnostics must never interrupt delivery.
+    if phones:
+        body+="\n手机号归属地（号段）："+"；".join(p["number"]+" · "+(p["region"] or "未知") for p in phones)
+    return _NoticeMember(body,customer,lookup,key,peer,secure)
+
+
+def _notice_heading(source,row,customer):
+    platform,account=row["platform"],row["account"]
+    name=account_display(source,platform,account) if source else "未知账号"
     return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
-            +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(queued["event_time"])
-            +"\n私信内容：\n"+body
-            +("\n手机号归属地（号段）："+"；".join(p["number"]+" · "+(p["region"] or "未知") for p in phones) if phones else ""))
+            +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(row["event_time"]))
+
+
+def _nickname_log(account,members,**fields):
+    try:
+        import logging
+        from .diagnostics import task_detail
+        task_detail(logging.getLogger("mediahub.workbench"),"dm_delivery","dispatch",
+                    platform="douyin",account_id=int(account),nickname_members=members,**fields)
+    except Exception:
+        pass  # Optional local diagnostics must never interrupt delivery.
+
+
+def _event_timing(event,queued_at):
+    if (isinstance(event,str) and len(event)==64 and all(c in "0123456789abcdef" for c in event)
+            and type(queued_at) is int and 0<queued_at<=10**12):
+        return {"trace":event[:16],"queued_at":queued_at}
+
+
+def _report_render(rows,status):
+    if rows[0]["platform"]!="douyin":
+        return
+    account=rows[0]["account"]
+    members=[]
+    if len(rows)<=MAX_MERGED_MESSAGES and all(row["platform"]=="douyin" and row["account"]==account
+            and "queued_at" in row.keys() for row in rows):
+        timings=[_event_timing(row["event_id"],row["queued_at"]) for row in rows]
+        if all(timings):
+            members=timings
+    _nickname_log(account,members,nickname_status=status,nickname_rendered_ms=time.time_ns()//1_000_000)
+
+
+def dm_message(source, queued, *, report=True):
+    member=_notice_member(source,queued)
+    message=_notice_heading(source,queued,member.customer)+"\n私信内容：\n"+member.body
+    if report:
+        _report_render([queued],member.lookup)
+    return message
+
+
+def _merged_customer(rows,members):
+    first=members[0]
+    if rows[0]["platform"]!="douyin" or (first.conversation_key and not first.peer):
+        return first.customer,first.lookup
+    key=rows[0]["conversation_key"]
+    account=rows[0]["account"]
+    if not key or any((row["platform"],row["account"],row["conversation_key"])!=("douyin",account,key)
+                      for row in rows):
+        return _pending_customer(first.peer),"conflict"
+    peers={member.peer for member in members if member.peer}
+    if len(peers)!=1 or any(member.conversation_key and
+            (member.conversation_key!=key or not member.peer) for member in members):
+        return (_pending_customer(first.peer),"conflict") if peers else (first.customer,first.lookup)
+    pending=_pending_customer(peers.pop())
+    secure_peers={member.secure_peer for member in members if member.secure_peer}
+    names={member.customer:member.lookup for member in members if member.lookup in ("conversation","linked")}
+    if len(names)>1 or len(secure_peers)>1 or any(member.lookup=="conflict" for member in members):
+        return pending,"conflict"
+    return next(iter(names.items())) if names else (pending,"pending")
 
 
 def merged_message(source, rows):
     if len(rows)==1:
         return dm_message(source,rows[0])
-    # Each member still passes the original source identity verification.
-    messages=[dm_message(source,rows[0])]
-    messages.extend(dm_message(source,r,report=False) for r in rows[1:])
-    heading=messages[0].split("\n私信内容：\n",1)[0]
+    members=[_notice_member(source,row) for row in rows]
+    customer,status=_merged_customer(rows,members)
+    heading=_notice_heading(source,rows[0],customer)
     bodies=[]
-    # Bound payload size; keep a timestamp and a visible entry for every
-    # message, even when unusually long bodies must be shortened.
     allowance=min(3000,3000//len(rows))
-    for row,message in zip(rows,messages):
-        body=message.split("\n私信内容：\n",1)[-1]
+    for row,member in zip(rows,members):
+        body=member.body
         if len(body)>allowance:
             body=body[:allowance]+"…[剩余内容请在平台查看]"
         bodies.append(beijing_time(row["event_time"])[11:]+"  "+body)
-    return heading+"\n合并消息："+str(len(rows))+" 条\n私信内容：\n"+"\n".join(bodies)
+    message=heading+"\n合并消息："+str(len(rows))+" 条\n私信内容：\n"+"\n".join(bodies)
+    _report_render(rows,status)
+    return message
 
 
 def scan_signature(source, routes):
@@ -319,6 +395,7 @@ class DMQueue:
         self._last_scan_signature=None
         complete=True
         added = 0
+        queued_contacts={}
         now=int(time.time())
         with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro",uri=True,timeout=15)) as src:
             src.row_factory = sqlite3.Row
@@ -407,18 +484,33 @@ class DMQueue:
                                 if not db.in_transaction:
                                     db.execute("BEGIN IMMEDIATE")
                                 for item in new:
-                                    added+=self._insert_merged(db,item,min(MERGE_SECONDS,max(1,int(merge_window))))
+                                    inserted=self._insert_merged(db,item,min(MERGE_SECONDS,max(1,int(merge_window))))
+                                    added+=inserted
+                                    if inserted and item[3]=="douyin":
+                                        queued_contacts.setdefault(item[4],{})[item[1]]=item[7]
                             else:
-                                added+=db.executemany(
+                                inserted=db.executemany(
                                     "INSERT OR IGNORE INTO dm_delivery "
                                     "(route_id,event_id,target,platform,account,event_time,source_id,queued_at,conversation_key) VALUES (?,?,?,?,?,?,?,?,?)",
                                     new).rowcount
+                                added+=inserted
+                                # A concurrent insert can make ownership of this batch ambiguous.
+                                if inserted==len(new):
+                                    for item in new:
+                                        if item[3]=="douyin":
+                                            queued_contacts.setdefault(item[4],{})[item[1]]=item[7]
                     if new_pause:=db.execute("SELECT due FROM dm_route_pause WHERE route_id=? AND due>?",(route_id,now)).fetchone():
                         if db.execute("SELECT 1 FROM dm_delivery WHERE route_id=? AND status='pending' AND due_at<? LIMIT 1",(route_id,new_pause[0])).fetchone():
                             db.execute("UPDATE dm_delivery SET due_at=? WHERE route_id=? AND status='pending' AND due_at<?",(new_pause[0],route_id,new_pause[0]))
                     if cursor is None or last_id!=previous_id:
                         db.execute("INSERT INTO dm_cursor VALUES (?,?) ON CONFLICT(route_id) "
                                    "DO UPDATE SET last_id=max(last_id,excluded.last_id)", (route_id,last_id))
+        if queued_contacts:
+            committed_ms=time.time_ns()//1_000_000
+            for account,events in queued_contacts.items():
+                timings=[_event_timing(event,stamp) for event,stamp in events.items()]
+                for start in range(0,len(timings),MAX_MERGED_MESSAGES):
+                    _nickname_log(account,timings[start:start+MAX_MERGED_MESSAGES],nickname_enqueued_ms=committed_ms)
         if complete and signature is not None:
             self._last_scan_signature=signature
             self._last_scan_at=scan_at

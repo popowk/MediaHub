@@ -54,7 +54,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False,late_post=False):
+async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False,late_post=False,late_index=""):
     from contextlib import suppress
     import logging
     direct_route="https://channels.weixin.qq.com/platform/comment"
@@ -73,11 +73,18 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     calls=[]; scrolls=[]; clicks=[]
     async def route(req):
         calls.append(req.request.url)
-        if '/cgi-bin/' in req.request.url:
+        if '/cgi-bin/mmfinderassistant-bin/post/post_list' in req.request.url:
+            await req.fulfill(json={"data":{"list":[{"objectId":obj}]}})
+        elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
             show=direct and req.request.url.split("?")[0]==direct_route
             markup=body+("<script>loaded()</script>" if show else "")
+            if late_index and req.request.url.split("?")[0]==MANAGEMENT_ROUTE:
+                scope="other-work" if late_index=="wrong_receipt" else obj
+                markup+=(f'<div class="post-item" data-id="{obj}"><button>评论管理</button></div>'
+                         f'<script>document.querySelector("button").onclick=()=>'
+                         f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
             await req.fulfill(status=200,content_type="text/html",body=markup)
@@ -85,7 +92,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     async def wait(*_): await asyncio.sleep(.05)
     async def scroll(p,delta):
         scrolls.append(delta)
-        if late_post:
+        if late_index and p.url.split("?")[0]==MANAGEMENT_ROUTE:
+            if late_index=="conflict":
+                await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
+            await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
+        elif late_post:
             if "/platform/post/list" in p.url: await p.evaluate("loaded()")
         elif not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE:
             await p.evaluate("loaded()")
@@ -99,6 +110,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     code=source.decode(); start=code.index('async def fetch_channels_comments(')
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
     rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
+    if late_index:
+        assert sum("/post/post_list" in url for url in calls)==1
+        if expect_rows:
+            assert rows==[{"commentId":"c1"}] and not err and clicks==["评论管理"],(rows,err,clicks)
+        else:
+            assert rows==[] and err and clicks==(["评论管理"] if late_index=="wrong_receipt" else []),(rows,err,clicks)
+        assert sum("/comment/list?" in url for url in calls)==len(clicks)
+        return
     if not expect_rows:
         assert rows==[] and any(label in err for label in ("未找到可见评论按钮","滚动后仍无可见评论入口")),(rows,err)
         assert not clicks and not any('/cgi-bin/' in url for url in calls)
@@ -108,6 +127,57 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     if direct: assert direct_route+"?objectId="+obj in calls
     assert len([u for u in calls if '/cgi-bin/' in u])==1
     assert any('/platform/post/list' in u for u in calls)==late_post
+
+async def exercise_nested_douyin_disclosure(browser):
+    import ast
+    from urllib.parse import urlsplit
+    from unittest.mock import AsyncMock
+    from mediahub.xhs_stats_patch import transform as transform_stats
+    path="app/browser/fetcher.py"
+    source=transform_stats(path,(Path(sys.argv[1])/path).read_bytes())[0]
+    fetch=next(n for n in ast.parse(source).body if getattr(n,"name","")=="fetch_comments")
+    endpoint="aweme/v1/web/comment/list"
+    marker='<span data-e2e="comment-icon">评论</span>'
+    nested=f'<button aria-label="查看评论">{marker}</button>'
+    for markup,response_work,should_click in (
+        (nested,"123",True),(nested,"456",True),(nested+nested,"123",False),
+        (nested.replace("<span ","<span data-item-id='456' "),"123",False),
+        (nested.replace(marker,marker+'<i role="button" aria-label="其他操作"></i>'),"123",False),
+        ('<div id="captcha">验证</div>'+nested,"123",False),
+    ):
+        page=await browser.new_page()
+        requests=[]
+        received=asyncio.Event()
+        async def route(req):
+            url=req.request.url
+            if url=="https://www.douyin.com/video/123":
+                await req.fulfill(content_type="text/html",body='<meta charset="utf-8">'+markup+
+                    f'<script>document.addEventListener("click",()=>fetch("/{endpoint}/?aweme_id={response_work}"))</script>')
+            elif url==f"https://www.douyin.com/{endpoint}/?aweme_id={response_work}":
+                requests.append(url)
+                await req.fulfill(json={"status_code":0,"comments":[{"cid":"c","aweme_id":response_work}]})
+                received.set()
+            else:
+                await req.abort()
+        await page.route("**/*",route)
+        waits=0
+        async def wait(*_):
+            nonlocal waits
+            waits+=1
+            if waits==2 and should_click:
+                await asyncio.wait_for(received.wait(),3)
+            await asyncio.sleep(.05)
+        ns=dict(urlsplit=urlsplit,COMMENT_API=endpoint,human_wait=wait,
+                _douyin_scroll_box=AsyncMock(),_FIND_COMMENT_SCROLL_BOX_JS="")
+        exec("from __future__ import annotations\n"+ast.unparse(fetch),ns)
+        rows,error=await ns["fetch_comments"](SimpleNamespace(new_page=AsyncMock(return_value=page)),
+                                               None,"123",set(),max_scrolls=1)
+        assert len(requests)==int(should_click),(requests,error)
+        if should_click and response_work=="123":
+            assert (rows,error)==([{"cid":"c","aweme_id":"123"}],"")
+        else:
+            reason="scope_mismatch" if should_click else "no_response"
+            assert (rows,error)==([],"未拦截到评论("+reason+")"),(rows,error)
 
 async def check_entry():
     from playwright.async_api import async_playwright
@@ -245,6 +315,9 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
+        for outcome in ("matched","conflict","wrong_receipt"):
+            await exercise_patched_entry(browser,fixed,expect_rows=outcome=="matched",late_index=outcome)
+        await exercise_nested_douyin_disclosure(browser)
         await page.set_content('<ul><li><a href="/#/platform/post/list?finderObjectId=A">作品</a>'
                                '<button id="hash-button">查看评论</button></li></ul>')
         assert await open_scoped_entry(page,"A",click)=="opened" and clicked[-1]=="hash-button"

@@ -150,6 +150,52 @@ def _secure_id(value):
     return value if isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,256}",value) else ""
 
 
+_CONTACT_PREFIX="[MediaHub Douyin contact] "
+_CONTACT_TIMES=("nickname_read_ms","nickname_resolved_ms","nickname_committed_ms")
+
+
+def relay_contact_trace(logger,line):
+    """Relay only a local message reference and one clock sample per stage."""
+    import json
+    import re
+    from .diagnostics import task_detail
+    if not isinstance(line,str) or not line.startswith(_CONTACT_PREFIX):
+        return False
+    # An invalid private diagnostic must not fall through to the raw launcher log.
+    if len(line)>256:
+        return True
+    try:
+        data=json.loads(line[len(_CONTACT_PREFIX):])
+    except (TypeError,ValueError,RecursionError):
+        return True
+    if not isinstance(data,dict):
+        return True
+    fields=set(data)-{"account_id","nickname_trace"}
+    if len(fields)!=1 or not fields.issubset(_CONTACT_TIMES):
+        return True
+    name=fields.pop()
+    account,trace,stamp=data.get("account_id"),data.get("nickname_trace"),data.get(name)
+    if (type(account) is not int or not 0<account<2**31 or not isinstance(trace,str)
+            or not re.fullmatch(r"[a-f0-9]{16}",trace) or type(stamp) is not int or not 0<stamp<=10**15):
+        return True
+    task_detail(logger,"dm_delivery","dispatch" if name=="nickname_read_ms" else "finished",
+                platform="douyin",**data)
+    return True
+
+
+def _contact_time(account,details,field,stamp=None):
+    import json
+    import time
+    if len(details)<3 or not details[2]:
+        return
+    try:
+        stamp=time.time_ns()//1_000_000 if stamp is None else stamp
+        print(_CONTACT_PREFIX+json.dumps({"account_id":account,"nickname_trace":details[2],
+              field:stamp},separators=(",",":")),flush=True)
+    except (OSError,ValueError):
+        pass
+
+
 def schedule_contact(receiver,account_id,message):
     """Coalesce fresh incoming peers, preserving arrivals during a lookup."""
     import asyncio
@@ -169,8 +215,19 @@ def schedule_contact(receiver,account_id,message):
     if conv in pending and (pending[conv]!=message["sender_uid"] or
             (sec and details[conv][0] and details[conv][0]!=sec)):
         return
+    previous=details.get(conv,("","",""))
+    # Reference the exact persisted message, including its unique server message ID.
+    # Prefer the frame which supplied the secure peer ID used by a targeted read.
+    trace=previous[2]
+    if (not trace or (sec and not previous[0])) and message.get("server_msg_id"):
+        try:
+            from .dm_queue import message_identity
+            trace=message_identity({"platform":"douyin","account_id":account_id,
+                                    "conv_id":conv,"msg_id":message["server_msg_id"]})[:16]
+        except Exception:
+            trace=""  # Optional timing cannot stop an existing contact lookup.
     pending[conv]=message["sender_uid"]
-    details[conv]=(sec or details.get(conv,("",))[0],str(message.get("conv_short_id") or ""))
+    details[conv]=(sec or previous[0],str(message.get("conv_short_id") or ""),trace)
     if state.get("contact_task"):
         return
 
@@ -197,6 +254,7 @@ def schedule_contact(receiver,account_id,message):
 async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapshot_only=False):
     import asyncio
     import json
+    import time
     from datetime import datetime, timezone
     from app import runtime
     from app.db import get_session
@@ -230,7 +288,7 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
             old=conversation(session,conv)
             if old and (clean_nickname(old.peer_nickname) or old.peer_uid not in ("",peer)):
                 continue
-            sec,short=info.get(conv,("",""))
+            sec,short=info.get(conv,("",""))[:2]
             existing=_secure_id(old.peer_sec_uid) if old else ""
             if existing and sec and existing!=sec:
                 continue
@@ -264,6 +322,9 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
 
     async def read():
         async with client.session_scope():
+            read_ms=time.time_ns()//1_000_000
+            for conv in targets or needed:
+                _contact_time(account_id,info.get(conv,()),"nickname_read_ms",read_ms)
             if not targets:
                 rows=await client.fetch_dm_conversations()
                 return rows,client.last_error or ""
@@ -289,6 +350,7 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
     if error or receiver._accts.get(account_id) is not state:
         return
     remaining=dict(needed)
+    written=[]
     with get_session() as session:
         acc=session.get(DouyinAccount,account_id)
         if not acc or (acc.platform,acc.status,str(acc.uid),acc.login_revision)!=("douyin","active",uid,revision):
@@ -300,6 +362,7 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
             sender_sec=info.get(conv,("",""))[0]
             if sender_sec and row.get("peer_sec_uid")!=sender_sec:
                 continue
+            _contact_time(account_id,info.get(conv,()),"nickname_resolved_ms")
             remaining.pop(conv,None)
             old=conversation(session,conv)
             if old is None:
@@ -321,7 +384,11 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                 if not old.peer_sec_uid and row.get("peer_sec_uid"):
                     old.peer_sec_uid=row["peer_sec_uid"]
             session.add(old)
+            written.append(conv)
         session.commit()
+        committed_ms=time.time_ns()//1_000_000
+        for conv in written:
+            _contact_time(account_id,info.get(conv,()),"nickname_committed_ms",committed_ms)
     # Mixed batches can contain an older frame without a sender profile.
     # Keep the ordinary guarded snapshot as a bounded fallback for those
     # threads. A blocked or failed operation never triggers another read.

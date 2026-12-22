@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 import os
 import sqlite3
 import json
@@ -308,6 +309,22 @@ def main():
                     updateAccountSyncState();
                     const mutations=observer.takeRecords();observer.disconnect();
                     if(mutations.length)throw Error("unchanged account status mutated DOM");}""")
+                # Click the normal workbench action, with only the platform backend replaced.
+                with patch("mediahub.account_sync.tasks",return_value={}),patch("mediahub.account_sync.catalog.sync_account") as submit:
+                    button=page.locator("#catalog-accounts button[data-sync-account='1']")
+                    button.click()
+                    expect(button).to_have_text("同步中")
+                    wait_for_idle(page,"()=>!accountSubmitPending&&!accountSyncPending")
+                    run=service.account_sync.public()["runs"][0]
+                    assert run["ui_ack_ms"] is None
+                    with page.expect_response(lambda r:r.url.endswith("/api/account-sync/rendered")) as ack:
+                        service.account_sync.reconcile({"works_sync:1":{"started_at":"fixture","status":"completed"}},
+                                                       datetime.now(timezone.utc).timestamp(),service.logger)
+                        page.evaluate("loadAccountSyncRuns()")
+                    assert ack.value.json()=={"recorded":True}
+                    expect(button.locator("..").locator(".sync-inline")).to_contain_text("完成")
+                    assert service.account_sync.public()["runs"][0]["ui_ack_ms"] is not None
+                    submit.assert_called_once()
                 page.locator('.nav-button[data-tab="work-list"]').click()
                 expect(page.locator("#catalog-works tr")).to_have_count(2)
                 expect(page.locator("#catalog-works tr").first.locator("td")).to_have_count(10)

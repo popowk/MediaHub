@@ -1,5 +1,7 @@
 import json
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -51,6 +53,59 @@ class AccountSyncTest(unittest.TestCase):
                 account["status"]="active"
                 service.tick(wb,20800)
                 self.assertEqual(send.call_count,2)
+
+    def test_terminal_timing_and_visible_ui_ack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),
+                               refresh=Mock(return_value={"status":"ok"}))
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[{"id":1,"platform":"douyin","status":"active"}]),patch("mediahub.account_sync.catalog.sync_account"):
+                run=service.submit(wb,1,progress={})["run_id"]
+            self.assertFalse(service.mark_rendered(run,wb.logger))
+            task={"status":"completed","started_at":"new","finished_at":"2026-12-22T09:51:29.123Z",
+                  "extra":{"result":{"reader_result_ms":1797933088001,"source_db_committed_ms":1797933089090,
+                                     "first_verified_page_ms":1797933070000}}}
+            self.assertTrue(service.reconcile({"works_sync:1":task},2000000000,wb.logger,refresh=wb.refresh))
+            self.assertTrue(service.mark_rendered(run,wb.logger))
+            self.assertFalse(service.mark_rendered(run,wb.logger))
+            rows=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list if call.args[0]=="detail %s"]
+            self.assertTrue(all(r["task_id"]==run for r in rows))
+            terminal=next(r for r in rows if r.get("state")=="completed")
+            self.assertEqual(terminal["upstream_finished_ms"],1797933089123)
+            self.assertEqual(terminal["reader_result_ms"],1797933088001)
+            self.assertEqual(terminal["source_db_committed_ms"],1797933089090)
+            self.assertNotIn("first_verified_page_ms",terminal)
+            times=[rows[0]["dispatched_ms"],terminal["result_observed_ms"],terminal["history_committed_ms"],
+                   rows[-2]["snapshot_ready_ms"],rows[-1]["ui_ack_ms"]]
+            self.assertEqual(times,sorted(times))
+            self.assertEqual(service.public()["runs"][0]["ui_ack_ms"],times[-1])
+
+    def test_failed_later_page_reports_only_observed_source_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock())
+            account={"id":3,"platform":"kuaishou","status":"active"}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]),patch("mediahub.account_sync.catalog.sync_account"):
+                run=service.submit(wb,3,progress={})["run_id"]
+            task={"started_at":"new","status":"failed","error":"ks_feed_server",
+                  "extra":{"result":{"first_verified_page_ms":1797933087000,"fetched":20}}}
+            self.assertFalse(service.reconcile({"works_sync:3":task},2000000000,wb.logger))
+            info=json.loads(wb.logger.info.call_args.args[1])
+            self.assertEqual((info["task_id"],info["first_verified_page_ms"]),(run,1797933087000))
+            self.assertFalse({"fetched","source_db_committed_ms","reader_result_ms","upstream_finished_ms"} & info.keys())
+
+    def test_ui_ack_migrates_existing_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.db"
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("""CREATE TABLE account_sync_run(id INTEGER PRIMARY KEY,account_id INTEGER,
+                    platform TEXT,trigger TEXT,started REAL,status TEXT,previous_start TEXT,detail TEXT,finished REAL)""")
+                db.execute("INSERT INTO account_sync_run VALUES (8,1,'xhs','manual',1,'completed','','old',2)")
+            service=AccountSync(path)
+            row=service.public()["runs"][0]
+            self.assertEqual((row["id"],row["detail"],row["ui_ack_ms"]),(8,"old",None))
+            self.assertTrue(service.mark_rendered(8,Mock()))
+            self.assertFalse(AccountSync(path).mark_rendered(8,Mock()))
 
     def test_idle_scheduler_uses_one_connection_and_no_upstream_task_read(self):
         from contextlib import closing

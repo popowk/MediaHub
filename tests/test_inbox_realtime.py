@@ -531,12 +531,15 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
             push("123458")
             await state["contact_task"]
         self.assertEqual([next(iter(b.values())) for b,d in received],["123458","234567"])
-        self.assertEqual(received[1][1]["0:1:123456:234567"],("MS4w234567","999"))
+        from mediahub.dm_queue import message_identity
+        conv="0:1:123456:234567"
+        trace=message_identity(dict(platform="douyin",account_id=1,conv_id=conv,msg_id="100"))[:16]
+        self.assertEqual(received[1][1][conv],("MS4w234567","999",trace))
 
     async def test_guarded_snapshot_is_only_written_for_current_own_peer(self):
         from contextlib import nullcontext
         from unittest.mock import AsyncMock
-        from mediahub.douyin_realtime_patch import _fill_contacts
+        from mediahub.douyin_realtime_patch import _fill_contacts,relay_contact_trace
         conv="0:1:123456:456789"
         row=dict(conv_id=conv,peer_uid="456789",peer_nickname="新客户",raw_json='{"self_uid":"123456"}')
         acc=SimpleNamespace(platform="douyin",uid="123456",status="active",login_revision=8,
@@ -582,7 +585,24 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
                 state={"contact_due":1e20}
                 session.get.side_effect=[acc,SimpleNamespace(platform="douyin",uid="123456",status="active",login_revision=revision)]
                 session.add.reset_mock()
-                await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999")})
+                from mediahub.dm_queue import message_identity
+                trace=message_identity(dict(platform="douyin",account_id=1,conv_id=conv,msg_id="100"))[:16]
+                with patch("builtins.print") as stream:
+                    await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999",trace)})
+                phases=[]
+                logger=Mock()
+                for call in stream.call_args_list:
+                    line=call.args[0]
+                    self.assertTrue(relay_contact_trace(logger,line))
+                    event=json.loads(logger.info.call_args.args[1])
+                    phase=[k for k in event if k.startswith("nickname_") and k.endswith("_ms")]
+                    self.assertEqual(len(phase),1)
+                    phases.extend(phase)
+                    self.assertEqual(event["nickname_trace"],trace)
+                    self.assertEqual(event["account_id"],1)
+                    for private in ("客户乙",sec,conv,'"456789"',"fixture text"):
+                        self.assertNotIn(private,line)
+                self.assertEqual(phases,["nickname_read_ms","nickname_resolved_ms","nickname_committed_ms"] if expected else ["nickname_read_ms"])
                 self.assertEqual(session.add.called,expected)
                 if expected:
                     contact=session.add.call_args.args[0]
@@ -598,3 +618,36 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
             client.fetch_im_user_profiles.reset_mock()
             await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999")})
             client.fetch_im_user_profiles.assert_not_awaited()
+
+    def test_contact_trace_rejects_unrelated_or_unbounded_fields(self):
+        from mediahub.douyin_realtime_patch import relay_contact_trace
+        valid={"account_id":1,"nickname_trace":"ab12ab12ab12ab12","nickname_read_ms":123}
+        logger=Mock()
+        for invalid in (dict(valid,account_id=True),dict(valid,nickname_trace="user-123456"),
+                        dict(valid,nickname_read_ms=-1),dict(valid,nickname_read_ms=True),
+                        dict(valid,nickname_resolved_ms=126),dict(valid,body="private"),
+                        {k:v for k,v in valid.items() if k!="nickname_trace"}):
+            self.assertTrue(relay_contact_trace(logger,"[MediaHub Douyin contact] "+json.dumps(invalid)))
+        self.assertTrue(relay_contact_trace(logger,"[MediaHub Douyin contact] "+"x"*300))
+        self.assertTrue(relay_contact_trace(logger,"[MediaHub Douyin contact] invalid private body"))
+        forwarded=[line for line in ("[MediaHub Douyin contact] raw private field","ordinary child output")
+                   if not relay_contact_trace(logger,line)]
+        self.assertEqual(forwarded,["ordinary child output"])
+        logger.info.assert_not_called()
+
+    async def test_optional_trace_failure_never_blocks_scheduled_contact(self):
+        import time
+        from unittest.mock import AsyncMock
+        from mediahub.douyin_realtime_patch import schedule_contact
+        conv="0:1:123456:456789"
+        msg=dict(msg_type=1,is_self=False,create_time=int(time.time()),sender_uid="456789",
+                 peer_uid="456789",conv_id=conv)
+        for mid in ("","100"):
+            state={"queues":{object()}}
+            receiver=SimpleNamespace(_accts={1:state})
+            with patch("mediahub.douyin_realtime_patch.verified_empty_incoming",return_value=True),patch(
+                    "mediahub.dm_queue.message_identity",side_effect=ValueError("unavailable")),patch(
+                    "mediahub.douyin_realtime_patch._fill_contacts",new_callable=AsyncMock) as hydrate:
+                schedule_contact(receiver,1,dict(msg,server_msg_id=mid) if mid else msg)
+                await state["contact_task"]
+            self.assertEqual(hydrate.await_args.args[3:5],({conv:"456789"},{conv:("","","")}))

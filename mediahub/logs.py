@@ -225,6 +225,11 @@ def log_issue_summary(lines, max_groups=20):
             if not isinstance(status,str) or status not in _CHANNELS_PATCH_ISSUES:
                 continue
             platform,area,reason="视频号","评论适配",_CHANNELS_PATCH_ISSUES[status]
+        elif (failure and platform_id=="douyin" and operation=="作品评论接收" and code==400
+              and isinstance(event.get("comment_failure"),str)):
+            from .xhs_stats_patch import DOUYIN_COMMENT_FAILURES
+            label=DOUYIN_COMMENT_FAILURES.get(event["comment_failure"])
+            reason="HTTP 400 · "+label if label else "HTTP 400"
         elif (failure and platform_id=="shipinhao" and operation=="作品评论接收" and code==400
               and isinstance(event.get("message"),str) and event["message"] in _CHANNELS_READ_ISSUES):
             reason=_CHANNELS_READ_ISSUES[event["message"]]

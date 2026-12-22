@@ -49,6 +49,20 @@ class RecheckedCommentControlTest(unittest.TestCase):
         self.assertNotIn("滚动后",c.error())
 
 
+    def test_douyin_failure_code_is_exact_and_keeps_existing_cooldown_reason(self):
+        import io,json
+        from urllib.error import HTTPError
+        from mediahub.catalog import upstream_error_reason
+        from mediahub.xhs_stats_patch import DOUYIN_COMMENT_FAILURES
+        generic="抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"
+        for code in (*DOUYIN_COMMENT_FAILURES,"decode_failed private note","other"):
+            body=json.dumps({"detail":"抓评论失败:未拦截到评论("+code+")"}).encode()
+            error=HTTPError("http://localhost/",400,"",{},io.BytesIO(body))
+            error.creatorhub_route="POST /api/account-works/22/comments/sync"
+            self.assertEqual(upstream_error_reason(error),generic)
+            self.assertEqual(getattr(error,"creatorhub_comment_failure",None),
+                             code if code in DOUYIN_COMMENT_FAILURES else None)
+
 class LateCommentControlTest(unittest.IsolatedAsyncioTestCase):
     async def test_rescans_only_an_absent_control(self):
         from unittest.mock import AsyncMock, patch
@@ -130,6 +144,26 @@ class ManagementRecheckTest(unittest.IsolatedAsyncioTestCase):
             if restriction=="verified": c.verified=1
             if restriction=="left_page": page=SimpleNamespace(url="https://example.org")
             self.assertFalse(await c.recheck_management_entry(page,"private",None))
+
+    async def test_unscoped_entry_rechecks_after_late_canonical_index(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,patch
+        from mediahub.channels_comment_patch import MANAGEMENT_ROUTE
+        c=CommentCapture("A")
+        c.record_entry("unscoped")
+        c.record_management_options(1,0)
+        page=SimpleNamespace(url=MANAGEMENT_ROUTE)
+        post="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+        with patch("mediahub.channels_comment_patch.open_comment_work_when_ready",new=AsyncMock(return_value="opened")) as lookup:
+            self.assertFalse(await c.recheck_management_entry(page,"A",None))
+            c.ingest(post,200,None,{"data":{"list":[{"objectId":"A"}]}})
+            self.assertTrue(c.indexed_target())
+            self.assertFalse(c.preview() or c.entry_aliases())
+            self.assertTrue(await c.recheck_management_entry(page,"A",None))
+            lookup.assert_awaited_once_with(page,"A",None,c)
+            self.assertFalse(await c.recheck_management_entry(page,"A",None))
+        self.assertEqual(c.verified,0)
+        self.assertIn("未捕获评论响应",c.error())
 
     def test_management_scroll_stop_explains_exit_without_urls(self):
         from types import SimpleNamespace

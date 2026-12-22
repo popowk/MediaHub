@@ -86,16 +86,18 @@ class NativeProgress:
         while len(self.seen)>2048:
             self.seen.popitem(last=False)
 
-    def tick(self,wb,now=None):
+    def tick(self,wb,now=None,*,rows=None):
         now=time.monotonic() if now is None else now
         if wb.stop_event.is_set() or now<self.next_tick:
             return
         self.next_tick=now+30
-        if not wb.upstream_status.status(max_age=2)["ready"]:
+        if rows is None and not wb.upstream_status.status(max_age=2)["ready"]:
             return
         try:
-            data=catalog.call(wb.upstream_port,"/api/progress/tasks",method="GET",timeout=3)
-            self.observe(wb.logger,data.get("tasks") if isinstance(data,dict) else None)
+            if rows is None:
+                data=catalog.call(wb.upstream_port,"/api/progress/tasks",method="GET",timeout=3)
+                rows=data.get("tasks") if isinstance(data,dict) else None
+            self.observe(wb.logger,rows)
         except (OSError,ValueError,TypeError) as exc:
             if not self.unavailable:
                 record(wb.logger,exc,"CreatorHub","后台活动任务日志")
