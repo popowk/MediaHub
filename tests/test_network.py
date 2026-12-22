@@ -101,8 +101,13 @@ class NetworkTest(unittest.TestCase):
                         OPENER.open(base+"/api/network/interfaces",timeout=5)
                     self.assertEqual(err.exception.code,401)
                     for path in ("/api/network/interfaces","/api/network"):
-                        with OPENER.open(Request(base+path,headers={"Authorization":auth}),timeout=5) as r:
+                        # Windows interface discovery alone can spend five seconds
+                        # in PowerShell before returning its safe fallback.
+                        interfaces=path=="/api/network/interfaces"
+                        with OPENER.open(Request(base+path,headers={"Authorization":auth}),timeout=15 if interfaces else 5) as r:
                             self.assertEqual(r.status,200)
+                            if interfaces:
+                                self.assertIsInstance(json.load(r)["interfaces"],list)
                     req=Request(base+"/api/network",method="POST",data=b'{"enabled":false,"native":false}',
                                 headers={"Authorization":auth,"Origin":base,"Content-Type":"application/json"})
                     with OPENER.open(req,timeout=5) as r:
