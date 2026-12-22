@@ -572,8 +572,36 @@ MONITOR_TRACE_EDITS = [
 ]
 
 
+# The native scheduler polls all five watch families once per tick.
+# Check all enabled flags in one statement. Keep every maintenance,
+# posting, health and inbox task, and fall back to native scans on error.
+IDLE_SCAN_EDITS=[
+    ("            for step in (scans + maintenance if maintenance_due else scans):",
+     """            from mediahub.xhs_realtime_patch import active_scans
+            ready_scans = active_scans(scans, get_session)
+            for step in (ready_scans + maintenance if maintenance_due else ready_scans):""")
+]
+
+
+def active_scans(scans, get_session):
+    try:
+        from app.models import MonitorTarget,CommentWatch,DanmakuWatch,WorkGrowthWatch,FeedCollectionTask
+        from sqlalchemy import select,exists
+        families=(MonitorTarget,CommentWatch,DanmakuWatch,WorkGrowthWatch,FeedCollectionTask)
+        if len(scans)!=len(families):
+            return scans
+        with get_session() as session:
+            flags=session.execute(select(*(exists().where(model.enabled.is_(True))
+                                         for model in families))).one()
+        if len(flags)!=len(scans):
+            return scans
+        return tuple(scan for scan,active in zip(scans,flags) if active)
+    except Exception:
+        return scans
+
+
 def transform_monitor_traced(raw):
-    return transform_staged(raw, MONITOR_SHA, (MONITOR_V013_EDITS, MONITOR_TRACE_EDITS), MONITOR_PATH)
+    return transform_staged(raw, MONITOR_SHA, (MONITOR_V013_EDITS, MONITOR_TRACE_EDITS, IDLE_SCAN_EDITS), MONITOR_PATH)
 
 
 def repair_xhs_realtime(source):

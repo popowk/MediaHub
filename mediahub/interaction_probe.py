@@ -190,13 +190,14 @@ def douyin_events(rows,now=None):
         aweme=notice.get("aweme") or notice.get("item")
         # Bind only a consistent work identity to a comment. Never borrow
         # the ID of a quoted comment or fall back to an unrelated work.
-        work_ids={identifier(obj,"aweme_id","item_id") for obj in (row,notice,aweme,comment)
-                  if isinstance(obj,dict) and ("aweme_id" in obj or "item_id" in obj)}
+        work_keys=("aweme_id","item_id","aweme_id_str","item_id_str")
+        work_ids={identifier(obj,*work_keys) for obj in (row,notice,aweme,comment)
+                  if isinstance(obj,dict) and any(key in obj for key in work_keys)}
         if len(work_ids-{""})>1:
             continue
         work=next(iter(work_ids)) if len(work_ids)==1 else ""
         caption=clean(aweme.get("desc"),160) if work and isinstance(aweme,dict) else ""
-        cid=identifier(comment,"cid","comment_id") if work else ""
+        cid=identifier(comment,"cid","comment_id","cid_str","comment_id_str") if work else ""
         events.setdefault(key,(key,category,stamp,actor,title,body,work,caption,cid))
     return DouyinNotices(events,previews)
 

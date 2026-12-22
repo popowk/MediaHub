@@ -59,6 +59,38 @@ class CommentInboxTests(unittest.TestCase):
                 self.assertEqual(restored.draft(self.source,1,"456")["reply_status"],"uncertain")
             call.assert_not_called()
 
+    def test_native_notice_bridges_stale_counts_then_yields_to_real_record(self):
+        import time
+        from mediahub.interaction_probe import InteractionProbe
+        probe=InteractionProbe(self.path)
+        now=int(time.time())
+        with closing(sqlite3.connect(self.source)) as db,db:
+            for column in ("group_name","account_role","follower_count","aweme_count"):
+                db.execute("ALTER TABLE douyinaccount ADD COLUMN "+column)
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id=1")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_baseline SET started=?",(now-100,))
+            for ident,account,cid,title in [("1",1,"42","评论"),("2",1,"42","评论"),
+                                           ("3",4,"43","评论"),("4",1,"","提到了你")]:
+                db.execute("""INSERT INTO interaction_event
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
+                    VALUES('douyin',?,?,'mentions',?,'客户',?,'仓库咨询','same','作品',?)""",
+                    (account,ident,now,title,cid))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        rows=self.inbox.list(self.source,status="pending",search="仓库")["comments"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(self.inbox.summary(self.source)["pending"],1)
+        with self.assertRaises(ValueError):
+            self.inbox.target(self.source,1,"42")
+        probe.mark(self.source,"douyin",1,rows[0]["event_id"],True)
+        self.assertEqual(self.inbox.summary(self.source)["pending"],0)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO commentrecord VALUES(20,'douyin',0,'same','42','仓库咨询原文','客户',?,'')",(now-8,))
+        rows=self.inbox.list(self.source,status="handled",search="仓库")["comments"]
+        self.assertEqual([c["text"] for c in rows],["仓库咨询原文"])
+        self.assertNotIn("event_id",rows[0])
+        self.assertEqual(self.inbox.summary(self.source)["pending"],0)
+
     def test_review_filter_and_batch(self):
         from mediahub.interaction_probe import InteractionProbe,xhs_events,save_observation
         import time

@@ -630,7 +630,8 @@ def _xhs_metric_count(value):
 READ_KEYS = ("readCount","read_count","viewCount","view_count","views",
              "readNum","read_num","viewNum","view_num","watchCount","watch_count","watchNum","watch_num")
 PLAY_KEYS = ("videoPlayCount","video_play_count","playCount","play_count",
-             "videoPlayNum","video_play_num","playNum","play_num")
+             "videoPlayNum","video_play_num","playNum","play_num",
+             "videoPlayCnt","video_play_cnt","playCnt","play_cnt")
 IMPRESSION_KEYS = ("impression","impressions","impressionCount","impression_count",
                    "exposureCount","exposure_count","exposureNum","exposure_num","impressionNum","impression_num","impl_count")
 
@@ -738,7 +739,7 @@ def note_metrics(note):
     # playback fields here, never that ID, duration, progress or a view proxy.
     if "plays" not in result:
         for scope in scopes:
-            for field in ("video","videoInfo","video_info"):
+            for field in ("video","videoInfo","video_info","videoStats","video_stats"):
                 video=scope.get(field)
                 if isinstance(video,dict):
                     for key in PLAY_KEYS:
@@ -1009,7 +1010,7 @@ _CREATOR_VISIBLE_JS = r"""ids => {
      const header=table&&table.tHead&&table.tHead.rows.length===1&&table.tHead.rows[0];
      const aligned=header&&header.cells.length===node.cells.length&&
        [...header.cells,...node.cells].every(c=>c.rowSpan===1&&c.colSpan===1&&c.getClientRects().length);
-     for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
+     for(const [key,label] of [["readCount","阅读量|阅读数|观看量|观看数"],["playCount","视频播放量|视频播放数|播放量|播放数"],["impressionCount","曝光量|曝光数"]]){
        const pattern=new RegExp("(?:^|\\s)(?:"+label+")\\s*[：:]?\\s*([0-9][0-9,.]*[万亿千wW]?\\+?)(?=$|\\s)","g");
        // In a table a title or another column can literally contain "播放量 999".
        // Only a unique aligned header establishes the meaning of a table cell.

@@ -26,36 +26,39 @@ def build_report(store: Store, start: datetime, end: datetime,
     # SQLite variable limits for large account groups.
     # Keep legacy rows inspectable in history, but exclude ambiguous XHS traffic
     # from all report totals, comparisons and rankings.
-    filters=["observed_at <= ?", "NOT (platform = 'xhs' AND metric = 'plays' AND source = 'creatorhub_accountwork')"]
+    filters=["1=1"]
     args=[a,b]
     if platform:
-        filters.append("platform = ?")
+        filters.append("k.platform = ?")
         args.append(platform)
     if account:
-        filters.append("account_id = ?")
+        filters.append("k.account_id = ?")
         args.append(account)
     if account_keys is not None:
         _db.execute("CREATE TEMP TABLE IF NOT EXISTS report_scope(platform TEXT, account_id TEXT, PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
         _db.execute("DELETE FROM report_scope")
         _db.executemany("INSERT OR IGNORE INTO report_scope VALUES (?,?)",account_keys)
-        filters.append("(platform,account_id) IN (SELECT platform,account_id FROM report_scope)")
+        filters.append("(k.platform,k.account_id) IN (SELECT platform,account_id FROM report_scope)")
+    # Reuse a compact, connection-local key set across current, prior,
+    # week and calendar windows. Look up only the two boundary snapshots
+    # for each metric, even with millions of historical observations.
+    _db.execute("""CREATE TEMP TABLE IF NOT EXISTS report_keys AS
+        SELECT DISTINCT platform,account_id,item_id,metric FROM observation
+        INDEXED BY observation_metric_boundary""")
+    endpoint="""SELECT o.rowid FROM observation o INDEXED BY observation_metric_boundary
+        WHERE o.platform=k.platform AND o.account_id=k.account_id AND o.item_id=k.item_id
+          AND o.metric=k.metric AND o.observed_at<=?
+          AND NOT (o.platform='xhs' AND o.metric='plays' AND o.source='creatorhub_accountwork')
+        ORDER BY o.observed_at DESC LIMIT 1"""
     raw = _db.execute("""
-        WITH boundary AS (
-          SELECT platform, account_id, item_id, metric,
-            MAX(CASE WHEN observed_at <= ? THEN observed_at END) AS first_at,
-            MAX(observed_at) AS last_at
-          FROM observation
-          WHERE """+" AND ".join(filters)+"""
-          GROUP BY platform, account_id, item_id, metric
-        )
-        SELECT k.*, f.value AS first_value, f.source AS first_source,
-          l.value AS last_value, l.source AS last_source
-        FROM boundary k
-        LEFT JOIN observation f ON f.platform=k.platform AND f.account_id=k.account_id
-          AND f.item_id=k.item_id AND f.metric=k.metric AND f.observed_at=k.first_at
-        JOIN observation l ON l.platform=k.platform AND l.account_id=k.account_id
-          AND l.item_id=k.item_id AND l.metric=k.metric AND l.observed_at=k.last_at
-        ORDER BY k.platform, k.account_id, k.item_id, k.metric
+        SELECT k.*, f.observed_at AS first_at, l.observed_at AS last_at,
+            f.value AS first_value, f.source AS first_source,
+            l.value AS last_value, l.source AS last_source
+        FROM report_keys k
+        LEFT JOIN observation f ON f.rowid=("""+endpoint+""")
+        JOIN observation l ON l.rowid=("""+endpoint+""")
+        WHERE """+" AND ".join(filters)+"""
+        ORDER BY k.platform,k.account_id,k.item_id,k.metric
     """, args)
     items = {}
     for r in raw:

@@ -59,6 +59,44 @@ def source_candidates(db, queued):
         (queued["platform"],queued["account"],queued["event_time"],source_id,source_id))
 
 
+def douyin_customer(db,item):
+    """Resolve only an exact, owned one-to-one thread. No raw payloads."""
+    from .douyin_realtime_patch import direct_peer
+    account=item["account_id"]
+    own=db.execute("SELECT uid FROM douyinaccount WHERE id=? AND platform='douyin' AND status='active'",
+                   (account,)).fetchone()
+    peer=direct_peer(item["conv_id"],own[0]) if own else ""
+    if not peer:
+        return ""
+    try:
+        rows=db.execute("""SELECT peer_uid,peer_sec_uid FROM dmconversation
+            WHERE platform='douyin' AND account_id=? AND conv_id=? LIMIT 2""",
+            (account,item["conv_id"])).fetchall()
+        if len(rows)>1 or (rows and rows[0][0] and str(rows[0][0])!=peer):
+            return ""
+        sec=rows[0][1] if rows else ""
+        for table,field,uid,secure in (("dmconversation","peer_nickname","peer_uid","peer_sec_uid"),
+                                       ("followedge","nickname","uid","sec_uid")):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+                continue
+            names={clean_nickname(r[0]) for r in db.execute(f"""SELECT {field} FROM {table}
+                WHERE platform='douyin' AND account_id=? AND {uid}=?
+                AND (?='' OR COALESCE({secure},'')='' OR {secure}=?)""",(account,peer,sec,sec))}-{""}
+            if names:
+                return next(iter(names)) if len(names)==1 else ""
+        if sec:
+            names={clean_nickname(r[0]) for r in db.execute("""SELECT c.user_nickname FROM commentrecord c
+                JOIN accountwork w ON w.platform=c.platform AND w.item_id=c.aweme_id
+                WHERE c.platform='douyin' AND c.watch_id=0 AND w.account_id=? AND c.user_sec_uid=?
+                AND NOT EXISTS (SELECT 1 FROM accountwork a WHERE a.platform=w.platform AND a.item_id=w.item_id
+                                AND a.account_id<>w.account_id)""",(account,sec))}-{""}
+            if len(names)==1:
+                return next(iter(names))
+    except sqlite3.Error:
+        pass
+    return "抖音用户（尾号 "+peer[-4:]+"，昵称待同步）" if len(peer)>4 else ""
+
+
 def dm_message(source, queued):
     platform,account=queued["platform"],queued["account"]
     name=account_display(source,platform,account) if source else "未知账号"
@@ -115,6 +153,11 @@ def dm_message(source, queued):
                         # Older or incomplete source databases can still
                         # deliver the verified message without a nickname.
                         pass
+                    if customer=="未知客户" and platform=="douyin":
+                        try:
+                            customer=douyin_customer(db,item) or customer
+                        except sqlite3.Error:
+                            pass
         except (OSError,sqlite3.OperationalError):
             # Source unavailable or temporarily locked is not an empty message.
             # The caller can safely retry preparation before any remote send.

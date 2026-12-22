@@ -210,13 +210,14 @@ def main():
                     try{current={...saved,platforms:[{platform:"xhs",metrics:{plays:{end:null,delta:null},reads:{end:12345,delta:100}}}]};
                       metric.value="plays";renderPlatformChart();
                       const row=document.querySelector("#platform-chart .chart-row");
-                      if(!row.textContent.includes("阅读")||row.querySelector(".chart-fill").style.width!=="0%")throw Error("reading fallback mixed with playback");
+                      if(!row.textContent.includes("阅读")||row.querySelector(".chart-fill").style.width!=="100%")throw Error("missing XHS traffic bar");
                       const data=current.platforms[0].metrics;
                       const basis=document.querySelector("#platform-chart-basis").value;
                       data.reads={end:54,delta:18,total:174,end_covered:7,covered:4};renderPlatformChart();
                       const text=document.querySelector("#platform-chart .chart-coverage").textContent;
-                      if(!text.includes(basis==="end"?"小计 54 · 覆盖 7/174":"小计 18 · 覆盖 4/174"))throw Error(text);
-                      if(!document.querySelector("#platform-chart .chart-value").textContent.includes("暂无播放"))throw Error("subtotal reported as plays");
+                      if(!text.includes(basis==="end"?"覆盖 7/174":"覆盖 4/174"))throw Error(text);
+                      const label=document.querySelector("#platform-chart .chart-value").textContent;
+                      if(!label.includes(basis==="end"?"小计 54 观看/阅读":"小计 18 观看/阅读")||label.includes("播放"))throw Error(label);
                       current.platforms[0].metrics.plays.end=500;current.platforms[0].metrics.plays.delta=50;renderPlatformChart();
                       if(document.querySelector("#platform-chart .chart-value").textContent.includes("阅读"))throw Error("explicit playback hidden");
                     }finally{current=saved;metric.value=old;renderPlatformChart();}}""")

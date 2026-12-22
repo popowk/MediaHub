@@ -80,9 +80,22 @@ REPLAY_STATUS_EDITS=(
      '        def on_status(status):\n            state = self._accts.get(account_id)\n            if (state and state.get("task") is asyncio.current_task()\n                    and status in ("connected", "reconnecting")):\n                state["native_status"] = status\n                self.publish(account_id, {"type": "receiver_status", "account_id": account_id, "status": status})'),
 )
 
+CONTACT_EDITS=(
+    ("        # 推给 SSE 订阅者\n        st = self._accts.get(account_id)",
+     """        if platform == "douyin" and direction == "in":
+            try:
+                from mediahub.douyin_realtime_patch import schedule_contact
+                schedule_contact(self, account_id, m)
+            except Exception:
+                pass
+        # 推给 SSE 订阅者
+        st = self._accts.get(account_id)"""),
+)
+
+
 def transform(raw, *, expected=None):
     # Keep migration validation for the older upstream revision intact.
-    stages=(EDITS,RECEIVER_STATUS_EDITS,REPLAY_STATUS_EDITS) if expected in (None,SHA) else (EDITS,)
+    stages=(EDITS,RECEIVER_STATUS_EDITS,REPLAY_STATUS_EDITS,CONTACT_EDITS) if expected in (None,SHA) else (EDITS,)
     return transform_staged(raw,expected or SHA,stages,PATH)
 
 
@@ -95,3 +108,132 @@ def repair_douyin_realtime(source):
     if status!="applied":
         return status
     return replace_source(target,raw,changed)
+
+
+def direct_peer(conv, uid):
+    """Only a single Douyin private conversation containing the signed-in UID."""
+    import re
+    if not isinstance(conv,str) or not re.fullmatch(r"0:1:[1-9][0-9]{0,23}:[1-9][0-9]{0,23}",conv):
+        return ""
+    members=conv.split(":")[2:]
+    return members[1-members.index(str(uid))] if members.count(str(uid))==1 else ""
+
+
+def matching_profile(rows,conv,uid,peer):
+    import json
+    from .contact_details import clean_nickname
+    if not peer or direct_peer(conv,uid)!=peer:
+        return None
+    matches=[r for r in rows if isinstance(r,dict) and r.get("conv_id")==conv]
+    if len(matches)!=1 or matches[0].get("peer_uid")!=peer:
+        return None
+    row=matches[0]
+    try:
+        meta=json.loads(row.get("raw_json") or "{}")
+    except (ValueError,TypeError):
+        return None
+    if not isinstance(meta,dict) or str(meta.get("self_uid"))!=str(uid):
+        return None
+    name=clean_nickname(row.get("peer_nickname"))
+    return dict(row,peer_nickname=name) if name else None
+
+
+def schedule_contact(receiver,account_id,message):
+    """Start a bounded read after commit. Never wait inside the WS receiver."""
+    import asyncio
+    import time
+    if not verified_empty_incoming(message) or abs(time.time()-message["create_time"])>120:
+        return
+    loop=asyncio.get_running_loop()
+    state=receiver._accts.get(account_id)
+    if not state or loop.time()<state.get("contact_due",0):
+        return
+    pending=state.setdefault("contact_pending",{})
+    if len(pending)<20:
+        pending[message["conv_id"]]=message["sender_uid"]
+    if not state.get("contact_task"):
+        async def run():
+            try:
+                await asyncio.sleep(.25)
+                if receiver._accts.get(account_id) is state:
+                    await _fill_contacts(receiver,account_id,state)
+            except Exception:
+                # Optional metadata must never disrupt receipt or delivery.
+                pass
+            finally:
+                state.pop("contact_task",None)
+                pending.clear()
+        state["contact_task"]=loop.create_task(run())
+
+
+async def _fill_contacts(receiver,account_id,state):
+    import asyncio
+    from datetime import datetime, timezone
+    from app import runtime
+    from app.db import get_session
+    from app.models import DmConversation,DouyinAccount
+    from app.platforms.douyin import DouyinClient,cookie_from_state
+    from app.risk import OperationKind
+    from app.transport_matrix import resolve_transport,douyin_client_environment
+    from app.services import account_profiles
+    from sqlmodel import select
+    from .contact_details import clean_nickname
+
+    def conversation(session,conv):
+        return session.exec(select(DmConversation).where(
+            DmConversation.platform=="douyin",DmConversation.account_id==account_id,
+            DmConversation.conv_id==conv)).one_or_none()
+
+    with get_session() as session:
+        acc=session.get(DouyinAccount,account_id)
+        if not acc or acc.platform!="douyin" or acc.status!="active" or not acc.uid:
+            return
+        uid,revision=str(acc.uid),acc.login_revision
+        needed={}
+        for conv,peer in state["contact_pending"].items():
+            if direct_peer(conv,uid)!=peer:
+                continue
+            old=conversation(session,conv)
+            if old and (clean_nickname(old.peer_nickname) or old.peer_uid not in ("",peer)):
+                continue
+            needed[conv]=peer
+        if not needed or not runtime.engine:
+            return
+        if resolve_transport(runtime.cfg,"douyin","dm_sync",acc)["effective_mode"] not in ("api","hybrid"):
+            return
+        cookie=cookie_from_state(acc.storage_state or acc.creator_storage_state or "")
+        if not cookie:
+            return
+        client=DouyinClient(cookie,account_profiles._direct_request_ua(acc),timeout=4,
+                            proxy=acc.proxy or "",**douyin_client_environment(acc))
+
+    async def read():
+        async with client.session_scope():
+            rows=await client.fetch_dm_conversations()
+        return rows,client.last_error or ""
+
+    # One coalesced API snapshot per account, without opening a browser,
+    # fetching histories, deleting existing conversations or marking read.
+    state["contact_due"]=asyncio.get_running_loop().time()+60
+    rows,error=await asyncio.wait_for(runtime.engine.guarded_read_pair(
+        account_id,OperationKind.READ_HEAVY,f"dm:{account_id}",read,empty_result=[]),7)
+    if error or not rows or receiver._accts.get(account_id) is not state:
+        return
+    with get_session() as session:
+        acc=session.get(DouyinAccount,account_id)
+        if not acc or (acc.platform,acc.status,str(acc.uid),acc.login_revision)!=("douyin","active",uid,revision):
+            return
+        for conv,peer in needed.items():
+            row=matching_profile(rows,conv,uid,peer)
+            if not row:
+                continue
+            old=conversation(session,conv)
+            if old is None:
+                old=DmConversation(platform="douyin",account_id=account_id,fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),**row)
+            elif (old.peer_uid not in ("",peer) or clean_nickname(old.peer_nickname)
+                  or (old.peer_sec_uid and row.get("peer_sec_uid")!=old.peer_sec_uid)):
+                continue
+            else:
+                old.peer_nickname=row["peer_nickname"]
+            session.add(old)
+        session.commit()

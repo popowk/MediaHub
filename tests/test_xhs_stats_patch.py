@@ -164,6 +164,8 @@ class XhsExplicitPlaybackTest(unittest.TestCase):
         self.assertEqual(note_metrics({"playCount":123,"readCount":456,"impressionCount":789}),
                          {"plays":123,"reads":456,"impressions":789})
         self.assertEqual(note_metrics({"video_play_count":0}),{"plays":0})
+        self.assertEqual(note_metrics({"video_stats":{"play_cnt":82},"view_count":95}),{"plays":82,"reads":95})
+        self.assertEqual(note_metrics({"videoPlayCnt":0,"view_count":48}),{"plays":0,"reads":48})
         self.assertEqual(note_metrics({"viewCount":50}),{"reads":50})
         self.assertEqual(note_metrics({"exposureNum":99}),{"impressions":99})
         async def fetcher(*args,**kwargs):

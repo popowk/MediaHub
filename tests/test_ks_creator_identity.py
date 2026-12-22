@@ -28,8 +28,22 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         for origin,expected in (("cp.kuaishou.com",1),("cp.kuaishou.com.invalid",0)):
             feed=ManagerFeed(UID,UID)
             feed.consume("list",{"userId":123,"list":[ROW]})
-            async def profile(mgr,identity,*,block_media,profile_check):
+            async def profile(mgr,identity,*,block_media,profile_check,number_check):
                 profile_check(f"https://{origin}/rest/cp/user/info",{"result":1,"userId":123,"eid":UID})
+                return {"profile":{"user_id":UID}},""
+            with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_creator_profile=profile)}):
+                await _confirm_profile(None,None,feed)
+            self.assertEqual(len(feed.works()),expected)
+
+    async def test_creator_first_requires_both_confirmed_public_and_numeric_account(self):
+        for first,last,origin,expected in (("123","123","cp.kuaishou.com",1),
+                ("123","456","cp.kuaishou.com",0),("123","123","other.invalid",0),
+                ("456","456","cp.kuaishou.com",0)):
+            feed=ManagerFeed(UID,UID)
+            feed.consume("list",{"userId":123,"list":[ROW]})
+            async def profile(*args,profile_check,number_check,**kwargs):
+                profile_check("https://"+origin+"/rest/cp/user/info",{"result":1,"eid":UID})
+                number_check([first],[last])
                 return {"profile":{"user_id":UID}},""
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":SimpleNamespace(fetch_ks_creator_profile=profile)}):
                 await _confirm_profile(None,None,feed)

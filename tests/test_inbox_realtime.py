@@ -491,3 +491,61 @@ class ThreeDouyinStreamsTest(unittest.TestCase):
             self.assertEqual(task.states[1]["native_status"],"unknown")
             details=[json.loads(call.args[1]) for call in wb.logger.info.call_args_list if call.args[0]=="detail %s"]
             self.assertEqual((details[-1]["state"],details[-1]["exit_reason"]),("waiting","rotation"))
+
+
+class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_lookup_is_coalesced_and_excludes_outbound_and_wrong_sender(self):
+        import time
+        from unittest.mock import AsyncMock
+        from mediahub.douyin_realtime_patch import schedule_contact
+        state={"queues":{object()}}
+        receiver=SimpleNamespace(_accts={1:state})
+        incoming=dict(msg_type=1,is_self=False,create_time=int(time.time()),sender_uid="456789",
+                      peer_uid="456789",server_msg_id="100",conv_id="0:1:123456:456789")
+        with patch("mediahub.douyin_realtime_patch._fill_contacts",new_callable=AsyncMock) as hydrate:
+            for change in (dict(is_self=True),dict(sender_uid="123456"),dict(create_time=1)):
+                schedule_contact(receiver,1,dict(incoming,**change))
+            self.assertNotIn("contact_pending",state)
+            schedule_contact(receiver,1,incoming)
+            schedule_contact(receiver,1,incoming)
+            self.assertEqual(state["contact_pending"],{incoming["conv_id"]:"456789"})
+            await state["contact_task"]
+            hydrate.assert_awaited_once()
+            self.assertFalse(state["contact_pending"])
+
+    async def test_guarded_snapshot_is_only_written_for_current_own_peer(self):
+        from contextlib import nullcontext
+        from unittest.mock import AsyncMock
+        from mediahub.douyin_realtime_patch import _fill_contacts
+        conv="0:1:123456:456789"
+        row=dict(conv_id=conv,peer_uid="456789",peer_nickname="新客户",raw_json='{"self_uid":"123456"}')
+        acc=SimpleNamespace(platform="douyin",uid="123456",status="active",login_revision=8,
+                            storage_state="fixture",proxy="")
+        session=Mock()
+        session.exec.return_value.one_or_none.return_value=None
+        conversation=Mock(side_effect=lambda **fields:SimpleNamespace(**fields))
+        client=Mock(last_error="",fetch_dm_conversations=AsyncMock(return_value=[row,dict(row,conv_id="other")]))
+        client.session_scope.return_value=nullcontext()
+        async def guarded(account,kind,label,callback,empty_result):
+            self.assertEqual((account,kind,label),(1,"heavy","dm:1"))
+            return await callback()
+        engine=SimpleNamespace(guarded_read_pair=AsyncMock(side_effect=guarded))
+        runtime=SimpleNamespace(engine=engine,cfg=object())
+        modules={"app":SimpleNamespace(runtime=runtime),"app.db":SimpleNamespace(get_session=lambda:nullcontext(session)),
+                 "app.models":SimpleNamespace(DmConversation=conversation,DouyinAccount=object),
+                 "app.platforms.douyin":SimpleNamespace(DouyinClient=Mock(return_value=client),cookie_from_state=lambda _:True),
+                 "app.risk":SimpleNamespace(OperationKind=SimpleNamespace(READ_HEAVY="heavy")),
+                 "app.transport_matrix":SimpleNamespace(resolve_transport=lambda *a:{"effective_mode":"api"},
+                                                        douyin_client_environment=lambda _:{}),
+                 "app.services":SimpleNamespace(account_profiles=Mock()),"sqlmodel":SimpleNamespace(select=Mock())}
+        with patch.dict("sys.modules",modules):
+            for revision in (8,9):
+                state={"contact_pending":{conv:"456789"}}
+                session.get.side_effect=[acc,SimpleNamespace(platform="douyin",uid="123456",status="active",login_revision=revision)]
+                session.add.reset_mock()
+                await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state)
+                if revision==8:
+                    session.add.assert_called_once()
+                    self.assertEqual(session.add.call_args.args[0].peer_nickname,"新客户")
+                else:
+                    session.add.assert_not_called()

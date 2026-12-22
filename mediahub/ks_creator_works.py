@@ -203,7 +203,11 @@ async def _confirm_web(mgr,identity,feed,uid):
     except Exception:
         return
     if error:
-        if error.startswith(("logged_out","verification_required","risk_","rate_limit")):
+        if error.startswith("logged_out"):
+            feed.error="ks_web_expired"
+        elif error.startswith("rate_limit"):
+            feed.error="rate_limit"
+        elif error.startswith(("verification_required","risk_")):
             feed.error="ks_feed_forbidden"
         return
     public=self_web_id(raw)
@@ -225,12 +229,20 @@ async def _confirm_profile(mgr,identity,feed):
     """Use the pinned creator's own profile once if its manager omitted the ID."""
     # The upstream normalizer discards numeric IDs. Observe only its
     # selected official self response, before normalization, in this call.
+    evidence=ProfileFeed()
     def check_profile(url,body):
         if _kind(url)=="profile":
             feed.consume("profile",body)
+            # Do not pair a normalized nickname, a DOM guess or a public
+            # identifier found only in an unrelated sibling response.
+            if not feed.error and body.get("result") in (1,"1"):
+                data=body.get("data")
+                evidence.self_seen |= any(isinstance(node,dict) and self_web_id(node) in feed.expected
+                                          for node in (body,data))
     try:
         from app.browser.ks_fetcher import fetch_ks_creator_profile
-        raw,error=await fetch_ks_creator_profile(mgr,identity,block_media=True,profile_check=check_profile)
+        raw,error=await fetch_ks_creator_profile(mgr,identity,block_media=True,profile_check=check_profile,
+            number_check=evidence.confirm_web_number)
     except Exception:
         feed.error="ks_manager_route"
         return
@@ -244,6 +256,11 @@ async def _confirm_profile(mgr,identity,feed):
         return
     if isinstance(raw,dict):
         feed.consume("profile",raw)
+        if evidence.profile_conflict or feed.conflicts(evidence.account_numbers|feed.pending):
+            feed.error="ks_manager_owner"
+        elif not feed.error and evidence.self_seen and self_web_id(raw) in feed.expected:
+            feed.expected.update(evidence.account_numbers)
+            feed.pending.difference_update(evidence.account_numbers)
 
 
 async def read_creator_works(mgr,identity,uid,original):
@@ -312,17 +329,17 @@ async def read_creator_works(mgr,identity,uid,original):
             # Try at most one fresh self read per site per sync, including
             # when numeric author IDs first appear on a later page.
             if any(feed.batches) and not feed.row_mismatch:
-                if not checked_web and (feed.pending or feed.unlinked):
-                    checked_web=True
-                    await _confirm_web(mgr,identity,feed,uid)
+                if not checked_creator and (feed.pending or feed.unlinked or (not works and not feed.verified)):
+                    checked_creator=True
+                    await _confirm_profile(mgr,identity,feed)
                     if not queue.empty():
                         await drain(0)
                     if error:=await check():
                         return [],error
                     works=feed.works()
-                if not checked_creator and (feed.pending or feed.unlinked or (not works and not feed.verified)):
-                    checked_creator=True
-                    await _confirm_profile(mgr,identity,feed)
+                if not checked_web and (feed.pending or feed.unlinked):
+                    checked_web=True
+                    await _confirm_web(mgr,identity,feed,uid)
                     if not queue.empty():
                         await drain(0)
                     if error:=await check():
