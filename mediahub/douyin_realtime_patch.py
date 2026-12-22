@@ -126,9 +126,14 @@ def direct_peer(conv, uid):
     return members[1-members.index(str(uid))] if members.count(str(uid))==1 else ""
 
 
+def douyin_profile_name(value):
+    from .contact_details import clean_nickname
+    name=clean_nickname(value)
+    return "" if name.startswith("抖音用户（尾号 ") and name.endswith("，昵称待同步）") else name
+
+
 def matching_profile(rows,conv,uid,peer):
     import json
-    from .contact_details import clean_nickname
     if not peer or direct_peer(conv,uid)!=peer:
         return None
     matches=[r for r in rows if isinstance(r,dict) and r.get("conv_id")==conv]
@@ -141,7 +146,7 @@ def matching_profile(rows,conv,uid,peer):
         return None
     if not isinstance(meta,dict) or str(meta.get("self_uid"))!=str(uid):
         return None
-    name=clean_nickname(row.get("peer_nickname"))
+    name=douyin_profile_name(row.get("peer_nickname"))
     return dict(row,peer_nickname=name) if name else None
 
 
@@ -283,16 +288,19 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
         due={k:v for k,v in state.get("peer_due",{}).items() if v>now}
         state["peer_due"]=due
         for conv,peer in (batch if batch is not None else state["contact_pending"]).items():
-            if direct_peer(conv,uid)!=peer:
+            if not peer or direct_peer(conv,uid)!=peer:
                 continue
             old=conversation(session,conv)
-            if old and (clean_nickname(old.peer_nickname) or old.peer_uid not in ("",peer)):
+            old_uid=str(old.peer_uid or "") if old else ""
+            old_sec=(old.peer_sec_uid or "") if old else ""
+            if old_uid and old_uid!=peer or old_uid==peer and douyin_profile_name(old.peer_nickname):
                 continue
             sec,short=info.get(conv,("",""))[:2]
-            existing=_secure_id(old.peer_sec_uid) if old else ""
-            if existing and sec and existing!=sec:
+            if old_sec and (not _secure_id(old_sec) or sec and old_sec!=sec):
                 continue
-            sec=sec or existing
+            # Without a verified UID the stored secure ID is a constraint. Only
+            # the live sender or an owned snapshot can establish a new binding.
+            sec=sec or (old_sec if old_uid==peer else "")
             if not snapshot_only and sec and (conv,sec) in due:
                 continue
             if sec and not snapshot_only:
@@ -337,7 +345,9 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                 if ids.count(sec)!=1:
                     continue
                 profile=profiles.get(sec) or {}
-                if profile.get("sec_uid")!=sec or not clean_nickname(profile.get("nickname")):
+                profile_uid=str(profile.get("uid") or "")
+                if (profile.get("sec_uid")!=sec or profile_uid and profile_uid!=needed[conv]
+                        or not douyin_profile_name(profile.get("nickname"))):
                     continue
                 rows.append(dict(conv_id=conv,peer_uid=needed[conv],peer_sec_uid=sec,
                     peer_nickname=profile["nickname"],peer_avatar=profile.get("avatar") or "",
@@ -375,14 +385,20 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                         continue
                     row.update(last_text=latest.text,last_time=latest.create_time,unread_count=1)
                 old=DmConversation(platform="douyin",account_id=account_id,fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),**row)
-            elif (old.peer_uid not in ("",peer) or clean_nickname(old.peer_nickname)
-                  or (old.peer_sec_uid and row.get("peer_sec_uid")!=old.peer_sec_uid)):
-                continue
             else:
-                old.peer_nickname=row["peer_nickname"]
+                old_uid=str(old.peer_uid or "")
+                sec=_secure_id(row.get("peer_sec_uid"))
+                name=douyin_profile_name(old.peer_nickname)
+                if (old_uid and old_uid!=peer or old.peer_sec_uid and old.peer_sec_uid!=sec
+                        or old_uid==peer and name or clean_nickname(old.peer_nickname) and not sec):
+                    continue
+                # A real existing name bound by the same secure ID stays intact.
+                # An unbound old label or a waiting placeholder can be refreshed.
+                if not (name and old.peer_sec_uid and old.peer_sec_uid==sec):
+                    old.peer_nickname=row["peer_nickname"]
                 old.peer_uid=peer
-                if not old.peer_sec_uid and row.get("peer_sec_uid"):
-                    old.peer_sec_uid=row["peer_sec_uid"]
+                if not old.peer_sec_uid and sec:
+                    old.peer_sec_uid=sec
             session.add(old)
             written.append(conv)
         session.commit()

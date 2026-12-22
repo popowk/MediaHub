@@ -588,15 +588,16 @@ async def read_creator_works(mgr,identity,uid):
                 if len(feed.batches)>previous:
                     return [],"ks_manager_rows" if feed.verified else "ks_manager_unidentified"
                 reason=feed.missing_list_reason()
-                if index and reason=="ks_manager_empty":
-                    break
-                return [],reason
-            page_ids={work["item_id"] for work in current_works}
-            if page_ids<=seen_ids:
-                return [],"ks_manager_page_repeat"
-            seen_ids.update(page_ids)
-            if index==0:
-                mark_first_verified_page()
+                if not index or reason!="ks_manager_empty":
+                    return [],reason
+                # A valid empty page can have a following page. Check its paginator too.
+            else:
+                page_ids={work["item_id"] for work in current_works}
+                if page_ids<=seen_ids:
+                    return [],"ks_manager_page_repeat"
+                seen_ids.update(page_ids)
+                if index==0:
+                    mark_first_verified_page()
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
             count=await buttons.count()
             if count>1:

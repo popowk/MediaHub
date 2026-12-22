@@ -66,7 +66,7 @@ def _pending_customer(peer):
 
 def _direct_customer(db,item):
     """Use the signed-in participant and a consistent, account-owned peer."""
-    from .douyin_realtime_patch import direct_peer
+    from .douyin_realtime_patch import direct_peer,douyin_profile_name
     account,conv=item["account_id"],item["conv_id"]
     own=db.execute("SELECT uid FROM douyinaccount WHERE id=? AND platform='douyin' AND status='active'",
                    (account,)).fetchone()
@@ -75,32 +75,39 @@ def _direct_customer(db,item):
         return "未知客户","unverified","",""
     pending=_pending_customer(peer)
     sec=""
-    def profile_name(value):
-        name=clean_nickname(value)
-        return "" if name.startswith("抖音用户（尾号 ") and name.endswith("，昵称待同步）") else name
     try:
         rows=db.execute("""SELECT peer_uid,peer_sec_uid,peer_nickname FROM dmconversation
             WHERE platform='douyin' AND account_id=? AND conv_id=? LIMIT 2""",(account,conv)).fetchall()
         if len(rows)>1 or (rows and rows[0][0] and str(rows[0][0])!=peer):
             return pending,"conflict",peer,sec
-        if rows and str(rows[0][0] or "")==peer:
-            sec=rows[0][1] or ""
-            direct=profile_name(rows[0][2])
-            if direct:
-                return direct,"conversation",peer,sec
+        # A partially populated current row still constrains any borrowed name.
+        # Its own label needs a confirmed numeric UID. A nonempty secure ID alone
+        # cannot establish which of the two conversation participants it names.
+        sec=(rows[0][1] or "") if rows else ""
+        direct=douyin_profile_name(rows[0][2]) if rows and str(rows[0][0] or "")==peer else ""
+        names=set()
+        secure_bound=False
         for table,field,uid,secure in (("dmconversation","peer_nickname","peer_uid","peer_sec_uid"),
                                        ("followedge","nickname","uid","sec_uid")):
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+            if table=="followedge" and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone():
                 continue
-            names={profile_name(r[0]) for r in db.execute(f"""SELECT {field} FROM {table}
-                WHERE platform='douyin' AND account_id=? AND {uid}=?
-                AND (?='' OR COALESCE({secure},'')='' OR {secure}=?)""",(account,peer,sec,sec))}-{""}
-            if len(names)>1:
-                return pending,"conflict",peer,sec
-            if names:
-                return names.pop(),"linked",peer,sec
-        if sec:
-            names={profile_name(r[0]) for r in db.execute("""SELECT c.user_nickname FROM commentrecord c
+            for label,observed_sec in db.execute(f"""SELECT DISTINCT {field},{secure} FROM {table}
+                    WHERE platform='douyin' AND account_id=? AND {uid}=?""",(account,peer)):
+                if observed_sec:
+                    if sec and observed_sec!=sec:
+                        return pending,"conflict",peer,sec
+                    sec=observed_sec
+                    secure_bound=True
+                if name:=douyin_profile_name(label):
+                    names.add(name)
+        if direct:
+            return direct,"conversation",peer,sec
+        if len(names)>1:
+            return pending,"conflict",peer,sec
+        if names:
+            return names.pop(),"linked",peer,sec
+        if sec and secure_bound:
+            names={douyin_profile_name(r[0]) for r in db.execute("""SELECT c.user_nickname FROM commentrecord c
                 JOIN accountwork w ON w.platform=c.platform AND w.item_id=c.aweme_id
                 WHERE c.platform='douyin' AND c.watch_id=0 AND w.account_id=? AND c.user_sec_uid=?
                 AND NOT EXISTS (SELECT 1 FROM accountwork a WHERE a.platform=w.platform AND a.item_id=w.item_id
@@ -128,7 +135,8 @@ def _conversation_customer(db,item):
         # Without a participant pair, do not infer a name from other rows.
         matches=db.execute("""SELECT peer_nickname FROM dmconversation WHERE platform=?
             AND account_id=? AND conv_id=? LIMIT 2""",(platform,account,conv)).fetchall()
-        name=clean_nickname(matches[0][0]) if len(matches)==1 else ""
+        from .douyin_realtime_patch import douyin_profile_name
+        name=douyin_profile_name(matches[0][0]) if len(matches)==1 else ""
         return (name,"conversation","","") if name else ("未知客户","missing","","")
 
     row=db.execute("""SELECT peer_nickname FROM dmconversation WHERE platform=?

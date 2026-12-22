@@ -322,7 +322,7 @@ def main():
                                                        datetime.now(timezone.utc).timestamp(),service.logger)
                         page.evaluate("loadAccountSyncRuns()")
                     assert ack.value.json()=={"recorded":True}
-                    expect(button.locator("..").locator(".sync-inline")).to_contain_text("完成")
+                    expect(button.locator("xpath=ancestor::td[1]").locator(".sync-inline")).to_contain_text("完成")
                     assert service.account_sync.public()["runs"][0]["ui_ack_ms"] is not None
                     submit.assert_called_once()
                 page.locator('.nav-button[data-tab="work-list"]').click()

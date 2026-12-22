@@ -619,6 +619,55 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
             await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999")})
             client.fetch_im_user_profiles.assert_not_awaited()
 
+            # Exercise both session reads against an existing SQLite row, then
+            # reopen the database to verify what the guarded lookup committed.
+            import sqlite3
+            from contextlib import closing
+            pending="抖音用户（尾号 6789，昵称待同步）"
+            session.get.side_effect=None
+            session.get.return_value=acc
+            cases=(
+                ("456789",sec,pending,sec,sec,True,"456789",sec,"客户乙"),
+                ("","",pending,sec,sec,True,"456789",sec,"客户乙"),
+                ("","","无凭据旧名",sec,sec,True,"456789",sec,"客户乙"),
+                ("",sec,"有凭据旧名",sec,sec,True,"456789",sec,"有凭据旧名"),
+                ("456789",sec,"已核实",sec,sec,False,"456789",sec,"已核实"),
+                ("999999",sec,pending,sec,sec,False,"999999",sec,pending),
+                ("","MS4wOther",pending,sec,sec,False,"","MS4wOther",pending),
+                ("",sec,pending,"","MS4wOther",True,"",sec,pending),
+                ("",sec,pending,"",sec,True,"456789",sec,"客户乙"),
+            )
+            for old_uid,old_sec,old_name,sender_sec,returned_sec,reads,end_uid,end_sec,end_name in cases:
+                with self.subTest(old_uid=old_uid,old_sec=old_sec,old_name=old_name,sender_sec=sender_sec,
+                                  returned_sec=returned_sec),tempfile.TemporaryDirectory() as tmp:
+                    source=Path(tmp)/"source.db"
+                    with closing(sqlite3.connect(source)) as db,db:
+                        db.execute("CREATE TABLE dmconversation(peer_uid TEXT,peer_sec_uid TEXT,peer_nickname TEXT)")
+                        db.execute("INSERT INTO dmconversation VALUES(?,?,?)",(old_uid,old_sec,old_name))
+                    def existing():
+                        with closing(sqlite3.connect(source)) as db:
+                            db.row_factory=sqlite3.Row
+                            return SimpleNamespace(**dict(db.execute("SELECT * FROM dmconversation").fetchone()))
+                    staged=[]
+                    def commit():
+                        with closing(sqlite3.connect(source)) as db,db:
+                            for item in staged:
+                                db.execute("UPDATE dmconversation SET peer_uid=?,peer_sec_uid=?,peer_nickname=?",
+                                           (item.peer_uid,item.peer_sec_uid,item.peer_nickname))
+                        staged.clear()
+                    session.exec.return_value.one_or_none.side_effect=existing
+                    session.add.side_effect=staged.append
+                    session.commit.side_effect=commit
+                    client.fetch_im_user_profiles=AsyncMock(return_value={
+                        sec:dict(sec_uid=returned_sec,nickname="客户乙")})
+                    client.fetch_dm_conversations=AsyncMock(return_value=[dict(row,peer_sec_uid=returned_sec,peer_nickname="客户乙")])
+                    state={}
+                    await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sender_sec,"999")})
+                    self.assertEqual(client.fetch_im_user_profiles.await_count,int(reads and bool(sender_sec)))
+                    self.assertEqual(client.fetch_dm_conversations.await_count,int(reads and not sender_sec))
+                    after=existing()
+                    self.assertEqual((after.peer_uid,after.peer_sec_uid,after.peer_nickname),(end_uid,end_sec,end_name))
+
     def test_contact_trace_rejects_unrelated_or_unbounded_fields(self):
         from mediahub.douyin_realtime_patch import relay_contact_trace
         valid={"account_id":1,"nickname_trace":"ab12ab12ab12ab12","nickname_read_ms":123}
