@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -30,9 +30,14 @@ def installed(root, path):
     for before, after in all_edits(path)[:-len(EDITS[path])]:
         assert old.count(before.encode()) == 1
         old = old.replace(before.encode(), after.encode(), 1)
+    final=PROFILE_ID_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
+    previous=old
+    for before,after in EDITS[path][:-len(final)]:
+        previous=previous.replace(before.encode(),after.encode(),1)
+    assert transform(path,previous)==(new.replace(b"\r\n",b"\n"),"applied")
     if path=="app/browser/ks_fetcher.py":
         released=old
-        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY)]:
+        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY+PROFILE_ID_EDITS)]:
             released=released.replace(before.encode(),after.encode(),1)
         assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
         for before,after in PROFILE_RECOVERY:
@@ -189,6 +194,19 @@ def verify(root):
     asyncio.run(run([rest109],manager=[cp_profile,cp_good,(cp_list,403,{})],expected="ks_feed_forbidden"))
     asyncio.run(run([rest109],manager=[cp_good,("/rest/cp/user/info",200,{"data":{"eid":"3xother"}})],
                     expected="ks_manager_owner"))
+    # A stored 3x profile ID and a numeric-only creator response are not
+    # comparable until the signed-in page provides an exact identity pair.
+    number=("/rest/cp/user/info",200,{"result":1,"data":{"userId":"123"}})
+    web_self=("/rest/v/profile/get",200,{"result":1,"userId":"123","eid":uid})
+    assert asyncio.run(run([web_self,rest109],incoming=uid,manager=[number,cp_good]))[-1].endswith("/article/manage/video")
+    asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good,cp_profile]))
+    asyncio.run(run([rest109],incoming=uid,manager=[cp_good,
+        ("/rest/cp/account/userInfo",200,{"data":{"userProfile":{"profile":{"encryptedUserId":uid}}}})]))
+    other_self=("/rest/v/profile/get",200,{"result":1,"userId":"123","eid":"3xother"})
+    assert asyncio.run(run([other_self,rest109],incoming=uid,manager=[cp_good,number],
+                           expected="ks_manager_owner"))==[host+"/profile/"+uid]
+    asyncio.run(run([web_self,rest109],incoming=uid,manager=[cp_good,("/rest/cp/user/info",200,
+                    {"data":{"userId":999}})],expected="ks_manager_owner"))
     for msg,expected in (("需登录","logged_out"),("安全验证","ks_feed_forbidden"),("频繁","rate_limit")):
         refused=(*rest109[:2],{"result":109,"message":msg})
         assert asyncio.run(run([refused],manager=[cp_good,cp_profile],expected=expected))==[host+"/profile/"+uid]

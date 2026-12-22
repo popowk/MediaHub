@@ -226,8 +226,9 @@ async def open_scoped_entry_when_ready(page, target, click, probe=None):
 
 MANAGEMENT_PATH="/platform/interaction/comment"
 MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
-WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id]'
-WORK_OPTION_MATCH=r"""(nodes,target)=>{
+WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id], [role="listbox"] li[data-row-key], [role="listbox"] li[data-rowkey]'
+WORK_OPTION_MATCH=r"""(nodes,accepted)=>{
+    const allowed=new Set(accepted);
     const hasHeading = node => {
         // Playwright locators pierce open shadow roots, document.querySelectorAll does not.
         for(let root=node.getRootNode();root;root=root.host?.getRootNode()){
@@ -236,7 +237,7 @@ WORK_OPTION_MATCH=r"""(nodes,target)=>{
         }
         return false;
     };
-    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid'];
+    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid','data-row-key','data-rowkey'];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
@@ -247,7 +248,7 @@ WORK_OPTION_MATCH=r"""(nodes,target)=>{
         const nested=n.querySelectorAll(attrs.map(a=>'['+a+']').join(','));
         if(nested.length>16 || n.querySelector('[role=option]'))continue;
         const ids=new Set([n,...nested].flatMap(el=>attrs.map(a=>el.getAttribute(a))).filter(Boolean));
-        if(ids.size!==1 || !ids.has(target))continue;
+        if(!ids.size || ![...ids].every(id=>allowed.has(id)))continue;
         hits.push(i);
     }
     return hits;
@@ -315,7 +316,7 @@ async def _management_matches(page,target,probe=None):
         remaining-=await loc.count()
         if remaining<0:
             return None
-        indexes=await loc.evaluate_all(WORK_OPTION_MATCH,target)
+        indexes=await loc.evaluate_all(WORK_OPTION_MATCH,[target]+(probe.entry_aliases() if probe else []))
         matches.extend((frame,i) for i in indexes)
     # Capture only counts from a complete scan of the expected route. A changed
     # page, untrusted frame or interrupted scan isn't evidence of zero options.
@@ -328,6 +329,9 @@ async def open_management_work(page,target,click,probe=None):
     if not scalar(target) or not on_management_page(page.url):
         return "missing"
     try:
+        if probe and (probe.object_id!=target or probe.hard_error or probe.verified):
+            return "changed"
+        accepted=[target]+(probe.entry_aliases() if probe else [])
         matches=await _management_matches(page,target,probe)
         if matches is None:
             return "scan_incomplete"
@@ -336,9 +340,10 @@ async def open_management_work(page,target,click,probe=None):
         frame,index=matches[0]
         candidate=frame.locator(WORK_OPTION_SELECTOR).nth(index)
         # Recheck all frames; a second matching frame is also ambiguous.
-        if (await _management_matches(page,target)!=matches or
+        if (await _management_matches(page,target,probe)!=matches or
             not await candidate.is_visible() or
-            await candidate.evaluate("(node,target)=>("+WORK_OPTION_MATCH+")([node],target)",target)!=[0] or
+            await candidate.evaluate("(node,target)=>("+WORK_OPTION_MATCH+")([node],target)",accepted)!=[0] or
+            (probe and (probe.verified or probe.hard_error or [target]+probe.entry_aliases()!=accepted)) or
             not on_management_page(page.url) or not await _trusted_frame(page,frame)):
             return "changed"
     except Exception:
@@ -393,7 +398,7 @@ class CommentCapture:
         # Use ONLY the already-budgeted management-page scrolls. Stop on
         # ambiguity, a failed click, changed scope, or any verified response.
         if (self.management_rescans>=2 or self.hard_error or self.verified or
-                (self.entry_status=="unscoped" and not (self.preview() or self.entry_aliases())) or
+                (self.entry_status=="unscoped" and not (self.preview() or self.entry_aliases() or self.option_peak)) or
                 self.entry_status not in ("no_control","missing","identity_mismatch","unscoped") or
                 not on_management_page(page.url)):
             return False

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from .ks_work_feed import ID_RE, ProfileFeed
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
-_OWNER_KEYS = ("eid","encryptedUserId","authorId","author_id","userId","user_id","ownerId")
+_OWNER_KEYS = ("eid","encryptedUserId","encrypted_user_id","authorId","author_id","userId","userIdStr","user_id","ownerId","principalId")
 _LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
 _NUM = re.compile(r"[0-9]{1,18}\Z")
 
@@ -29,7 +29,7 @@ def _kind(url):
         return ""
     if re.search(r"/(recommend|search|draft|comment|fans|favorite|music|template|ad)(/|$)",path):
         return ""
-    if re.search(r"/(user|account|creator|profile)/(info|profile|current|base|self|get)$",path):
+    if re.search(r"/(?:(?:user|account|creator|profile|personal)/(?:info|profile|current|base|self|get|userinfo)|userinfo|currentuser)$",path):
         return "profile"
     if (re.search(r"/(works?|photos?|videos?|article|publish)(/|$)",path)
             and re.search(r"(list|manage|published|/page|/query|/feed)",path)):
@@ -46,15 +46,37 @@ def _ids(row):
     return out
 
 
-def _work(row):
+def _owner_groups(envelope):
+    # Bind aliases only when the same owner object exposes both. Do not
+    # combine identifiers from siblings, arbitrary nested rows or counters.
+    for node in envelope:
+        yield _ids(node)
+        for key in ("profile","userInfo","user","creatorInfo","owner","userProfile","accountInfo"):
+            child=node.get(key)
+            if isinstance(child,dict):
+                yield _ids(child)
+                if isinstance(child.get("profile"),dict):
+                    yield _ids(child["profile"])
+
+
+def _work(row,existing=()):
     photo=next((row[k] for k in ("photo","photoInfo","videoInfo","workInfo") if isinstance(row.get(k),dict)),row)
-    ident=next((str(photo[k]) for k in ("encryptedPhotoId","photoIdStr","photoId","photo_id","id")
-                if type(photo.get(k)) in (str,int) and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(photo[k]))),"")
-    if not ident or ident=="0" or not any(k in photo for k in ("caption","title","photoCaption","createTime","timestamp","publishTime","coverUrl")):
+    # Video metadata and the public ID can sit on different levels. A
+    # numeric internal ID must not duplicate an existing public work.
+    nodes=(row,) if photo is row else (photo,row)
+    identifiers=[str(n[k]) for k in ("encryptedPhotoId","photoEid","photoIdStr","photoId","photo_id","id")
+                 for n in nodes if (k!="id" or n is photo) and type(n.get(k)) in (str,int)
+                 and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k])) and str(n[k])!="0"]
+    known=set(identifiers).intersection(existing)
+    if not identifiers or len(known)>1:
+        return None
+    ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
+    if not any(k in n for n in nodes for k in ("caption","title","photoCaption","createTime","timestamp",
+                                              "publishTime","photoCreateTime","coverUrl","photoCoverUrl","viewCount","playCount","photoViewCount")):
         return None
     work={"item_id":ident}
     for field,aliases in (("desc",("caption","photoCaption","title")),("cover_url",("coverUrl","photoCoverUrl","cover_url"))):
-        val=next((photo[k] for k in aliases if isinstance(photo.get(k),str) and photo[k].strip()),"")
+        val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
         if field=="desc" and val:
             work[field]=val.strip()[:2000]
         elif field=="cover_url" and val.startswith("https://") and len(val)<=2048:
@@ -98,6 +120,9 @@ class ManagerFeed:
             self.expected.add(original)
         self.existing=set()
         self.verified=False
+        self.pending=set()
+        self.row_mismatch=False
+        self.unlinked=False
         self.error=""
         self.batches=[]
 
@@ -112,18 +137,20 @@ class ManagerFeed:
             failure.reject_business("rest",envelope)
             self.error=failure.stop_reason or "ks_manager_rejected"
             return
-        owners=set()
-        for node in envelope:
-            owners.update(_ids(node))
-            for k in ("profile","userInfo","user","creatorInfo","owner"):
-                if isinstance(node.get(k),dict):
-                    owners.update(_ids(node[k]))
-        if owners:
-            if not self.match(owners):
+        # A numeric-only response can precede the profile pairing. Preserve
+        # it until the rest of this account's responses have been processed.
+        for owners in sorted(_owner_groups(envelope),key=len,reverse=True):
+            if not owners:
+                continue
+            if self.conflicts(owners|self.pending):
                 self.error="ks_manager_owner"
                 return
-            self.verified=True
-            self.expected.update(owners)
+            if self.match(owners):
+                self.expected.update(owners)
+                self.pending.difference_update(owners)
+                self.verified=True
+            else:
+                self.pending.update(owners)
         if kind!="list":
             return
         batch=data if isinstance(data,list) else next((n[k] for n in reversed(envelope)
@@ -133,11 +160,16 @@ class ManagerFeed:
             return
         self.batches.append(batch)
 
+    def conflicts(self,ids):
+        return any(len({x for x in self.expected|ids if x.isdecimal()==numeric})>1 for numeric in (True,False))
+
     def match(self,ids):
-        return bool(self.expected & ids) and all(
-            len({x for x in self.expected|ids if x.isdecimal()==numeric})<=1 for numeric in (True,False))
+        return bool(self.expected & ids) and not self.conflicts(ids)
 
     def works(self):
+        if self.error or self.pending:
+            return []
+        self.row_mismatch=self.unlinked=False
         out={}
         for batch in self.batches:
             for row in batch:
@@ -151,11 +183,40 @@ class ManagerFeed:
                         if key=="author":
                             owners.update(_ids({"userId":obj.get("id")}))
                 if owners and not self.match(owners):
+                    if self.conflicts(owners):
+                        self.row_mismatch=True
+                    else:
+                        self.unlinked=True
                     continue
-                work=_work(row)
+                work=_work(row,self.existing)
                 if work and (owners or self.verified or work["item_id"] in self.existing):
                     out.setdefault(work["item_id"],work)
         return list(out.values())
+
+
+async def _confirm_profile(mgr,identity,feed):
+    """Use the pinned creator's own profile once if its manager omitted the ID."""
+    # The upstream normalizer discards numeric IDs. Observe only its
+    # selected official self response, before normalization, in this call.
+    def check_profile(url,body):
+        if _kind(url)=="profile":
+            feed.consume("profile",body)
+    try:
+        from app.browser.ks_fetcher import fetch_ks_creator_profile
+        raw,error=await fetch_ks_creator_profile(mgr,identity,block_media=True,profile_check=check_profile)
+    except Exception:
+        feed.error="ks_manager_route"
+        return
+    if error:
+        if error.startswith("logged_out"):
+            feed.error="ks_manager_login"
+        elif error.startswith(("verification_required","risk_","rate_limit")):
+            feed.error="ks_feed_forbidden"
+        elif feed.verified:
+            feed.error="ks_manager_unidentified"
+        return
+    if isinstance(raw,dict):
+        feed.consume("profile",raw)
 
 
 async def read_creator_works(mgr,identity,uid,original):
@@ -179,7 +240,7 @@ async def read_creator_works(mgr,identity,uid,original):
         end=loop.time()+6
         while not feed.error and loop.time()<end:
             try:
-                changed=len(feed.batches)>previous and (feed.verified or feed.works())
+                changed=len(feed.batches)>previous and (feed.verified or bool(feed.works()))
                 kind,resp=await asyncio.wait_for(queue.get(),min(.35 if changed else 6,end-loop.time()))
             except asyncio.TimeoutError:
                 break
@@ -210,13 +271,27 @@ async def read_creator_works(mgr,identity,uid,original):
         if error:=await check():
             return [],error
         await drain(0)
+        if error:=await check():
+            return [],error
+        if any(feed.batches) and not feed.works() and not feed.row_mismatch and (not feed.verified or feed.pending or feed.unlinked):
+            await _confirm_profile(mgr,identity,feed)
+            # A late account change or platform guard during verification
+            # invalidates all previously collected rows.
+            if not queue.empty():
+                await drain(0)
         before=0
         for index in range(20):
             if error:=await check():
                 return [],error
             works=feed.works()
             if not works:
-                return [],"ks_manager_owner" if any(feed.batches) and not feed.verified else "ks_manager_shape"
+                if feed.row_mismatch:
+                    return [],"ks_manager_owner"
+                if feed.pending or feed.unlinked:
+                    return [],"ks_manager_unlinked"
+                if any(feed.batches):
+                    return [],"ks_manager_rows" if feed.verified else "ks_manager_unidentified"
+                return [],"ks_manager_shape"
             if len(works)<=before or index==19:
                 break
             before=len(works)
