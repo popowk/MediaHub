@@ -8,6 +8,7 @@ import ast
 import asyncio
 import json
 import random
+from unittest.mock import patch
 import re
 from contextlib import nullcontext
 from datetime import datetime
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from mediahub.account_sync import failure_reason, work_failure_code
-from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS
+from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, HUB_ID_EDITS, WEB_SELF_EDITS
 from mediahub.logs import log_issue_summary
 from mediahub.xhs_stats_patch import all_edits, transform
 
@@ -30,14 +31,14 @@ def installed(root, path):
     for before, after in all_edits(path)[:-len(EDITS[path])]:
         assert old.count(before.encode()) == 1
         old = old.replace(before.encode(), after.encode(), 1)
-    final=PROFILE_ID_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
+    final=WEB_SELF_EDITS if path=="app/browser/ks_fetcher.py" else HUB_ID_EDITS
     previous=old
     for before,after in EDITS[path][:-len(final)]:
         previous=previous.replace(before.encode(),after.encode(),1)
     assert transform(path,previous)==(new.replace(b"\r\n",b"\n"),"applied")
     if path=="app/browser/ks_fetcher.py":
         released=old
-        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY+PROFILE_ID_EDITS)]:
+        for before,after in EDITS[path][:-len(PROFILE_SCOPE+PROFILE_RECOVERY+PROFILE_ID_EDITS+WEB_SELF_EDITS)]:
             released=released.replace(before.encode(),after.encode(),1)
         assert transform(path,released)[0]==new.replace(b"\r\n",b"\n")
         for before,after in PROFILE_RECOVERY:
@@ -72,6 +73,11 @@ def verify(root):
               AccountWork=Mock(side_effect=lambda **kwargs: kwargs), select=Mock(),
               thumb_cache=Mock(), account_profiles_service=Mock(), douyin_client_environment=Mock())
     fetcher = installed(root, "app/browser/ks_fetcher.py")
+    # Execute the installed homepage reader; simulate only platform I/O.
+    home=dict(ns,asyncio=asyncio,json=json,_detect_ks_login_prompt=AsyncMock(return_value=False),
+              _read_ks_web_cookies=AsyncMock(return_value=([{"name":"userId","value":"123"},
+                  {"name":"web_st"}],True)),_KS_GQL_JS="",_VISION_PROFILE_QUERY="")
+    load_funcs(home,fetcher,{"fetch_ks_self_profile","_extract_rest_profile","_is_ks_web_auth_cookie","_dig_profile"})
     # Preserve actual browser functions, endpoints and output normalizer.
     for n in ast.parse(fetcher).body:
         if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name):
@@ -90,13 +96,14 @@ def verify(root):
     profile = {"profile":{"user_id":"123", "eid":uid}}
     good = ("/rest/v/profile/feed", 200, {"result":1,"feeds":[], "data":{"feeds":[item]}})
 
-    async def run(events, p=profile, incoming="123", route=None, expected="", snapshot=None, manager=()):
+    async def run(events, p=profile, incoming="123", route=None, expected="", snapshot=None, manager=(), home_profile=None):
         async def submit(account_id, operation, label, read, empty_result):
             assert (account_id,label,empty_result)==(3,"account-works:3",[])
             return await read()
 
         seen=[]; opened=[]
         class FakePage:
+            context=object()
             def on(self, event, callback):
                 assert event=="response"
                 self.callback=callback
@@ -104,7 +111,10 @@ def verify(root):
                 opened.append(url)
                 self.url = host+route if route is not None else url
                 creator=url.startswith("https://cp.kuaishou.com/")
-                for path,status,body,*ops in (manager if creator else events):
+                current=manager if creator else events
+                if url==host+"/new-reco":
+                    current=[("/rest/v/profile/get",200,home_profile)]
+                for path,status,body,*ops in current:
                     response=SimpleNamespace(url=("https://cp.kuaishou.com" if creator else host)+path,status=status,
                         request=SimpleNamespace(resource_type="xhr",method="GET",post_data=json.dumps(
                             (ops[0] if isinstance(ops[0],dict) else {"operationName":ops[0]}) if ops else {})),
@@ -119,12 +129,16 @@ def verify(root):
                 return SimpleNamespace(first=SimpleNamespace(is_visible=AsyncMock(return_value=False)))
             def locator(self,*args):
                 return SimpleNamespace(count=AsyncMock(return_value=0))
+            async def text(self):
+                return ""
             async def evaluate(self,script,user):
+                if self.url==host+"/new-reco":
+                    return {}
                 assert user==uid and "__APOLLO_STATE__" in script
                 return snapshot
             close=AsyncMock()
 
-        mgr=SimpleNamespace(new_page=AsyncMock(return_value=FakePage()),identity_for=Mock())
+        mgr=SimpleNamespace(new_page=AsyncMock(side_effect=lambda *a:FakePage()),identity_for=Mock())
         ns["app_runtime"]=SimpleNamespace(engine=SimpleNamespace(guarded_read_pair=submit,
             _proxy_bad=lambda account:False),browser=mgr,cfg=SimpleNamespace(engine=SimpleNamespace()))
         acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform="kuaishou",
@@ -135,7 +149,9 @@ def verify(root):
         ns["get_session"]=lambda:nullcontext(db)
         ns["fetch_ks_self_profile"]=AsyncMock(return_value=(p,""))
         try:
-            ret=await ns["sync_account_works"](3)
+            reader=SimpleNamespace(fetch_ks_self_profile=home["fetch_ks_self_profile"])
+            with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader} if home_profile else {}):
+                ret=await ns["sync_account_works"](3)
         except HttpError as exc:
             assert exc.status==400 and expected and expected in exc.detail,(exc.detail,expected)
             assert not seen
@@ -197,6 +213,14 @@ def verify(root):
     # A stored 3x profile ID and a numeric-only creator response are not
     # comparable until the signed-in page provides an exact identity pair.
     number=("/rest/cp/user/info",200,{"result":1,"data":{"userId":"123"}})
+    # Main profile tab lacks the self response; manager knows only a number.
+    own={"result":1,"eid":uid,"userName":"fixture"}
+    opened=asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good],home_profile=own))
+    assert opened[-1]==host+"/new-reco" and len(opened)==3
+    numeric_rows=(cp_list,200,{"list":[{"photoId":"work1","authorId":123,"viewCount":73}]})
+    asyncio.run(run([rest109],incoming=uid,manager=[numeric_rows],home_profile=dict(own,userId=123)))
+    asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good],home_profile=dict(own,userId=456),
+                    expected="ks_manager_owner"))
     web_self=("/rest/v/profile/get",200,{"result":1,"userId":"123","eid":uid})
     assert asyncio.run(run([web_self,rest109],incoming=uid,manager=[number,cp_good]))[-1].endswith("/article/manage/video")
     asyncio.run(run([rest109],incoming=uid,manager=[number,cp_good,cp_profile]))

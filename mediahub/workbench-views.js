@@ -1,5 +1,5 @@
 let commentsPending=false,commentsBusy=false,commentsGeneration=0;
-const commentStates={waiting:"待检查",collected:"已收取",deferred:"平台暂缓",uncertain:"结果待确认",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
+const commentStates={waiting:"待检查",collected:"已收取",deferred:"平台暂缓",uncertain:"结果待确认",unverified:"未核实评论，稍后重试",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
 function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
 function commentLink(w){const a=el("a","打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}

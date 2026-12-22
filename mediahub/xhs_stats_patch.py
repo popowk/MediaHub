@@ -517,6 +517,42 @@ PATCHES[_dy_path]=(_dy_hash,_dy_edits+(
             await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)"""),
 ))
 
+# A response event fires when headers arrive. Keep the tab alive for a
+# bounded interval while a matching comment body is still being decoded.
+_dy_hash,_dy_edits=PATCHES[_dy_path]
+PATCHES[_dy_path]=(_dy_hash,_dy_edits+(
+    ('    verified_empty = False\n    comment_failure = ""',
+     '    import asyncio\n    pending_comments = set()\n    verified_empty = False\n    comment_failure = ""'),
+    ("""                data = await resp.json()
+                rows = data.get("comments")
+                code = data.get("status_code")""",
+     """                task = asyncio.current_task()
+                pending_comments.add(task)
+                try:
+                    data = await resp.json()
+                finally:
+                    pending_comments.discard(task)
+                rows = data.get("comments")
+                code = data.get("status_code")"""),
+    ("""        try:
+            await page.close()
+        except Exception:
+            pass
+
+    if meta_out is not None and detail_item is not None:""",
+     """        try:
+            await asyncio.sleep(0)
+            if pending_comments:
+                await asyncio.wait(tuple(pending_comments), timeout=2)
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+    if meta_out is not None and detail_item is not None:"""),
+))
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
@@ -1101,7 +1137,12 @@ def save_xhs_observations(account_id, observations, destination=None):
     except Exception as exc:
         log.warning("XHS metric observation save failed: %s", type(exc).__name__)
         return {"saved_notes":saved,"save_status":"failed"}
-    return {"saved_notes":saved,"save_status":"saved"}
+    result={"saved_notes":saved,"save_status":"saved"}
+    # One snapshot per distinct note, after all batches have committed.
+    reads=[values["reads"] for _,values in observations.values() if "reads" in values]
+    if reads:
+        result.update(saved_reads=len(reads),saved_read_total=sum(reads))
+    return result
 
 
 async def enrich_xhs_work_metrics(items, fetcher, browser, identity, *,

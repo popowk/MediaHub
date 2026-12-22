@@ -9,7 +9,7 @@ import asyncio
 import re
 from urllib.parse import urlsplit
 
-from .ks_work_feed import ID_RE, ProfileFeed
+from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _OWNER_KEYS = ("eid","encryptedUserId","encrypted_user_id","authorId","author_id","userId","userIdStr","user_id","ownerId","principalId")
@@ -194,6 +194,33 @@ class ManagerFeed:
         return list(out.values())
 
 
+async def _confirm_web(mgr,identity,feed,uid):
+    """Pair the signed-in homepage with a *separate* manager owner claim."""
+    evidence=ProfileFeed()
+    try:
+        from app.browser.ks_fetcher import fetch_ks_self_profile
+        raw,error=await fetch_ks_self_profile(mgr,identity,block_media=True,self_check=(evidence,uid))
+    except Exception:
+        return
+    if error:
+        if error.startswith(("logged_out","verification_required","risk_","rate_limit")):
+            feed.error="ks_feed_forbidden"
+        return
+    public=self_web_id(raw)
+    if evidence.profile_conflict or len(evidence.account_numbers)>1 or (public and public!=uid):
+        feed.error="ks_manager_owner"
+        return
+    if not evidence.self_seen or public!=uid or not evidence.account_numbers:
+        return
+    if feed.conflicts(evidence.account_numbers|feed.pending):
+        feed.error="ks_manager_owner"
+        return
+    feed.expected.update(evidence.account_numbers)
+    if feed.pending & evidence.account_numbers:
+        feed.pending.difference_update(evidence.account_numbers)
+        feed.verified=True
+
+
 async def _confirm_profile(mgr,identity,feed):
     """Use the pinned creator's own profile once if its manager omitted the ID."""
     # The upstream normalizer discards numeric IDs. Observe only its
@@ -240,8 +267,10 @@ async def read_creator_works(mgr,identity,uid,original):
         end=loop.time()+6
         while not feed.error and loop.time()<end:
             try:
-                changed=len(feed.batches)>previous and (feed.verified or bool(feed.works()))
-                kind,resp=await asyncio.wait_for(queue.get(),min(.35 if changed else 6,end-loop.time()))
+                wait=6
+                if len(feed.batches)>previous:
+                    wait=.35 if feed.verified or feed.works() else 1.5
+                kind,resp=await asyncio.wait_for(queue.get(),min(wait,end-loop.time()))
             except asyncio.TimeoutError:
                 break
             try:
@@ -273,21 +302,38 @@ async def read_creator_works(mgr,identity,uid,original):
         await drain(0)
         if error:=await check():
             return [],error
-        if any(feed.batches) and not feed.works() and not feed.row_mismatch and (not feed.verified or feed.pending or feed.unlinked):
-            await _confirm_profile(mgr,identity,feed)
-            # A late account change or platform guard during verification
-            # invalidates all previously collected rows.
-            if not queue.empty():
-                await drain(0)
+        checked_web=False
+        checked_creator=False
         before=0
         for index in range(20):
             if error:=await check():
                 return [],error
             works=feed.works()
+            # Try at most one fresh self read per site per sync, including
+            # when numeric author IDs first appear on a later page.
+            if any(feed.batches) and not feed.row_mismatch:
+                if not checked_web and (feed.pending or feed.unlinked):
+                    checked_web=True
+                    await _confirm_web(mgr,identity,feed,uid)
+                    if not queue.empty():
+                        await drain(0)
+                    if error:=await check():
+                        return [],error
+                    works=feed.works()
+                if not checked_creator and (feed.pending or feed.unlinked or (not works and not feed.verified)):
+                    checked_creator=True
+                    await _confirm_profile(mgr,identity,feed)
+                    if not queue.empty():
+                        await drain(0)
+                    if error:=await check():
+                        return [],error
+                    works=feed.works()
             if not works:
                 if feed.row_mismatch:
                     return [],"ks_manager_owner"
-                if feed.pending or feed.unlinked:
+                if feed.unlinked and not feed.pending:
+                    return [],"ks_manager_row_unlinked"
+                if feed.pending:
                     return [],"ks_manager_unlinked"
                 if any(feed.batches):
                     return [],"ks_manager_rows" if feed.verified else "ks_manager_unidentified"

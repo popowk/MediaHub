@@ -147,6 +147,19 @@ def main(root):
     assert asyncio.run(read_comments(empty,status=429))[1].startswith("risk_http:")
     good=dict(cid="c",aweme_id="123")
     assert asyncio.run(read_comments(dict(empty,comments=[good,dict(cid="b",aweme_id="456")])))==([good],"")
+    async def delayed_comments():
+        page=Mock(close=AsyncMock())
+        async def decode():
+            await asyncio.sleep(.025)
+            assert not page.close.called
+            return dict(status_code=0,comments=[good])
+        async def goto(*args,**kwargs):
+            response=Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id=123",
+                          status=200,json=decode)
+            asyncio.create_task(page.on.call_args.args[1](response))
+        page.goto=goto
+        return await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set(),max_scrolls=0)
+    assert asyncio.run(delayed_comments())==([good],"")
     async def lazy_comments(route):
         page=Mock(close=AsyncMock())
         panel=page.locator.return_value.first

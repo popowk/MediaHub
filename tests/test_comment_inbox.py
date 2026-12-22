@@ -528,6 +528,26 @@ class CommentInboxTests(unittest.TestCase):
         self.assertNotEqual(restored.next_work(self.source,10001)["account_id"],3)
         self.assertEqual(restored.next_work(self.source,10901)["work_id"],9)
 
+    def test_isolated_work_failure_does_not_block_unrelated_works(self):
+        from urllib.error import HTTPError
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO accountwork VALUES(9,'shipinhao',3,'other','新作品',10,9999)")
+        for work,now,expected in [(3,10000,10300),(9,10301,11201),(1,10305,10605)]:
+            error=HTTPError("http://127.0.0.1",400,"failed",{},None)
+            error.creatorhub_route=f"POST /api/account-works/{work}/comments/sync"
+            error.creatorhub_reason=("抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"
+                                      if work==1 else "视频号评论按钮缺少明确作品标识")
+            with patch("mediahub.comment_inbox.time.time",return_value=now),patch(
+                    "mediahub.comment_inbox.catalog.call",side_effect=error),self.assertRaises(HTTPError):
+                self.inbox.sync(self.wb,work)
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=?",
+                                             (1 if work==1 else 3,)).fetchone()[0],expected)
+                self.assertIn((now+3600,None,"unverified"),list(db.execute(
+                    "SELECT due,seen_count,state FROM comment_inbox_scan")))
+            if work==3:
+                self.assertEqual(CommentInbox(self.path).next_work(self.source,10301)["work_id"],9)
+
     def test_comment_error_reason_is_allowlisted_and_route_scoped(self):
         from io import BytesIO
         from urllib.error import HTTPError

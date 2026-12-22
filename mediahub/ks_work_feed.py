@@ -24,6 +24,7 @@ ERRORS={
     "ks_manager_route":"快手创作者中心的作品管理页未能正常打开",
     "ks_manager_rejected":"快手创作者中心未允许读取作品列表，请检查该账号的登录和授权",
     "ks_manager_unlinked":"快手只返回数字账号 ID，未能与当前主页匹配，请在 CreatorHub 刷新该账号资料",
+    "ks_manager_row_unlinked":"快手作品作者编号未与本人主页匹配，请核对快手主站和创作者中心的登录账号",
     "ks_manager_unidentified":"快手作品列表缺少可核对的账号和历史作品编号，请检查创作者中心登录账号",
     "ks_manager_rows":"快手作品列表已返回，未匹配到本人作品编号或统计字段",
     "ks_manager_owner":"无法核对快手创作者中心的作品归属，请确认主站与创作者中心为同一账号",
@@ -56,20 +57,25 @@ class ProfileFeed:
         self.business_error=""
         self.account_numbers=set()
         self.profile_conflict=False
+        self.self_seen=False
 
-    async def observe_self(self,resp,uid):
+    async def observe_self(self,resp,uid,payload=None):
         # The signed-in page already receives profile/get. Keep only the
         # numeric ID paired with this exact public ID for this sync.
         try:
-            if resp.status!=200 or resp.request.resource_type not in ("xhr","fetch"):
+            if self.kind(resp.url)!="self" or resp.status!=200 or resp.request.resource_type not in ("xhr","fetch"):
                 return
             if any(k.lower() in ("userid","user_id","eid","encrypteduserid") for k,v in
                    parse_qsl(urlsplit(resp.url).query,max_num_fields=50)):
                 return
-            body=await resp.json()
+            body=await resp.json() if payload is None else payload
             if not isinstance(body,dict) or body.get("result") not in (1,"1") or body.get("success") is False:
                 return
-            for node in (body,body.get("data"),body.get("profile")):
+            if body.get("code") not in (None,0,"0",200,"200") or body.get("errors"):
+                return
+            data=body.get("data")
+            for node in (body,data,body.get("profile"),body.get("userProfile"),
+                         data.get("profile") if isinstance(data,dict) else None):
                 if not isinstance(node,dict):
                     continue
                 public={str(node.get(k)) for k in ("eid","encryptedUserId","user_id")
@@ -79,10 +85,22 @@ class ProfileFeed:
                 if public!={uid}:
                     self.profile_conflict=True
                     return
+                self.self_seen=True
                 self.account_numbers.update(str(node[k]) for k in ("userId","user_id","userIdStr")
                                             if re.fullmatch(r"[1-9][0-9]{0,19}",str(node.get(k))))
         except Exception:
             return
+
+    def confirm_web_number(self,before,after):
+        # Only the active main site's stable userId is an account number.
+        # Names, display IDs and creator-only session IDs are not evidence.
+        if not self.self_seen:
+            return
+        first,last=set(before),set(after)
+        if first and last and (first!=last or len(first)>1):
+            self.profile_conflict=True
+        elif len(first)==1 and first==last and re.fullmatch(r"[1-9][0-9]{0,19}",next(iter(first))):
+            self.account_numbers.update(first)
 
     def mark(self,code):
         # A rejected response is never reclassified as an empty list. A list
@@ -365,3 +383,26 @@ HUB_ID_EDITS=(
                 return await read_creator_works(mgr, identity, uid, next(iter(ids),original_uid))"""),
 )
 EDITS["app/browser/hub_works.py"]+=HUB_ID_EDITS
+
+
+# The profile page need not load the signed-in user's own profile. If
+# account IDs remain unresolved, retain evidence from the normal home
+# reader before upstream normalizes away the numeric userId.
+WEB_SELF_EDITS=(
+    ('async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,\n                                timeout_ms: int = 15000, block_media: bool = False',
+     'async def fetch_ks_self_profile(mgr: BrowserManager, identity: Identity,\n                                timeout_ms: int = 15000, block_media: bool = False, *, self_check=None'),
+    ('            up, keys = _extract_rest_profile(payload or {})',
+     """            if self_check is not None and isinstance(payload, dict):
+                evidence, expected_uid = self_check
+                await evidence.observe_self(resp, expected_uid, payload)
+            up, keys = _extract_rest_profile(payload or {})"""),
+    ('        if has_login_btn is True:\n            # uid/passToken',
+     """        if (self_check is not None and has_login_btn is False and has_web_auth
+                and cookies_checked_after and any(_is_ks_web_auth_cookie(c.get("name", "")) for c in web_cks0)):
+            self_check[0].confirm_web_number(
+                [str(c.get("value") or "") for c in web_cks0 if c.get("name")=="userId"],
+                [str(c.get("value") or "") for c in web_cks_after if c.get("name")=="userId"])
+        if has_login_btn is True:
+            # uid/passToken"""),
+)
+EDITS["app/browser/ks_fetcher.py"]+=WEB_SELF_EDITS
