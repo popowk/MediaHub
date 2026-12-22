@@ -147,6 +147,20 @@ def main(root):
     assert asyncio.run(read_comments(empty,status=429))[1].startswith("risk_http:")
     good=dict(cid="c",aweme_id="123")
     assert asyncio.run(read_comments(dict(empty,comments=[good,dict(cid="b",aweme_id="456")])))==([good],"")
+    async def lazy_comments(route):
+        page=Mock(close=AsyncMock())
+        panel=page.locator.return_value.first
+        panel.wait_for=AsyncMock()
+        async def reveal(**kwargs):
+            await page.on.call_args.args[1](Mock(url="https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id=123",
+                                                  status=200,json=AsyncMock(return_value=dict(status_code=0,comments=[good]))))
+        panel.scroll_into_view_if_needed=AsyncMock(side_effect=reveal)
+        page.goto=AsyncMock()
+        page.url=route
+        return await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set())
+    assert asyncio.run(lazy_comments("https://www.douyin.com/video/123"))==([good],"")
+    for url in ("https://www.douyin.com/video/456","https://other.invalid/video/123"):
+        assert asyncio.run(lazy_comments(url))[1]
     work_sync=transform("app/engine/work_sync.py",(root/"app/engine/work_sync.py").read_bytes())[0]
     tree=ast.parse(work_sync)
     method=next(n for n in ast.walk(tree) if isinstance(n,ast.AsyncFunctionDef) and n.name=="_sync_work_comments_locked")

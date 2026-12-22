@@ -261,5 +261,12 @@ async def check_entry():
         with patch("mediahub.channels_comment_patch.asyncio", SimpleNamespace(sleep=late_identity)):
             assert await open_scoped_entry_when_ready(page,"A",click,probe)=="opened"
             assert clicked[-1]=="hydrating"
+        await page.goto(MANAGEMENT_ROUTE)
+        await page.set_content('<h2>评论管理</h2><ul role="listbox"><li data-row-key="E" id="alias-option">视频</li></ul>')
+        assert await open_management_work(page,"A",click)=="no_control"
+        assert await open_management_work(page,"A",click,probe)=="opened"
+        assert clicked[-1]=="alias-option"
+        await page.locator("li").evaluate("e=>e.dataset.objectId='B'")
+        assert await open_management_work(page,"A",click,probe)=="no_control"
         await browser.close()
 asyncio.run(check_entry())

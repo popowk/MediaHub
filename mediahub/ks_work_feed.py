@@ -23,6 +23,9 @@ ERRORS={
     "ks_manager_login":"快手主站未返回作品，请在 CreatorHub 重新登录该账号的快手创作者中心",
     "ks_manager_route":"快手创作者中心的作品管理页未能正常打开",
     "ks_manager_rejected":"快手创作者中心未允许读取作品列表，请检查该账号的登录和授权",
+    "ks_manager_unlinked":"快手只返回数字账号 ID，未能与当前主页匹配，请在 CreatorHub 刷新该账号资料",
+    "ks_manager_unidentified":"快手作品列表缺少可核对的账号和历史作品编号，请检查创作者中心登录账号",
+    "ks_manager_rows":"快手作品列表已返回，未匹配到本人作品编号或统计字段",
     "ks_manager_owner":"无法核对快手创作者中心的作品归属，请确认主站与创作者中心为同一账号",
     "ks_manager_shape":"快手创作者中心未返回可识别的作品列表，已保留原作品",
     "ks_feed_server":"快手作品列表服务异常，本轮已停止翻页",
@@ -51,6 +54,35 @@ class ProfileFeed:
         self.stop_reason=""
         self.interrupted=False
         self.business_error=""
+        self.account_numbers=set()
+        self.profile_conflict=False
+
+    async def observe_self(self,resp,uid):
+        # The signed-in page already receives profile/get. Keep only the
+        # numeric ID paired with this exact public ID for this sync.
+        try:
+            if resp.status!=200 or resp.request.resource_type not in ("xhr","fetch"):
+                return
+            if any(k.lower() in ("userid","user_id","eid","encrypteduserid") for k,v in
+                   parse_qsl(urlsplit(resp.url).query,max_num_fields=50)):
+                return
+            body=await resp.json()
+            if not isinstance(body,dict) or body.get("result") not in (1,"1") or body.get("success") is False:
+                return
+            for node in (body,body.get("data"),body.get("profile")):
+                if not isinstance(node,dict):
+                    continue
+                public={str(node.get(k)) for k in ("eid","encryptedUserId","user_id")
+                        if ID_RE.fullmatch(str(node.get(k)))}
+                if not public:
+                    continue
+                if public!={uid}:
+                    self.profile_conflict=True
+                    return
+                self.account_numbers.update(str(node[k]) for k in ("userId","user_id","userIdStr")
+                                            if re.fullmatch(r"[1-9][0-9]{0,19}",str(node.get(k))))
+        except Exception:
+            return
 
     def mark(self,code):
         # A rejected response is never reclassified as an empty list. A list
@@ -146,7 +178,7 @@ class ProfileFeed:
         try:
             u=urlsplit(url)
             if u.scheme=="https" and u.netloc=="www.kuaishou.com":
-                return {"/graphql":"graphql","/rest/v/profile/feed":"rest"}.get(u.path.rstrip("/"),"")
+                return {"/graphql":"graphql","/rest/v/profile/feed":"rest","/rest/v/profile/get":"self"}.get(u.path.rstrip("/"),"")
         except (TypeError,ValueError):pass
         return ""
 
@@ -304,3 +336,32 @@ EDITS["app/browser/hub_works.py"]+=(
                 return await read_creator_works(mgr, identity, uid, original_uid)
             norm = _norm_ks_work"""),
 )
+
+
+# Append rather than rewriting the installed 737 stages. The original blobs
+# are still validated on every upgrade, including Windows line endings.
+PROFILE_ID_EDITS=(
+    ('async def fetch_ks_creator_profile(mgr: BrowserManager, identity: Identity,\n                                   timeout_ms: int = 15000, block_media: bool = False',
+     'async def fetch_ks_creator_profile(mgr: BrowserManager, identity: Identity,\n                                   timeout_ms: int = 15000, block_media: bool = False, *, profile_check=None'),
+    ('                norm = _normalize_ks_creator_profile(cand)',
+     '                if profile_check is not None and resp.status == 200:\n                    profile_check(url, payload)\n                norm = _normalize_ks_creator_profile(cand)'),
+    ('        kind = own_evidence.kind(resp.url) if own_evidence is not None else None',
+     """        kind = own_evidence.kind(resp.url) if own_evidence is not None else None
+        if kind=="self":
+            await own_evidence.observe_self(resp,user_id)
+            return"""),
+)
+EDITS["app/browser/ks_fetcher.py"]+=PROFILE_ID_EDITS
+HUB_ID_EDITS=(
+    ('            items, _author, err = await fetch_ks_videos(mgr, identity, uid, known,',
+     '            own_feed = ProfileFeed()\n            items, _author, err = await fetch_ks_videos(mgr, identity, uid, known,'),
+    ('open_url=open_url, own_evidence=ProfileFeed())','open_url=open_url, own_evidence=own_feed)'),
+    ('                return await read_creator_works(mgr, identity, uid, original_uid)',
+     """                ids = own_feed.account_numbers
+                if original_uid.isdecimal():
+                    ids.add(original_uid)
+                if own_feed.profile_conflict or len(ids)>1:
+                    return [], "ks_manager_owner"
+                return await read_creator_works(mgr, identity, uid, next(iter(ids),original_uid))"""),
+)
+EDITS["app/browser/hub_works.py"]+=HUB_ID_EDITS

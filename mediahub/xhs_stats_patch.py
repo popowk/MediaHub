@@ -487,6 +487,36 @@ PATCHES["app/browser/fetcher.py"] = ("206647bed8a5f0f3c2b110a4e5e0457d974537c0",
         error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"'''),
 ))
 
+# A lazy comment list can still be outside the viewport when the first
+# two scrolls end. Reveal its read-only container once on the exact work.
+_dy_path="app/browser/fetcher.py"
+_dy_hash,_dy_edits=PATCHES[_dy_path]
+PATCHES[_dy_path]=(_dy_hash,_dy_edits+(
+    ("""        for _ in range(max_scrolls):
+            if comment_failure or verified_empty:
+                break
+            before = len(collected)
+            await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)""",
+     """        for scroll_index in range(max_scrolls):
+            if comment_failure or verified_empty:
+                break
+            if scroll_index==1 and not collected:
+                try:
+                    current=urlsplit(page.url)
+                    if (current.scheme=="https" and current.netloc in ("www.douyin.com","douyin.com")
+                            and current.path.rstrip("/") in (f"/video/{aweme_id}",f"/note/{aweme_id}")):
+                        panel=page.locator('[data-e2e="comment-list"],[data-e2e="comment-input"]').first
+                        await panel.wait_for(state="attached",timeout=2500)
+                        if not (comment_failure or verified_empty or collected) and urlsplit(page.url)==current:
+                            await panel.scroll_into_view_if_needed(timeout=1200)
+                except Exception:
+                    pass
+            if comment_failure or verified_empty:
+                break
+            before = len(collected)
+            await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)"""),
+))
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
