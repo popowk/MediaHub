@@ -140,6 +140,12 @@ def main(root):
         return await ns["fetch_comments"](Mock(new_page=AsyncMock(return_value=page)),None,"123",set())
     empty=dict(status_code=0,comments=[],total=0,has_more=0)
     assert asyncio.run(read_comments(empty))==([],"")
+    nullable=dict(empty,comments=None)
+    assert asyncio.run(read_comments(nullable))==([],"")
+    for bad in (dict(nullable,total=1),dict(nullable,has_more=True),dict(nullable,aweme_id="999"),
+                dict(nullable,status_code=1),dict(nullable,total=False)):
+        assert asyncio.run(read_comments(bad))[1]
+    assert asyncio.run(read_comments(nullable,"aweme_id=123&cursor=1"))[1]
     for wrong in ("aweme_id=456","aweme_id=123&cursor=20","aweme_id=123&aweme_id=456",""):
         assert asyncio.run(read_comments(empty,wrong))[1]
     for key in empty:

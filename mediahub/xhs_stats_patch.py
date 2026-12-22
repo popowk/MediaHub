@@ -571,7 +571,11 @@ async def open_douyin_comments(page,work_id,stopped):
             return False
         button=page.locator('[data-e2e="feed-comment-icon"]:visible,[data-e2e="comment-icon"]:visible,'
                             'button[aria-label="查看评论"]:visible,[role="button"][aria-label="展开评论"]:visible')
-        if await button.count()!=1:
+        # Lazy detail pages can attach their disclosure after the initial
+        # settle. Wait once, then re-check both the page and all controls.
+        if not await button.count():
+            await button.first.wait_for(state="visible",timeout=1500)
+        if await button.count()!=1 or stopped() or urlsplit(page.url)!=current:
             return False
         control=button.first
         safe=await control.evaluate("""(node,id)=>{
@@ -615,7 +619,18 @@ DY_COMMENT_EDITS=(
                 try:
                     current=urlsplit(page.url)"""),
 )
-PATCHES[_dy_path]=(_dy_hash,_dy_edits+DY_COMMENT_EDITS)
+# A null list is meaningful only with the same explicit first-page zero
+# evidence as an empty list. An omitted field or a partial page still fails.
+DY_EMPTY_EDITS=((
+    '                rows = data.get("comments")\n                code = data.get("status_code")',
+    '''                rows = data.get("comments")
+                if ("comments" in data and rows is None and query.get("cursor",["0"])==["0"]
+                        and all(type(data.get(k)) in (int,str) and data[k] in (0,"0")
+                                for k in ("total","has_more"))):
+                    rows = []
+                code = data.get("status_code")''',
+),)
+PATCHES[_dy_path]=(_dy_hash,_dy_edits+DY_COMMENT_EDITS+DY_EMPTY_EDITS)
 
 
 def all_edits(relative, expected=None):

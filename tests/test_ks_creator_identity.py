@@ -12,6 +12,24 @@ ROW={"photoId":"video1","caption":"test","viewCount":73}
 
 
 class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
+    def test_delayed_nested_manager_list_and_rejections(self):
+        feed=ManagerFeed(UID)
+        self.assertEqual(feed.missing_list_reason(),"ks_manager_absent")
+        feed.consume("list",{"data":{"photoList":[]}})
+        self.assertFalse(feed.batches)
+        self.assertEqual(feed.missing_list_reason(),"ks_manager_empty")
+        feed.consume("list",{"data":{"pageData":{"userId":UID,"records":[ROW]}}})
+        self.assertEqual(feed.works()[0]["item_id"],"video1")
+        for extra in ({"userId":"3xforeign"},{"success":False},{"code":-1}):
+            bad=ManagerFeed(UID)
+            bad.consume("list",{"userId":UID,"data":{"photoList":{"list":[ROW],**extra}}})
+            self.assertTrue(bad.error)
+            self.assertFalse(bad.works())
+        feed=ManagerFeed(UID)
+        feed.consume("list",{"data":{"recommend":{"list":[ROW]}}})
+        self.assertEqual(feed.missing_list_reason(),"ks_manager_shape")
+        self.assertFalse(feed.works())
+
     async def test_verified_creator_profile_recovers_anonymous_list(self):
         feed=ManagerFeed(UID,UID)
         feed.consume("list",{"result":1,"data":{"photoList":[ROW]}})

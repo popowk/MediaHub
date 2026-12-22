@@ -97,10 +97,11 @@ def douyin_customer(db,item):
     return "抖音用户（尾号 "+peer[-4:]+"，昵称待同步）" if len(peer)>4 else ""
 
 
-def dm_message(source, queued):
+def dm_message(source, queued, *, report=True):
     platform,account=queued["platform"],queued["account"]
     name=account_display(source,platform,account) if source else "未知账号"
     customer="未知客户"
+    lookup="unverified"
     body="正文暂不可用，请前往账号后台查看"
     phones=[]
     if source:
@@ -126,6 +127,7 @@ def dm_message(source, queued):
                                 break
                 if selected is not None:
                     item=selected
+                    lookup="missing"
                     if text is not None:
                         phones=phone_details(text)
                         body=text[:3000]+("\n[内容过长，剩余内容请在平台查看]" if len(text)>3000 else "")
@@ -141,6 +143,8 @@ def dm_message(source, queued):
                             (item["platform"],item["account_id"],item["conv_id"])).fetchone()
                         if peer and isinstance(peer["peer_nickname"],str):
                             customer=clean_nickname(peer["peer_nickname"]) or customer
+                            if customer!="未知客户":
+                                lookup="conversation"
                         if customer=="未知客户":
                             has_follow=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followedge'").fetchone())
                             peer=db.execute(f"""SELECT {nickname_sql(follow=has_follow)} AS peer_nickname FROM dmconversation c
@@ -149,6 +153,8 @@ def dm_message(source, queued):
                                 (item["platform"],item["account_id"],item["conv_id"])).fetchone()
                             if peer:
                                 customer=clean_nickname(peer["peer_nickname"]) or customer
+                                if customer!="未知客户":
+                                    lookup="linked"
                     except sqlite3.Error:
                         # Older or incomplete source databases can still
                         # deliver the verified message without a nickname.
@@ -156,6 +162,8 @@ def dm_message(source, queued):
                     if customer=="未知客户" and platform=="douyin":
                         try:
                             customer=douyin_customer(db,item) or customer
+                            if customer!="未知客户":
+                                lookup="pending" if customer.endswith("，昵称待同步）") else "linked"
                         except sqlite3.Error:
                             pass
         except (OSError,sqlite3.OperationalError):
@@ -164,6 +172,16 @@ def dm_message(source, queued):
             raise
         except (sqlite3.Error,ValueError,TypeError):
             pass
+    if report and platform=="douyin":
+        # The first member supplies the notification heading. Record only
+        # the lookup outcome, never contact identifiers or message text.
+        try:
+            import logging
+            from .diagnostics import task_detail
+            task_detail(logging.getLogger("mediahub.workbench"),"dm_delivery","dispatch",
+                        platform=platform,account_id=int(account),nickname_status=lookup)
+        except Exception:
+            pass  # Optional diagnostics must never interrupt delivery.
     return ("MediaHub 新私信提醒\n平台："+PLATFORM_NAMES.get(platform,platform)
             +"\n账号："+name+"\n客户："+customer+"\n时间（北京时间）："+beijing_time(queued["event_time"])
             +"\n私信内容：\n"+body
@@ -174,7 +192,8 @@ def merged_message(source, rows):
     if len(rows)==1:
         return dm_message(source,rows[0])
     # Each member still passes the original source identity verification.
-    messages=[dm_message(source,r) for r in rows]
+    messages=[dm_message(source,rows[0])]
+    messages.extend(dm_message(source,r,report=False) for r in rows[1:])
     heading=messages[0].split("\n私信内容：\n",1)[0]
     bodies=[]
     # Bound payload size; keep a timestamp and a visible entry for every

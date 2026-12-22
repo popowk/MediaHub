@@ -317,6 +317,10 @@ def task_detail(logger,task,stage,**fields):
                     data[field]=count
         if fields.get("interaction_phase")=="page" and fields.get("xhs_auto_enabled") is True:
             data["xhs_auto_enabled"]=True
+    if task=="dm_delivery" and fields.get("platform")=="douyin":
+        status=fields.get("nickname_status")
+        if status in ("conversation","linked","pending","missing","unverified"):
+            data["nickname_status"]=status
     if task=="work_sync" and fields.get("platform")=="xhs":
         for key in ("traffic_pages","traffic_expected_notes","traffic_page_http","traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes","traffic_visible_ids"):
             value=fields.get(key)

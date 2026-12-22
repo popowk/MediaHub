@@ -76,29 +76,33 @@ def post_identity(row):
 
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
-    const {target,previews=[],aliases=[]}=evidence;
+    const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
     const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]';
     const isTargetRow = row => {
         if(!previews.length || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
         const images=row.querySelectorAll('img');
         const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
-        const labels=row.querySelectorAll('[title],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
+        const labels=row.querySelectorAll('[title],[aria-label],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
         if(images.length>12 || covers.length>12 || labels.length>100)return false;
-        const urls=new Set([...images].flatMap(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original]));
+        const urls=new Set([...images].flatMap(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original,img.dataset.lazySrc]));
         const backgrounds=new Set([...covers].map(el=>getComputedStyle(el).backgroundImage));
-        const texts=new Set([...labels].flatMap(el=>[el.title,el.innerText])
+        const texts=new Set([...labels].flatMap(el=>[el.title,el.innerText,el.getAttribute("aria-label")])
             .filter(v=>typeof v==='string').map(v=>v.trim().replace(/\s+/g,' ')));
         return previews.some(([cover,title])=>texts.has(title) &&
             (urls.has(cover) || backgrounds.has('url("'+cover+'")')));
     };
     const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id'];
-    const attrs = ['data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid'];
+    const attrs = ['data-finder-objectid','data-finder-object_id','data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
         if(el.matches(rowSelector)){
-            for(const attr of ['data-row-key','data-rowkey']){
+            // Generic row IDs are meaningful only for a work confirmed
+            // in the current official post list. A conflicting ID blocks.
+            const keysForRow=['data-row-key','data-rowkey'];
+            if(indexed)keysForRow.push('data-id','data-key');
+            for(const attr of keysForRow){
                 const key=el.getAttribute(attr);
                 if(key)out.add(key);
             }
@@ -175,6 +179,7 @@ async def open_scoped_entry(page, target, click, probe=None):
     if probe and (probe.object_id!=target or probe.hard_error or probe.verified):
         return "changed"
     evidence={"target":target,"previews":probe.previews() if probe else [],
+              "indexed":bool(probe and probe.indexed_target()),
               "aliases":probe.entry_aliases() if probe else []}
     matches=[]
     controls=unscoped=conflicts=0
@@ -211,6 +216,7 @@ async def open_scoped_entry(page, target, click, probe=None):
         if not await _trusted_frame(page,frame):
             return "changed"
         if probe and (probe.hard_error or probe.verified or probe.previews()!=evidence["previews"]
+                      or probe.indexed_target()!=evidence["indexed"]
                       or probe.entry_aliases()!=evidence["aliases"]):
             return "changed"
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
@@ -415,10 +421,13 @@ class CommentCapture:
         self.record_entry(await open_comment_work_when_ready(page,target,click,self))
         return True
 
+    def indexed_target(self):
+        return not self._index_invalid and self._entry_owners.get(self.object_id)==self.object_id
+
     def entry_aliases(self):
         # Only a unique exportId paired with this objectId in this tab can
         # identify a control. It never certifies a comment response by itself.
-        if self._index_invalid or self._entry_owners.get(self.object_id)!=self.object_id:
+        if not self.indexed_target():
             return []
         return sorted(k for k,v in self._entry_owners.items() if v==self.object_id and k!=v)
 

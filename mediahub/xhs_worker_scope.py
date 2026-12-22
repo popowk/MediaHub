@@ -30,7 +30,12 @@ def live_workers(context,target=HOME):
         origin=_origin(urlsplit(target))
         own=[]
         for worker in workers:
-            who=_origin(urlsplit(worker.url))
+            url=urlsplit(worker.url)
+            # Chromium also reports extension background workers. Only a
+            # canonical extension origin is known to be unrelated to XHS.
+            if url.scheme=="chrome-extension" and re.fullmatch(r"[a-p]{32}",url.netloc):
+                continue
+            who=_origin(url)
             if who==origin:
                 own.append(worker)
             elif who[0]!="https" or who[2]!=443:

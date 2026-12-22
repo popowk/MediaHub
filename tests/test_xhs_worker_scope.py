@@ -37,6 +37,15 @@ class WorkerScope(unittest.IsolatedAsyncioTestCase):
         for malformed in ("https://private@www.xiaohongshu.com/","https://mal formed.invalid/"):
             self.assertEqual(sw.scope_relation(malformed),"unknown")
 
+    def test_extension_workers_are_separate_origins(self):
+        own=worker("https://www.xiaohongshu.com/")
+        ext="chrome-extension://"+"a"*32
+        ctx=SimpleNamespace(service_workers=[SimpleNamespace(url=ext+"/worker.js"),own])
+        self.assertEqual(sw.live_workers(ctx),(own,))
+        for invalid in (ext+"@www.xiaohongshu.com/","chrome-extension://unknown/sw.js","",None):
+            ctx.service_workers=[SimpleNamespace(url=invalid)]
+            self.assertIsNone(sw.live_workers(ctx))
+
     async def test_read_only_private_tab_with_site_worker(self):
         base="https://www.xiaohongshu.com/"
         class Session(RegistrationSession):
