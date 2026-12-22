@@ -64,7 +64,37 @@ class HttpError(Exception):
         self.status, self.detail = status, detail
 
 
+def verify_history_query():
+    # Native migration and browser CI have the same SQLModel as CreatorHub.
+    try:
+        from sqlmodel import SQLModel, Field, Session, create_engine
+    except ModuleNotFoundError as exc:
+        if exc.name=="sqlmodel":
+            return
+        raise
+    from mediahub.ks_creator_works import _previous_works
+    class HistoryFixture(SQLModel,table=True):
+        id:int=Field(primary_key=True)
+        item_id:str
+        account_id:int
+        platform:str
+    engine=create_engine("sqlite://")
+    HistoryFixture.__table__.create(engine)
+    with Session(engine) as db:
+        for i,(work,account,platform) in enumerate((
+                ("exclusive",3,"kuaishou"),("exclusive",5,"xhs"),
+                ("shared",3,"kuaishou"),("shared",4,"kuaishou"),
+                ("other",4,"kuaishou"),("different",3,"douyin")),1):
+            db.add(HistoryFixture(id=i,item_id=work,account_id=account,platform=platform))
+        db.commit()
+    with patch.dict("sys.modules",{"app.db":SimpleNamespace(get_session=lambda:Session(engine)),
+                                  "app.models":SimpleNamespace(AccountWork=HistoryFixture)}):
+        assert _previous_works(SimpleNamespace(account_id=3))=={"exclusive"}
+    engine.dispose()
+
+
 def verify(root):
+    verify_history_query()
     root = Path(root)
     ns = dict(re=re, _log=Mock(), human_wait=AsyncMock(), _ks_human_scroll=AsyncMock(),
               datetime=datetime,
@@ -85,7 +115,7 @@ def verify(root):
     host="https://cp.kuaishou.com"
     uid="3xfixture12345"
 
-    async def run(events, incoming="123", route=None, expected="", saved="", profile=None):
+    async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=()):
         async def submit(account_id, operation, label, read, empty_result):
             assert (account_id,label,empty_result)==(3,"account-works:3",[])
             return await read()
@@ -127,6 +157,10 @@ def verify(root):
         ns["fetch_ks_videos"]=AsyncMock(side_effect=AssertionError("main site"))
         reader=SimpleNamespace(fetch_ks_self_profile=ns["fetch_ks_self_profile"],
                                fetch_ks_creator_profile=AsyncMock(return_value=profile or ({},"no_profile_data")))
+        if live:
+            reader._read_ks_creator_cookies=AsyncMock(side_effect=[
+                ([{"name":"userId","value":number},{"name":"kuaishou.web.cp.api_st"}],True) for number in live])
+            reader._is_ks_creator_auth_cookie=lambda key:key=="kuaishou.web.cp.api_st"
         try:
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
                     "mediahub.ks_creator_works._previous_works",return_value=set()):
@@ -139,6 +173,9 @@ def verify(root):
             assert seen[0]["item_id"]=="work1" and seen[0]["play_count"]==73
         ns["fetch_ks_self_profile"].assert_not_awaited()
         ns["fetch_ks_videos"].assert_not_awaited()
+        if expected=="ks_manager_owner_saved":
+            assert not opened
+            return 0
         assert opened==[MANAGER],opened
         FakePage.close.assert_awaited_once()
         assert reader.fetch_ks_creator_profile.await_count<=1
@@ -166,8 +203,15 @@ def verify(root):
     asyncio.run(run([cp_good,number],uid,expected="ks_manager_unlinked"))
     asyncio.run(run([numeric_rows],uid,expected="ks_manager_row_unlinked"))
     asyncio.run(run([cp_good],incoming="",expected="ks_manager_unidentified"))
-    asyncio.run(run([cp_good,number],uid,saved="456",expected="ks_manager_owner"))
-    asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner"))
+    assert asyncio.run(run([cp_good],uid,saved="123",live=["123"]*3))==0
+    asyncio.run(run([cp_good],uid,saved="123",live=["123","123","456"],expected="ks_manager_owner_session"))
+    asyncio.run(run([cp_good,number],uid,saved="456",expected="ks_manager_owner_profile"))
+    asyncio.run(run([cp_good,(cp_list,200,{"userId":456})],uid,saved="123",expected="ks_manager_owner_list"))
+    asyncio.run(run([numeric_rows],uid,saved="456",expected="ks_manager_owner_row"))
+    scoped=(cp_list,200,{"list":[{"photoID":"work1","eid":"3xvideo","authorId":123,"viewCount":73}]})
+    assert asyncio.run(run([scoped],uid,saved="123"))==0
+    asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner_profile"))
+    asyncio.run(run([cp_good],"123",saved="456",expected="ks_manager_owner_saved"))
     asyncio.run(run([cp_good],route="/login",expected="ks_manager_login"))
     for status,expected in ((401,"ks_manager_login"),(403,"ks_feed_forbidden"),(429,"rate_limit")):
         asyncio.run(run([cp_good,cp_profile,(cp_list,status,{})],expected=expected))

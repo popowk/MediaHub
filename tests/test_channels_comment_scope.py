@@ -36,6 +36,24 @@ class ChannelsCommentScopeTest(unittest.TestCase):
         cap.ingest(post,403,None,payload)
         self.assertTrue(cap.hard_error)
 
+    def test_short_title_and_thumbnail_are_scoped_and_never_verify_comments(self):
+        cap=CommentCapture("A")
+        post=URL.replace("comment/list","post/post_list")
+        thumb="https://example.invalid/thumb?private=secret"
+        row={"object_id":"A","export_id":"E","desc":{"description":"full","shortTitle":"short",
+             "media":[{"coverUrl":"https://example.invalid/cover","thumbUrl":thumb}]}}
+        cap.ingest(post.replace("/post/post_list","/statistic/post_list"),200,None,{"data":{"list":[row]}})
+        self.assertEqual(cap.entry_aliases(),["E"])
+        self.assertEqual(len(cap.previews()),4)
+        self.assertIn([thumb,"short"],cap.previews())
+        cap.ingest(post,200,None,{"data":{"list":[{"objectId":"B","title":"short","coverUrl":thumb}]}})
+        self.assertNotIn([thumb,"short"],cap.previews())
+        self.assertIn([thumb,"full"],cap.previews())
+        self.assertNotIn("secret",str(cap.summary()))
+        self.assertFalse(cap.verified)
+        cap.ingest(post,200,None,{"data":{"list":[dict(row,objectId="B")]}})
+        self.assertFalse(cap.previews() or cap.entry_aliases())
+
     def test_alternate_entry_id_expires_on_conflict_and_is_not_a_receipt(self):
         post=URL.replace("comment/list","post/post_list")
         cap=CommentCapture("A")

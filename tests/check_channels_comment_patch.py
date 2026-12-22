@@ -250,6 +250,18 @@ async def check_entry():
         probe.ingest(post,200,None,{"data":{"list":[{"objectId":"B","title":"完整 标题","coverUrl":cover}]}})
         assert await open_scoped_entry(page,"A",click,probe)=="unscoped" and len(clicked)==count
         probe=CommentCapture("A")
+        thumb=cover+"?thumb=small"
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","desc":{
+            "description":"完整标题","shortTitle":"短标题","media":[{"coverUrl":cover,"thumbUrl":thumb}]}}]}})
+        await page.set_content(f'<div class="video-item"><img src="{thumb}"><span>短标题</span>'
+                               '<button id="short">查看评论</button></div>')
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="short"
+        await page.locator("img").evaluate("(el,url)=>el.src=url",thumb+"2")
+        assert await open_scoped_entry(page,"A",click,probe)=="unscoped"
+        await page.locator("img").evaluate("(el,url)=>el.src=url",thumb)
+        probe.ingest(post,200,None,{"data":{"list":[{"objectId":"B","title":"短标题","thumbUrl":thumb}]}})
+        assert await open_scoped_entry(page,"A",click,probe)=="unscoped"
+        probe=CommentCapture("A")
         probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","exportId":"E"}]}})
         await page.set_content('<div class="feed-item" data-rowkey="E"><button id="alternate">评论</button></div>')
         assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="alternate"
