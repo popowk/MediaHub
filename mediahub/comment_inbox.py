@@ -171,12 +171,18 @@ class CommentInbox:
                     WHERE category='mentions' AND body<>'' AND note_id<>''
                     AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
                     GROUP BY platform,account_id,note_id"""
+            # Skip busy accounts before rotating. Older standalone inboxes
+            # may not have an account sync table yet.
+            idle=""
+            if db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='account_sync_run'").fetchone():
+                idle=""" AND NOT EXISTS (SELECT 1 FROM mh.account_sync_run r
+                          WHERE r.status IN ('submitting','running') AND r.account_id=w.account_id)"""
             row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
                 WHERE (w.comment_count>0 OR s.seen_count>0 OR n.latest>max(?,coalesce(s.due-300,0)))
-                  AND COALESCE(s.due,0)<=?
+                  AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
                   AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,s.due-300)
@@ -439,6 +445,8 @@ class CommentInbox:
         if not self.gate.acquire(blocking=False):
             task_detail(wb.logger,"comment_collect","deferred",work_id=work_id,state="busy")
             return {"state":"busy"}
+        sync=getattr(wb,"account_sync",None)
+        reserved=None
         try:
             rows=catalog.rows(wb.source,WORK_SQL+" AND w.id=? AND a.status='active'",("", "",work_id))
             if len(rows)!=1:
@@ -448,6 +456,11 @@ class CommentInbox:
             now=time.time()
             context={"platform":w["platform"],"account_id":w["account_id"],"work_id":work_id}
             started=time.monotonic()
+            if sync is not None:
+                if not sync.begin_comment_read(w["account_id"]):
+                    task_detail(wb.logger,"comment_collect","deferred",**context,state="busy")
+                    return {"state":"busy"}
+                reserved=w["account_id"]
             with closing(self.connect()) as db,db:
                 row=db.execute("SELECT due,seen_count FROM comment_inbox_scan WHERE platform=? AND account_id=? AND item_id=?",key).fetchone()
                 if row and row[0]>now:
@@ -514,4 +527,6 @@ class CommentInbox:
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=metrics.get("partial"),defer_reason=defer_reason,next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
+            if reserved is not None:
+                sync.end_comment_read(reserved)
             self.gate.release()

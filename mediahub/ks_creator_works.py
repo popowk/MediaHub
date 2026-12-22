@@ -68,20 +68,34 @@ def _owner_groups(envelope,kind):
                     yield _user_ids(child["profile"])
 
 
-def _row_owners(row):
-    # eid on a work can be its *photo* identifier. Only interpret it as
-    # a user ID inside an author/user object, never as proof of ownership
-    # on a photo. Explicit and conflicting author claims remain conflicts.
-    owners=set()
+def _row_identity(row):
+    """Separate the author from the operator/viewer attached to a work."""
+    explicit=set()
+    fallback=set()
     for node in (row,*(row.get(k) for k in _PHOTO_NODES)):
         if not isinstance(node,dict):
             continue
-        owners.update(_ids(node,_AUTHOR_KEYS+_USER_KEYS))
-        for key in ("author","authorInfo","owner","userInfo","user"):
+        explicit.update(_ids(node,_AUTHOR_KEYS))
+        for key in ("author","authorInfo","owner"):
             author=node.get(key)
             if isinstance(author,dict):
-                owners.update(_user_ids(author) or _ids(author,("id",)))
-    return owners or _ids(row,("principalId",))
+                explicit.update(_user_ids(author) or _ids(author,("id",)))
+        # A bare user or principal on a manager record is not necessarily
+        # its author. It must never override a conflicting explicit author.
+        fallback.update(_ids(node,_USER_KEYS))
+        for key in ("userInfo","user"):
+            user=node.get(key)
+            if isinstance(user,dict):
+                fallback.update(_user_ids(user) or _ids(user,("id",)))
+    if explicit:
+        return "author",explicit
+    if fallback:
+        return "user",fallback
+    return "principal",_ids(row,("principalId",))
+
+
+def _row_owners(row):
+    return _row_identity(row)[1]
 
 
 def _work(row,existing=()):
@@ -200,7 +214,9 @@ class ManagerFeed:
         self.existing=set()
         self.verified=False
         self.pending=set()
+        self.session_bound=False
         self.row_mismatch=False
+        self.row_error=""
         self.unlinked=False
         self.anonymous=False
         self.error=""
@@ -285,25 +301,71 @@ class ManagerFeed:
             self.expected.update(authors)
             self.pending.difference_update(authors)
 
+    def _manager_alias(self):
+        """Scope a secondary manager identifier to this response only.
+
+        Never rewrite account identity. Only a live, matching CP login and
+        two distinct unshared public works can correlate a field. A foreign
+        explicit author, a mixed list, or conflicting profile always wins.
+        """
+        if not self.session_bound or len(self.existing)<2:
+            return None
+        alias=None
+        matched=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                role,owners=_row_identity(row)
+                if not owners:
+                    continue
+                if role=="author":
+                    if not self.match(owners):
+                        return None
+                    continue
+                if len(owners)!=1:
+                    return None
+                current=(role,next(iter(owners)))
+                if alias is not None and alias!=current:
+                    return None
+                alias=current
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                work=_work(row,self.existing)
+                if (work and work["item_id"] in self.existing and not work["item_id"].isdecimal()
+                        and any(n.get(k)==work["item_id"] for n in nodes for k in _PHOTO_KEYS)):
+                    matched.add(work["item_id"])
+        return alias if len(matched)>=2 else None
+
     def works(self):
         if self.error or self.pending:
             return []
         self.row_mismatch=self.unlinked=self.anonymous=False
+        self.row_error=""
+        alias=None
+        checked_alias=False
         out={}
         for batch in self.batches:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
-                owners=_row_owners(row)
-                if owners and not self.match(owners):
-                    if self.conflicts(owners):
-                        self.row_mismatch=True
-                    else:
-                        self.unlinked=True
-                    continue
                 work=_work(row,self.existing)
                 if not work:
                     continue
+                role,owners=_row_identity(row)
+                if owners and not self.match(owners):
+                    if role!="author" and not checked_alias:
+                        alias=self._manager_alias()
+                        checked_alias=True
+                    if not alias or alias[0]!=role or owners!={alias[1]}:
+                        if self.conflicts(owners):
+                            self.row_mismatch=True
+                            if role=="author":
+                                self.row_error="ks_manager_owner_row"
+                            elif not self.row_error:
+                                self.row_error="ks_manager_conflict_"+role
+                        else:
+                            self.unlinked=True
+                        continue
                 if not owners and not self.verified and work["item_id"] not in self.existing:
                     self.anonymous=True
                     continue
@@ -426,7 +488,7 @@ async def read_creator_works(mgr,identity,uid):
             if current and current!=saved:
                 return [],"ks_manager_owner_session"
             if initial==current==saved:
-                bound=True
+                bound=feed.session_bound=True
                 feed.verified=True
         checked_creator=False
         before=0
@@ -437,7 +499,7 @@ async def read_creator_works(mgr,identity,uid):
             works=feed.works()
             # Try at most one fresh self read on the creator platform, including
             # when numeric author IDs first appear on a later page.
-            if (any(feed.batches) and not checked_creator and not feed.row_mismatch
+            if (any(feed.batches) and not checked_creator
                     and (feed.pending or feed.unlinked or feed.anonymous)):
                 checked_creator=True
                 await _confirm_profile(mgr,identity,feed)
@@ -448,7 +510,7 @@ async def read_creator_works(mgr,identity,uid):
                 works=feed.works()
             if not works:
                 if feed.row_mismatch:
-                    return [],"ks_manager_owner_row"
+                    return [],feed.row_error or "ks_manager_owner_row"
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
                 if feed.pending:

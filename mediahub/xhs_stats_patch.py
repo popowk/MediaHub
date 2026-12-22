@@ -554,6 +554,70 @@ PATCHES[_dy_path]=(_dy_hash,_dy_edits+(
     if meta_out is not None and detail_item is not None:"""),
 ))
 
+async def open_douyin_comments(page,work_id,stopped):
+    """Open one unambiguous disclosure on the requested detail page only."""
+    from urllib.parse import urlsplit
+    if not re.fullmatch(r"[0-9]{1,32}",str(work_id)):
+        return False
+    try:
+        current=urlsplit(page.url)
+        if (current.scheme!="https" or current.netloc not in ("www.douyin.com","douyin.com")
+                or current.path.rstrip("/") not in (f"/video/{work_id}",f"/note/{work_id}") or stopped()):
+            return False
+        panel=page.locator('[data-e2e="comment-list"]:visible,[data-e2e="comment-item"]:visible,'
+                           '[data-e2e="comment-input"]:visible,[data-e2e="login-modal"]:visible,'
+                           '[id*="captcha"]:visible,[class*="captcha"]:visible')
+        if await panel.count():
+            return False
+        button=page.locator('[data-e2e="feed-comment-icon"]:visible,[data-e2e="comment-icon"]:visible,'
+                            'button[aria-label="查看评论"]:visible,[role="button"][aria-label="展开评论"]:visible')
+        if await button.count()!=1:
+            return False
+        control=button.first
+        safe=await control.evaluate("""(node,id)=>{
+            if(node.closest('a,form,input,textarea,[contenteditable=true],[aria-disabled=true],'
+                +'[disabled],[aria-expanded=true],[data-e2e="comment-publish"],[data-e2e="recommend-list"]'))return false;
+            if(node.querySelector('a,input,textarea,button,[contenteditable=true]'))return false;
+            const scope=node.closest('[data-aweme-id],[data-item-id]');
+            if(scope && ['data-aweme-id','data-item-id'].some(k=>scope.hasAttribute(k)&&scope.getAttribute(k)!==id))return false;
+            const label=[node.innerText,node.title,node.getAttribute('aria-label')].filter(Boolean).join(' ');
+            return !/发送|发布|提交|回复|删除|关闭|收起|分享|举报/.test(label);
+        }""",str(work_id))
+        if safe is not True or await panel.count() or stopped() or urlsplit(page.url)!=current:
+            return False
+        await control.click(timeout=1200)
+        return True
+    except Exception:
+        return False
+
+
+# Keep the previous source stages intact so an installed 745 can upgrade.
+_dy_hash,_dy_edits=PATCHES[_dy_path]
+DY_COMMENT_EDITS=(
+    ("""                if query.get("aweme_id") != [str(aweme_id)]:
+                    return""",
+     """                work_keys=[query[k] for k in ("aweme_id","item_id") if k in query]
+                if not work_keys or any(values!=[str(aweme_id)] for values in work_keys):
+                    return"""),
+    ("""                    if not isinstance(c, dict) or str(c.get("aweme_id", aweme_id)) != str(aweme_id):
+                        continue""",
+     """                    if not isinstance(c, dict) or any(str(c[k])!=str(aweme_id)
+                            for k in ("aweme_id","item_id") if k in c):
+                        continue"""),
+    ("""            if scroll_index==1 and not collected:
+                try:
+                    current=urlsplit(page.url)""",
+     """            if scroll_index==0 and not collected and not pending_comments:
+                from mediahub.xhs_stats_patch import open_douyin_comments
+                await open_douyin_comments(page,aweme_id,lambda:bool(
+                    collected or pending_comments or comment_failure or verified_empty))
+            if scroll_index==1 and not collected:
+                try:
+                    current=urlsplit(page.url)"""),
+)
+PATCHES[_dy_path]=(_dy_hash,_dy_edits+DY_COMMENT_EDITS)
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS

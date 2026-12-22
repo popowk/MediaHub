@@ -455,6 +455,28 @@ class CommentInboxTests(unittest.TestCase):
         self.assertTrue(records[0]["stack"])
         self.assertNotIn("secret customer payload",json.dumps(details+records))
 
+    def test_comment_and_work_reads_only_exclude_same_account(self):
+        from mediahub.account_sync import AccountSync
+        sync=self.wb.account_sync=AccountSync(self.path)
+        with closing(sync.connect()) as db,db:
+            db.execute("INSERT INTO account_sync_run(account_id,platform,trigger,started,status) VALUES(3,'shipinhao','auto',10,'running')")
+        self.assertNotEqual(self.inbox.next_work(self.source,2000)["account_id"],3)
+        with patch("mediahub.comment_inbox.catalog.call") as call:
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"busy")
+            call.assert_not_called()
+        with closing(sync.connect()) as db,db:
+            self.assertEqual(db.execute("SELECT count(*) FROM comment_inbox_scan").fetchone()[0],0)
+            db.execute("UPDATE account_sync_run SET status='completed'")
+        def during_read(*args,**kwargs):
+            self.assertEqual(sync.submit(self.wb,3)["status"],"busy")
+            self.assertTrue(sync.begin_comment_read(1))
+            sync.end_comment_read(1)
+            raise RuntimeError("simulated")
+        with patch("mediahub.comment_inbox.catalog.call",side_effect=during_read):
+            with self.assertRaisesRegex(RuntimeError,"simulated"):
+                self.inbox.sync(self.wb,3)
+        self.assertFalse(sync.comment_readers)
+
     def test_older_changed_work_outside_display_limit_has_priority(self):
         now=2000000
         with closing(sqlite3.connect(self.source)) as db,db:

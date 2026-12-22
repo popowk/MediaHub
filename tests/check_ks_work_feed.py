@@ -208,6 +208,11 @@ def verify(root):
     asyncio.run(run([cp_good,number],uid,saved="456",expected="ks_manager_owner_profile"))
     asyncio.run(run([cp_good,(cp_list,200,{"userId":456})],uid,saved="123",expected="ks_manager_owner_list"))
     asyncio.run(run([numeric_rows],uid,saved="456",expected="ks_manager_owner_row"))
+    operator=(cp_list,200,{"list":[{"photoId":"work1","userId":789,"authorId":123,"playCount":73}]})
+    assert asyncio.run(run([operator],uid,saved="123",live=["123"]*3))==0
+    for key,code in (("principalId","principal"),("userId","user")):
+        other=(cp_list,200,{"list":[{"photoId":"work1",key:789,"playCount":73}]})
+        asyncio.run(run([other],uid,saved="123",live=["123"]*2,expected="ks_manager_conflict_"+code))
     scoped=(cp_list,200,{"list":[{"photoID":"work1","eid":"3xvideo","authorId":123,"viewCount":73}]})
     assert asyncio.run(run([scoped],uid,saved="123"))==0
     asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner_profile"))

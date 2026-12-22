@@ -37,7 +37,9 @@ released704,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MAN
 released706,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS),PATH)
 released730,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS),PATH)
 released731,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS),PATH)
-for source in (legacy,early,prior,released704,released706,released730,released731):
+from mediahub.channels_comment_patch import EVIDENCE_EDITS
+released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
+for source in (legacy,early,prior,released704,released706,released730,released731,released745):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -52,7 +54,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False):
+async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False,late_post=False):
     from contextlib import suppress
     import logging
     direct_route="https://channels.weixin.qq.com/platform/comment"
@@ -75,12 +77,18 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
             show=direct and req.request.url.split("?")[0]==direct_route
-            await req.fulfill(status=200,content_type="text/html",body=body+("<script>loaded()</script>" if show else ""))
+            markup=body+("<script>loaded()</script>" if show else "")
+            if late_post and "/platform/post/list" in req.request.url:
+                markup+='<button id="unrelated">评论</button>'
+            await req.fulfill(status=200,content_type="text/html",body=markup)
     await page.route("**/*",route)
     async def wait(*_): await asyncio.sleep(.05)
     async def scroll(p,delta):
         scrolls.append(delta)
-        if not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE: await p.evaluate("loaded()")
+        if late_post:
+            if "/platform/post/list" in p.url: await p.evaluate("loaded()")
+        elif not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE:
+            await p.evaluate("loaded()")
     async def click(loc,**kwargs):
         clicks.append(await loc.inner_text())
         await loc.click()
@@ -96,10 +104,10 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         assert not clicks and not any('/cgi-bin/' in url for url in calls)
         return
     assert not err and rows==[{"commentId":"c1"}],(rows,err)
-    assert clicks==["评论管理"] and (direct or len(scrolls)==appear_after)
+    assert clicks==["评论管理"] and (direct or late_post or len(scrolls)==appear_after)
     if direct: assert direct_route+"?objectId="+obj in calls
     assert len([u for u in calls if '/cgi-bin/' in u])==1
-    assert not any('/platform/post/list' in u for u in calls)
+    assert any('/platform/post/list' in u for u in calls)==late_post
 
 async def check_entry():
     from playwright.async_api import async_playwright
@@ -107,6 +115,19 @@ async def check_entry():
         browser=await pw.chromium.launch(executable_path=os.environ.get("MEDIAHUB_TEST_CHROMIUM"))
         page=await browser.new_page()
         await page.route("**/*",lambda route:route.fulfill(status=200,content_type="text/html",body="<body></body>"))
+        # Reuse the isolated browser for the other work-detail reader.
+        from mediahub.xhs_stats_patch import open_douyin_comments
+        await page.goto("https://www.douyin.com/video/123")
+        await page.set_content('<button data-e2e="feed-comment-icon" onclick="this.innerText=1">评论</button>')
+        assert await open_douyin_comments(page,"123",lambda:False)
+        assert await page.locator("button").inner_text()=="1"
+        for markup in ('<form><button data-e2e="comment-icon">发送</button></form>',
+                       '<div data-aweme-id="456"><button aria-label="查看评论">其他作品</button></div>',
+                       '<button aria-label="查看评论">评论</button><button aria-label="查看评论">评论</button>',
+                       '<button aria-label="查看评论">评论</button><div data-e2e="comment-list">已展开</div>',
+                       '<button aria-label="查看评论">评论</button><div id="captcha">验证</div>'):
+            await page.set_content(markup)
+            assert not await open_douyin_comments(page,"123",lambda:False)
         await page.goto("https://channels.weixin.qq.com/platform/post/list")
         await page.set_content("""<base href="https://channels.weixin.qq.com/">
             <table><tbody><tr data-object-id="B"><td><button id="wrong">评论</button></td></tr>
@@ -220,6 +241,12 @@ async def check_entry():
         await exercise_patched_entry(browser,released706,expect_rows=False,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
+        await page.set_content('<ul><li><a href="/#/platform/post/list?finderObjectId=A">作品</a>'
+                               '<button id="hash-button">查看评论</button></li></ul>')
+        assert await open_scoped_entry(page,"A",click)=="opened" and clicked[-1]=="hash-button"
+        await page.locator("a").evaluate("a=>a.href='/?objectId=B#/platform/post/list?finderObjectId=A'")
+        assert await open_scoped_entry(page,"A",click)=="identity_mismatch"
         await page.goto("https://channels.weixin.qq.com/platform/comment?objectId=A")
         await page.set_content('<h2>评论管理</h2><ul role="listbox"><li role="option" id="nested-id"><span data-exportid="A">目标作品</span></li></ul>')
         assert await open_management_work(page,"A",click)=="opened"
