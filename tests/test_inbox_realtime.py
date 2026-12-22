@@ -513,6 +513,26 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
             hydrate.assert_awaited_once()
             self.assertFalse(state["contact_pending"])
 
+    async def test_message_during_contact_lookup_survives_and_has_its_own_profile(self):
+        import asyncio,time
+        from mediahub.douyin_realtime_patch import schedule_contact
+        state={"contact_due":asyncio.get_running_loop().time()+60}
+        receiver=SimpleNamespace(_accts={1:state})
+        def push(peer):
+            schedule_contact(receiver,1,dict(msg_type=1,is_self=False,create_time=int(time.time()),
+                sender_uid=peer,peer_uid=peer,server_msg_id="100",conv_id="0:1:123456:"+peer,
+                sender_sec_uid="MS4w"+peer,conv_short_id="999"))
+        received=[]
+        async def hydrate(receiver,account,st,batch,info):
+            received.append((batch,info))
+            if len(received)==1:
+                push("234567")
+        with patch("mediahub.douyin_realtime_patch._fill_contacts",side_effect=hydrate):
+            push("123458")
+            await state["contact_task"]
+        self.assertEqual([next(iter(b.values())) for b,d in received],["123458","234567"])
+        self.assertEqual(received[1][1]["0:1:123456:234567"],("MS4w234567","999"))
+
     async def test_guarded_snapshot_is_only_written_for_current_own_peer(self):
         from contextlib import nullcontext
         from unittest.mock import AsyncMock
@@ -527,14 +547,15 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
         client=Mock(last_error="",fetch_dm_conversations=AsyncMock(return_value=[row,dict(row,conv_id="other")]))
         client.session_scope.return_value=nullcontext()
         async def guarded(account,kind,label,callback,empty_result):
-            self.assertEqual((account,kind,label),(1,"heavy","dm:1"))
+            self.assertEqual((account,label),(1,"dm:1"))
+            self.assertIn(kind,("light","heavy"))
             return await callback()
         engine=SimpleNamespace(guarded_read_pair=AsyncMock(side_effect=guarded))
         runtime=SimpleNamespace(engine=engine,cfg=object())
         modules={"app":SimpleNamespace(runtime=runtime),"app.db":SimpleNamespace(get_session=lambda:nullcontext(session)),
                  "app.models":SimpleNamespace(DmConversation=conversation,DouyinAccount=object),
                  "app.platforms.douyin":SimpleNamespace(DouyinClient=Mock(return_value=client),cookie_from_state=lambda _:True),
-                 "app.risk":SimpleNamespace(OperationKind=SimpleNamespace(READ_HEAVY="heavy")),
+                 "app.risk":SimpleNamespace(OperationKind=SimpleNamespace(READ_HEAVY="heavy",READ_LIGHT="light")),
                  "app.transport_matrix":SimpleNamespace(resolve_transport=lambda *a:{"effective_mode":"api"},
                                                         douyin_client_environment=lambda _:{}),
                  "app.services":SimpleNamespace(account_profiles=Mock()),"sqlmodel":SimpleNamespace(select=Mock())}
@@ -549,3 +570,31 @@ class ContactHydrationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(session.add.call_args.args[0].peer_nickname,"新客户")
                 else:
                     session.add.assert_not_called()
+            # A first inbound push can precede the platform conversation list.
+            modules["app.models"].DmMessage=Mock()
+            latest=SimpleNamespace(direction="in",text="fixture text",create_time=1234)
+            session.exec.return_value.first.return_value=latest
+            sec="MS4wLjABAAAAfixture"
+            client.fetch_im_user_profiles=AsyncMock(return_value={
+                sec:dict(sec_uid=sec,nickname="客户乙"),"other":dict(sec_uid="other",nickname="他人")})
+            client.fetch_dm_conversations.reset_mock()
+            for revision,expected in ((8,True),(9,False)):
+                state={"contact_due":1e20}
+                session.get.side_effect=[acc,SimpleNamespace(platform="douyin",uid="123456",status="active",login_revision=revision)]
+                session.add.reset_mock()
+                await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999")})
+                self.assertEqual(session.add.called,expected)
+                if expected:
+                    contact=session.add.call_args.args[0]
+                    self.assertEqual((contact.peer_nickname,contact.peer_uid,contact.peer_sec_uid,contact.conv_short_id),
+                                     ("客户乙","456789",sec,"999"))
+                    self.assertEqual(contact.last_time,1234)
+            client.fetch_im_user_profiles.assert_awaited_with([sec])
+            client.fetch_dm_conversations.assert_not_awaited()
+            self.assertEqual(engine.guarded_read_pair.await_args.args[1],"light")
+            session.exec.return_value.one_or_none.return_value=SimpleNamespace(
+                peer_uid="456789",peer_nickname="",peer_sec_uid="MS4wother")
+            session.get.side_effect=[acc]
+            client.fetch_im_user_profiles.reset_mock()
+            await _fill_contacts(SimpleNamespace(_accts={1:state}),1,state,{conv:"456789"},{conv:(sec,"999")})
+            client.fetch_im_user_profiles.assert_not_awaited()

@@ -611,9 +611,6 @@ class DMQueue:
                 send_started_at=None
                 send_elapsed_ms=None
                 try:
-                    if r["queued_at"] is not None:
-                        message+="\n\n本地入队时间："+beijing_time(r["queued_at"])
-                        message+="\n本次发送时间："+beijing_time(int(time.time()))
                     send_started_at=int(time.time())
                     started=time.monotonic()
                     try:

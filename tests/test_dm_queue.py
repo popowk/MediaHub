@@ -39,6 +39,8 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(len(payloads),2)
             douyin=next(p for p in payloads if "平台：抖音" in p)
             self.assertIn("合并消息：2 条",douyin)
+            self.assertIn("时间（北京时间）：",douyin)
+            self.assertTrue(all("本地入队时间" not in m and "本次发送时间" not in m for m in payloads))
             self.assertIn(messages[2][-1],douyin)
             self.assertIn(messages[3][-1],douyin)
             self.assertNotIn(messages[1][-1].strip(),douyin)
@@ -186,6 +188,39 @@ class QueueTest(unittest.TestCase):
             self.assertIn("尾号 4321",douyin_customer(db,item))
             db.execute("INSERT INTO followedge VALUES('douyin',1,'654321','','联系人')")
             self.assertEqual(douyin_customer(db,item),"联系人")
+
+    def test_live_merged_notice_uses_customer_resolved_after_enqueue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=DMQueue(Path(tmp)/"queue.db")
+            source=Path(tmp)/"source.db"
+            n=Notifications()
+            now=int(time.time())
+            with patch("mediahub.notifications.time.time",return_value=now-60):
+                n.add("test","https://oapi.dingtalk.com/robot/send?access_token=abcdefghi",dm_enabled=True,provider="dingtalk")
+            conv="0:1:123456:650558"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.executescript("""
+                    CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT);
+                    CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,peer_uid TEXT,peer_sec_uid TEXT,peer_nickname TEXT);
+                    CREATE TABLE douyinaccount(id INTEGER,uid TEXT,platform TEXT,status TEXT);
+                    INSERT INTO douyinaccount VALUES(1,'123456','douyin','active');
+                """)
+                db.executemany("INSERT INTO dmmessage VALUES(?,?,?,?,?,?,?,?)",[
+                    (1,"douyin",1,conv,"m1",now-2,"in","第一条"),
+                    (2,"douyin",1,conv,"m2",now-1,"in","第二条")])
+            with patch("mediahub.dm_queue.time.time",return_value=now):
+                self.assertEqual(queue.scan(source,n,merge_window=10),2)
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("INSERT INTO dmconversation VALUES(1,'douyin',1,?,'650558','MS4wfixture','客户乙')",(conv,))
+            with patch("mediahub.dm_queue.time.time",return_value=now+12),patch("mediahub.dm_queue.deliver") as send:
+                self.assertEqual(queue.drain_live(n,source=source),2)
+                send.assert_called_once()
+                body=send.call_args.args[1]
+                self.assertIn("客户：客户乙\n",body)
+                self.assertIn("合并消息：2 条",body)
+                self.assertIn("时间（北京时间）",body)
+                for forbidden in ("0558","昵称待同步","本地入队时间","本次发送时间"):
+                    self.assertNotIn(forbidden,body)
 
     def test_webhook_customer_nickname_is_scoped_and_not_persisted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -474,8 +509,9 @@ class QueueTest(unittest.TestCase):
             self.assertEqual((first["event_time"],first["queued_at"],first["sent_at"]),(1120,2000,None))
             with patch("mediahub.dm_queue.time.time",return_value=2005),patch("mediahub.dm_queue.deliver") as send:
                 self.assertEqual(queue.drain(n,source=source),1)
-                self.assertIn("本地入队时间：",send.call_args.args[1])
-                self.assertIn("本次发送时间：",send.call_args.args[1])
+                self.assertNotIn("本地入队时间",send.call_args.args[1])
+                self.assertNotIn("本次发送时间",send.call_args.args[1])
+                self.assertIn("时间（北京时间）：",send.call_args.args[1])
             last=queue.list()[0]
             self.assertEqual((last["queued_at"],last["sent_at"]),(2000,2005))
             self.assertEqual(DMQueue(queue.path).list()[0]["sent_at"],2005)

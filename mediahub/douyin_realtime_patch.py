@@ -60,8 +60,15 @@ RECEIVER_STATUS_EDITS=(
      '            _im_log.warning("实时私信入库失败(account=%s): %r", account_id, e)\n            return\n        # 推给 SSE 订阅者'),
 )
 
+# The native MessageBody parser also uses field 14 for sender_sec_uid.
+# This is the sender's profile, never a shared video's author.
+WS_CONTACT_EDITS=((
+    '        "sender_uid": sender,\n        "text": _preview_text(content, msg_type),',
+    '        "sender_uid": sender,\n        "sender_sec_uid": _s(_first(m, 14, b"")),\n        "text": _preview_text(content, msg_type),',
+),)
+
 def transform_ws(raw):
-    return transform_staged(raw,WS_SHA,(WS_EDITS,),WS_PATH)
+    return transform_staged(raw,WS_SHA,(WS_EDITS,WS_CONTACT_EDITS),WS_PATH)
 
 def repair_ws(source):
     target=source_file(source,WS_PATH)
@@ -138,36 +145,58 @@ def matching_profile(rows,conv,uid,peer):
     return dict(row,peer_nickname=name) if name else None
 
 
+def _secure_id(value):
+    import re
+    return value if isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,256}",value) else ""
+
+
 def schedule_contact(receiver,account_id,message):
-    """Start a bounded read after commit. Never wait inside the WS receiver."""
+    """Coalesce fresh incoming peers, preserving arrivals during a lookup."""
     import asyncio
     import time
     if not verified_empty_incoming(message) or abs(time.time()-message["create_time"])>120:
         return
     loop=asyncio.get_running_loop()
     state=receiver._accts.get(account_id)
-    if not state or loop.time()<state.get("contact_due",0):
+    if not state:
         return
+    conv=message["conv_id"]
     pending=state.setdefault("contact_pending",{})
-    if len(pending)<20:
-        pending[message["conv_id"]]=message["sender_uid"]
-    if not state.get("contact_task"):
-        async def run():
-            try:
+    details=state.setdefault("contact_details",{})
+    if len(pending)>=20 and conv not in pending:
+        return
+    sec=_secure_id(message.get("sender_sec_uid"))
+    if conv in pending and (pending[conv]!=message["sender_uid"] or
+            (sec and details[conv][0] and details[conv][0]!=sec)):
+        return
+    pending[conv]=message["sender_uid"]
+    details[conv]=(sec or details.get(conv,("",))[0],str(message.get("conv_short_id") or ""))
+    if state.get("contact_task"):
+        return
+
+    async def run():
+        try:
+            while pending and receiver._accts.get(account_id) is state:
                 await asyncio.sleep(.25)
-                if receiver._accts.get(account_id) is state:
-                    await _fill_contacts(receiver,account_id,state)
-            except Exception:
-                # Optional metadata must never disrupt receipt or delivery.
-                pass
-            finally:
-                state.pop("contact_task",None)
+                if receiver._accts.get(account_id) is not state:
+                    return
+                batch=dict(pending)
+                info=dict(details)
                 pending.clear()
-        state["contact_task"]=loop.create_task(run())
+                details.clear()
+                try:
+                    await _fill_contacts(receiver,account_id,state,batch,info)
+                except Exception:
+                    # A failed optional profile read must not disrupt delivery.
+                    continue
+        finally:
+            state.pop("contact_task",None)
+    state["contact_task"]=loop.create_task(run())
 
 
-async def _fill_contacts(receiver,account_id,state):
+async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapshot_only=False):
     import asyncio
+    import json
     from datetime import datetime, timezone
     from app import runtime
     from app.db import get_session
@@ -190,12 +219,26 @@ async def _fill_contacts(receiver,account_id,state):
             return
         uid,revision=str(acc.uid),acc.login_revision
         needed={}
-        for conv,peer in state["contact_pending"].items():
+        targets={}
+        info=info or {}
+        now=asyncio.get_running_loop().time()
+        due={k:v for k,v in state.get("peer_due",{}).items() if v>now}
+        state["peer_due"]=due
+        for conv,peer in (batch if batch is not None else state["contact_pending"]).items():
             if direct_peer(conv,uid)!=peer:
                 continue
             old=conversation(session,conv)
             if old and (clean_nickname(old.peer_nickname) or old.peer_uid not in ("",peer)):
                 continue
+            sec,short=info.get(conv,("",""))
+            existing=_secure_id(old.peer_sec_uid) if old else ""
+            if existing and sec and existing!=sec:
+                continue
+            sec=sec or existing
+            if not snapshot_only and sec and (conv,sec) in due:
+                continue
+            if sec and not snapshot_only:
+                targets[conv]=(sec,short)
             needed[conv]=peer
         if not needed or not runtime.engine:
             return
@@ -207,18 +250,45 @@ async def _fill_contacts(receiver,account_id,state):
         client=DouyinClient(cookie,account_profiles._direct_request_ua(acc),timeout=4,
                             proxy=acc.proxy or "",**douyin_client_environment(acc))
 
+    # One targeted profile batch is enough for a new sender, even when
+    # the conversation list has not caught up with the live push.
+    if targets:
+        for conv,(sec,short) in targets.items():
+            due[conv,sec]=now+12
+        kind=OperationKind.READ_LIGHT
+    else:
+        if now<state.get("contact_due",0):
+            return
+        state["contact_due"]=now+25
+        kind=OperationKind.READ_HEAVY
+
     async def read():
         async with client.session_scope():
-            rows=await client.fetch_dm_conversations()
-        return rows,client.last_error or ""
+            if not targets:
+                rows=await client.fetch_dm_conversations()
+                return rows,client.last_error or ""
+            ids=[sec for sec,_ in targets.values()]
+            profiles=await client.fetch_im_user_profiles(list(dict.fromkeys(ids)))
+            if client.last_error:
+                return [],client.last_error
+            rows=[]
+            for conv,(sec,short) in targets.items():
+                if ids.count(sec)!=1:
+                    continue
+                profile=profiles.get(sec) or {}
+                if profile.get("sec_uid")!=sec or not clean_nickname(profile.get("nickname")):
+                    continue
+                rows.append(dict(conv_id=conv,peer_uid=needed[conv],peer_sec_uid=sec,
+                    peer_nickname=profile["nickname"],peer_avatar=profile.get("avatar") or "",
+                    conv_short_id=short if short.isdecimal() else "",
+                    raw_json=json.dumps({"self_uid":uid,"last_sender_uid":needed[conv]})))
+            return rows,""
 
-    # One coalesced API snapshot per account, without opening a browser,
-    # fetching histories, deleting existing conversations or marking read.
-    state["contact_due"]=asyncio.get_running_loop().time()+60
     rows,error=await asyncio.wait_for(runtime.engine.guarded_read_pair(
-        account_id,OperationKind.READ_HEAVY,f"dm:{account_id}",read,empty_result=[]),7)
-    if error or not rows or receiver._accts.get(account_id) is not state:
+        account_id,kind,f"dm:{account_id}",read,empty_result=[]),7)
+    if error or receiver._accts.get(account_id) is not state:
         return
+    remaining=dict(needed)
     with get_session() as session:
         acc=session.get(DouyinAccount,account_id)
         if not acc or (acc.platform,acc.status,str(acc.uid),acc.login_revision)!=("douyin","active",uid,revision):
@@ -227,13 +297,33 @@ async def _fill_contacts(receiver,account_id,state):
             row=matching_profile(rows,conv,uid,peer)
             if not row:
                 continue
+            sender_sec=info.get(conv,("",""))[0]
+            if sender_sec and row.get("peer_sec_uid")!=sender_sec:
+                continue
+            remaining.pop(conv,None)
             old=conversation(session,conv)
             if old is None:
+                if conv in targets:
+                    from app.models import DmMessage
+                    latest=session.exec(select(DmMessage).where(
+                        DmMessage.platform=="douyin",DmMessage.account_id==account_id,
+                        DmMessage.conv_id==conv).order_by(DmMessage.create_time.desc(),DmMessage.id.desc())).first()
+                    if not latest or latest.direction!="in":
+                        continue
+                    row.update(last_text=latest.text,last_time=latest.create_time,unread_count=1)
                 old=DmConversation(platform="douyin",account_id=account_id,fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),**row)
             elif (old.peer_uid not in ("",peer) or clean_nickname(old.peer_nickname)
                   or (old.peer_sec_uid and row.get("peer_sec_uid")!=old.peer_sec_uid)):
                 continue
             else:
                 old.peer_nickname=row["peer_nickname"]
+                old.peer_uid=peer
+                if not old.peer_sec_uid and row.get("peer_sec_uid"):
+                    old.peer_sec_uid=row["peer_sec_uid"]
             session.add(old)
         session.commit()
+    # Mixed batches can contain an older frame without a sender profile.
+    # Keep the ordinary guarded snapshot as a bounded fallback for those
+    # threads. A blocked or failed operation never triggers another read.
+    if targets and remaining and receiver._accts.get(account_id) is state:
+        await _fill_contacts(receiver,account_id,state,remaining,info,snapshot_only=True)
