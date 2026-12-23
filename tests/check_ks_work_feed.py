@@ -358,6 +358,13 @@ def verify(root):
     replay(covers+[dict(newest,authorId=456)],live=["123"]*2,expected="ks_manager_owner_row")
     replay(covers+[dict(newest,userId=999)],live=["123"]*2,expected="ks_manager_conflict_user")
     replay(covers,expected="ks_manager_photo_link")
+    session_list=(cp_list,200,{"list":covers+[newest]})
+    asyncio.run(run([cp_profile,session_list],uid,history=historical,
+                    live=["123"]*3,expected_items=historical+("new",)))
+    asyncio.run(run([cp_profile,session_list],uid,history=historical,
+                    live=["123","123","456"],expected="ks_manager_owner_session"))
+    asyncio.run(run([session_list],uid,history=historical,
+                    live=["123"]*3,expected="ks_manager_photo_link"))
     replay(covers[:1],live=["123"]*2,expected="ks_manager_photo_link")
     for conflicting_row in (dict(covers[1],photoId=100),dict(covers[0],photoId=102),
                             dict(covers[0],encryptedPhotoId="another")):

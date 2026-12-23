@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -238,6 +239,7 @@ class ManagerFeed:
         self.verified=False
         self.pending=set()
         self.session_bound=False
+        self.profile_number=""
         self.row_mismatch=False
         self.row_error=""
         self.unlinked=False
@@ -286,6 +288,12 @@ class ManagerFeed:
                 self.error="ks_manager_owner_profile" if kind=="profile" else "ks_manager_owner_list"
                 return
             if self.match(owners):
+                # Some installations retain only the public creator ID. Pair
+                # it with a number only within the very same CP profile node.
+                if kind=="profile" and any(ID_RE.fullmatch(v) for v in owners & self.expected):
+                    number=next((v for v in owners if v.isdecimal()),"")
+                    if number:
+                        self.profile_number=number
                 self.expected.update(owners)
                 self.pending.difference_update(owners)
                 self.verified=True
@@ -367,7 +375,8 @@ class ManagerFeed:
                     continue
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 ids={str(n[k]) for n in nodes for k in _PHOTO_KEYS
-                     if type(n.get(k)) in (str,int) and str(n[k]) not in ("","0")}
+                     if type(n.get(k)) in (str,int) and str(n[k])!="0"
+                     and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k]))}
                 numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
                 public={v for v in ids if not v.isdecimal()}
                 hints=_historical_cover_ids(nodes,self.existing)
@@ -387,6 +396,27 @@ class ManagerFeed:
         if covers and (not self.session_bound or len(reverse.keys() & self.existing)<2):
             return None
         return linked
+
+    def record_mismatch(self):
+        # Keep payloads, account numbers and photo IDs out of diagnostic logs.
+        roles=set()
+        matched=set()
+        covers=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                role,owners=_row_identity(row)
+                if owners:
+                    roles.add(role)
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                matched.update(str(n[k]) for n in nodes for k in _PHOTO_KEYS
+                               if k in n and str(n[k]) in self.existing)
+                covers.update(_historical_cover_ids(nodes,self.existing))
+        logging.getLogger(__name__).warning(
+            "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d",
+            self.row_error,self.session_bound,bool(self.profile_number),sorted(roles),
+            len(self.existing),len(matched),len(covers))
 
     def _manager_alias(self,links):
         """Scope a secondary manager identifier to this response only.
@@ -608,7 +638,7 @@ async def read_creator_works(mgr,identity,uid):
     try:
         feed.existing=_previous_works(identity)
         page=await mgr.new_page(identity,True)
-        initial=await _live_number(page) if saved else ""
+        initial=await _live_number(page) if saved or ID_RE.fullmatch(uid or "") else ""
         page.on("request",request_started)
         page.on("response",capture)
         nav=await page.goto(MANAGER,wait_until="domcontentloaded",timeout=20000)
@@ -621,13 +651,13 @@ async def read_creator_works(mgr,identity,uid):
             return [],error
         # Bind anonymous rows only on a successful manager list in the
         # same signed-in CP session, never from a saved cookie alone.
-        bound=False
-        if saved and any(feed.batches):
+        binding=saved or feed.profile_number
+        if binding and any(feed.batches):
             current=await _live_number(page)
-            if current and current!=saved:
+            if current and current!=binding:
                 return [],"ks_manager_owner_session"
-            if initial==current==saved:
-                bound=feed.session_bound=True
+            if initial==current==binding:
+                feed.session_bound=True
                 feed.verified=True
         checked_creator=False
         previous=0
@@ -649,6 +679,7 @@ async def read_creator_works(mgr,identity,uid):
                     return [],error
                 current_works=feed.works(previous)
             if feed.row_mismatch:
+                feed.record_mismatch()
                 return [],feed.row_error or "ks_manager_owner_row"
             if not current_works:
                 if feed.unlinked and not feed.pending:
@@ -688,12 +719,13 @@ async def read_creator_works(mgr,identity,uid):
             await drain(previous)
         if error:=await check():
             return [],error
-        if bound and await _live_number(page)!=saved:
+        if feed.session_bound and await _live_number(page)!=binding:
             return [],"ks_manager_owner_session"
         if error:=await check():
             return [],error
         works=feed.works()
         if feed.row_mismatch:
+            feed.record_mismatch()
             return [],feed.row_error or "ks_manager_owner_row"
         return works,""
     except Exception:
