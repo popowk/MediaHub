@@ -566,6 +566,15 @@ class CommentInboxTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],now+900)
             self.assertEqual(self.wb.comment_notify_wake.is_set(),bool(added))
 
+    def test_partial_with_zero_catalog_count_is_eligible_after_cooldown(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":False,"partial":True,"added":1}):
+            self.inbox.sync(self.wb,1)
+        self.assertIsNone(self.inbox.next_work(self.source,13599))
+        self.assertEqual(self.inbox.next_work(self.source,13601)["work_id"],1)
+
     def test_sync_wakes_delivery_only_for_confirmed_new_comments(self):
         self.wb.comment_notify_wake=threading.Event()
         with patch("mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0}):

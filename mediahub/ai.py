@@ -161,8 +161,12 @@ def json_report(raw):
     message=first.get("message") if isinstance(first,dict) else None
     if not isinstance(message,dict) or "content" not in message:
         raise ValueError("AI response missing message content")
+    if parsed.get("error") or message.get("tool_calls") or message.get("function_call"):
+        raise ValueError("AI stream error")
     if first.get("finish_reason") in ("length","content_filter"):
         raise ValueError("AI report was truncated")
+    if "finish_reason" in first and first["finish_reason"]!="stop":
+        raise ValueError("AI stream incomplete")
     result=message["content"]
     if not isinstance(result,str) or not result.strip():
         raise ValueError("empty AI response")
@@ -218,15 +222,21 @@ def stream_report(response,started,progress=None):
             raise ValueError("AI stream incomplete") from exc
         if not line:
             if pending:
-                event()
+                try:
+                    event()
+                except (json.JSONDecodeError,UnicodeDecodeError) as exc:
+                    raise ValueError("AI stream incomplete") from exc
             break
         size+=len(line)
         if size>MAX_RESPONSE:
             raise ValueError("AI response too large")
         # Some compatible servers label a complete JSON response as SSE.
         # Only accept a single full envelope before any streamed data.
-        if size==len(line) and line.lstrip().startswith(b"{"):
-            return json_report(line+response.read(MAX_RESPONSE-size+1))
+        if not chunks and not pending and not completed and line.lstrip().startswith(b"{"):
+            try:
+                return json_report(line+response.read(MAX_RESPONSE-size+1))
+            except (IncompleteRead,ConnectionResetError,json.JSONDecodeError,UnicodeDecodeError) as exc:
+                raise ValueError("AI stream incomplete") from exc
         line=line.rstrip(b"\r\n")
         if not line:
             event()

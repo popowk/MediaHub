@@ -368,8 +368,9 @@ async def open_management_work(page,target,click,probe=None):
     except Exception:
         return "click_failed"
 
-async def open_comment_work_when_ready(page,target,click,probe=None):
-    status=await open_scoped_entry_when_ready(page,target,click,probe)
+async def open_comment_work_when_ready(page,target,click,probe=None,*,immediate=False):
+    scan=open_scoped_entry if immediate else open_scoped_entry_when_ready
+    status=await scan(page,target,click,probe)
     if status in ("no_control","unscoped","identity_mismatch","missing") and on_management_page(page.url):
         work_status=await open_management_work(page,target,click,probe)
         if work_status not in ("no_control","missing"):
@@ -420,9 +421,10 @@ class CommentCapture:
         # Scrolling can attach a work ID to an already visible comment button
         # without loading a post index. Recheck the live DOM without another wait.
         if self.entry_status=="unscoped" and not (self.indexed_target() or self.preview() or self.option_peak):
-            self.record_entry(await open_scoped_entry(page,target,click,self))
+            status=await open_comment_work_when_ready(page,target,click,self,immediate=True)
         else:
-            self.record_entry(await open_comment_work_when_ready(page,target,click,self))
+            status=await open_comment_work_when_ready(page,target,click,self)
+        self.record_entry(status)
         return True
 
     def indexed_target(self):
@@ -480,6 +482,11 @@ class CommentCapture:
                 owner=work if work in object_ids or export_only else None
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
+                if identifier==self.object_id and self._entry_owners[identifier]!=self.object_id:
+                    self.hard_error="视频号评论作品归属未确认"
+                    self.rows.clear()
+                    self.verified=0
+                    return
             for key in keys:
                 if len(self._post_keys)>=4000 and key not in self._post_keys:
                     self._index_invalid=True
@@ -502,7 +509,7 @@ class CommentCapture:
             return False
 
     def ingest(self,url,status,body,payload):
-        if not self.matches(url):
+        if self.hard_error or not self.matches(url):
             return
         if post_list(url):
             self.index_posts(status,payload)

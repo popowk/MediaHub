@@ -9,6 +9,8 @@ def _rows(page, work_id, parent=None):
     if not isinstance(page,dict) or type(page.get("status_code")) not in (str,int):
         raise _PageRejected("invalid_response")
     if page["status_code"] not in (0,"0"):
+        if str(page["status_code"]) in ("8","300011","300012","300013","300015","300031","-510001"):
+            raise _PageRejected("risk_verification_required")
         raise _PageRejected("business_rejected")
     comments=page.get("comments")
     if "comments" in page and comments is None and page.get("total") in (0,"0") and page.get("has_more") in (0,"0"):
@@ -31,6 +33,22 @@ def _rows(page, work_id, parent=None):
 class OwnWorkPages:
     """Mixin for the per-read client. Keep CreatorHub's pagination and pacing."""
 
+    def _page(self,page,rows,cursor,parent=None):
+        self._remember(rows)
+        more=page.get("has_more")
+        if more in (0,"0"):
+            return dict(page,has_more=0)
+        if more not in (1,"1"):
+            raise _PageRejected("invalid_pagination")
+        next_cursor=str(page.get("cursor") or "")
+        if not next_cursor.isdecimal() or int(next_cursor)<=int(cursor):
+            raise _PageRejected("invalid_pagination")
+        count=self._pages.get(parent,0)+1
+        self._pages[parent]=count
+        if count>=(12 if parent else 30):
+            raise _PageRejected("page_limit")
+        return dict(page,has_more=1,cursor=int(next_cursor))
+
     async def fetch_comments_page(self,aweme_id,cursor=0,count=20):
         page=await super().fetch_comments_page(aweme_id,cursor,count)
         if self.last_error:
@@ -38,15 +56,13 @@ class OwnWorkPages:
         rows=_rows(page,aweme_id)
         if not rows and not cursor and page.get("total") not in (0,"0"):
             raise _PageRejected("unverified_empty")
-        self._remember(rows)
-        return page
+        return self._page(page,rows,cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
         page=await super().fetch_replies_page(aweme_id,comment_id,cursor,count)
         if self.last_error:
             raise _PageRejected(self.last_error)
-        self._remember(_rows(page,aweme_id,comment_id))
-        return page
+        return self._page(page,_rows(page,aweme_id,comment_id),cursor,comment_id)
 
     def _remember(self,rows):
         for row in rows:
@@ -54,10 +70,20 @@ class OwnWorkPages:
 
     async def read_work(self,item_id):
         self._confirmed={}
+        self._pages={}
         try:
             await super().fetch_all_comments(item_id)
         except _PageRejected as exc:
             # The native loop would otherwise keep requesting replies and
             # overwrite last_error. Return only pages accepted before the gap.
-            return list(self._confirmed.values()),str(exc)
+            reason=str(exc)
+            if reason in ("empty_body","http_403","http_406","http_429","http_461","http_471"):
+                reason="risk_"+reason
+            return list(self._confirmed.values()),reason
+        except (TimeoutError,ConnectionError) as exc:
+            return list(self._confirmed.values()),"network:"+type(exc).__name__
+        except Exception:
+            if not str(self.last_error).startswith("network:"):
+                raise
+            return list(self._confirmed.values()),self.last_error
         return list(self._confirmed.values()),""

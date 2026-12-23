@@ -100,6 +100,13 @@ class AIReportTest(unittest.TestCase):
         from mediahub.ai import stream_report
         response=io.BytesIO(b'{"choices":[{"message":{"content":"complete"},"finish_reason":"stop"}]}')
         self.assertEqual(stream_report(response,time.monotonic()),"complete")
+        for finish in (None,"tool_calls"):
+            envelope={"choices":[{"message":{"content":"partial"},"finish_reason":finish}]}
+            with self.assertRaisesRegex(ValueError,"AI stream incomplete"):
+                stream_report(io.BytesIO(json.dumps(envelope).encode()),time.monotonic())
+        for cutoff in (b'data: {"choices":',b'{"choices":'):
+            with self.assertRaisesRegex(ValueError,"AI stream incomplete"):
+                stream_report(io.BytesIO(cutoff),time.monotonic())
         stream=MagicMock()
         stream.readline.side_effect=[b'data: {"choices":[{"delta":{"content":"partial"}}]}\n',b'\n',
                                      IncompleteRead(b"private fragment")]

@@ -233,7 +233,14 @@ def main(root):
     # subsequent calls before they can clear last_error or replace root rows.
     import sys
     from unittest.mock import patch
-    client_tree=ast.parse((root/"app/platforms/douyin/client.py").read_bytes())
+    client_path="app/platforms/douyin/client.py"
+    if (root/client_path).is_file():
+        client_source=(root/client_path).read_bytes()
+    else:
+        # Actions uses a sparse checkout. Read the identical pinned blob.
+        import subprocess
+        client_source=subprocess.check_output(["git","-C",str(root),"show","HEAD:"+client_path])
+    client_tree=ast.parse(client_source)
     native=next(n for n in ast.walk(client_tree) if isinstance(n,ast.AsyncFunctionDef)
                 and n.name=="fetch_all_comments")
     native_ns={}
@@ -250,9 +257,11 @@ def main(root):
                 yield
             async def fetch_comments_page(self,work,cursor,count):
                 self.last_error=api_error
-                return dict(status_code=status,comments=raw,total=len(raw),has_more=0)
+                return dict(status_code=status,comments=raw,total=len(raw),has_more="0")
             async def fetch_replies_page(self,work,parent,cursor,count):
                 replies.append(parent)
+                if reply_error=="timeout":
+                    raise TimeoutError()
                 self.last_error=reply_error
                 return {} if reply_error else dict(status_code=0,has_more=0,
                     comments=[dict(cid="reply",reply_id=parent,aweme_id=work)])
@@ -279,10 +288,14 @@ def main(root):
         for known in ((),("one","two")):
             result,opened,replies=asyncio.run(exercise(mode,"",roots,reply_error="empty_body",known=known))
             fresh=[] if known else [{"comment_id":"one"},{"comment_id":"two"}]
-            assert result==(fresh,"api",True,"douyin_api_comments:empty_body"),result
+            assert result==(fresh,"api",True,"douyin_api_comments:risk_empty_body"),result
+            assert not opened and replies==["one"]
+            result,opened,replies=asyncio.run(exercise(mode,"",roots,reply_error="timeout",known=known))
+            assert result==(fresh,"api",True,"douyin_api_comments:network:TimeoutError"),result
             assert not opened and replies==["one"]
     assert asyncio.run(exercise("hybrid","",roots[:1]))[0][0]==[{"comment_id":"one"},{"comment_id":"reply"}]
-    for reason,rows,status in (("http_429",[],0),("logged_out",[],0),("",[],7),
+    for reason,rows,status in (("http_429",[],0),("http_403",[],0),("http_406",[],0),
+                               ("http_461",[],0),("http_471",[],0),("empty_body",[],0),("logged_out",[],0),("",[],7),
                                ("",[dict(cid="wrong",aweme_id="other")],0)):
         result,opened,replies=asyncio.run(exercise("hybrid",reason,rows,status=status))
         assert result["ok"] is False and not opened and not replies

@@ -260,6 +260,22 @@ def main():
                 expect(page.locator("#history")).to_contain_text("手动导入 AI")
                 page.locator("#ai-manual-close").click()
                 expect(page.locator("#ai-manual-panel")).not_to_be_visible()
+                # A broken stream must never automatically bill a second request.
+                # Use the actual report endpoint and opt into a fresh JSON request.
+                from mediahub.ai import ModelConfig
+                fixture_model=ModelConfig("http://127.0.0.1:1/v1","fixture")
+                with patch.object(service.settings,"get",return_value=fixture_model), patch(
+                        "mediahub.web.generate",side_effect=[ValueError("AI stream incomplete"),"完整的非流式报告"]) as generate:
+                    expect(page.locator("#ai")).to_be_enabled(timeout=15000)
+                    page.locator("#ai").click()
+                    retry=page.get_by_role("button",name="改用非流式重新生成")
+                    expect(retry).to_be_visible()
+                    assert generate.call_count==1
+                    expect(page.locator("#download-ai")).to_be_disabled()
+                    retry.click()
+                    expect(page.locator("#ai-output")).to_contain_text("完整的非流式报告")
+                    assert generate.call_count==2 and generate.call_args.kwargs["stream"] is False
+                    expect(retry).not_to_be_visible()
                 expect(page.locator("#schedule-account option")).to_have_count(3)
                 page.locator("#schedule-platform").select_option("douyin")
                 expect(page.locator("#schedule-account option")).to_have_count(2)

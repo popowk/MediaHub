@@ -353,11 +353,17 @@ def verify(root):
     replay(covers+[newest],live=["123"]*3,expected_items=historical+("new",))
     replay([dict(r,authorId=123) for r in covers]+[newest],live=["123"]*3,
            expected_items=historical+("new",))
-    replay(covers+[newest],live=["123"]*2,history=historical[:1],expected="ks_manager_conflict_user")
+    replay(covers+[newest],live=["123"]*2,history=historical[:1],expected="ks_manager_photo_link")
     replay(covers+[newest],live=["123","123","456"],expected="ks_manager_owner_session")
     replay(covers+[dict(newest,authorId=456)],live=["123"]*2,expected="ks_manager_owner_row")
     replay(covers+[dict(newest,userId=999)],live=["123"]*2,expected="ks_manager_conflict_user")
-    replay(covers,expected="ks_manager_conflict_user")
+    replay(covers,expected="ks_manager_photo_link")
+    replay(covers[:1],live=["123"]*2,expected="ks_manager_photo_link")
+    for conflicting_row in (dict(covers[1],photoId=100),dict(covers[0],photoId=102),
+                            dict(covers[0],encryptedPhotoId="another")):
+        replay(covers+[conflicting_row],live=["123"]*2,expected="ks_manager_photo_link")
+        replay(covers,pages=[[(cp_list,200,{"list":[conflicting_row]})]],live=["123"]*2,
+               expected="ks_manager_photo_link")
     scoped=(cp_list,200,{"list":[{"photoID":"work1","eid":"3xvideo","authorId":123,"viewCount":73}]})
     assert asyncio.run(run([scoped],uid,saved="123"))==0
     asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner_profile"))

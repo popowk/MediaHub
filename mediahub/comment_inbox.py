@@ -181,7 +181,7 @@ class CommentInbox:
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
-                WHERE (w.comment_count>0 OR s.seen_count>0 OR n.latest>max(?,coalesce(s.due-300,0)))
+                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state='partial' OR n.latest>max(?,coalesce(s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)

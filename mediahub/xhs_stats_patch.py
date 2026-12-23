@@ -854,8 +854,8 @@ COMMENT_PAGE_EDITS = {
                     elif not api_error:
                         source = "api"
                     elif mode == "api" or api_error.startswith((
-                            "risk", "logged_out", "verification", "http_401", "http_403",
-                            "http_429", "scope_mismatch", "business_rejected", "empty_body")):'''),
+                            "risk", "logged_out", "verification", "http_401",
+                            "scope_mismatch", "business_rejected")):'''),
         ('                if mode == "browser" or (mode == "hybrid" and api_error):',
          '                if mode == "browser" or (mode == "hybrid" and api_error and not partial):'),
         ('        return {"ok": not error or added > 0, "fetched": len(fresh),',

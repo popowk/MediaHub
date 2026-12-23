@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
-from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _creator_number, _work
+from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _creator_number, _work, _historical_cover_ids
 from mediahub.ks_work_feed import ProfileFeed
 
 UID="3xowner"
@@ -185,11 +185,16 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
         photo="3x123456789abcd"
         cover="https://p4.a.yximgs.com/upic/image.jpg?clientCacheKey="+photo+"_ev2.jpg"
         row=dict(ROW,photoId=789,coverUrl=cover)
-        self.assertEqual(_work(row,{photo})["item_id"],photo)
+        self.assertEqual(_historical_cover_ids([row],{photo}),{photo})
+        self.assertEqual(_work(row,{photo})["item_id"],"789")
+        feed=ManagerFeed(UID,"123")
+        feed.existing={photo}
+        feed.consume("list",{"list":[row]})
+        self.assertFalse(feed.works())
+        self.assertEqual(feed.row_error,"ks_manager_photo_link")
         for invalid in (cover.replace("yximgs.com","yximgs.com.example.org"),
                         cover.replace("https:","http:"),cover+"&clientCacheKey=other.jpg"):
-            self.assertEqual(_work(dict(row,coverUrl=invalid),{photo})["item_id"],"789")
-        self.assertIsNone(_work(dict(row,photoId="different",workId=123),{photo}))
+            self.assertFalse(_historical_cover_ids([dict(row,coverUrl=invalid)],{photo}))
         self.assertEqual(_work(row,set())["item_id"],"789")
         self.assertEqual(_work({"id":789,"coverUrl":cover},{photo})["item_id"],"789")
 

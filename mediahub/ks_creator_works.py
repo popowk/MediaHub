@@ -130,13 +130,6 @@ def _work(row,existing=()):
                  for n in nodes if (k!="id" or n is photo) and type(n.get(k)) in (str,int)
                  and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k])) and str(n[k])!="0"]
     known=set(identifiers).intersection(existing)
-    cover_ids=_historical_cover_ids(nodes,existing)
-    if cover_ids:
-        # A cache key may bridge a numeric manager photo ID to an existing
-        # public ID. Never replace a different explicit public identity.
-        if any(not i.isdecimal() and i not in cover_ids for i in identifiers):
-            return None
-        known.update(cover_ids)
     if not identifiers or len(known)>1:
         return None
     ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
@@ -363,7 +356,39 @@ class ManagerFeed:
             self.expected.update(authors)
             self.pending.difference_update(authors)
 
-    def _manager_alias(self):
+    def _work_links(self):
+        """Correlate public and numeric photo IDs across this CP read only."""
+        linked={}
+        reverse={}
+        covers=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                ids={str(n[k]) for n in nodes for k in _PHOTO_KEYS
+                     if type(n.get(k)) in (str,int) and str(n[k]) not in ("","0")}
+                numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
+                public={v for v in ids if not v.isdecimal()}
+                hints=_historical_cover_ids(nodes,self.existing)
+                if len(ids & self.existing)>1 or (hints and len(public|hints)>1):
+                    return None
+                if not numbers or not (public or hints):
+                    continue
+                if len(numbers)!=1 or len(public|hints)!=1:
+                    return None
+                number=next(iter(numbers))
+                photo=next(iter(public|hints))
+                if linked.setdefault(number,photo)!=photo or reverse.setdefault(photo,number)!=number:
+                    return None
+                if not public:
+                    covers.add(number)
+        # Never promote an anonymous row based on a thumbnail alone.
+        if covers and (not self.session_bound or len(reverse.keys() & self.existing)<2):
+            return None
+        return linked
+
+    def _manager_alias(self,links):
         """Scope a secondary manager identifier to this response only.
 
         Never rewrite account identity. Only a live, matching CP login and
@@ -395,16 +420,24 @@ class ManagerFeed:
                 alias=current
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 work=_work(row,self.existing)
-                if (work and work["item_id"] in self.existing and not work["item_id"].isdecimal()
-                        and (any(n.get(k)==work["item_id"] for n in nodes for k in _PHOTO_KEYS)
-                             or work["item_id"] in _historical_cover_ids(nodes,self.existing))):
-                    matched.add(work["item_id"])
+                if not work:
+                    continue
+                original=work["item_id"]
+                photo=links.get(original,original)
+                if (photo in self.existing and not photo.isdecimal()
+                        and any(str(n.get(k,""))==original for n in nodes for k in _PHOTO_KEYS)):
+                    matched.add(photo)
         return alias if len(matched)>=2 else None
 
     def works(self,start=0):
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.row_error=""
         if self.error or self.pending:
+            return []
+        links=self._work_links()
+        if links is None:
+            self.row_mismatch=True
+            self.row_error="ks_manager_photo_link"
             return []
         alias=None
         checked_alias=False
@@ -416,10 +449,13 @@ class ManagerFeed:
                 work=_work(row,self.existing)
                 if not work:
                     continue
+                original=work["item_id"]
+                if original in links and original not in self.existing:
+                    work["item_id"]=links[original]
                 role,owners=_row_identity(row)
                 if owners and not self.match(owners):
                     if role!="author" and not checked_alias:
-                        alias=self._manager_alias()
+                        alias=self._manager_alias(links)
                         checked_alias=True
                     if not alias or alias[0]!=role or owners!={alias[1]}:
                         if self.conflicts(owners):
