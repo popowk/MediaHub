@@ -957,7 +957,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 except Exception as exc:
-                    detail=log_error(workbench.logger,exc,"CreatorHub","作品评论同步")
+                    detail=log_error(workbench.logger,exc,"CreatorHub","作品评论同步",
+                                     platform=getattr(exc,"mediahub_comment_platform",None))
                     if parts.path.endswith("/sync"):
                         task_detail(workbench.logger,"comment_collect","failed",
                                     work_id=data.get("work_id") if isinstance(data,dict) else None,
@@ -1367,6 +1368,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 with workbench.ai_progress_lock:
                     workbench.ai_progress={"key":key,"stage":stage,"characters":characters,"started":started}
             progress("preparing")
+            non_streaming=parse_qs(parts.query).get("response_mode")==["json"]
             report_stage = "读取报告统计数据"
             try:
                 report = workbench.report(parse_qs(parts.query))
@@ -1374,7 +1376,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error": "暂无有效作品或粉丝指标，请先同步账号数据"}, 400)
                     return
                 report_stage = "调用模型接口 /chat/completions"
-                markdown = generate(report, model, progress=progress) if key else generate(report, model)
+                if non_streaming:
+                    markdown=generate(report,model,progress=progress if key else None,stream=False)
+                else:
+                    markdown = generate(report, model, progress=progress) if key else generate(report, model)
                 progress("saving",len(markdown))
                 report_stage = "保存本地报告"
                 record = workbench.history.save(report, model.model, markdown)
@@ -1383,7 +1388,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
             except Exception as exc:
                 detail = log_error(workbench.logger, exc, "AI", "生成运营报告",
                                    stage=report_stage, host=service_host(model.base_url), model=model.model)
-                self.response({"error": error_text(detail), "detail": detail}, 502)
+                failure={"error":error_text(detail),"detail":detail}
+                if isinstance(exc,ValueError) and str(exc)=="AI stream incomplete" and not non_streaming:
+                    failure["retry_mode"]="json"
+                self.response(failure,502)
             finally:
                 with workbench.ai_progress_lock:
                     if key and workbench.ai_progress and workbench.ai_progress["key"]==key and workbench.ai_progress["stage"]!="done":

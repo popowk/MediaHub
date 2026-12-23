@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import IncompleteRead
 import json
 import os
 import time
@@ -160,8 +161,12 @@ def json_report(raw):
     message=first.get("message") if isinstance(first,dict) else None
     if not isinstance(message,dict) or "content" not in message:
         raise ValueError("AI response missing message content")
+    if parsed.get("error") or message.get("tool_calls") or message.get("function_call"):
+        raise ValueError("AI stream error")
     if first.get("finish_reason") in ("length","content_filter"):
         raise ValueError("AI report was truncated")
+    if "finish_reason" in first and first["finish_reason"]!="stop":
+        raise ValueError("AI stream incomplete")
     result=message["content"]
     if not isinstance(result,str) or not result.strip():
         raise ValueError("empty AI response")
@@ -211,14 +216,27 @@ def stream_report(response,started,progress=None):
     while not terminal:
         if time.monotonic()-started>STREAM_DEADLINE:
             raise TimeoutError("AI stream deadline exceeded")
-        line=response.readline(MAX_RESPONSE-size+1)
+        try:
+            line=response.readline(MAX_RESPONSE-size+1)
+        except (IncompleteRead,ConnectionResetError) as exc:
+            raise ValueError("AI stream incomplete") from exc
         if not line:
             if pending:
-                event()
+                try:
+                    event()
+                except (json.JSONDecodeError,UnicodeDecodeError) as exc:
+                    raise ValueError("AI stream incomplete") from exc
             break
         size+=len(line)
         if size>MAX_RESPONSE:
             raise ValueError("AI response too large")
+        # Some compatible servers label a complete JSON response as SSE.
+        # Only accept a single full envelope before any streamed data.
+        if not chunks and not pending and not completed and line.lstrip().startswith(b"{"):
+            try:
+                return json_report(line+response.read(MAX_RESPONSE-size+1))
+            except (IncompleteRead,ConnectionResetError,json.JSONDecodeError,UnicodeDecodeError) as exc:
+                raise ValueError("AI stream incomplete") from exc
         line=line.rstrip(b"\r\n")
         if not line:
             event()
@@ -254,7 +272,7 @@ def manual_prompt(request_id, data, config):
             +json.dumps(data,ensure_ascii=False,separators=(",",":")))
 
 
-def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
+def generate(report: dict, config: ModelConfig, *, progress=None, stream=True) -> str:
     if not config.enabled:
         raise ValueError("AI model is not configured")
     if not has_report_metrics(report):
@@ -262,7 +280,7 @@ def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
     if config.reasoning_effort not in ("","low","medium","high") or config.report_style not in REPORT_STYLES:
         raise ValueError("invalid report preferences")
     instructions=report_instructions(config)
-    payload = {"model": config.model, "stream": True, "messages": [
+    payload = {"model": config.model, "stream": stream, "messages": [
         {"role": "system", "content": instructions},
         {"role": "user", "content": compact_evidence(report)},
     ]}
@@ -270,6 +288,8 @@ def generate(report: dict, config: ModelConfig, *, progress=None) -> str:
         payload["reasoning_effort"] = config.reasoning_effort
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "Accept-Encoding":"identity"}
+    if not stream:
+        headers["Accept"]="application/json"
     if config.api_key:
         headers["Authorization"] = "Bearer " + config.api_key
     request = Request(config.endpoint(), data=body, headers=headers, method="POST")

@@ -4,6 +4,21 @@ from mediahub.channels_comment_patch import CommentCapture
 URL="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list"
 
 class ChannelsCommentScopeTest(unittest.TestCase):
+    def test_export_only_index_matches_exact_stored_id_until_conflict(self):
+        probe=CommentCapture("E")
+        probe.index_posts(200,{"list":[{"exportId":"E"}]})
+        self.assertTrue(probe.indexed_target())
+        self.assertEqual(probe.entry_aliases(),[])
+        probe.ingest(URL,200,'{"exportId":"E"}',{"data":{"list":[{"commentId":"1"}]}})
+        self.assertEqual(probe.verified,1)
+        probe.index_posts(200,{"list":[{"objectId":"B","exportId":"E"}]})
+        probe.ingest(URL,200,'{"exportId":"E"}',{"data":{"list":[]}})
+        self.assertFalse(probe.rows or probe.verified)
+        self.assertTrue(probe.hard_error)
+        self.assertFalse(probe.indexed_target())
+        probe.index_posts(200,{"list":[{"exportId":"E"}]})
+        self.assertFalse(probe.indexed_target())
+
     def test_unscoped_empty_invalid_and_rejected_are_not_success(self):
         for status,body,payload,expected in [
             (200,None,{"data":{"list":[]}},"视频号评论作品归属未确认"),

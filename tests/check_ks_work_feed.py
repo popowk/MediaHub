@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 from mediahub.account_sync import failure_reason, work_failure_code
 from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, CREATOR_ONLY_HUB, WEB_SELF_EDITS, CREATOR_SELF_EDITS
 from mediahub.logs import log_issue_summary
-from mediahub.xhs_stats_patch import WORK_TIMING_EDITS, all_edits, blob_sha, transform
+from mediahub.xhs_stats_patch import COMMENT_PAGE_EDITS, WORK_TIMING_EDITS, all_edits, blob_sha, transform
 from mediahub.work_timing import mark_first_verified_page, track_verified_page
 
 
@@ -143,7 +143,7 @@ def verify(root):
     assert status=="applied"
     # 747 and #216 installed the same account-works file, before stage instrumentation.
     previous=api_raw.replace(b"\r\n",b"\n")
-    for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])]:
+    for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])-len(COMMENT_PAGE_EDITS[api])]:
         assert previous.count(before.encode())==1
         previous=previous.replace(before.encode(),after.encode(),1)
     assert blob_sha(previous)=="44dfa97affcd56bf7d60fcecdead51239e365a86"
@@ -157,7 +157,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou"):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=()):
         timeline=[]
         landmarks={}
         def tick():
@@ -249,7 +249,7 @@ def verify(root):
             reader._is_ks_creator_auth_cookie=lambda key:key=="kuaishou.web.cp.api_st"
         try:
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
-                    "mediahub.ks_creator_works._previous_works",return_value=set()), patch(
+                    "mediahub.ks_creator_works._previous_works",return_value=set(history)), patch(
                     "mediahub.ks_creator_works.asyncio.Queue",ReplayQueue), patch(
                     "mediahub.work_timing.time_ns",side_effect=lambda:tick()*1_000_000):
                 ret=await ns["sync_account_works"](3,async_mode=background)
@@ -343,6 +343,34 @@ def verify(root):
     for key,code in (("principalId","principal"),("userId","user")):
         other=(cp_list,200,{"list":[{"photoId":"work1",key:789,"playCount":73}]})
         asyncio.run(run([other],uid,saved="123",live=["123"]*2,expected="ks_manager_conflict_"+code))
+    historical=("3x123456789abcd","3x987654321abcd")
+    covers=[{"photoId":100+i,"userId":789,"playCount":73,
+             "coverUrl":"https://p2.a.yximgs.com/upic/example.jpg?clientCacheKey="+photo+suffix}
+            for i,(photo,suffix) in enumerate(zip(historical,(".jpg","_ccc.jpg")))]
+    newest={"photoId":"new","userId":789,"playCount":73}
+    def replay(rows,history=historical,**options):
+        return asyncio.run(run([(cp_list,200,{"list":rows})],uid,saved="123",history=history,**options))
+    replay(covers+[newest],live=["123"]*3,expected_items=historical+("new",))
+    replay([dict(r,authorId=123) for r in covers]+[newest],live=["123"]*3,
+           expected_items=historical+("new",))
+    replay(covers+[newest],live=["123"]*2,history=historical[:1],expected="ks_manager_photo_link")
+    replay(covers+[newest],live=["123","123","456"],expected="ks_manager_owner_session")
+    replay(covers+[dict(newest,authorId=456)],live=["123"]*2,expected="ks_manager_owner_row")
+    replay(covers+[dict(newest,userId=999)],live=["123"]*2,expected="ks_manager_conflict_user")
+    replay(covers,expected="ks_manager_photo_link")
+    session_list=(cp_list,200,{"list":covers+[newest]})
+    asyncio.run(run([cp_profile,session_list],uid,history=historical,
+                    live=["123"]*3,expected_items=historical+("new",)))
+    asyncio.run(run([cp_profile,session_list],uid,history=historical,
+                    live=["123","123","456"],expected="ks_manager_owner_session"))
+    asyncio.run(run([session_list],uid,history=historical,
+                    live=["123"]*3,expected="ks_manager_photo_link"))
+    replay(covers[:1],live=["123"]*2,expected="ks_manager_photo_link")
+    for conflicting_row in (dict(covers[1],photoId=100),dict(covers[0],photoId=102),
+                            dict(covers[0],encryptedPhotoId="another")):
+        replay(covers+[conflicting_row],live=["123"]*2,expected="ks_manager_photo_link")
+        replay(covers,pages=[[(cp_list,200,{"list":[conflicting_row]})]],live=["123"]*2,
+               expected="ks_manager_photo_link")
     scoped=(cp_list,200,{"list":[{"photoID":"work1","eid":"3xvideo","authorId":123,"viewCount":73}]})
     assert asyncio.run(run([scoped],uid,saved="123"))==0
     asyncio.run(run([cp_good,cp_profile],"3xother",expected="ks_manager_owner_profile"))

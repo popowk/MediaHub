@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
-from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _creator_number, _work
+from mediahub.ks_creator_works import ManagerFeed, _confirm_profile, _creator_number, _work, _historical_cover_ids
 from mediahub.ks_work_feed import ProfileFeed
 
 UID="3xowner"
@@ -180,6 +180,30 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
             feed.existing.add("work1")
             feed.consume("list",{"list":[dict(ROW,**{role:666})]})
             self.assertFalse(feed.works())
+
+    def test_cover_identity_requires_exact_known_key_and_a_photo_field(self):
+        photo="3x123456789abcd"
+        cover="https://p4.a.yximgs.com/upic/image.jpg?clientCacheKey="+photo+"_ev2.jpg"
+        row=dict(ROW,photoId=789,coverUrl=cover)
+        self.assertEqual(_historical_cover_ids([row],{photo}),{photo})
+        self.assertEqual(_work(row,{photo})["item_id"],"789")
+        feed=ManagerFeed(UID,"123")
+        feed.existing={photo}
+        feed.consume("list",{"list":[row]})
+        self.assertFalse(feed.works())
+        self.assertEqual(feed.row_error,"ks_manager_photo_link")
+        for invalid in (cover.replace("yximgs.com","yximgs.com.example.org"),
+                        cover.replace("https:","http:"),cover+"&clientCacheKey=other.jpg"):
+            self.assertFalse(_historical_cover_ids([dict(row,coverUrl=invalid)],{photo}))
+        self.assertEqual(_work(row,set())["item_id"],"789")
+        self.assertEqual(_work({"id":789,"coverUrl":cover},{photo})["item_id"],"789")
+
+    def test_user_alone_never_becomes_an_author(self):
+        feed=ManagerFeed(UID)
+        feed.existing={"video1","video2"}
+        feed.consume("list",{"list":[dict(ROW,userId=789),dict(ROW,photoId="video2",userId=789)]})
+        feed.link_historical_author()
+        self.assertNotIn("789",feed.expected)
 
     def test_split_video_fields_use_existing_public_id(self):
         video={"photoId":"public","photoInfo":{"photoId":987,"caption":"title"},"photoStats":{"playCount":0}}

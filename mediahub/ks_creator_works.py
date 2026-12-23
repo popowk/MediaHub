@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
 from .work_timing import mark_first_verified_page
@@ -17,7 +18,7 @@ from .work_timing import mark_first_verified_page
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
 _AUTHOR_KEYS = ("authorId","author_id","ownerId","owner_id","encryptedAuthorId","authorEid")
-_PHOTO_KEYS = ("encryptedPhotoId","photoEid","photoIdStr","photoId","photo_id","photoID","workId","work_id")
+_PHOTO_KEYS = ("encryptedPhotoId","photoEid","photoIdStr","photo_id_str","photoId","photo_id","photoID","workId","work_id")
 _PHOTO_NODES = ("photo","photoInfo","videoInfo","workInfo")
 _LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
 _OWNER_NO = re.compile(r"[1-9][0-9]{0,19}\Z")
@@ -69,7 +70,7 @@ def _owner_groups(envelope,kind):
                     yield _user_ids(child["profile"])
 
 
-def _row_identity(row):
+def _row_identity(row, *, secondary=False):
     """Separate the author from the operator/viewer attached to a work."""
     explicit=set()
     fallback=set()
@@ -88,15 +89,37 @@ def _row_identity(row):
             user=node.get(key)
             if isinstance(user,dict):
                 fallback.update(_user_ids(user) or _ids(user,("id",)))
-    if explicit:
+    if explicit and not secondary:
         return "author",explicit
     if fallback:
         return "user",fallback
     return "principal",_ids(row,("principalId",))
 
 
-def _row_owners(row):
-    return _row_identity(row)[1]
+def _historical_cover_ids(nodes, existing):
+    """Read only a known public photo key from a first-party cover, never fetch it."""
+    matches=set()
+    if not existing or not any(_OWNER_NO.fullmatch(str(n.get(k,"")))
+                               for n in nodes for k in _PHOTO_KEYS):
+        return matches
+    for node in nodes:
+        for field in ("coverUrl","photoCoverUrl","cover_url"):
+            value=node.get(field)
+            if not isinstance(value,str) or len(value)>2048:
+                continue
+            try:
+                url=urlsplit(value)
+                if (url.scheme!="https" or not re.fullmatch(r"p[0-9]+\.a\.yximgs\.com",url.netloc)
+                        or not url.path.startswith("/upic/")):
+                    continue
+                keys=parse_qs(url.query,keep_blank_values=True,max_num_fields=64).get("clientCacheKey",[])
+            except ValueError:
+                continue
+            if len(keys)==1:
+                match=re.fullmatch(r"(3[A-Za-z0-9]{14})(?:_ccc|_ev2)?\.jpg",keys[0])
+                if match and match[1] in existing:
+                    matches.add(match[1])
+    return matches
 
 
 def _work(row,existing=()):
@@ -216,6 +239,7 @@ class ManagerFeed:
         self.verified=False
         self.pending=set()
         self.session_bound=False
+        self.profile_number=""
         self.row_mismatch=False
         self.row_error=""
         self.unlinked=False
@@ -264,6 +288,12 @@ class ManagerFeed:
                 self.error="ks_manager_owner_profile" if kind=="profile" else "ks_manager_owner_list"
                 return
             if self.match(owners):
+                # Some installations retain only the public creator ID. Pair
+                # it with a number only within the very same CP profile node.
+                if kind=="profile" and any(ID_RE.fullmatch(v) for v in owners & self.expected):
+                    number=next((v for v in owners if v.isdecimal()),"")
+                    if number:
+                        self.profile_number=number
                 self.expected.update(owners)
                 self.pending.difference_update(owners)
                 self.verified=True
@@ -310,7 +340,9 @@ class ManagerFeed:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
-                owners=_row_owners(row)
+                role,owners=_row_identity(row)
+                if role!="author":
+                    continue
                 if self.conflicts(owners):
                     return
                 numbers={v for v in owners if v.isdecimal()}
@@ -321,7 +353,7 @@ class ManagerFeed:
                     return
                 # Require an explicit numeric author on the video itself.
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
-                if not any(_ids(n,_AUTHOR_KEYS+_USER_KEYS) & numbers for n in nodes):
+                if not any(_ids(n,_AUTHOR_KEYS) & numbers for n in nodes):
                     continue
                 public={str(n[k]) for n in nodes for k in _PHOTO_KEYS if k in n
                         and not str(n[k]).isdecimal() and str(n[k]) in self.existing}
@@ -332,7 +364,61 @@ class ManagerFeed:
             self.expected.update(authors)
             self.pending.difference_update(authors)
 
-    def _manager_alias(self):
+    def _work_links(self):
+        """Correlate public and numeric photo IDs across this CP read only."""
+        linked={}
+        reverse={}
+        covers=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                ids={str(n[k]) for n in nodes for k in _PHOTO_KEYS
+                     if type(n.get(k)) in (str,int) and str(n[k])!="0"
+                     and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k]))}
+                numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
+                public={v for v in ids if not v.isdecimal()}
+                hints=_historical_cover_ids(nodes,self.existing)
+                if len(ids & self.existing)>1 or (hints and len(public|hints)>1):
+                    return None
+                if not numbers or not (public or hints):
+                    continue
+                if len(numbers)!=1 or len(public|hints)!=1:
+                    return None
+                number=next(iter(numbers))
+                photo=next(iter(public|hints))
+                if linked.setdefault(number,photo)!=photo or reverse.setdefault(photo,number)!=number:
+                    return None
+                if not public:
+                    covers.add(number)
+        # Never promote an anonymous row based on a thumbnail alone.
+        if covers and (not self.session_bound or len(reverse.keys() & self.existing)<2):
+            return None
+        return linked
+
+    def record_mismatch(self):
+        # Keep payloads, account numbers and photo IDs out of diagnostic logs.
+        roles=set()
+        matched=set()
+        covers=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                role,owners=_row_identity(row)
+                if owners:
+                    roles.add(role)
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                matched.update(str(n[k]) for n in nodes for k in _PHOTO_KEYS
+                               if k in n and str(n[k]) in self.existing)
+                covers.update(_historical_cover_ids(nodes,self.existing))
+        logging.getLogger(__name__).warning(
+            "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d",
+            self.row_error,self.session_bound,bool(self.profile_number),sorted(roles),
+            len(self.existing),len(matched),len(covers))
+
+    def _manager_alias(self,links):
         """Scope a secondary manager identifier to this response only.
 
         Never rewrite account identity. Only a live, matching CP login and
@@ -353,7 +439,9 @@ class ManagerFeed:
                 if role=="author":
                     if not self.match(owners):
                         return None
-                    continue
+                    role,owners=_row_identity(row,secondary=True)
+                    if not owners or self.match(owners):
+                        continue
                 if len(owners)!=1:
                     return None
                 current=(role,next(iter(owners)))
@@ -362,15 +450,24 @@ class ManagerFeed:
                 alias=current
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 work=_work(row,self.existing)
-                if (work and work["item_id"] in self.existing and not work["item_id"].isdecimal()
-                        and any(n.get(k)==work["item_id"] for n in nodes for k in _PHOTO_KEYS)):
-                    matched.add(work["item_id"])
+                if not work:
+                    continue
+                original=work["item_id"]
+                photo=links.get(original,original)
+                if (photo in self.existing and not photo.isdecimal()
+                        and any(str(n.get(k,""))==original for n in nodes for k in _PHOTO_KEYS)):
+                    matched.add(photo)
         return alias if len(matched)>=2 else None
 
     def works(self,start=0):
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.row_error=""
         if self.error or self.pending:
+            return []
+        links=self._work_links()
+        if links is None:
+            self.row_mismatch=True
+            self.row_error="ks_manager_photo_link"
             return []
         alias=None
         checked_alias=False
@@ -382,10 +479,13 @@ class ManagerFeed:
                 work=_work(row,self.existing)
                 if not work:
                     continue
+                original=work["item_id"]
+                if original in links and original not in self.existing:
+                    work["item_id"]=links[original]
                 role,owners=_row_identity(row)
                 if owners and not self.match(owners):
                     if role!="author" and not checked_alias:
-                        alias=self._manager_alias()
+                        alias=self._manager_alias(links)
                         checked_alias=True
                     if not alias or alias[0]!=role or owners!={alias[1]}:
                         if self.conflicts(owners):
@@ -538,7 +638,7 @@ async def read_creator_works(mgr,identity,uid):
     try:
         feed.existing=_previous_works(identity)
         page=await mgr.new_page(identity,True)
-        initial=await _live_number(page) if saved else ""
+        initial=await _live_number(page) if saved or ID_RE.fullmatch(uid or "") else ""
         page.on("request",request_started)
         page.on("response",capture)
         nav=await page.goto(MANAGER,wait_until="domcontentloaded",timeout=20000)
@@ -551,13 +651,13 @@ async def read_creator_works(mgr,identity,uid):
             return [],error
         # Bind anonymous rows only on a successful manager list in the
         # same signed-in CP session, never from a saved cookie alone.
-        bound=False
-        if saved and any(feed.batches):
+        binding=saved or feed.profile_number
+        if binding and any(feed.batches):
             current=await _live_number(page)
-            if current and current!=saved:
+            if current and current!=binding:
                 return [],"ks_manager_owner_session"
-            if initial==current==saved:
-                bound=feed.session_bound=True
+            if initial==current==binding:
+                feed.session_bound=True
                 feed.verified=True
         checked_creator=False
         previous=0
@@ -578,9 +678,10 @@ async def read_creator_works(mgr,identity,uid):
                 if error:=await check():
                     return [],error
                 current_works=feed.works(previous)
+            if feed.row_mismatch:
+                feed.record_mismatch()
+                return [],feed.row_error or "ks_manager_owner_row"
             if not current_works:
-                if feed.row_mismatch:
-                    return [],feed.row_error or "ks_manager_owner_row"
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
                 if feed.pending:
@@ -618,11 +719,15 @@ async def read_creator_works(mgr,identity,uid):
             await drain(previous)
         if error:=await check():
             return [],error
-        if bound and await _live_number(page)!=saved:
+        if feed.session_bound and await _live_number(page)!=binding:
             return [],"ks_manager_owner_session"
         if error:=await check():
             return [],error
-        return feed.works(),""
+        works=feed.works()
+        if feed.row_mismatch:
+            feed.record_mismatch()
+            return [],feed.row_error or "ks_manager_owner_row"
+        return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"
     finally:

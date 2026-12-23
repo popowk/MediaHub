@@ -135,7 +135,7 @@ class ManagementRecheckTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await c.recheck_management_entry(page,"private",None),expected)
             self.assertEqual(lookup.await_count,2)
             self.assertEqual(c.summary()["management_rescans"],2)
-        for stop in ("ambiguous","changed","click_failed","scan_incomplete","unscoped","opened"):
+        for stop in ("ambiguous","changed","click_failed","scan_incomplete","opened"):
             c=CommentCapture("private");c.entry_status=stop
             self.assertFalse(await c.recheck_management_entry(page,"private",None))
         for restriction in ("restricted","verified","left_page"):
@@ -155,7 +155,11 @@ class ManagementRecheckTest(unittest.IsolatedAsyncioTestCase):
         page=SimpleNamespace(url=MANAGEMENT_ROUTE)
         post="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
         with patch("mediahub.channels_comment_patch.open_comment_work_when_ready",new=AsyncMock(return_value="opened")) as lookup:
-            self.assertFalse(await c.recheck_management_entry(page,"A",None))
+            lookup.side_effect=["unscoped","opened"]
+            self.assertTrue(await c.recheck_management_entry(page,"A",None))
+            lookup.assert_awaited_once_with(page,"A",None,c,immediate=True)
+            self.assertEqual(c.entry_status,"unscoped")
+            lookup.reset_mock()
             c.ingest(post,200,None,{"data":{"list":[{"objectId":"A"}]}})
             self.assertTrue(c.indexed_target())
             self.assertFalse(c.preview() or c.entry_aliases())

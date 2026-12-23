@@ -662,6 +662,7 @@ DY_EMPTY_EDITS=((
 # More specific observations take precedence irrespective of callback order.
 DOUYIN_COMMENT_FAILURES = {
     "no_response":"作品页未观察到可识别的评论列表响应",
+    "body_pending":"已收到评论响应头，正文未在等待时间内读完",
     "scope_mismatch":"评论响应未能核对为当前作品",
     "http_error":"评论接口返回非成功 HTTP 状态",
     "decode_failed":"评论列表响应无法解码",
@@ -706,6 +707,7 @@ class DouyinCommentReceipt:
             return
         task=asyncio.current_task()
         pending.add(task)
+        self.issues.add("body_pending")
         try:
             data=await resp.json()
         except Exception:
@@ -830,10 +832,51 @@ WORK_TIMING_EDITS = {"app/api/account_works.py": (
 )}
 
 
+# Append reversible stages so a previously patched install can upgrade in place.
+COMMENT_PAGE_EDITS = {
+    "app/engine/work_sync.py": (
+        ('                        client = DouyinClient(\n                            cookie, ua,',
+         '''                        from mediahub.douyin_comment_read import OwnWorkPages
+                        class OwnClient(OwnWorkPages, DouyinClient):
+                            pass
+                        client = OwnClient(
+                            cookie, ua,'''),
+        ('''                                raw = await client.fetch_all_comments(item_id)
+                            api_error = client.last_error or ""''',
+         '''                                raw, api_error = await client.read_work(item_id)'''),
+        ('''                    if not api_error:
+                        source = "api"
+                    elif mode == "api":''',
+         '''                    if raw and api_error:
+                        source = "api"
+                        partial = True
+                        error = "douyin_api_comments:" + api_error
+                    elif not api_error:
+                        source = "api"
+                    elif mode == "api" or api_error.startswith((
+                            "risk", "logged_out", "verification", "http_401",
+                            "scope_mismatch", "business_rejected")):'''),
+        ('                if mode == "browser" or (mode == "hybrid" and api_error):',
+         '                if mode == "browser" or (mode == "hybrid" and api_error and not partial):'),
+        ('        return {"ok": not error or added > 0, "fetched": len(fresh),',
+         '''        complete = not (platform == "douyin" and partial)
+        return {"ok": complete and (not error or added > 0), "fetched": len(fresh),'''),
+    ),
+    "app/api/account_works.py": (
+        ('''        if not res.get("ok") and not res.get("added"):
+            raise HTTPException(400, f"抓评论失败:''',
+         '''        if platform == "douyin" and res.get("partial") is True:
+            return res
+        if not res.get("ok") and not res.get("added"):
+            raise HTTPException(400, f"抓评论失败:'''),
+    ),
+}
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ())
 
 
 
