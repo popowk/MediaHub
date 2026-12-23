@@ -284,7 +284,18 @@ def main(root):
     for mode,reason,source in (("hybrid","network","browser_fallback"),("browser","","browser")):
         assert asyncio.run(exercise(mode,reason,[]))==(([{"comment_id":"browser"}],source,False,""),1,[])
     roots=[dict(cid=cid,aweme_id="work",reply_comment_total=1) for cid in ("one","two")]
-    child=dict(cid="embedded",aweme_id="work",reply_id="one")
+    import subprocess
+    parser_path="app/platforms/douyin/extract.py"
+    parser_src=((root/parser_path).read_bytes() if (root/parser_path).is_file() else
+                subprocess.check_output(["git","-C",str(root),"show","HEAD:"+parser_path]))
+    parser_ns={}
+    functions=[node for node in ast.parse(parser_src).body if isinstance(node,ast.FunctionDef)
+               and node.name in ("parse_comment","_first_value","_comment_ip_label")]
+    exec("from __future__ import annotations\n"+ast.unparse(ast.Module(body=functions,type_ignores=[])),parser_ns)
+    child=dict(cid="embedded",aweme_id="work",reply_id="one",text="inline",create_time=1700000000,
+               user={"nickname":"fixture"})
+    parsed=parser_ns["parse_comment"](child)
+    assert parsed["text"]=="inline" and parsed["create_time"]==1700000000 and parsed["reply_to"]=="one"
     complete=dict(roots[0],reply_comment=[child])
     verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
     for mode in ("api","hybrid"):
@@ -296,9 +307,10 @@ def main(root):
             assert result==(verified,"api",True,"douyin_api_comments:risk_empty_body")
             assert not opened and replies==["one"]
         for wrong in ([dict(child,aweme_id="other")],[dict(child,reply_id="two")],
-                      [dict(child,cid="one")],[child,child],[dict(cid="anon",reply_id="one")]):
-            root=dict(complete,reply_comment=wrong,reply_comment_total=len(wrong))
-            result,opened,replies=asyncio.run(exercise(mode,"",[root],reply_error="empty_body"))
+                      [dict(child,cid="one")],[dict(child,text="")],[dict(child,create_time=0)],
+                      [dict(child,user=None)],[child,child],[dict(cid="anon",reply_id="one")]):
+            malformed=dict(complete,reply_comment=wrong,reply_comment_total=len(wrong))
+            result,opened,replies=asyncio.run(exercise(mode,"",[malformed],reply_error="empty_body"))
             assert result[0]==verified[:1] and result[2] and not opened and replies==["one"]
         for known in ((),("one","two")):
             result,opened,replies=asyncio.run(exercise(mode,"",roots,reply_error="empty_body",known=known))

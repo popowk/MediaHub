@@ -157,7 +157,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None):
         timeline=[]
         landmarks={}
         def tick():
@@ -171,7 +171,7 @@ def verify(root):
             landmarks["guard_return"]=tick()
             return value
 
-        seen=[]; opened=[]; clicks=[]
+        seen=[]; opened=[]; clicks=[]; tabs=[]
         class ReplayQueue(asyncio.Queue):
             async def get(self):
                 # Each replay step emits its recorded events before returning.
@@ -182,6 +182,7 @@ def verify(root):
         class FakePage:
             context=object()
             def __init__(self):
+                tabs.append(self)
                 self.callbacks={}
                 self.pending=None
             def on(self, event, callback):
@@ -249,6 +250,14 @@ def verify(root):
             reader._read_ks_creator_cookies=AsyncMock(side_effect=[
                 ([{"name":"userId","value":number},{"name":"kuaishou.web.cp.api_st"}],True) for number in live])
             reader._is_ks_creator_auth_cookie=lambda key:key=="kuaishou.web.cp.api_st"
+            if late_profile:
+                original=reader._read_ks_creator_cookies
+                async def emit_late(context):
+                    result=await original(context)
+                    if original.await_count==3:
+                        tabs[0].emit([late_profile])
+                    return result
+                reader._read_ks_creator_cookies=emit_late
         try:
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
                     "mediahub.ks_creator_works._previous_works",return_value=set(history)), patch(
@@ -369,6 +378,14 @@ def verify(root):
            live=["123"]*2,expected="ks_manager_owner_row")
     replay(paired+[dict(paired_new,encryptedUserId="3xother")],live=["123"]*2,
            expected="ks_manager_conflict_user")
+    bound_pair=[dict(r,encryptedUserId=uid) for r in paired]
+    for candidate in (newest,dict(newest,user={"eid":uid})):
+        replay(bound_pair+[candidate],live=["123"]*2,expected="ks_manager_conflict_user")
+    replay(paired,live=["123"]*3,late_profile=(cp_profile[0],200,{"userId":456}),
+           expected="ks_manager_owner_profile")
+    replay([dict(newest,authorId=123),{"photoId":"other","authorId":456,"photoStats":{"playCount":73}}],
+           live=["123"]*2,expected="ks_manager_owner_row")
+    replay([dict(newest,authorId=123),{"photoId":"empty"}],live=["123"]*2,expected="ks_manager_rows")
     direct=tuple("3x%013d"%i for i in range(26))
     mixed=[dict(newest,photoId=key,userId=500+i) for i,key in enumerate(direct)]
     replay(mixed,history=direct,stored=direct,live=["123"]*3,expected_items=direct)

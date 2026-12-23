@@ -30,6 +30,20 @@ def _rows(page, work_id, parent=None):
     return comments
 
 
+def _usable_preview(row,work_id):
+    # A CID-only placeholder would be stored forever but hidden by the
+    # inbox. Require the native parser's display fields before deduplication.
+    if (str(row.get("aweme_id"))!=str(work_id) or
+            not isinstance(row.get("text"),str) or not row["text"].strip() or
+            not isinstance(row.get("user"),dict) or
+            not isinstance(row["user"].get("nickname"),str) or not row["user"]["nickname"].strip()):
+        return False
+    stamp=str(row.get("create_time"))
+    likes=str(row.get("digg_count") or 0)
+    return (stamp.isascii() and stamp.isdecimal() and len(stamp)<=10 and int(stamp)>0 and
+            likes.isascii() and likes.isdecimal() and len(likes)<=18)
+
+
 class OwnWorkPages:
     """Mixin for the per-read client. Keep CreatorHub's pagination and pacing."""
 
@@ -77,7 +91,7 @@ class OwnWorkPages:
                 continue
             ids={str(row["cid"]) for row in replies}
             if (len(ids)!=len(replies) or ids & seen or
-                    any(str(row.get("aweme_id"))!=str(aweme_id) for row in replies)):
+                    any(not _usable_preview(row,aweme_id) for row in replies)):
                 continue
             seen.update(ids)
             previews.extend(replies)
@@ -86,13 +100,23 @@ class OwnWorkPages:
                 adjusted[-1]=dict(root,reply_comment_total=0)
         self._remember(rows)
         self._remember(previews)
+        self._preview_ids.update(str(v["cid"]) for v in previews)
         return self._page(dict(page,comments=adjusted),[],cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
         page=await super().fetch_replies_page(aweme_id,comment_id,cursor,count)
         if self.last_error:
             raise _PageRejected(self.last_error)
-        return self._page(page,_rows(page,aweme_id,comment_id),cursor,comment_id)
+        rows=_rows(page,aweme_id,comment_id)
+        for row in rows:
+            cid=str(row["cid"])
+            if cid in self._preview_ids:
+                if str(self._confirmed[cid]["reply_id"])!=str(comment_id):
+                    raise _PageRejected("scope_mismatch")
+                if _usable_preview(row,aweme_id):
+                    self._confirmed[cid]=row
+                    self._preview_ids.discard(cid)
+        return self._page(page,rows,cursor,comment_id)
 
     def _remember(self,rows):
         for row in rows:
@@ -100,6 +124,7 @@ class OwnWorkPages:
 
     async def read_work(self,item_id):
         self._confirmed={}
+        self._preview_ids=set()
         self._pages={}
         try:
             await super().fetch_all_comments(item_id)

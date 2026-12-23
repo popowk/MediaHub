@@ -491,23 +491,8 @@ class CommentInbox:
                 if (w["platform"]=="douyin" and exc.code==400
                         and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
                         and getattr(exc,"creatorhub_reason","")=="读取评论时浏览器页面已关闭"):
-                    # A closed local target is distinct from an unknown read,
-                    # authentication failure or remote rate limit. At most one
-                    # early recheck, subject to the normal account admission.
-                    first=not row or row[2] not in ("interrupted","retry_later")
-                    stamp=time.time()
-                    due=stamp+(300 if first else 3600)
-                    with closing(self.connect()) as db,db:
-                        db.execute("UPDATE comment_inbox_scan SET due=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
-                                   (due,"interrupted" if first else "retry_later",*key))
-                        db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
-                                   "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                                   (w["platform"],w["account_id"],stamp+(300 if first else 900)))
-                    task_detail(wb.logger,"comment_collect","finished",**context,state="deferred",
-                                defer_reason="target_closed",next_due=int(due),http_status=400,
-                                elapsed_ms=round((time.monotonic()-started)*1000))
-                    return {"state":"deferred","next_due":due}
-                if w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
+                    result={"target_closed":True}
+                elif w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
                     # Repeated failures across different works can indicate a
                     # shared browser or account fault. Pause only automatic
                     # comment selection for this account; leave DM scheduling
@@ -532,12 +517,23 @@ class CommentInbox:
                         db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                    "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                    (w["platform"],w["account_id"],time.time()+pause))
-                raise
+                    raise
+                else:
+                    raise
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc
             from .native_gateway import safe_dm_defer_reason
             metrics=result if isinstance(result,dict) else {}
-            if metrics.get("skipped"):
+            # Even when the browser is closed, CreatorHub returns HTTP 200
+            # if earlier verified comments were committed. Preserve those
+            # inserts and keep the last complete count for the same work.
+            interrupted=(w["platform"]=="douyin" and (metrics.get("target_closed") is True or
+                (metrics.get("source") in ("browser","browser_fallback") and
+                 str(metrics.get("error") or "").startswith(("打开作品页失败: TargetClosedError(",
+                                                           "打开作品页失败:TargetClosedError(")))))
+            if interrupted:
+                state="partial" if metrics.get("added") else "deferred"
+            elif metrics.get("skipped"):
                 state="deferred"
             elif metrics.get("partial") is True:
                 state="partial"
@@ -548,19 +544,28 @@ class CommentInbox:
             retry=metrics.get("retry_after_seconds")
             if state=="deferred" and type(retry) is int:
                 wait=max(wait,retry)
+            saved_state=state
+            previous=row[2] if row else ""
+            pending=previous in ("interrupted","retry_later")
+            if interrupted:
+                defer_reason="target_closed"
+                saved_state="retry_later" if pending else "interrupted"
+                wait=3600 if pending else 300
+            elif state=="deferred" and previous in ("interrupted","retry_later","partial"):
+                saved_state=previous
             due=time.time()+wait
             with closing(self.connect()) as db,db:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
-                           (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
-                if state=="partial" and w["platform"]=="douyin":
+                           (due,w["comment_count"] if state=="collected" else row[1] if row else None,saved_state,*key))
+                if interrupted or state=="partial" and w["platform"]=="douyin":
                     db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                               (w["platform"],w["account_id"],time.time()+900))
+                               (w["platform"],w["account_id"],time.time()+(300 if interrupted and not pending else 900)))
             added=metrics.get("added")
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
                 wake.set()
-            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=metrics.get("partial"),defer_reason=defer_reason,next_due=int(due))
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due))
             return {"state":state,"next_due":due}
         finally:
             if reserved is not None:

@@ -134,9 +134,6 @@ def _work(row,existing=()):
     if not identifiers or len(known)>1:
         return None
     ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
-    if not any(k in n for n in nodes for k in ("caption","title","photoCaption","createTime","timestamp",
-                                              "publishTime","photoCreateTime","coverUrl","photoCoverUrl","viewCount","playCount","photoViewCount")):
-        return None
     work={"item_id":ident}
     for field,aliases in (("desc",("caption","photoCaption","title")),("cover_url",("coverUrl","photoCoverUrl","cover_url"))):
         val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
@@ -451,21 +448,39 @@ class ManagerFeed:
                 if not isinstance(row,dict):
                     continue
                 role,owners=_row_identity(row)
-                if not owners or self.match(owners):
+                if self.match(owners):
                     continue
                 work=_work(row,self.existing)
+                if not owners:
+                    if not work or not self._direct_history(row,work["item_id"]):
+                        return set()
+                    continue
                 if role!="user" or not work or not self._direct_history(row,work["item_id"]):
                     return set()
                 known.add(work["item_id"])
         return known if len(known)>=2 else set()
 
-    def _secondary_key(self,role,owners):
+    def _secondary_key(self,row,role,owners):
         # A row can carry the bound ID alongside the operator, or the same
-        # operator in numeric and public form. Compare the whole residual pair.
+        # operator in numeric and public form. Require the same field paths
+        # and bound values on every row, including a potential new work.
         extra=owners-self.expected
         if role=="author" or not extra or len({v.isdecimal() for v in extra})!=len(extra):
             return None
-        return role,frozenset(extra)
+        fields=set()
+        for path in ("",*_PHOTO_NODES):
+            node=row.get(path) if path else row
+            if not isinstance(node,dict):
+                continue
+            for child in ("","userInfo","user"):
+                source=node.get(child) if child else node
+                if not isinstance(source,dict):
+                    continue
+                keys=_USER_KEYS+("eid","principalId","id") if child else _USER_KEYS+("principalId",)
+                for key in keys:
+                    if key in source and str(source[key]) in owners:
+                        fields.add((path,child,key,str(source[key])))
+        return (role,frozenset(fields)) if fields else None
 
     def _manager_alias(self,links):
         """Scope a secondary manager identifier to this response only.
@@ -493,7 +508,7 @@ class ManagerFeed:
                         continue
                 if self.match(owners):
                     continue
-                current=self._secondary_key(role,owners)
+                current=self._secondary_key(row,role,owners)
                 if current is None:
                     return None
                 if alias is not None and alias!=current:
@@ -530,13 +545,21 @@ class ManagerFeed:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
+                role,owners=_row_identity(row)
+                if role=="author" and self.conflicts(owners):
+                    self.row_mismatch=True
+                    self.row_error="ks_manager_owner_row"
+                    continue
                 work=_work(row,self.existing)
                 if not work:
+                    if any(k in node for node in (row,*(row.get(n) for n in _PHOTO_NODES))
+                           if isinstance(node,dict) for k in _PHOTO_KEYS):
+                        self.row_mismatch=True
+                        self.row_error=self.row_error or "ks_manager_rows"
                     continue
                 original=work["item_id"]
                 if original in links and original not in self.existing:
                     work["item_id"]=links[original]
-                role,owners=_row_identity(row)
                 if owners and not self.match(owners):
                     if role!="author" and not checked_alias:
                         alias=self._manager_alias(links)
@@ -544,7 +567,7 @@ class ManagerFeed:
                             known=self._known_user_rows()
                         checked_alias=True
                     existing_user=role=="user" and original in known and self._direct_history(row,original)
-                    if not existing_user and (not alias or self._secondary_key(role,owners)!=alias):
+                    if not existing_user and (not alias or self._secondary_key(row,role,owners)!=alias):
                         if self.conflicts(owners):
                             self.row_mismatch=True
                             if role=="author":
@@ -796,6 +819,14 @@ async def read_creator_works(mgr,identity,uid):
             return [],"ks_manager_owner_session"
         if error:=await check():
             return [],error
+        # The last live check yields to response callbacks. Never commit
+        # against stale profile evidence or an unfinished final list.
+        if not queue.empty():
+            await drain(previous)
+            if error:=await check():
+                return [],error
+        if list_requests or not queue.empty():
+            return [],"ks_manager_unreadable"
         works=feed.works()
         if feed.row_mismatch:
             feed.record_mismatch("final",page_number)

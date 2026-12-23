@@ -610,6 +610,26 @@ class CommentInboxTests(unittest.TestCase):
             self.assertIsNone(restored.next_work(self.source,13899))
             self.assertEqual(restored.next_work(self.source,13900)["work_id"],1)
 
+    def test_partial_browser_close_survives_pacing_before_successful_recheck(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+        self.wb.comment_notify_wake=Mock()
+        responses=[dict(ok=True,source="browser_fallback",added=1,error="打开作品页失败: TargetClosedError('closed')"),
+                   dict(ok=True,skipped=True,reason="kind_gap",retry_after_seconds=600),
+                   dict(ok=True,source="browser",added=0)]
+        with patch("mediahub.comment_inbox.time.time",return_value=10000) as now,patch(
+                "mediahub.comment_inbox.catalog.call",side_effect=responses):
+            self.assertEqual(self.inbox.sync(self.wb,1),{"state":"partial","next_due":10300})
+            self.inbox.configure(True)
+            now.return_value=10300
+            CommentInbox(self.path).run(self.wb)
+            self.assertIsNone(self.inbox.next_work(self.source,10899))
+            self.assertEqual(self.inbox.next_work(self.source,10900)["work_id"],1)
+            now.return_value=10900
+            CommentInbox(self.path).run(self.wb)
+            self.assertIsNone(self.inbox.next_work(self.source,12000))
+            self.wb.comment_notify_wake.set.assert_called_once()
+
     def test_partial_with_zero_catalog_count_is_eligible_after_cooldown(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=0")

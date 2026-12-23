@@ -105,8 +105,8 @@ async function inboxFlushNativeEvents(){
  if((inboxNativeDirty||inboxNativeUnreadDirty)&&inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,inboxBusy||inboxReading||inboxUnreadPending?500:100);
 }
 function inboxUpstreamChanged(){
- inboxNativeSubscriptions(inboxAccounts);
- if(!upstreamReady||nativeMode||!inboxAccounts.length)return;
+ if(!upstreamReady||nativeMode){inboxCloseNativeStreams();return;}
+ if(inboxAccounts.length)inboxNativeSubscriptions(inboxAccounts);
  // Stream events missed during startup may already be in the local database.
  inboxNativeDirty=true;inboxNativeUnreadDirty=true;inboxNativeThreadDirty=true;
  if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);
@@ -311,7 +311,7 @@ $("inbox-compose").onsubmit=async e=>{
 // Native XHS SSE is the primary trigger. Keep a low-frequency local fallback
 // for reconnects, unsupported accounts, and platform reads without events.
 setInterval(()=>{if(!document.hidden&&visibleView("view-inbox-view")&&!inboxBusy&&inboxConv&&["pending","doing"].includes($("inbox-reply-status").dataset.state))inboxReplyStatus();},3000);
-setInterval(()=>{if(visibleView("view-inbox-view")){inboxCachedRefresh({reply:!["pending","doing"].includes($("inbox-reply-status").dataset.state)});inboxStatusRefresh();}if(!document.hidden||inboxDesktopEnabled||inboxNativeStreams.size)inboxUnreadRefresh();},15000);
+setInterval(()=>{if(visibleView("view-inbox-view")){inboxCachedRefresh({reply:!["pending","doing"].includes($("inbox-reply-status").dataset.state)});inboxStatusRefresh();}if(document.hidden&&inboxDesktopEnabled&&!upstreamReady)status();if(!document.hidden||inboxDesktopEnabled||inboxNativeStreams.size)inboxUnreadRefresh();},15000);
 window.addEventListener("pagehide",inboxCloseNativeStreams);
 window.addEventListener("pageshow",()=>{inboxUnreadRefresh();});
 // Recover the local display immediately after connectivity returns. This only

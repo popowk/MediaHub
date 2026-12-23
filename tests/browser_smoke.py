@@ -464,7 +464,11 @@ def main():
                     const old=inboxNativeStreams.get(2);
                     upstreamReady=false;inboxUpstreamChanged();inboxNativeSubscriptions(inboxAccounts);
                     if(inboxNativeStreams.size||old.readyState!==2)throw Error("stream opened before readiness");
+                    const saved=inboxAccounts;inboxAccounts=[];
+                    inboxNativeRetryAt.set(2,Date.now()+60000);
                     upstreamReady=true;inboxUpstreamChanged();
+                    if(!inboxNativeRetryAt.has(2))throw Error("empty cache cleared stream cooldown");
+                    inboxAccounts=saved;inboxNativeRetryAt.delete(2);inboxUpstreamChanged();
                     const restored=inboxNativeStreams.get(2);
                     inboxNativeSubscriptions(inboxAccounts);
                     if(!restored||restored===old||restored!==inboxNativeStreams.get(2)||!inboxNativeUnreadDirty)

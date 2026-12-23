@@ -92,8 +92,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         return previews.some(([cover,title])=>texts.has(title) &&
             (urls.has(cover) || backgrounds.has('url("'+cover+'")')));
     };
-    const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id'];
-    const attrs = ['data-finder-objectid','data-finder-object_id','data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid'];
+    const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id','finderExportId','finder_export_id'];
+    const attrs = ['data-finder-objectid','data-finder-object_id','data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid','data-finder-export-id','data-finder-exportid','data-finderexportid'];
     const objectIds = el => {
         const out = new Set();
         for (const attr of attrs) {const v=el.getAttribute(attr);if(v)out.add(v);}
@@ -145,8 +145,13 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         }
         controls++;
         let scope=node, scoped=false;
+        // A row's action menu may itself be a list. Only cross a menu
+        // boundary inside a single work row, never a list of works.
+        const workRow=node.closest('tr,[role=row],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]');
         for(let depth=0;scope&&depth<10;depth++,scope=scope.parentElement){
-            if(scope.matches('body,html,main,table,tbody,ul,ol,header,nav'))break;
+            if(scope.matches('body,html,main,table,tbody,header,nav'))break;
+            if(scope.matches('ul,ol') && (!workRow || !workRow.contains(scope) ||
+               !scope.matches('[role=menu],.action-menu,.operation-list,.weui-desktop-dropdown__list')))break;
             const ids=objectIds(scope);
             const descendants=scope.querySelectorAll('a[href],[data-row-key],[data-rowkey],'+attrs.map(a=>'['+a+']').join(','));
             if(descendants.length>60)break;
@@ -384,6 +389,9 @@ class CommentCapture:
         self._target_keys=set()
         self._entry_owners={}
         self._index_invalid=False
+        self.post_responses=0
+        self.post_scrolls=0
+        self.post_row_peak=0
         self.rows={}
         self.seen=0
         self.verified=0
@@ -447,6 +455,7 @@ class CommentCapture:
         return pairs[0] if pairs else None
 
     def index_posts(self,status,payload):
+        self.post_responses+=1
         if status in (401,403,429,461,471):
             self.hard_error="logged_out:视频号作品列表认证失败" if status==401 else "risk_http:视频号作品列表受限"
             return
@@ -459,6 +468,7 @@ class CommentCapture:
             return
         rows=next((data[k] for k in ("list","post_list","object_list","objectList","object","feeds","posts")
                    if isinstance(data.get(k),list) and data[k]),[])
+        self.post_row_peak=max(self.post_row_peak,len(rows))
         if len(rows)>500:
             self._index_invalid=True
             return
@@ -620,6 +630,8 @@ class CommentCapture:
                 "overflow":self.overflow,"restricted":bool(self.hard_error),
                 "entry":self.entry_status or "not_attempted","management_rescanned":self.management_rescanned,
                 "management_rescans":self.management_rescans,"option_peak":self.option_peak,
+                "post_responses":self.post_responses,"post_peak":self.post_row_peak,"post_scrolls":self.post_scrolls,
+                "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
 
 EDITS=(( "    collected: Dict[str, dict] = {}\n    error = \"\"\n    api_seen: list = []\n    comment_resp_seen = 0\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n\n    async def on_response(resp):\n        nonlocal comment_resp_seen\n        url = resp.url\n        _record_api_seen(api_seen, url, resp.status)\n        if COMMENT_API not in url and FINDER_COMMENT_API not in url:\n            return\n        comment_resp_seen += 1\n        try:\n            data = await resp.json()\n        except Exception:\n            return\n        for c in _dig_comments(data):\n            if not isinstance(c, dict):\n                continue\n            row_oid = str(_rf(c, \"objectId\", \"exportId\", default=\"\") or \"\")\n            if row_oid and object_id and row_oid != str(object_id):\n                continue\n            cid = str(_rf(c, \"commentId\", \"comment_id\", \"id\", default=\"\") or \"\")\n            if cid:\n                collected[cid] = c\n\n    page.on(\"response\", on_response)\n    try:\n        candidate_urls = (\n            f\"{COMMENT_MGMT_URL}?objectId={object_id}\",\n            f\"{POST_LIST_URL}?objectId={object_id}\",\n        )\n        for nav_url in candidate_urls:\n            await page.goto(nav_url, wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if not collected:\n                await _click_in_frames(page, _OPEN_COMMENT_DRAWER_SEL, timeout=2500)\n                await human_wait(page, settle_ms)\n            stagnant = 0\n            for _ in range(max_scrolls):\n                before = len(collected)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                if len(collected) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if collected:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {e!r}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not collected and not error and comment_resp_seen == 0:\n        error = \"未拦截到评论响应(若需采集公开作品评论及全量二级回复，请连接桌面微信 Finder CDP 协议通道)\"\n        _log.debug(\"视频号评论未命中 object_id=%s api_seen(%d)=%s\", object_id, len(api_seen), api_seen[:40])\n    new = [c for cid, c in collected.items() if cid not in known_cids]\n    return new, error", "    from mediahub.channels_comment_patch import CommentCapture\n    from urllib.parse import urlencode\n    capture = CommentCapture(object_id)\n    error = \"\"\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n    pending = set()\n\n    async def read_response(resp):\n        try:\n            payload = await resp.json() if resp.status == 200 else None\n        except Exception:\n            payload = None\n        try:\n            body = resp.request.post_data\n        except Exception:\n            body = None\n        capture.ingest(resp.url, resp.status, body, payload)\n\n    def on_response(resp):\n        if not capture.matches(resp.url):\n            return\n        if len(pending) >= 32:\n            capture.overflow = True\n            return\n        task = asyncio.create_task(read_response(resp))\n        pending.add(task)\n        task.add_done_callback(pending.discard)\n\n    async def drain():\n        if pending:\n            done, waiting = await asyncio.wait(tuple(pending), timeout=3)\n            for task in done:\n                with suppress(Exception):\n                    task.result()\n            for task in waiting:\n                task.cancel()\n            if waiting:\n                capture.overflow = True\n                await asyncio.gather(*waiting, return_exceptions=True)\n\n    page.on(\"response\", on_response)\n    try:\n        # Open only known native views. A query parameter alone does not prove\n        # the UI honored the selected work; each response must prove scope.\n        query = urlencode({\"objectId\": str(object_id)})\n        for route in (COMMENT_MGMT_URL, *POST_LIST_URLS):\n            await page.goto(f\"{route}?{query}\", wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            await drain()\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if capture.hard_error:\n                break\n            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue\n            stagnant = 0\n            for _ in range(min(max_scrolls, 6)):\n                before = len(capture.rows)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                await drain()\n                if capture.hard_error:\n                    break\n                if len(capture.rows) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if capture.verified or capture.hard_error:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {type(e).__name__}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await drain()\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not error:\n        error = capture.error()\n    _log.info(\"视频号评论读取诊断 %s\", capture.summary())\n    new = [c for cid, c in capture.rows.items() if cid not in known_cids]\n    return new, error" ),)
@@ -733,8 +745,73 @@ POST_RENDER_EDITS=((
                 continue""",
 ),)
 
+async def advance_post_rows(page,route):
+    """Scroll the visible work list inside its own trusted frame, without clicking."""
+    if page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/") or len(page.frames)>12:
+        return False
+    for frame in page.frames:
+        if not await _trusted_frame(page,frame):
+            continue
+        try:
+            moved=await frame.evaluate("""()=>{
+                const rows=document.querySelectorAll('tbody tr,[role=row],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.video-item,.post-card');
+                if(rows.length>500)return false;
+                for(let i=rows.length-1;i>=0;--i){
+                    const row=rows[i];
+                    if(!row.getClientRects().length || row.closest('[hidden],[aria-hidden=true],nav,header,form'))continue;
+                    if(!row.querySelector('img,[data-object-id],[data-export-id],[class*="cover"],[class*="comment"]')
+                       && !row.matches('[data-object-id],[data-export-id],[data-row-key]'))continue;
+                    row.scrollIntoView({block:'end',behavior:'instant'});
+                    return true;
+                }
+                return false;
+            }""")
+            if moved:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# Upgrade the already-patched entry point as well as the pinned source.
+POST_PAGE_EDITS=((POST_RENDER_EDITS[0][1],"""            if (route in POST_LIST_URLS and max_scrolls>0 and not capture.verified
+                    and capture.entry_status in ("unscoped","identity_mismatch","no_control","missing")):
+                from mediahub.channels_comment_patch import advance_post_rows, open_scoped_entry
+                for step in range(min(max_scrolls,6)):
+                    if (page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/") or capture.overflow
+                            or capture.hard_error or capture.verified or capture.entry_status not in
+                            ("unscoped","identity_mismatch","no_control","missing")):
+                        break
+                    before=len(capture._entry_owners)
+                    if not await advance_post_rows(page,route):
+                        if step:
+                            break
+                        await _scroll_all_frames(page,1200)
+                    capture.post_scrolls+=1
+                    await human_wait(page,settle_ms)
+                    await drain()
+                    if _is_login_url(page.url):
+                        error="logged_out:视频号登录态已失效,请重新登录"
+                        break
+                    if (capture.hard_error or capture.verified or capture.overflow or
+                            page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/")):
+                        break
+                    capture.record_entry(await open_scoped_entry(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))
+                    if capture.entry_status=="opened":
+                        await human_wait(page,settle_ms)
+                        await drain()
+                        break
+                    if len(capture._entry_owners)<=before or capture.indexed_target():
+                        break
+                if error or capture.hard_error or capture.overflow:
+                    break
+            if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!="opened":
+                continue"""),)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

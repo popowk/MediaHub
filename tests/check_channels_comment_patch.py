@@ -39,7 +39,9 @@ released730,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MAN
 released731,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS),PATH)
 from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
-for source in (legacy,early,prior,released704,released706,released730,released731,released745):
+from mediahub.channels_comment_patch import POST_RENDER_EDITS
+released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
+for source in (legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -74,7 +76,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     async def route(req):
         calls.append(req.request.url)
         if '/cgi-bin/mmfinderassistant-bin/post/post_list' in req.request.url:
-            await req.fulfill(json={"data":{"list":[{"objectId":obj}]}})
+            await req.fulfill(json={"data":{"list":[{"objectId":"older" if "?first" in req.request.url else obj}]}})
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
@@ -87,6 +89,18 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
+                if late_post=="paged":
+                    markup+='''<div class="post-item" data-object-id="older" style="margin-top:150vh">
+                    <button>评论</button></div><script>
+                    let pages=0;
+                    window.addEventListener('scroll',async ()=>{
+                      if(++pages===1){
+                        await fetch('/cgi-bin/mmfinderassistant-bin/post/post_list?first').then(r=>r.json());
+                        document.querySelector('.post-item').style.marginTop='300vh';
+                      }else if(pages===2){
+                        loaded();
+                      }
+                    });</script>'''
             await req.fulfill(status=200,content_type="text/html",body=markup)
     await page.route("**/*",route)
     async def wait(*_): await asyncio.sleep(.05)
@@ -100,7 +114,9 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                 await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
             await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
         elif late_post:
-            if "/platform/post/list" in p.url: await p.evaluate("loaded()")
+            if "/platform/post/list" in p.url:
+                assert late_post!="paged"
+                await p.evaluate("loaded()")
         elif not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE:
             await p.evaluate("loaded()")
     async def click(loc,**kwargs):
@@ -318,6 +334,11 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="paged",appear_after=3)
+        await page.set_content('<div class="post-item" data-finder-export-id="A"><ul role="menu"><li id="menu">评论管理</li></ul></div>')
+        assert await open_scoped_entry(page,"A",click)=="opened" and clicked[-1]=="menu"
+        await page.locator("#menu").evaluate("el=>el.dataset.objectId='other'")
+        assert await open_scoped_entry(page,"A",click)=="identity_mismatch"
         for outcome in ("matched","conflict","wrong_receipt"):
             await exercise_patched_entry(browser,fixed,expect_rows=outcome=="matched",late_index=outcome)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_index="dom")
