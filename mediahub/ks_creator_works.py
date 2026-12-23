@@ -17,9 +17,9 @@ from .work_timing import mark_first_verified_page, mark_incomplete_rows
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
-_AUTHOR_KEYS = ("authorId","author_id","ownerId","owner_id","encryptedAuthorId","authorEid")
-_PHOTO_KEYS = ("encryptedPhotoId","photoEid","photoIdStr","photo_id_str","photoId","photo_id","photoID","workId","work_id")
-_PHOTO_NODES = ("photo","photoInfo","videoInfo","workInfo")
+_AUTHOR_KEYS = ("authorId","encrypted_author_id","author_eid","author_id","ownerId","owner_id","encryptedAuthorId","authorEid")
+_PHOTO_KEYS = ("encryptedPhotoId","encrypted_photo_id","photo_eid","photoEid","photoIdStr","photo_id_str","photoId","photo_id","photoID","workId","work_id")
+_PHOTO_NODES = ("photo","photo_info","video_info","work_info","photoInfo","videoInfo","workInfo")
 _LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
 _OWNER_NO = re.compile(r"[1-9][0-9]{0,19}\Z")
 _NUM = re.compile(r"[0-9]{1,18}\Z")
@@ -78,7 +78,7 @@ def _row_identity(row, *, secondary=False):
         if not isinstance(node,dict):
             continue
         explicit.update(_ids(node,_AUTHOR_KEYS))
-        for key in ("author","authorInfo","owner"):
+        for key in ("author","authorInfo","author_info","owner"):
             author=node.get(key)
             if isinstance(author,dict):
                 explicit.update(_user_ids(author) or _ids(author,("id",)))
@@ -136,17 +136,17 @@ def _work(row,existing=()):
         return None
     ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
     work={"item_id":ident}
-    for field,aliases in (("desc",("caption","photoCaption","title")),("cover_url",("coverUrl","photoCoverUrl","cover_url"))):
+    for field,aliases in (("desc",("caption","photoCaption","photo_caption","title")),("cover_url",("coverUrl","photo_cover_url","photoCoverUrl","cover_url"))):
         val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
         if field=="desc" and val:
             work[field]=val.strip()[:2000]
         elif field=="cover_url" and val.startswith("https://") and len(val)<=2048:
             work[field]=val
     scopes=list(nodes)+[n[k] for n in nodes for k in ("stats","photoStats","statistics","photoData","dataInfo",
-                                                          "photoStatistics","videoStats","photoStat","workStats")
+                                                          "photoStatistics","videoStats","photo_stats","photo_statistics","video_stats","work_stats","data_info","photoStat","workStats")
                         if isinstance(n.get(k),dict)]
-    for field,aliases in (("create_time",("publishTime","timestamp","createTime","photoCreateTime","create_time")),
-                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt","play_count","view_count")),
+    for field,aliases in (("create_time",("publishTime","timestamp","createTime","photoCreateTime","publish_time","photo_create_time","create_time")),
+                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt","play_count","view_count","photo_play_count","photo_view_count","video_play_count")),
                           ("like_count",("realLikeCount","likeCount","photoLikeCount","likeCnt","like_count")),
                           ("comment_count",("commentCount","photoCommentCount","commentCnt","comment_count")),
                           ("share_count",("shareCount","photoShareCount","shareCnt","share_count")),
@@ -406,7 +406,7 @@ class ManagerFeed:
         roles=set()
         shapes=set()
         usable=set()
-        unresolved=0
+        unresolved=parsed_unmatched=0
         matched=set()
         covers=set()
         for batch in self.batches:
@@ -423,15 +423,18 @@ class ManagerFeed:
                     usable.add(work["item_id"])
                 elif owners and not self.match(owners):
                     unresolved+=1
+                    parsed_unmatched+=int(bool(work))
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 matched.update(str(n[k]) for n in nodes for k in _PHOTO_KEYS
                                if k in n and str(n[k]) in self.existing)
                 covers.update(_historical_cover_ids(nodes,self.existing))
         logging.getLogger(__name__).warning(
             "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d "
-            "stage=%s page=%d usable=%d unresolved=%d user_shapes=%s omitted_rows=%d missing_id=%d",
+            "stage=%s page=%d usable=%d unresolved=%d user_shapes=%s omitted_rows=%d missing_id=%d "
+            "parsed_unmatched=%d unparsed_unmatched=%d",
             self.row_error,self.session_bound,bool(self.profile_number),sorted(roles),
-            len(self.existing),len(matched),len(covers),stage,page,len(usable),unresolved,sorted(shapes)[:8],self.incomplete,self.missing_id)
+            len(self.existing),len(matched),len(covers),stage,page,len(usable),unresolved,sorted(shapes)[:8],self.incomplete,self.missing_id,
+            parsed_unmatched,unresolved-parsed_unmatched)
 
     def _direct_history(self,row,photo):
         # A generic id may be a record ID. Require an unambiguous named
@@ -539,6 +542,7 @@ class ManagerFeed:
 
     def works(self,start=0,*,page_only=False):
         self.sparse_ids=set()
+        self.id_only=0
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
         self.missing_id=0
@@ -575,7 +579,10 @@ class ManagerFeed:
                         ids={str(node[k]) for node in nodes for k in _PHOTO_KEYS
                              if type(node.get(k)) in (str,int) and str(node[k])!="0"
                              and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(node[k]))}
-                        sparse.append({links.get(key,key) for key in ids})
+                        normalized={links.get(key,key) for key in ids}
+                        bare=bool(ids) and all(set(node).issubset(_PHOTO_KEYS+_PHOTO_NODES+_USER_KEYS+_AUTHOR_KEYS+
+                            ("id","user","userInfo","author","authorInfo","owner")) for node in nodes)
+                        sparse.append((normalized,bare))
                         if role=="author" and not self.match(owners):
                             self.unlinked=True
                     continue
@@ -608,9 +615,11 @@ class ManagerFeed:
                 for key,value in work.items():
                     saved.setdefault(key,value)
         if sparse:
-            self.sparse_ids=set().union(*sparse)
-            self.incomplete=sum(not ids.intersection(out) for ids in sparse)
-            self.missing_id=sum(not ids for ids in sparse)
+            self.sparse_ids=set().union(*(ids for ids,_ in sparse))
+            omitted=[(ids,bare) for ids,bare in sparse if ids.isdisjoint(out)]
+            self.incomplete=len(omitted)
+            self.missing_id=sum(not ids for ids,_ in omitted)
+            self.id_only=sum(bare for _,bare in omitted)
             if self.incomplete and (not self.session_bound or (len(self.existing) if page_only else len(direct))<2):
                 self.row_mismatch=True
                 self.row_error=self.row_error or "ks_manager_rows"
@@ -888,8 +897,11 @@ async def read_creator_works(mgr,identity,uid):
                 # must never treat a partial list as a complete snapshot.
                 return [],"ks_manager_rows"
             logging.getLogger(__name__).warning(
-                "KS creator partial: pages=%d verified=%d omitted_rows=%d missing_id=%d missing_fields=%d",
-                page_number,len(works),feed.incomplete,feed.missing_id,feed.incomplete-feed.missing_id)
+                "KS creator partial: pages=%d verified=%d omitted_rows=%d missing_id=%d missing_fields=%d "
+                "id_only=%d other_fields=%d parsed_outside_history=%d",
+                page_number,len(works),feed.incomplete,feed.missing_id,feed.incomplete-feed.missing_id,
+                feed.id_only,feed.incomplete-feed.missing_id-feed.id_only,
+                sum(w["item_id"] not in feed.existing for w in works))
         return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"
