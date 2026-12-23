@@ -873,10 +873,30 @@ COMMENT_PAGE_EDITS = {
 }
 
 
+KS_COVERAGE_EDITS = {
+    "app/api/account_works.py": (
+        ('''            if acc_row is not None:
+                all_works = s.exec(''',
+         '''            if acc_row is not None and not work_stages.get("ks_omitted_rows"):
+                all_works = s.exec('''),
+        ('''                st = "completed"
+                phase = "done"
+                err_msg = ""
+            progress_hub.upsert(''',
+         '''                st = "completed"
+                phase = "done"
+                err_msg = ""
+                if res.get("ks_omitted_rows"):
+                    label = f"部分快手作品已同步 · 读取 {res['fetched']} 条，另有 {res['ks_omitted_rows']} 行未写入"
+            progress_hub.upsert('''),
+    ),
+}
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ())
 
 
 

@@ -162,6 +162,44 @@ def embed_document(raw):
     raw=re.sub(br"<head(?:\s[^>]*)?>",lambda m:m.group(0)+b'<script id="mediahub-native-transport">'+transport+b'</script>',raw,count=1,flags=re.I)
     return raw.replace(marker,b'<style id="mediahub-embed-style">'+style+b'</style>'+marker,1)
 
+def adapt_inbox_asset(adapted):
+    # The pinned aggregate inbox only reads cached conversations.
+    # Trigger the local, rate-limited sync when its Douyin tab opens.
+    hook=b'let ve=async()=>{let $=(v.accounts||[]).filter(te=>te.status!=="invalid");'
+    hook_code=('(0,Y.useEffect)(()=>{if(e.tab!=="hub"||n!=="inbox"||X!=="douyin"||!window.MediaHubInbox)return;'
+               'let current=true;window.MediaHubInbox.ensure().then(result=>{if(!current)return;'
+               'if(!result){V("私信同步连接失败，诊断已记录","err");return;}'
+               'if(result.running){V("私信同步仍在运行","ok");return;}'
+               'window.dispatchEvent(new Event("creatorhub:matrix:refresh"));'
+               'let rows=result.accounts||[], count=rows.reduce((total,row)=>total+(row.fetched||0),0);'
+               'if(count>0)V("私信同步完成："+count+" 个会话","ok");'
+               'else if(rows.some(row=>row.state==="login_required"))V("私信登录态已失效，请重新登录","err");'
+               'else if(rows.some(row=>row.state==="verification_required"))V("私信同步需要平台安全验证","err");'
+               'else if(rows.some(row=>row.state==="deferred"))V("私信同步受采集间隔保护","ok");'
+               'else if(rows.some(row=>row.state==="empty"))V("私信接口未返回会话，已记录诊断","ok");'
+               'else V("私信未同步成功，请查看运行日志","err");'
+               '});return()=>{current=false}},[e.tab,n,X]);').encode("utf-8")
+    fallback=b'.catch(()=>({items:[],unread:0}))'
+    state=b'if(N(te),j(Ce),Array.isArray(_e.groups))'
+    guarded=b'if(N(te),Ce&&j(Ce),Array.isArray(_e.groups))'
+    if b'window.MediaHubInbox.ensure()' in adapted:
+        return adapted
+    if hook not in adapted:
+        hook=b'let ae=te=>{window.__chGrowthPreset=te,'
+        state=b'if(w(de),$(je),Array.isArray(Ze.groups))'
+        guarded=b'if(w(de),je&&$(je),Array.isArray(Ze.groups))'
+        if not all(marker in adapted for marker in (
+            b'U=e.globalMode?o==="auto"?"all":o:e.platform;(0,j.useEffect)',
+            b'let[de,je,Ze]=await Promise.all([Pe(',b',we=async()=>{let te=(g.accounts||[]).filter(',
+            b'ne(')):
+            return adapted
+        hook_code=(hook_code.replace(b'(0,Y.useEffect)',b'(0,j.useEffect)')
+                   .replace(b'X!==',b'U!==').replace(b',n,X]',b',n,U]').replace(b'V(',b'ne('))
+    if not all(adapted.count(marker)==1 for marker in (hook,state,fallback)):
+        return adapted
+    return (adapted.replace(hook,hook_code+hook,1).replace(fallback,b'.catch(()=>null)',1)
+            .replace(state,guarded,1))
+
 def native_request(handler,wb,access):
     if not handler.path.startswith(PREFIX+"/"):
         return False
@@ -297,27 +335,8 @@ def _native_request(handler,wb,access):
                     # Redirect saved bookmarks and internal links to the overview.
                     adapted=adapted.replace(b"function switchTab(name, pushHistory = false) {",b"function switchTab(name, pushHistory = false) { if (name === 'collections' || name === 'notifications') name = 'overview';",1)
                 if relative=="/static/workbench.js":
-                    # The pinned aggregate inbox only reads cached conversations.
-                    # Trigger the local, rate-limited sync when its Douyin tab opens.
-                    hook=b'let ve=async()=>{let $=(v.accounts||[]).filter(te=>te.status!=="invalid");'
-                    hook_code=('(0,Y.useEffect)(()=>{if(e.tab!=="hub"||n!=="inbox"||X!=="douyin"||!window.MediaHubInbox)return;'
-                               'let current=true;window.MediaHubInbox.ensure().then(result=>{if(!current)return;'
-                               'if(!result){V("私信同步连接失败，诊断已记录","err");return;}'
-                               'if(result.running){V("私信同步仍在运行","ok");return;}'
-                               'window.dispatchEvent(new Event("creatorhub:matrix:refresh"));'
-                               'let rows=result.accounts||[], count=rows.reduce((total,row)=>total+(row.fetched||0),0);'
-                               'if(count>0)V("私信同步完成："+count+" 个会话","ok");'
-                               'else if(rows.some(row=>row.state==="login_required"))V("私信登录态已失效，请重新登录","err");'
-                               'else if(rows.some(row=>row.state==="verification_required"))V("私信同步需要平台安全验证","err");'
-                               'else if(rows.some(row=>row.state==="deferred"))V("私信同步受采集间隔保护","ok");'
-                               'else if(rows.some(row=>row.state==="empty"))V("私信接口未返回会话，已记录诊断","ok");'
-                               'else V("私信未同步成功，请查看运行日志","err");'
-                               '});return()=>{current=false}},[e.tab,n,X]);').encode("utf-8")
-                    if adapted.count(hook)==1:
-                        adapted=adapted.replace(hook,hook_code+hook,1)
-                        adapted=adapted.replace(b'.catch(()=>({items:[],unread:0}))',b'.catch(()=>null)',1)
-                        adapted=adapted.replace(b'if(N(te),j(Ce),Array.isArray(_e.groups))',b'if(N(te),Ce&&j(Ce),Array.isArray(_e.groups))',1)
-                    else:
+                    adapted=adapt_inbox_asset(adapted)
+                    if b'window.MediaHubInbox.ensure()' not in adapted:
                         wb.logger.warning("CreatorHub aggregate inbox hook unavailable for this asset")
                 if relative=="/static/submissions.js":
                     # The upstream idempotency helper tests unprefixed routes

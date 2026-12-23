@@ -157,7 +157,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0):
         timeline=[]
         landmarks={}
         def tick():
@@ -231,7 +231,7 @@ def verify(root):
             _background_tasks=set())
         acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform=platform,
                             proxy="",sec_uid=incoming,aweme_count=0)
-        db=Mock(); db.get.side_effect=[acc,None]
+        db=Mock(); db.get.side_effect=[acc,acc if omitted else None]
         prior={item:SimpleNamespace(item_id=item,account_id=3,platform="kuaishou",play_count=2)
                for item in stored}
         db.exec.return_value.first.side_effect=lambda:prior.get(expected_items[len(seen)]) if prior else None
@@ -270,6 +270,8 @@ def verify(root):
                     report=ns["progress_hub"].upsert.call_args.kwargs
                     if expected:
                         assert report["status"]=="failed" and expected in report["error"],report
+                    if omitted:
+                        assert "未写入" in report["phase_label"],report
                     ret=report["extra"]["result"]
         except HttpError as exc:
             assert exc.status==400 and expected and expected in exc.detail,(exc.detail,expected)
@@ -291,6 +293,7 @@ def verify(root):
                 db.commit.assert_not_called()
             else:
                 assert ret["ok"] and ret["fetched"]==len(expected_items),ret
+                assert ret.get("ks_omitted_rows",0)==omitted,ret
                 assert ret["added"]==len(expected_items)-len(prior),ret
                 for row,item in zip(seen,expected_items,strict=True):
                     if item in prior:
@@ -387,8 +390,21 @@ def verify(root):
            live=["123"]*2,expected="ks_manager_owner_row")
     replay([dict(newest,authorId=123),{"photoId":"empty"}],live=["123"]*2,expected="ks_manager_rows")
     direct=tuple("3x%013d"%i for i in range(26))
+    # Match the observed shape, without replaying private account data.
+    anchors=[dict(newest,photoId=key,encryptedUserId=uid) for key in direct]
+    gaps=[dict(photoId="gap"+str(i),userId=789,encryptedUserId=uid) for i in range(4)]
+    replay(anchors+gaps,history=direct,stored=direct,live=["123"]*3,
+           expected_items=direct,background=True,omitted=4)
+    replay(anchors+gaps,pages=[[(cp_list,200,{"list":[dict(v,photo={},videoInfo={"photoStats":{"playCount":73}}) for v in gaps]})]],
+           history=direct,stored=direct,live=["123"]*3,expected_items=direct+tuple(v["photoId"] for v in gaps))
+    replay(anchors+gaps+[dict(gaps[0],authorId=456)],history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    replay(anchors+gaps,history=direct,live=["123","123","456"],expected="ks_manager_owner_session")
+    replay(anchors+[dict(gaps[0],photoId=direct[0])],history=direct,stored=direct,
+           live=["123"]*3,expected_items=direct)
     mixed=[dict(newest,photoId=key,userId=500+i) for i,key in enumerate(direct)]
     replay(mixed,history=direct,stored=direct,live=["123"]*3,expected_items=direct)
+    mixed_bound=[dict(v,encryptedUserId=uid) for v in mixed]
+    replay(mixed_bound+gaps,history=direct,stored=direct,live=["123"]*3,expected_items=direct,omitted=4)
     replay(mixed+[newest],history=direct,live=["123"]*2,expected="ks_manager_conflict_user")
     replay(mixed,history=direct,live=["123","123","456"],expected="ks_manager_owner_session")
     replay([dict(newest,photoId=100+i,userId=500+i) for i in range(2)],

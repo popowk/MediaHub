@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
-from mediahub.native_gateway import adapt_text,embed_document
+from mediahub.native_gateway import adapt_inbox_asset,adapt_text,embed_document
 
 class Assets(HTMLParser):
     def __init__(self):
@@ -45,6 +45,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for path in sorted(root.glob("*.js")):
             converted=adapt_text(path.read_bytes(),"text/javascript")
+            if path.name=="workbench.js":
+                converted=adapt_inbox_asset(converted)
+                assert converted.count(b"window.MediaHubInbox.ensure()")==1
+                assert b"je&&$(je)" in converted or b"Ce&&j(Ce)" in converted
+                assert adapt_inbox_asset(converted)==converted
             assert b"/creatorhub/creatorhub/" not in converted,path.name
             destination=Path(tmp)/path.name
             destination.write_bytes(converted)

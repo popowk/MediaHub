@@ -13,7 +13,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
-from .work_timing import mark_first_verified_page
+from .work_timing import mark_first_verified_page, mark_incomplete_rows
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
@@ -123,10 +123,11 @@ def _historical_cover_ids(nodes, existing):
 
 
 def _work(row,existing=()):
-    photo=next((row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)),row)
+    photos=[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+    photo=photos[0] if photos else row
     # Video metadata and the public ID can sit on different levels. A
     # numeric internal ID must not duplicate an existing public work.
-    nodes=(row,) if photo is row else (photo,row)
+    nodes=(*photos,row)
     identifiers=[str(n[k]) for k in _PHOTO_KEYS+("id",)
                  for n in nodes if (k!="id" or n is photo) and type(n.get(k)) in (str,int)
                  and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k])) and str(n[k])!="0"]
@@ -141,14 +142,15 @@ def _work(row,existing=()):
             work[field]=val.strip()[:2000]
         elif field=="cover_url" and val.startswith("https://") and len(val)<=2048:
             work[field]=val
-    scopes=[photo,row]+[n[k] for n in (photo,row) for k in ("stats","photoStats","statistics","photoData","dataInfo")
+    scopes=list(nodes)+[n[k] for n in nodes for k in ("stats","photoStats","statistics","photoData","dataInfo",
+                                                          "photoStatistics","videoStats","photoStat","workStats")
                         if isinstance(n.get(k),dict)]
     for field,aliases in (("create_time",("publishTime","timestamp","createTime","photoCreateTime","create_time")),
-                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt")),
-                          ("like_count",("realLikeCount","likeCount","photoLikeCount","likeCnt")),
-                          ("comment_count",("commentCount","photoCommentCount","commentCnt")),
-                          ("share_count",("shareCount","photoShareCount","shareCnt")),
-                          ("collect_count",("collectCount","favoriteCount"))):
+                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt","play_count","view_count")),
+                          ("like_count",("realLikeCount","likeCount","photoLikeCount","likeCnt","like_count")),
+                          ("comment_count",("commentCount","photoCommentCount","commentCnt","comment_count")),
+                          ("share_count",("shareCount","photoShareCount","shareCnt","share_count")),
+                          ("collect_count",("collectCount","favoriteCount","collect_count"))):
         count=next((int(n[k]) for n in scopes for k in aliases if _NUM.fullmatch(str(n.get(k,"")))),None)
         if count is not None:
             if field=="create_time":
@@ -377,7 +379,7 @@ class ManagerFeed:
                 numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
                 public={v for v in ids if not v.isdecimal()}
                 hints=_historical_cover_ids(nodes,self.existing)
-                if len(ids & self.existing)>1 or len(public|hints)>1:
+                if len(ids & self.existing)>1 or len(public|hints)>1 or len(numbers)>1:
                     return None
                 if not numbers or not (public or hints):
                     continue
@@ -422,9 +424,9 @@ class ManagerFeed:
                 covers.update(_historical_cover_ids(nodes,self.existing))
         logging.getLogger(__name__).warning(
             "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d "
-            "stage=%s page=%d usable=%d unresolved=%d user_shapes=%s",
+            "stage=%s page=%d usable=%d unresolved=%d user_shapes=%s omitted_rows=%d missing_id=%d",
             self.row_error,self.session_bound,bool(self.profile_number),sorted(roles),
-            len(self.existing),len(matched),len(covers),stage,page,len(usable),unresolved,sorted(shapes)[:8])
+            len(self.existing),len(matched),len(covers),stage,page,len(usable),unresolved,sorted(shapes)[:8],self.incomplete,self.missing_id)
 
     def _direct_history(self,row,photo):
         # A generic id may be a record ID. Require an unambiguous named
@@ -451,6 +453,9 @@ class ManagerFeed:
                 if self.match(owners):
                     continue
                 work=_work(row,self.existing)
+                if not work and role=="user" and owners & self.expected:
+                    # No write and no alias evidence for a sparse bound row.
+                    continue
                 if not owners:
                     if not work or not self._direct_history(row,work["item_id"]):
                         return set()
@@ -529,6 +534,8 @@ class ManagerFeed:
 
     def works(self,start=0):
         self.row_mismatch=self.unlinked=self.anonymous=False
+        self.incomplete=0
+        self.missing_id=0
         self.row_error=""
         if self.error or self.pending:
             return []
@@ -540,6 +547,8 @@ class ManagerFeed:
         alias=None
         known=set()
         checked_alias=False
+        direct=set()
+        sparse=[]
         out={}
         for batch in self.batches[start:]:
             for row in batch:
@@ -552,10 +561,17 @@ class ManagerFeed:
                     continue
                 work=_work(row,self.existing)
                 if not work:
-                    if any(k in node for node in (row,*(row.get(n) for n in _PHOTO_NODES))
-                           if isinstance(node,dict) for k in _PHOTO_KEYS):
-                        self.row_mismatch=True
-                        self.row_error=self.row_error or "ks_manager_rows"
+                    nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                    if any(k in node for node in nodes for k in _PHOTO_KEYS):
+                        # Never make a work from an ID alone. Keep the row in
+                        # all ownership/link checks, then measure missing data
+                        # after all pages and duplicate IDs have been merged.
+                        ids={str(node[k]) for node in nodes for k in _PHOTO_KEYS
+                             if type(node.get(k)) in (str,int) and str(node[k])!="0"
+                             and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(node[k]))}
+                        sparse.append({links.get(key,key) for key in ids})
+                        if role=="author" and not self.match(owners):
+                            self.unlinked=True
                     continue
                 original=work["item_id"]
                 if original in links and original not in self.existing:
@@ -580,7 +596,17 @@ class ManagerFeed:
                 if not owners and not self.verified and work["item_id"] not in self.existing:
                     self.anonymous=True
                     continue
-                out.setdefault(work["item_id"],work)
+                if self._direct_history(row,original):
+                    direct.add(original)
+                saved=out.setdefault(work["item_id"],work)
+                for key,value in work.items():
+                    saved.setdefault(key,value)
+        if sparse:
+            self.incomplete=sum(not ids.intersection(out) for ids in sparse)
+            self.missing_id=sum(not ids for ids in sparse)
+            if self.incomplete and (not self.session_bound or len(direct)<2):
+                self.row_mismatch=True
+                self.row_error=self.row_error or "ks_manager_rows"
         return list(out.values())
 
 
@@ -843,6 +869,14 @@ async def read_creator_works(mgr,identity,uid):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
+        if feed.incomplete:
+            if not mark_incomplete_rows(feed.incomplete):
+                # Health probes and other readers without a coverage channel
+                # must never treat a partial list as a complete snapshot.
+                return [],"ks_manager_rows"
+            logging.getLogger(__name__).warning(
+                "KS creator partial: pages=%d verified=%d omitted_rows=%d missing_id=%d missing_fields=%d",
+                page_number,len(works),feed.incomplete,feed.missing_id,feed.incomplete-feed.missing_id)
         return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"

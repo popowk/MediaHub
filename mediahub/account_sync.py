@@ -334,6 +334,10 @@ class AccountSync:
                         counts=[result.get(k) for k in ("fetched","added")]
                         if all(type(v) is int and v>=0 for v in counts):
                             detail+=f"：读取 {counts[0]} 条，新增 {counts[1]} 条"
+                        omitted=result.get("ks_omitted_rows")
+                        if row["platform"]=="kuaishou" and type(omitted) is int and omitted>0:
+                            status="partial"
+                            detail=detail.replace("上游作品同步完成","已保存核实的作品")+f"，另有 {omitted} 行缺少有效编号或作品数据，未写入"
                         if row["platform"]=="xhs":
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed.append(row)
@@ -343,7 +347,7 @@ class AccountSync:
                     extra=task.get("extra")
                     observed=extra.get("result") if isinstance(extra,dict) else None
                     timing=observed if isinstance(observed,dict) else {}
-                    result=timing if status=="completed" else {}
+                    result=timing if status in ("completed","partial") else {}
                     traffic=result.get("xhs_traffic") if row["platform"]=="xhs" else None
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         task_id=row["id"],state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
