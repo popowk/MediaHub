@@ -1,7 +1,8 @@
 """Default-on guarded account-work synchronization via CreatorHub task API."""
 from __future__ import annotations
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+import math
 import sqlite3
 import logging
 import re
@@ -161,7 +162,10 @@ def tasks(port, *, on_snapshot=None):
             and r.get("category")=="works_sync" and isinstance(r.get("task_key"),str)}
 
 class AccountSync:
-    def __init__(self,path):
+    def __init__(self,path,*,source=None,port=None):
+        self.source=source
+        self.port=port
+        self._policy_cache=(0,False)
         self.path=Path(path)
         self.lock=threading.RLock()
         self.comment_readers=set()
@@ -192,9 +196,49 @@ class AccountSync:
         db.row_factory=sqlite3.Row
         return db
 
+    def cooldowns(self,now):
+        """Read only current holds. The guarded upstream remains authoritative."""
+        if not self.source or not self.port:
+            return {}
+        try:
+            rows=catalog.rows(self.source,"""SELECT a.id,a.platform,r.cooldown_until,
+                r.manual_review_required,
+                r.last_risk_reason LIKE '共享网络出口%已触发出口组熔断' AS shared
+                FROM accountriskstate r JOIN douyinaccount a ON a.id=r.account_id
+                WHERE a.status='active' AND r.cooldown_until IS NOT NULL""")
+            active={}
+            for row in rows:
+                raw=row["cooldown_until"]
+                if not isinstance(raw,str):
+                    continue
+                # CreatorHub stores naive UTC, including fractional seconds.
+                try:
+                    dt=datetime.fromisoformat(raw.replace("Z","+00:00"))
+                    if dt.tzinfo is None:
+                        dt=dt.replace(tzinfo=timezone.utc)
+                    until=math.ceil(dt.timestamp())
+                except (ValueError,OverflowError,OSError):
+                    continue
+                if until>now:
+                    active[row["id"]]={"platform":row["platform"],"until":until,
+                        "shared":bool(row["shared"]),"manual":bool(row["manual_review_required"])}
+            if not active:
+                return {}
+            expiry,enabled=self._policy_cache
+            if time.monotonic()>=expiry:
+                config=catalog.call(self.port,"/api/risk-control/config",method="GET",timeout=2)
+                policy=config.get("risk_control") if isinstance(config,dict) else None
+                enabled=(isinstance(policy,dict) and policy.get("enabled") is True and
+                         policy.get("cooldown_enabled",True) is True)
+                self._policy_cache=(time.monotonic()+30,enabled)
+            return active if enabled else {}
+        except (sqlite3.Error,OSError,ValueError):
+            return {}
+
     def public(self):
+        holds=self.cooldowns(time.time())
         with closing(self.connect()) as db:
-            return {"plans":[dict(r) for r in db.execute("SELECT * FROM account_sync_plan ORDER BY account_id")],
+            return {"cooldowns":holds,"plans":[dict(r) for r in db.execute("SELECT * FROM account_sync_plan ORDER BY account_id")],
                     "runs":[dict(r) for r in db.execute("SELECT * FROM account_sync_run ORDER BY id DESC LIMIT 100")]}
 
     def configure(self,source,account_id,hours,enabled,now=None):
@@ -354,6 +398,20 @@ class AccountSync:
             account=next((a for a in accounts if a["id"]==account_id and a["status"]=="active"),None)
             if type(account_id) is not int or account is None:
                 raise ValueError("account missing or inactive")
+            hold=self.cooldowns(now).get(account_id)
+            if hold and hold["platform"]==account["platform"]:
+                # Do not create a fake run or advance a manual attempt by
+                # another full interval. Leave disabled and future plans alone.
+                if trigger=="auto":
+                    with closing(self.connect()) as db,db:
+                        db.execute("""UPDATE account_sync_plan SET due=?
+                            WHERE account_id=? AND platform=? AND enabled=1 AND due<=?""",
+                            (hold["until"],account_id,account["platform"],now))
+                reason="共享网络出口冷却" if hold["shared"] else "平台风险冷却"
+                return {"accepted":False,"status":"skipped","retry_at":hold["until"],
+                        "message":reason+"，预计至 "+datetime.fromtimestamp(hold["until"],timezone.utc).astimezone(
+                            timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")+"（北京时间）"+
+                            ("，还需人工验证" if hold["manual"] else "")}
             progress=tasks(wb.upstream_port) if progress is None else progress
             self.reconcile(progress,now,logger,refresh=getattr(wb,"refresh",None))
             # A single active works sync across accounts, including upstream UI.

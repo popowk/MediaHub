@@ -182,6 +182,21 @@ class CommentInbox:
             if db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='account_sync_run'").fetchone():
                 idle=""" AND NOT EXISTS (SELECT 1 FROM mh.account_sync_run r
                           WHERE r.status IN ('submitting','running') AND r.account_id=w.account_id)"""
+            # A second account with a risk event on the same direct exit
+            # within 15 minutes can pause every platform for two hours.
+            # Defer automatic Douyin comment selection only. No work is
+            # marked as read and no network addresses leave SQLite.
+            risk_params=()
+            if (db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='riskevent'").fetchone()
+                    and {"proxy","exit_ip"}<={c[1] for c in db.execute("PRAGMA main.table_info(douyinaccount)")}
+                    and {"network_key","outcome","occurred_at"}<={c[1] for c in db.execute("PRAGMA main.table_info(riskevent)")}):
+                idle+=""" AND NOT (w.platform='douyin' AND EXISTS(
+                    SELECT 1 FROM main.douyinaccount d WHERE d.id=w.account_id
+                    AND trim(coalesce(d.proxy,''))='' AND trim(coalesce(d.exit_ip,''))='')
+                    AND EXISTS(SELECT 1 FROM main.riskevent e WHERE e.network_key='direct'
+                        AND e.outcome='risk' AND e.occurred_at>=datetime(?,'unixepoch')
+                        AND e.occurred_at<datetime(?,'unixepoch')))"""
+                risk_params=(now-900,now+1)
             row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
@@ -202,7 +217,7 @@ class CommentInbox:
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400)).fetchone()
+                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod

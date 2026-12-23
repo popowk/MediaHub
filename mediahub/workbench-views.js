@@ -530,17 +530,20 @@ function updateAccountSyncState(){
  for(const r of accountSyncData.runs)if(!latest.has(String(r.account_id)))latest.set(String(r.account_id),r);
  for(const b of $("catalog-accounts").querySelectorAll("button[data-sync-account]")){
    const row=latest.get(b.dataset.syncAccount),state=row?.status||"";
-   const disabled=accountSubmitPending||busy||b.dataset.active!=="true"||!upstreamReady;
+   const hold=accountSyncData.cooldowns?.[b.dataset.syncAccount];
+   const cooling=hold?.until>Date.now()/1000&&b.dataset.active==="true"&&!["running","submitting"].includes(state);
+   const disabled=accountSubmitPending||busy||b.dataset.active!=="true"||!upstreamReady||cooling;
    if(b.disabled!==disabled)b.disabled=disabled;
-   const buttonText=["running","submitting"].includes(state)?(syncStates[state]||state):"同步作品";
+   const buttonText=cooling?"冷却中":["running","submitting"].includes(state)?(syncStates[state]||state):"同步作品";
    if(b.textContent!==buttonText)b.textContent=buttonText;
    const caption=b.closest("td").querySelector(".sync-inline");
    if(caption.dataset.state!==state)caption.dataset.state=state;
    const detail=row?.detail||"",showDetail=!!(row&&["failed","uncertain","skipped"].includes(state)&&detail);
-   const captionText=(row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"")+(showDetail?" · "+detail:"");
+   const pause=cooling?(hold.shared?"共享网络出口冷却":"平台风险冷却")+" · 预计至 "+new Date(hold.until*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+"（北京时间）"+(hold.manual?" · 还需人工验证":""):"";
+   const captionText=cooling?pause:(row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"")+(showDetail?" · "+detail:"");
    if(caption.textContent!==captionText)caption.textContent=captionText;
-   if(caption.title!==detail)caption.title=detail;
-   const whiteSpace=showDetail?"normal":"";
+   if(caption.title!==(pause||detail))caption.title=pause||detail;
+   const whiteSpace=cooling||showDetail?"normal":"";
    if(caption.style.whiteSpace!==whiteSpace)caption.style.whiteSpace=whiteSpace;
    if(visibleView("view-account-list")&&Number.isSafeInteger(row?.id)){
      const run=String(row.id);
