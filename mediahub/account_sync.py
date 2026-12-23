@@ -1,7 +1,8 @@
 """Default-on guarded account-work synchronization via CreatorHub task API."""
 from __future__ import annotations
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+import math
 import sqlite3
 import logging
 import re
@@ -161,7 +162,10 @@ def tasks(port, *, on_snapshot=None):
             and r.get("category")=="works_sync" and isinstance(r.get("task_key"),str)}
 
 class AccountSync:
-    def __init__(self,path):
+    def __init__(self,path,*,source=None,port=None):
+        self.source=source
+        self.port=port
+        self._policy_cache=(0,False,900)
         self.path=Path(path)
         self.lock=threading.RLock()
         self.comment_readers=set()
@@ -192,9 +196,62 @@ class AccountSync:
         db.row_factory=sqlite3.Row
         return db
 
+    def risk_policy(self):
+        expiry,enabled,window=self._policy_cache
+        if self.port and time.monotonic()>=expiry:
+            try:
+                config=catalog.call(self.port,"/api/risk-control/config",method="GET",timeout=2)
+                policy=config.get("risk_control") if isinstance(config,dict) else None
+                if isinstance(policy,dict):
+                    enabled=policy.get("enabled") is True and policy.get("cooldown_enabled",True) is True
+                    seconds=policy.get("network_group_risk_window_seconds",900)
+                    window=seconds if type(seconds) is int and seconds>0 else 900
+                    if policy.get("enabled") is False or policy.get("network_group_risk_accounts",2) in (0,1):
+                        window=0
+            except (OSError,ValueError):
+                pass
+            self._policy_cache=(time.monotonic()+30,enabled,window)
+        return enabled,window
+
+    def cooldowns(self,now):
+        """Read only current holds. The guarded upstream remains authoritative."""
+        if not self.source or not self.port:
+            return {}
+        try:
+            rows=catalog.rows(self.source,"""SELECT a.id,a.platform,r.cooldown_until,
+                r.manual_review_required,
+                r.last_risk_reason LIKE '共享网络出口%已触发出口组熔断' AS shared
+                FROM accountriskstate r JOIN douyinaccount a ON a.id=r.account_id
+                WHERE a.status='active' AND (r.cooldown_until IS NOT NULL OR r.manual_review_required=1)""")
+            active={}
+            for row in rows:
+                if row["manual_review_required"]:
+                    active[row["id"]]={"platform":row["platform"],"manual":True,"until":None,"shared":False}
+                    continue
+                raw=row["cooldown_until"]
+                if not isinstance(raw,str):
+                    continue
+                # CreatorHub stores naive UTC, including fractional seconds.
+                try:
+                    dt=datetime.fromisoformat(raw.replace("Z","+00:00"))
+                    if dt.tzinfo is None:
+                        dt=dt.replace(tzinfo=timezone.utc)
+                    until=math.ceil(dt.timestamp())
+                except (ValueError,OverflowError,OSError):
+                    continue
+                if until>now:
+                    active[row["id"]]={"platform":row["platform"],"until":until,
+                        "shared":bool(row["shared"]),"manual":bool(row["manual_review_required"])}
+            if not active:
+                return {}
+            return active if self.risk_policy()[0] else {}
+        except (sqlite3.Error,OSError,ValueError):
+            return {}
+
     def public(self):
+        holds=self.cooldowns(time.time())
         with closing(self.connect()) as db:
-            return {"plans":[dict(r) for r in db.execute("SELECT * FROM account_sync_plan ORDER BY account_id")],
+            return {"cooldowns":holds,"plans":[dict(r) for r in db.execute("SELECT * FROM account_sync_plan ORDER BY account_id")],
                     "runs":[dict(r) for r in db.execute("SELECT * FROM account_sync_run ORDER BY id DESC LIMIT 100")]}
 
     def configure(self,source,account_id,hours,enabled,now=None):
@@ -354,6 +411,14 @@ class AccountSync:
             account=next((a for a in accounts if a["id"]==account_id and a["status"]=="active"),None)
             if type(account_id) is not int or account is None:
                 raise ValueError("account missing or inactive")
+            hold=self.cooldowns(now).get(account_id)
+            if hold and hold["platform"]==account["platform"]:
+                if hold["manual"]:
+                    return {"accepted":False,"status":"skipped","message":"暂缓同步，平台要求人工验证"}
+                reason="共享网络出口冷却" if hold["shared"] else "平台风险冷却"
+                return {"accepted":False,"status":"skipped","retry_at":hold["until"],
+                        "message":reason+"，预计至 "+datetime.fromtimestamp(hold["until"],timezone.utc).astimezone(
+                            timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")+"（北京时间）"}
             progress=tasks(wb.upstream_port) if progress is None else progress
             self.reconcile(progress,now,logger,refresh=getattr(wb,"refresh",None))
             # A single active works sync across accounts, including upstream UI.
@@ -405,9 +470,14 @@ class AccountSync:
             with closing(self.connect()) as db,db:
                 self._ensure_defaults(db,accounts,now)
                 pending=db.execute("SELECT 1 FROM account_sync_run WHERE status IN ('submitting','running') LIMIT 1").fetchone()
-                due=next((plan for plan in db.execute(
+                candidates=[plan for plan in db.execute(
                     "SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id",(now,))
-                    if plan["account_id"] not in self.comment_readers),None)
+                    if plan["account_id"] not in self.comment_readers]
+            # Preserve original due times. A cleared or extended hold takes
+            # effect on the next tick without starving unrelated accounts.
+            holds=self.cooldowns(now) if candidates else {}
+            due=next((plan for plan in candidates if
+                      holds.get(plan["account_id"],{}).get("platform")!=plan["platform"]),None)
             if not pending and not due:
                 return
             progress=tasks(wb.upstream_port,on_snapshot=on_snapshot)

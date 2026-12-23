@@ -328,6 +328,17 @@ def main():
                 # Click the normal workbench action, with only the platform backend replaced.
                 with patch("mediahub.account_sync.tasks",return_value={}),patch("mediahub.account_sync.catalog.sync_account") as submit:
                     button=page.locator("#catalog-accounts button[data-sync-account='1']")
+                    page.evaluate("""()=>{
+                        accountSyncData.cooldowns={1:{until:Date.now()/1000+3600,shared:true}};
+                        updateAccountSyncState();
+                        const b=document.querySelector('#catalog-accounts button[data-sync-account="1"]');
+                        const msg=b.closest("td").querySelector(".sync-inline").textContent;
+                        if(!b.disabled||!msg.includes("共享网络出口冷却")||!msg.includes("北京时间"))
+                            throw Error("missing cooldown");
+                        accountSyncData.cooldowns[1].until=1;
+                        updateAccountSyncState();
+                    }""")
+                    expect(button).to_be_enabled()
                     button.click()
                     expect(button).to_have_text("同步中")
                     wait_for_idle(page,"()=>!accountSubmitPending&&!accountSyncPending")

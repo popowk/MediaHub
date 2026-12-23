@@ -148,6 +148,26 @@ class CommentInboxTests(unittest.TestCase):
         self.inbox.configure(True)
         self.assertTrue(CommentInbox(self.path).enabled())
 
+    def test_direct_risk_pauses_only_automatic_direct_douyin_selection(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                ALTER TABLE douyinaccount ADD COLUMN exit_ip TEXT;
+                ALTER TABLE douyinaccount ADD COLUMN proxy TEXT;
+                CREATE TABLE riskevent(network_key TEXT,outcome TEXT,occurred_at TEXT);
+                INSERT INTO riskevent VALUES('direct','risk',datetime(10000,'unixepoch'));
+                UPDATE accountwork SET comment_count=0 WHERE platform!='douyin';
+            """)
+        self.assertIsNone(self.inbox.next_work(self.source,10242,rotate=True))
+        self.assertEqual(self.inbox.next_work(self.source,10901)["work_id"],1)
+        self.assertIsNone(self.inbox.next_work(self.source,10901,risk_window=3600))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=1 WHERE id=2")
+        self.assertEqual(self.inbox.next_work(self.source,10242)["work_id"],2)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id=2")
+            db.execute("UPDATE douyinaccount SET proxy='other' WHERE id=1")
+        self.assertEqual(self.inbox.next_work(self.source,10242)["work_id"],1)
+
     def test_account_rotation_and_pacing_deadlines(self):
         self.inbox.configure(True)
         with patch("mediahub.comment_inbox.time.time",return_value=10000),patch.object(self.inbox,"sync") as sync:

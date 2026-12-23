@@ -105,7 +105,7 @@ class Workbench:
                                             on_message=self.notify_scan_wake.set,
                                             notification_routes=self.notifications.routes)
         self.schedules = Schedules(destination.parent / "notifications.sqlite")
-        self.account_sync = AccountSync(destination.parent / "notifications.sqlite")
+        self.account_sync = AccountSync(destination.parent / "notifications.sqlite",source=source,port=upstream_port)
         self.native_progress = NativeProgress()
         self.alerts = Alerts(destination.parent / "notifications.sqlite")
         self.notify_lock = threading.Lock()

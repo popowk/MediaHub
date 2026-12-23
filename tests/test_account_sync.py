@@ -11,6 +11,53 @@ from unittest.mock import Mock,patch
 from mediahub.account_sync import AccountSync
 
 class AccountSyncTest(unittest.TestCase):
+    def test_shared_cooldown_defers_only_due_plans_and_rechecks_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.executescript("""
+                    CREATE TABLE douyinaccount(id,platform,status);
+                    INSERT INTO douyinaccount VALUES(3,'kuaishou','active');
+                    CREATE TABLE accountriskstate(account_id,cooldown_until,last_risk_reason,manual_review_required);
+                    INSERT INTO accountriskstate VALUES(3,'1970-01-01 04:00:00.123','共享网络出口私有信息已触发出口组熔断',0);
+                """)
+            service=AccountSync(Path(tmp)/"state.db",source=source,port=8000)
+            wb=SimpleNamespace(source=source,upstream_port=8000,logger=Mock(),upstream_status=Mock(),
+                               stop_event=threading.Event(),refresh=Mock())
+            wb.upstream_status.status.return_value={"ready":True}
+            acc={"id":3,"platform":"kuaishou","status":"active"}
+            policy={"risk_control":{"enabled":True,"cooldown_enabled":True}}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[acc]),patch(
+                    "mediahub.account_sync.catalog.sync_account") as send,patch(
+                    "mediahub.account_sync.tasks",return_value={}),patch(
+                    "mediahub.account_sync.catalog.call",return_value=policy),patch(
+                    "mediahub.account_sync.time.time",return_value=13000):
+                service.configure(source,3,1,True,now=10000)
+                hold=service.submit(wb,3,now=13000)
+                self.assertFalse(hold["accepted"])
+                self.assertIn("12:00:01",hold["message"])
+                data=service.public()
+                self.assertTrue(data["cooldowns"][3]["shared"])
+                self.assertNotIn("私有信息",str(data))
+                self.assertEqual(data["plans"][0]["due"],13600)
+                service.tick(wb,13600)
+                self.assertEqual(service.public()["plans"][0]["due"],13600)
+                self.assertFalse(service.public()["runs"])
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET cooldown_until='1970-01-01 04:01:00'")
+                service.tick(wb,14401)
+                send.assert_not_called()
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET cooldown_until=NULL,manual_review_required=1")
+                service.tick(wb,14402)
+                send.assert_not_called()
+                self.assertTrue(service.public()["cooldowns"][3]["manual"])
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET manual_review_required=0")
+                service.tick(wb,14403)
+                send.assert_called_once()
+                self.assertEqual(service.public()["runs"][0]["status"],"running")
+
     def test_schedule_and_completion(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"state.db"
