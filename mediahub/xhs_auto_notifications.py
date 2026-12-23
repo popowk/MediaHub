@@ -324,7 +324,7 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
         # Switching tabs can abort a still-downloading response. Reuse
         # part of the final drain budget; do not initiate another request.
         pending=[task for task,name in tasks.items() if name==category and not task.done()]
-        if pending and response_grace>0 and category not in http_categories and at_notification():
+        if pending and response_grace>0 and at_notification():
             loop=asyncio.get_running_loop()
             start=loop.time()
             await asyncio.wait(pending,timeout=response_grace)
@@ -393,9 +393,11 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 await wait_briefly(category)
         if tasks:
             await asyncio.wait(tuple(tasks),timeout=1.5+response_grace)
+            if any(not task.done() and name in LABELS for task,name in tasks.items()):
+                read_problem="read_failed"
         if not at_notification():
             return stop
-        if len(http_categories)==len(LABELS):
+        if len(http_categories)==len(LABELS) and not read_problem:
             return result("ok")
         state="partial" if observed else "no_detail" if attempted or read_problem else "selector_missing"
         return result(state,read_problem or ("partial_tabs" if observed and not selectors else

@@ -610,6 +610,19 @@ class CommentInboxTests(unittest.TestCase):
             self.assertIsNone(restored.next_work(self.source,13899))
             self.assertEqual(restored.next_work(self.source,13900)["work_id"],1)
 
+    def test_interrupted_recheck_keeps_zero_count_work_after_429_or_timeout(self):
+        from urllib.error import HTTPError
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+        for error in (HTTPError("http://127.0.0.1",429,"limited",{},None),TimeoutError()):
+            with closing(self.inbox.connect()) as db,db:
+                db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES('douyin',1,'same',10000,0,'interrupted')")
+            with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                    "mediahub.comment_inbox.catalog.call",side_effect=error),self.assertRaises(type(error)):
+                self.inbox.sync(self.wb,1)
+            self.assertIsNone(self.inbox.next_work(self.source,13599))
+            self.assertEqual(CommentInbox(self.path).next_work(self.source,13600)["work_id"],1)
+
     def test_partial_browser_close_survives_pacing_before_successful_recheck(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=0")

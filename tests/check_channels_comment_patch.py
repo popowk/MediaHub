@@ -147,8 +147,12 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     assert not err and rows==[{"commentId":"c1"}],(rows,err)
     assert clicks==["评论管理"] and (direct or late_post or len(scrolls)==appear_after)
     if direct: assert direct_route+"?objectId="+obj in calls
-    assert len([u for u in calls if '/cgi-bin/' in u])==1
-    assert any('/platform/post/list' in u for u in calls)==late_post
+    api=[u for u in calls if '/cgi-bin/' in u]
+    assert len(api)==(2 if late_post=="paged" else 1),api
+    if late_post=="paged":
+        assert api[0].endswith("/post/post_list?first")
+    assert api[-1].endswith("/comment/list?objectId="+obj)
+    assert any('/platform/post/list' in u for u in calls)==bool(late_post)
 
 async def exercise_nested_douyin_disclosure(browser):
     import ast

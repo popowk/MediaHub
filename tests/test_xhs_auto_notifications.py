@@ -92,6 +92,7 @@ class NotificationReadBoundary(unittest.IsolatedAsyncioTestCase):
         def send(category):
             if category!="mentions":
                 return emit(category)
+            emit(category)  # A fast empty list must not hide an in-flight list.
             url="https://edith.xiaohongshu.com/api/sns/web/v1/you/mentions"
             page.handlers["response"](SimpleNamespace(request=req(url,frame=page.main_frame),url=url,status=200,
                 header_value=AsyncMock(return_value=None),body=slow_body))

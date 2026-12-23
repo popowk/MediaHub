@@ -642,23 +642,25 @@ async def read_creator_works(mgr,identity,uid):
         return [],"ks_manager_owner_saved"
     queue=asyncio.Queue(maxsize=64)
     page_number=1
-    list_requests=set()
+    list_requests={}
+    late_batches=[]
 
     def request_started(request):
         if (request.resource_type in ("xhr","fetch") and request.method in ("GET","POST")
                 and _kind(request.url)=="list"):
-            list_requests.add(request)
+            list_requests[request]=page_number
 
     def capture(resp):
         kind=_kind(resp.url)
         request=resp.request
         if not kind or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST"):
             return
+        origin=page_number
         if kind=="list":
-            # A slow response from the preceding page cannot acknowledge a new click.
-            current=request in list_requests
-            list_requests.discard(request)
-            if not current and resp.status not in (401,403,429):
+            # Retain provenance across clicks. A late list still carries
+            # ownership evidence but cannot acknowledge the next page.
+            origin=list_requests.pop(request,None)
+            if origin is None and resp.status not in (401,403,429):
                 return
         if resp.status in (401,403,429):
             feed.error={401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}[resp.status]
@@ -673,7 +675,7 @@ async def read_creator_works(mgr,identity,uid):
         if queue.full():
             feed.error=feed.error or "ks_manager_unreadable"
         else:
-            queue.put_nowait((page_number,kind,resp))
+            queue.put_nowait((origin,kind,resp))
 
     async def drain(previous):
         loop=asyncio.get_running_loop()
@@ -690,8 +692,7 @@ async def read_creator_works(mgr,identity,uid):
                 break
             if feed.error:
                 return
-            if kind=="list" and received_page!=page_number:
-                continue
+            late=kind=="list" and received_page!=page_number
             try:
                 payload=await asyncio.wait_for(resp.json(),3)
             except Exception:
@@ -702,7 +703,15 @@ async def read_creator_works(mgr,identity,uid):
             if kind=="list" and not isinstance(payload,dict):
                 feed.unknown_shape=True
                 continue
-            feed.consume(kind,payload)
+            if late:
+                flags=feed.empty_list,feed.unknown_shape,feed.unreadable
+                count=len(feed.batches)
+                feed.consume(kind,payload)
+                late_batches.extend(feed.batches[count:])
+                del feed.batches[count:]
+                feed.empty_list,feed.unknown_shape,feed.unreadable=flags
+            else:
+                feed.consume(kind,payload)
 
     async def check():
         if feed.error:
@@ -806,7 +815,6 @@ async def read_creator_works(mgr,identity,uid):
                 return [],"ks_manager_page_limit"
             previous=len(feed.batches)
             page_number+=1
-            list_requests.clear()
             feed.start_page()
             await buttons.first.click(timeout=2500)
             await drain(previous)
@@ -827,6 +835,7 @@ async def read_creator_works(mgr,identity,uid):
                 return [],error
         if list_requests or not queue.empty():
             return [],"ks_manager_unreadable"
+        feed.batches.extend(late_batches)
         works=feed.works()
         if feed.row_mismatch:
             feed.record_mismatch("final",page_number)

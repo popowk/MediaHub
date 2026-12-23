@@ -246,7 +246,7 @@ def main(root):
     native_ns={}
     exec("from __future__ import annotations\n"+ast.unparse(native),native_ns)
 
-    async def exercise(mode,api_error,raw,*,reply_error="",known=(),status=0):
+    async def exercise(mode,api_error,raw,*,reply_error="",known=(),status=0,detail=None):
         replies=[]
         class Client:
             fetch_all_comments=native_ns["fetch_all_comments"]
@@ -264,10 +264,10 @@ def main(root):
                     raise TimeoutError()
                 self.last_error=reply_error
                 return {} if reply_error else dict(status_code=0,has_more=0,
-                    comments=[dict(cid="reply",reply_id=parent,aweme_id=work)])
+                    comments=[detail or dict(cid="reply",reply_id=parent,aweme_id=work)])
         browser=AsyncMock(return_value=([{"cid":"browser"}],""))
         ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie",
-            "fetch_comments":browser,"parse_comment":lambda c:{"comment_id":c["cid"]}}
+            "fetch_comments":browser,"parse_comment":(parser_ns["parse_comment"] if detail else lambda c:{"comment_id":c["cid"]})}
         src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    partial = False\n    return fresh, source, partial, error")
         src.body[0].body[4:4]=douyin.body
         ast.fix_missing_locations(src)
@@ -297,6 +297,10 @@ def main(root):
     parsed=parser_ns["parse_comment"](child)
     assert parsed["text"]=="inline" and parsed["create_time"]==1700000000 and parsed["reply_to"]=="one"
     complete=dict(roots[0],reply_comment=[child])
+    detail=dict(child,item_id="work",text="full detail")
+    del detail["aweme_id"]
+    result,opened,replies=asyncio.run(exercise("hybrid","",[dict(complete,reply_comment_total=2)],detail=detail))
+    assert result[0][-1]["text"]=="full detail" and not opened and replies==["one"]
     verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
     for mode in ("api","hybrid"):
         result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))

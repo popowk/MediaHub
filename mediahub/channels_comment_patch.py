@@ -13,7 +13,8 @@ PATH="app/browser/channels_fetcher.py"
 SHA="efad65040b8cd68f5206fbffe66e6702c6470b54"
 ROW_KEYS=("commentInfo","comment_info","comment","comments","commentList",
           "comment_list","list","root_comments")
-OBJECT_KEYS=("objectId","exportId","object_id","export_id")
+OBJECT_KEYS=("objectId","exportId","object_id","export_id","finderObjectId","finder_object_id",
+             "finderExportId","finder_export_id")
 CHILD_KEYS=("levelTwoComment","replyList","subComments","children")
 
 def scalar(value):

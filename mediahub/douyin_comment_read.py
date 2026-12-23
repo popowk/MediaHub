@@ -33,7 +33,7 @@ def _rows(page, work_id, parent=None):
 def _usable_preview(row,work_id):
     # A CID-only placeholder would be stored forever but hidden by the
     # inbox. Require the native parser's display fields before deduplication.
-    if (str(row.get("aweme_id"))!=str(work_id) or
+    if (str(row.get("aweme_id",row.get("item_id")))!=str(work_id) or
             not isinstance(row.get("text"),str) or not row["text"].strip() or
             not isinstance(row.get("user"),dict) or
             not isinstance(row["user"].get("nickname"),str) or not row["user"]["nickname"].strip()):

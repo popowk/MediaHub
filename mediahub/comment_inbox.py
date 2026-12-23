@@ -478,7 +478,8 @@ class CommentInbox:
                 # Persist admission before dispatch; an interrupted request is
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
-                           (*key,now+3600,row[1] if row else None,"uncertain"))
+                           (*key,now+3600,row[1] if row else None,
+                            "retry_later" if row and row[2] in ("partial","interrupted","retry_later") else "uncertain"))
                 if wb.stop_event.is_set():
                     db.rollback()
                     task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")

@@ -464,6 +464,9 @@ def verify(root):
         asyncio.run(run(first,uid,pages=[batch],expected=reason))
     asyncio.run(run(first,uid,pages=[[work_page("foreign",456)]],expected="ks_manager_owner_row"))
     asyncio.run(run(first,uid,pages=[[]],delayed_from_first=second,expected="ks_manager_absent"))
+    asyncio.run(run(first,uid,pages=[[second]],delayed_from_first=work_page("foreign",456),
+                    expected="ks_manager_owner_row"))
+    asyncio.run(run(first,uid,pages=[[second]],delayed_from_first=cp_good,expected_items=("work1","work2")))
     asyncio.run(run(first,uid,pages=[[cp_good]],expected="ks_manager_page_repeat"))
     asyncio.run(run(first,uid,pages=[[cp_good],[second]],expected="ks_manager_page_repeat",expected_clicks=1))
     capped=[[work_page("work"+str(i))] for i in range(2,22)]
