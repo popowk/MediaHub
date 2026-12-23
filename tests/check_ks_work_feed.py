@@ -407,6 +407,13 @@ def verify(root):
     anchors=[dict(newest,photoId=key,encryptedUserId=uid) for key in direct]
     gaps=[dict(photoId="gap"+str(i),userId=789,encryptedUserId=uid) for i in range(4)]
     scheduled=dict(gaps[0],photoId="",publishStatus="SCHEDULED")
+    replay([scheduled],history=direct,live=["123"]*3,expected_items=(),scheduled=1)
+    scheduled_named=dict(scheduled,authorId=123,photoId="reserved",caption="pending")
+    asyncio.run(run([cp_profile,(cp_list,200,{"list":[scheduled_named]})],uid,
+                    expected_items=(),scheduled=1))
+    import time
+    early=dict(anchors[0],publishStatus="PUBLISHED",scheduledPublishTime=int(time.time())+3600)
+    replay([early]+anchors[1:],history=direct,stored=direct,live=["123"]*3,expected_items=direct)
     replay(anchors+[scheduled],history=direct,stored=direct,live=["123"]*3,
            expected_items=direct,scheduled=1)
     replay(anchors+[dict(scheduled,authorId=456)],history=direct,live=["123"]*2,expected="ks_manager_owner_row")

@@ -123,6 +123,11 @@ def _historical_cover_ids(nodes, existing):
 
 
 def _scheduled(row):
+    # An early release may retain its original reservation timestamp.
+    nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+    if any(str(node.get(k,"")).strip().lower() in ("published","已发布","发布成功")
+           for node in nodes for k in ("publishStatus","publish_status","publishState","publish_state","status")):
+        return False
     # Do not infer scheduling from a missing ID or a numeric status code.
     for node in (row,*(row.get(k) for k in _PHOTO_NODES)):
         if not isinstance(node,dict):
@@ -588,8 +593,8 @@ class ManagerFeed:
                     self.row_mismatch=True
                     self.row_error="ks_manager_owner_row"
                     continue
-                if self.session_bound and _scheduled(row):
-                    if role=="author" and not self.match(owners):
+                if _scheduled(row):
+                    if not self.match(owners) and (role=="author" or not (self.session_bound or self.verified)):
                         self.unlinked=True
                     self.scheduled+=1
                     continue
@@ -918,9 +923,10 @@ async def read_creator_works(mgr,identity,uid):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
+        tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id)
         if feed.scheduled and not works:
-            return [],"ks_manager_rows"
-        mark_creator_exclusions(feed.scheduled,feed.missing_id)
+            # Never signal an empty account to an untracked health probe.
+            return [],"empty_confirmed" if tracked and not feed.incomplete else "ks_manager_rows"
         if feed.scheduled:
             logging.getLogger(__name__).info("KS creator scheduled: pending=%d published=%d",feed.scheduled,len(works))
         if feed.incomplete:

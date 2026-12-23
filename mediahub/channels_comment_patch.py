@@ -848,7 +848,7 @@ POST_PROGRESS_EDITS=(
      """                    moved=await advance_post_rows(page,route)
                     if not moved:"""),
     ("                    if len(capture._entry_owners)<=before or capture.indexed_target():",
-     "                    if (not moved and len(capture._entry_owners)<=before) or capture.indexed_target():"),
+     "                    if not moved and len(capture._entry_owners)<=before:"),
 )
 
 

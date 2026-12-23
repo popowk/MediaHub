@@ -91,7 +91,9 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
-                if late_post=="dom_pages":
+                if late_post in ("dom_pages","indexed_pages"):
+                    if late_post=="indexed_pages":
+                        markup+='<script>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list")</script>'
                     markup+='''<div class="post-item" data-object-id="older" style="margin-top:150vh"><button>评论</button></div>
                     <script>
                     let pages=0;
@@ -127,7 +129,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await p.evaluate("loaded()")
         elif late_post:
             if "/platform/post/list" in p.url:
-                if late_post in ("paged","dom_pages"):
+                if late_post in ("paged","dom_pages","indexed_pages"):
                     # Once the work is open the upstream entry scrolls comments.
                     assert clicks==["评论管理"] and delta==3000
                 else:
@@ -160,7 +162,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     assert clicks==["评论管理"] and (direct or late_post or len(scrolls)==appear_after)
     if direct: assert direct_route+"?objectId="+obj in calls
     api=[u for u in calls if '/cgi-bin/' in u]
-    assert len(api)==(2 if late_post=="paged" else 1),api
+    assert len(api)==(2 if late_post in ("paged","indexed_pages") else 1),api
     if late_post=="paged":
         assert api[0].endswith("/post/post_list?first")
     assert api[-1].endswith("/comment/list?objectId="+obj)
@@ -354,6 +356,7 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct="delayed")
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="indexed_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="paged",appear_after=3)
         await page.set_content('<div class="post-item" data-finder-export-id="A"><ul role="menu"><li id="menu">评论管理</li></ul></div>')
