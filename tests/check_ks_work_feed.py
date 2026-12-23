@@ -410,6 +410,11 @@ def verify(root):
            expected_items=direct+tuple(v["photoId"] for v in gaps))
     replay(anchors+[dict(gaps[0],photo_info={"author_info":{"id":456},"play_count":73})],
            history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    for nested in ({"author_id":456},{"id":123,"userId":123,"author_id":456},
+                   {"encrypted_author_id":"3xother","author_eid":uid}):
+        replay([dict(photoId="clash",userId=123,video_info={"author_info":nested,
+                "photo_stats":{"photo_view_count":73}})],history=direct,
+               live=["123"]*2,expected="ks_manager_owner_row")
     with patch("mediahub.ks_creator_works.logging.getLogger") as log:
         replay(anchors+recovered[:2]+[gaps[2],dict(gaps[3],playCount="--")],
                history=direct,stored=direct,live=["123"]*3,omitted=2,

@@ -81,7 +81,7 @@ def _row_identity(row, *, secondary=False):
         for key in ("author","authorInfo","author_info","owner"):
             author=node.get(key)
             if isinstance(author,dict):
-                explicit.update(_user_ids(author) or _ids(author,("id",)))
+                explicit.update(_ids(author,_AUTHOR_KEYS+_USER_KEYS+("id","eid")) or _user_ids(author))
         # A bare user or principal on a manager record is not necessarily
         # its author. It must never override a conflicting explicit author.
         fallback.update(_ids(node,_USER_KEYS))
