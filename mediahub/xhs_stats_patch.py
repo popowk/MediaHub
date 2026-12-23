@@ -875,6 +875,22 @@ COMMENT_PAGE_EDITS = {
 
 KS_COVERAGE_EDITS = {
     "app/api/account_works.py": (
+        ('''                    for k, v in w.items():
+                        # XHS public note cards''',
+         '''                    # One timestamp covers every metric. Preserve the whole
+                    # previous sample if this partial result omits a known value.
+                    metric_keys = ("play_count", "like_count", "comment_count", "share_count", "collect_count")
+                    preserve_sample = work_stages.get("ks_omitted_rows") and any(
+                        key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)
+                    for k, v in w.items():
+                        if preserve_sample and k in metric_keys:
+                            continue
+                        # XHS public note cards'''),
+        ('''                    existing.fetched_at = now
+                    s.add(existing)''',
+         '''                    if not preserve_sample:
+                        existing.fetched_at = now
+                    s.add(existing)'''),
         ('''            if acc_row is not None:
                 all_works = s.exec(''',
          '''            if acc_row is not None and not work_stages.get("ks_omitted_rows"):

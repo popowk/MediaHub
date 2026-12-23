@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock
 from mediahub.account_sync import failure_reason, work_failure_code
 from mediahub.ks_work_feed import EDITS, ERRORS, PROFILE_RECOVERY, PROFILE_SCOPE, PROFILE_ID_EDITS, CREATOR_ONLY_HUB, WEB_SELF_EDITS, CREATOR_SELF_EDITS
 from mediahub.logs import log_issue_summary
-from mediahub.xhs_stats_patch import COMMENT_PAGE_EDITS, WORK_TIMING_EDITS, all_edits, blob_sha, transform
+from mediahub.xhs_stats_patch import COMMENT_PAGE_EDITS, KS_COVERAGE_EDITS, WORK_TIMING_EDITS, all_edits, blob_sha, transform
 from mediahub.work_timing import mark_first_verified_page, track_verified_page
 
 
@@ -143,10 +143,15 @@ def verify(root):
     assert status=="applied"
     # 747 and #216 installed the same account-works file, before stage instrumentation.
     previous=api_raw.replace(b"\r\n",b"\n")
-    for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])-len(COMMENT_PAGE_EDITS[api])]:
+    for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])-len(COMMENT_PAGE_EDITS[api])-len(KS_COVERAGE_EDITS[api])]:
         assert previous.count(before.encode())==1
         previous=previous.replace(before.encode(),after.encode(),1)
     assert blob_sha(previous)=="44dfa97affcd56bf7d60fcecdead51239e365a86"
+    assert transform(api,previous)==(installed_api.replace(b"\r\n",b"\n"),"applied")
+    for before,after in WORK_TIMING_EDITS[api]+COMMENT_PAGE_EDITS[api]:
+        assert previous.count(before.encode())==1
+        previous=previous.replace(before.encode(),after.encode(),1)
+    assert blob_sha(previous)=="d0573fd77b4b1bd485269426d3511e6fdbd6ca96"
     assert transform(api,previous)==(installed_api.replace(b"\r\n",b"\n"),"applied")
     assert transform(api,installed_api)==(None,"already_fixed")
     assert transform(api,previous+b"# local edit\n")[1]=="skipped_unrecognized_source"
@@ -157,7 +162,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0, preserve=None):
         timeline=[]
         landmarks={}
         def tick():
@@ -234,6 +239,9 @@ def verify(root):
         db=Mock(); db.get.side_effect=[acc,acc if omitted else None]
         prior={item:SimpleNamespace(item_id=item,account_id=3,platform="kuaishou",play_count=2)
                for item in stored}
+        if preserve:
+            prior[preserve].like_count=10
+            prior[preserve].fetched_at="previous"
         db.exec.return_value.first.side_effect=lambda:prior.get(expected_items[len(seen)]) if prior else None
         db.add.side_effect=seen.append
         def commit():
@@ -297,7 +305,11 @@ def verify(root):
                 assert ret["added"]==len(expected_items)-len(prior),ret
                 for row,item in zip(seen,expected_items,strict=True):
                     if item in prior:
-                        assert row is prior[item] and row.item_id==item and row.play_count==73
+                        assert row is prior[item] and row.item_id==item
+                        if item==preserve:
+                            assert row.play_count==2 and row.like_count==10 and row.fetched_at=="previous"
+                        else:
+                            assert row.play_count==73
                         assert row.account_id==3 and row.platform=="kuaishou"
                     else:
                         assert row["item_id"]==item and row["play_count"]==73
@@ -401,6 +413,12 @@ def verify(root):
     replay(anchors+gaps,history=direct,live=["123","123","456"],expected="ks_manager_owner_session")
     replay(anchors+[dict(gaps[0],photoId=direct[0])],history=direct,stored=direct,
            live=["123"]*3,expected_items=direct)
+    replay(anchors,pages=[[(cp_list,200,{"list":gaps})]],history=direct,stored=direct,
+           live=["123"]*3,expected_items=direct,omitted=4)
+    replay(anchors+[dict(authorId=123,photoInfo={"photoStats":{"playCount":73}})],
+           history=direct,stored=direct,live=["123"]*3,expected_items=direct,omitted=1,preserve=direct[0])
+    replay([dict(authorId=123,photo={"id":direct[0]},videoInfo={"photoId":"newB","playCount":73})],
+           history=direct,live=["123"]*2,expected="ks_manager_photo_link")
     mixed=[dict(newest,photoId=key,userId=500+i) for i,key in enumerate(direct)]
     replay(mixed,history=direct,stored=direct,live=["123"]*3,expected_items=direct)
     mixed_bound=[dict(v,encryptedUserId=uid) for v in mixed]

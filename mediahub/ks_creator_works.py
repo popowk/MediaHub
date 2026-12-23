@@ -376,6 +376,11 @@ class ManagerFeed:
                 ids={str(n[k]) for n in nodes for k in _PHOTO_KEYS
                      if type(n.get(k)) in (str,int) and str(n[k])!="0"
                      and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k]))}
+                if len(nodes)>2:
+                    generic={str(n["id"]) for n in nodes[1:] if type(n.get("id")) in (str,int)
+                             and str(n["id"])!="0" and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n["id"]))}
+                    if len(generic)>1 or (ids and generic-ids):
+                        return None
                 numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
                 public={v for v in ids if not v.isdecimal()}
                 hints=_historical_cover_ids(nodes,self.existing)
@@ -532,7 +537,8 @@ class ManagerFeed:
                     matched.add(photo)
         return alias if len(matched)>=2 else None
 
-    def works(self,start=0):
+    def works(self,start=0,*,page_only=False):
+        self.sparse_ids=set()
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
         self.missing_id=0
@@ -562,7 +568,7 @@ class ManagerFeed:
                 work=_work(row,self.existing)
                 if not work:
                     nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
-                    if any(k in node for node in nodes for k in _PHOTO_KEYS):
+                    if len(nodes)>1 or any(k in row for k in _PHOTO_KEYS+("photoStats","photoCaption","playCount","photoViewCount")):
                         # Never make a work from an ID alone. Keep the row in
                         # all ownership/link checks, then measure missing data
                         # after all pages and duplicate IDs have been merged.
@@ -602,9 +608,10 @@ class ManagerFeed:
                 for key,value in work.items():
                     saved.setdefault(key,value)
         if sparse:
+            self.sparse_ids=set().union(*sparse)
             self.incomplete=sum(not ids.intersection(out) for ids in sparse)
             self.missing_id=sum(not ids for ids in sparse)
-            if self.incomplete and (not self.session_bound or len(direct)<2):
+            if self.incomplete and (not self.session_bound or (len(self.existing) if page_only else len(direct))<2):
                 self.row_mismatch=True
                 self.row_error=self.row_error or "ks_manager_rows"
         return list(out.values())
@@ -778,11 +785,12 @@ async def read_creator_works(mgr,identity,uid):
         verified_page=False
         previous=0
         seen_ids=set()
+        seen_sparse=set()
         for index in range(20):
             if error:=await check():
                 return [],error
             feed.link_historical_author()
-            current_works=feed.works(previous)
+            current_works=feed.works(previous,page_only=True)
             # Try at most one fresh self read on the creator platform, including
             # when numeric author IDs first appear on a later page.
             if (len(feed.batches)>previous and not checked_creator
@@ -793,7 +801,7 @@ async def read_creator_works(mgr,identity,uid):
                     await drain(previous)
                 if error:=await check():
                     return [],error
-                current_works=feed.works(previous)
+                current_works=feed.works(previous,page_only=True)
             # A new first page may precede the two historical anchors.
             # Follow only the existing CP paginator, without accepting these
             # rows or marking a verified result until evidence is available.
@@ -808,6 +816,10 @@ async def read_creator_works(mgr,identity,uid):
                 if not provisional-seen_ids:
                     return [],"ks_manager_page_repeat"
                 seen_ids.update(provisional)
+            elif not current_works and feed.sparse_ids and feed.session_bound and not feed.unlinked:
+                # Allow a sparse page to be resolved by another page, once per ID.
+                if not feed.sparse_ids-seen_sparse:
+                    return [],"ks_manager_page_repeat"
             elif not current_works:
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
@@ -827,6 +839,7 @@ async def read_creator_works(mgr,identity,uid):
                 if not verified_page:
                     mark_first_verified_page()
                     verified_page=True
+            seen_sparse.update(feed.sparse_ids)
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
             count=await buttons.count()
             if count>1:
