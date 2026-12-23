@@ -132,7 +132,9 @@ def recoverable_main_run(runs, main_sha):
 def dispatch_if_missing(sha, *, parent=None):
     """A newly pushed ref can become visible before its Actions run."""
     ref=f"repos/{REPO}/git/ref/heads/main"
-    for delay in (0,3,7):
+    recovery=parent is None and os.environ.get("GITHUB_EVENT_NAME")!="workflow_run"
+    # A scheduled/manual repair can wait for the Actions index to settle.
+    for delay in ((0,10,50) if recovery else (0,3,7)):
         if delay:
             time.sleep(delay)
         if api(ref)["object"]["sha"]!=sha or main_ci_state(ci_runs(sha))!="missing":
@@ -140,7 +142,7 @@ def dispatch_if_missing(sha, *, parent=None):
     # Only our own squash merge is known to suppress the push event.
     # Other workflow completions must never race a delayed push. The
     # scheduled/manual recovery will pick up a genuinely missing run.
-    if parent is None and os.environ.get("GITHUB_EVENT_NAME")=="workflow_run":
+    if parent is None and not recovery:
         return False
     if api(ref)["object"]["sha"]!=sha:
         return False

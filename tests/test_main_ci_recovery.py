@@ -92,3 +92,8 @@ class DispatchTests(unittest.TestCase):
             merge.main()
             self.assertEqual(lookup.call_count,2)
             run.assert_not_called()
+
+    def test_main_push_and_dispatch_share_one_concurrency_group(self):
+        workflow=(Path(__file__).resolve().parents[1]/".github"/"workflows"/"ci.yml").read_text(encoding="utf-8")
+        self.assertIn("group: core-ci-${{ github.ref }}\n",workflow)
+        self.assertIn("cancel-in-progress: true",workflow)

@@ -14,7 +14,9 @@ permissions:
   contents: read
 # Only the current revision needs a complete release-gating CI run.
 concurrency:
-  group: core-ci-${{ github.event_name }}-${{ github.ref }}
+  # A push and a recovery dispatch for main must not run two matrices.
+  # PR merge refs remain isolated from main and from one another.
+  group: core-ci-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   scope:
