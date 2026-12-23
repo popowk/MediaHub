@@ -202,7 +202,8 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
     attempted=set()
     snapshots=set()
     verified_ids=set()
-    tasks=set()
+    tasks={}
+    response_grace=1.5
     stop={}
     read_problem=""
 
@@ -309,16 +310,25 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 read_problem="read_failed"
                 return
             task=asyncio.create_task(read(response,category))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            tasks[task]=category
+            task.add_done_callback(lambda done:tasks.pop(done,None))
         except Exception:
             read_problem="read_failed"
 
     async def wait_briefly(category):
+        nonlocal response_grace
         for _ in range(6):
             if not at_notification() or category in http_categories:
                 break
             await asyncio.sleep(.25)
+        # Switching tabs can abort a still-downloading response. Reuse
+        # part of the final drain budget; do not initiate another request.
+        pending=[task for task,name in tasks.items() if name==category and not task.done()]
+        if pending and response_grace>0 and category not in http_categories and at_notification():
+            loop=asyncio.get_running_loop()
+            start=loop.time()
+            await asyncio.wait(pending,timeout=response_grace)
+            response_grace=max(0,response_grace-(loop.time()-start))
         # A server-rendered notification page may have no /you/ response.
         # Use the same bounded first-party state reader as the resident path.
         # Ignore placeholder empty arrays; they do not verify a category.
@@ -382,7 +392,7 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 attempted.add(category)
                 await wait_briefly(category)
         if tasks:
-            await asyncio.wait(tuple(tasks),timeout=3)
+            await asyncio.wait(tuple(tasks),timeout=1.5+response_grace)
         if not at_notification():
             return stop
         if len(http_categories)==len(LABELS):

@@ -115,8 +115,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
         elif late_post:
             if "/platform/post/list" in p.url:
-                assert late_post!="paged"
-                await p.evaluate("loaded()")
+                if late_post=="paged":
+                    # Once the work is open the upstream entry scrolls comments.
+                    assert clicks==["评论管理"] and delta==3000
+                else:
+                    await p.evaluate("loaded()")
         elif not direct and len(scrolls)==appear_after and p.url.split("?")[0]==MANAGEMENT_ROUTE:
             await p.evaluate("loaded()")
     async def click(loc,**kwargs):

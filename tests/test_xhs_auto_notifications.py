@@ -81,6 +81,26 @@ class NotificationReadBoundary(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(page,auto.XHS_AUTOMATED_PAGES)
             page.unroute.assert_awaited_once()
 
+    async def test_inflight_category_is_drained_before_switch_without_another_request(self):
+        page=Page()
+        emit=page.emit
+        async def slow_body():
+            await asyncio.sleep(1.65)
+            if page.clicks:
+                raise ConnectionError("tab changed")
+            return b'{"data":{"messageList":[]}}'
+        def send(category):
+            if category!="mentions":
+                return emit(category)
+            url="https://edith.xiaohongshu.com/api/sns/web/v1/you/mentions"
+            page.handlers["response"](SimpleNamespace(request=req(url,frame=page.main_frame),url=url,status=200,
+                header_value=AsyncMock(return_value=None),body=slow_body))
+        page.emit=send
+        with patch.object(auto,"save_observation",return_value=True):
+            result=await auto.collect_page(page,"unused",4,lambda:True)
+        self.assertEqual(result,{"state":"ok","categories":3})
+        self.assertEqual(page.clicks,["likes","connections"])
+
     async def test_unknown_layout_or_platform_rejection_does_not_click_retry(self):
         for selector,status,result in [
                 (False,200,{"state":"partial","categories":1,"reason":"partial_tabs"}),
