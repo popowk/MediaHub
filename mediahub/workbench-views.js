@@ -531,7 +531,7 @@ function updateAccountSyncState(){
  for(const b of $("catalog-accounts").querySelectorAll("button[data-sync-account]")){
    const row=latest.get(b.dataset.syncAccount),state=row?.status||"";
    const hold=accountSyncData.cooldowns?.[b.dataset.syncAccount];
-   const cooling=hold?.until>Date.now()/1000&&b.dataset.active==="true"&&!["running","submitting"].includes(state);
+   const cooling=(hold?.manual===true||hold?.until>Date.now()/1000)&&b.dataset.active==="true"&&!["running","submitting"].includes(state);
    const disabled=accountSubmitPending||busy||b.dataset.active!=="true"||!upstreamReady||cooling;
    if(b.disabled!==disabled)b.disabled=disabled;
    const buttonText=cooling?"冷却中":["running","submitting"].includes(state)?(syncStates[state]||state):"同步作品";
@@ -539,7 +539,7 @@ function updateAccountSyncState(){
    const caption=b.closest("td").querySelector(".sync-inline");
    if(caption.dataset.state!==state)caption.dataset.state=state;
    const detail=row?.detail||"",showDetail=!!(row&&["failed","uncertain","skipped"].includes(state)&&detail);
-   const pause=cooling?(hold.shared?"共享网络出口冷却":"平台风险冷却")+" · 预计至 "+new Date(hold.until*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+"（北京时间）"+(hold.manual?" · 还需人工验证":""):"";
+   const pause=cooling&&hold.manual?"暂缓同步 · 平台要求人工验证":cooling?(hold.shared?"共享网络出口冷却":"平台风险冷却")+" · 预计至 "+new Date(hold.until*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+"（北京时间）":"";
    const captionText=cooling?pause:(row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"")+(showDetail?" · "+detail:"");
    if(caption.textContent!==captionText)caption.textContent=captionText;
    if(caption.title!==(pause||detail))caption.title=pause||detail;

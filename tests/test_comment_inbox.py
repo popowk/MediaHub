@@ -159,6 +159,7 @@ class CommentInboxTests(unittest.TestCase):
             """)
         self.assertIsNone(self.inbox.next_work(self.source,10242,rotate=True))
         self.assertEqual(self.inbox.next_work(self.source,10901)["work_id"],1)
+        self.assertIsNone(self.inbox.next_work(self.source,10901,risk_window=3600))
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=1 WHERE id=2")
         self.assertEqual(self.inbox.next_work(self.source,10242)["work_id"],2)

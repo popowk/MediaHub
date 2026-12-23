@@ -128,7 +128,9 @@ class CommentInbox:
             if wb.stop_event.is_set() or not self.enabled() or not wb.upstream_status.status(max_age=2)["ready"]:
                 return
             now=time.time()
-            candidate=self.next_work(wb.source,now,rotate=True)
+            policy=getattr(getattr(wb,"account_sync",None),"risk_policy",None)
+            window=policy()[1] if callable(policy) else 900
+            candidate=self.next_work(wb.source,now,rotate=True,risk_window=window)
             if candidate and not wb.stop_event.is_set() and self.enabled():
                 # Persist account admission before dispatch. Separate accounts
                 # can progress while this one waits for its five-minute slot.
@@ -153,7 +155,7 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
-    def next_work(self,source,now,*,rotate=False):
+    def next_work(self,source,now,*,rotate=False,risk_window=900):
         """Select from the full local catalog, not the 200 rows displayed in UI."""
         source=Path(source).resolve()
         if not source.is_file():
@@ -183,11 +185,11 @@ class CommentInbox:
                 idle=""" AND NOT EXISTS (SELECT 1 FROM mh.account_sync_run r
                           WHERE r.status IN ('submitting','running') AND r.account_id=w.account_id)"""
             # A second account with a risk event on the same direct exit
-            # within 15 minutes can pause every platform for two hours.
+            # within the configured window can pause every platform.
             # Defer automatic Douyin comment selection only. No work is
             # marked as read and no network addresses leave SQLite.
             risk_params=()
-            if (db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='riskevent'").fetchone()
+            if (type(risk_window) is int and risk_window>0 and db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='riskevent'").fetchone()
                     and {"proxy","exit_ip"}<={c[1] for c in db.execute("PRAGMA main.table_info(douyinaccount)")}
                     and {"network_key","outcome","occurred_at"}<={c[1] for c in db.execute("PRAGMA main.table_info(riskevent)")}):
                 idle+=""" AND NOT (w.platform='douyin' AND EXISTS(
@@ -196,7 +198,7 @@ class CommentInbox:
                     AND EXISTS(SELECT 1 FROM main.riskevent e WHERE e.network_key='direct'
                         AND e.outcome='risk' AND e.occurred_at>=datetime(?,'unixepoch')
                         AND e.occurred_at<datetime(?,'unixepoch')))"""
-                risk_params=(now-900,now+1)
+                risk_params=(now-risk_window,now+1)
             row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform

@@ -41,13 +41,20 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertNotIn("私有信息",str(data))
                 self.assertEqual(data["plans"][0]["due"],13600)
                 service.tick(wb,13600)
-                self.assertEqual(service.public()["plans"][0]["due"],14401)
+                self.assertEqual(service.public()["plans"][0]["due"],13600)
                 self.assertFalse(service.public()["runs"])
                 with closing(sqlite3.connect(source)) as db,db:
                     db.execute("UPDATE accountriskstate SET cooldown_until='1970-01-01 04:01:00'")
                 service.tick(wb,14401)
                 send.assert_not_called()
-                service.tick(wb,14460)
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET cooldown_until=NULL,manual_review_required=1")
+                service.tick(wb,14402)
+                send.assert_not_called()
+                self.assertTrue(service.public()["cooldowns"][3]["manual"])
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET manual_review_required=0")
+                service.tick(wb,14403)
                 send.assert_called_once()
                 self.assertEqual(service.public()["runs"][0]["status"],"running")
 
