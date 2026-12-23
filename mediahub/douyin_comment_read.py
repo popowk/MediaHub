@@ -78,7 +78,13 @@ class OwnWorkPages:
         seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
         for root in rows:
             adjusted.append(root)
-            inline=root.get("reply_comment")
+            # Different root-page variants expose embedded replies under
+            # different names. Conflicting previews never suppress a read.
+            variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")
+                      if root.get(k) is not None]
+            if not variants or any(value!=variants[0] for value in variants[1:]):
+                continue
+            inline=variants[0]
             total=root.get("reply_comment_total")
             if (not isinstance(inline,list) or not inline or len(inline)>100
                     or type(total) not in (str,int) or not str(total).isascii()

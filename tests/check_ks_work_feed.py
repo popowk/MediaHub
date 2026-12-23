@@ -162,7 +162,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0, preserve=None):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0, preserve=None, scheduled=0):
         timeline=[]
         landmarks={}
         def tick():
@@ -302,6 +302,7 @@ def verify(root):
             else:
                 assert ret["ok"] and ret["fetched"]==len(expected_items),ret
                 assert ret.get("ks_omitted_rows",0)==omitted,ret
+                assert ret.get("ks_scheduled_rows",0)==scheduled,ret
                 assert ret["added"]==len(expected_items)-len(prior),ret
                 for row,item in zip(seen,expected_items,strict=True):
                     if item in prior:
@@ -405,6 +406,12 @@ def verify(root):
     # Match the observed shape, without replaying private account data.
     anchors=[dict(newest,photoId=key,encryptedUserId=uid) for key in direct]
     gaps=[dict(photoId="gap"+str(i),userId=789,encryptedUserId=uid) for i in range(4)]
+    scheduled=dict(gaps[0],photoId="",publishStatus="SCHEDULED")
+    replay(anchors+[scheduled],history=direct,stored=direct,live=["123"]*3,
+           expected_items=direct,scheduled=1)
+    replay(anchors+[dict(scheduled,authorId=456)],history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    replay(anchors+[dict(scheduled,publishStatus="unknown")],history=direct,stored=direct,
+           live=["123"]*3,expected_items=direct,omitted=1)
     recovered=[dict(v,video_info={"photo_stats":{"photo_view_count":73}}) for v in gaps]
     replay(anchors+recovered,history=direct,stored=direct,live=["123"]*3,
            expected_items=direct+tuple(v["photoId"] for v in gaps))

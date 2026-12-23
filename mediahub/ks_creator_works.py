@@ -13,7 +13,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
-from .work_timing import mark_first_verified_page, mark_incomplete_rows
+from .work_timing import mark_creator_exclusions, mark_first_verified_page, mark_incomplete_rows
 
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
@@ -120,6 +120,24 @@ def _historical_cover_ids(nodes, existing):
                 if match and match[1] in existing:
                     matches.add(match[1])
     return matches
+
+
+def _scheduled(row):
+    # Do not infer scheduling from a missing ID or a numeric status code.
+    for node in (row,*(row.get(k) for k in _PHOTO_NODES)):
+        if not isinstance(node,dict):
+            continue
+        if any(str(node.get(k,"")).strip().lower() in ("scheduled","pending_publish","定时发布中","预约中","待定时发布")
+               for k in ("publishStatus","publish_status","publishState","publish_state","status")):
+            return True
+        for key in ("scheduledPublishTime","schedulePublishTime","scheduled_publish_time",
+                    "scheduledTime","timingPublishTime","publishTime","publish_time"):
+            stamp=str(node.get(key,""))
+            if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",stamp):
+                seconds=int(stamp)//(1000 if len(stamp)==13 else 1)
+                if time.time()+60 < seconds < time.time()+366*86400:
+                    return True
+    return False
 
 
 def _work(row,existing=()):
@@ -543,6 +561,7 @@ class ManagerFeed:
     def works(self,start=0,*,page_only=False):
         self.sparse_ids=set()
         self.id_only=0
+        self.scheduled=0
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
         self.missing_id=0
@@ -568,6 +587,11 @@ class ManagerFeed:
                 if role=="author" and self.conflicts(owners):
                     self.row_mismatch=True
                     self.row_error="ks_manager_owner_row"
+                    continue
+                if self.session_bound and _scheduled(row):
+                    if role=="author" and not self.match(owners):
+                        self.unlinked=True
+                    self.scheduled+=1
                     continue
                 work=_work(row,self.existing)
                 if not work:
@@ -825,6 +849,9 @@ async def read_creator_works(mgr,identity,uid):
                 if not provisional-seen_ids:
                     return [],"ks_manager_page_repeat"
                 seen_ids.update(provisional)
+            elif not current_works and feed.scheduled and not feed.incomplete and not feed.unlinked:
+                # A scheduled-only page can precede published works.
+                pass
             elif not current_works and feed.sparse_ids and feed.session_bound and not feed.unlinked:
                 # Allow a sparse page to be resolved by another page, once per ID.
                 if not feed.sparse_ids-seen_sparse:
@@ -891,6 +918,11 @@ async def read_creator_works(mgr,identity,uid):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
+        if feed.scheduled and not works:
+            return [],"ks_manager_rows"
+        mark_creator_exclusions(feed.scheduled,feed.missing_id)
+        if feed.scheduled:
+            logging.getLogger(__name__).info("KS creator scheduled: pending=%d published=%d",feed.scheduled,len(works))
         if feed.incomplete:
             if not mark_incomplete_rows(feed.incomplete):
                 # Health probes and other readers without a coverage channel

@@ -41,7 +41,9 @@ from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 from mediahub.channels_comment_patch import POST_RENDER_EDITS
 released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
-for source in (legacy,early,prior,released704,released706,released730,released731,released745,released756):
+from mediahub.channels_comment_patch import POST_PAGE_EDITS
+released764,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
+for source in (released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -80,7 +82,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
-            show=direct and req.request.url.split("?")[0]==direct_route
+            show=direct is True and req.request.url.split("?")[0]==direct_route
             markup=body+("<script>loaded()</script>" if show else "")
             if late_index and req.request.url.split("?")[0]==MANAGEMENT_ROUTE:
                 scope="other-work" if late_index=="wrong_receipt" else obj
@@ -89,6 +91,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
+                if late_post=="dom_pages":
+                    markup+='''<div class="post-item" data-object-id="older" style="margin-top:150vh"><button>评论</button></div>
+                    <script>
+                    let pages=0;
+                    window.addEventListener('scroll',()=>{
+                      if(++pages===1)document.querySelector('.post-item').style.marginTop='300vh';
+                      else if(pages===2)loaded();
+                    });</script>'''
                 if late_post=="paged":
                     markup+='''<div class="post-item" data-object-id="older" style="margin-top:150vh">
                     <button>评论</button></div><script>
@@ -113,9 +123,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             if late_index=="conflict":
                 await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
             await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
+        elif direct=="delayed" and p.url.split("?")[0]==direct_route and not clicks:
+            await p.evaluate("loaded()")
         elif late_post:
             if "/platform/post/list" in p.url:
-                if late_post=="paged":
+                if late_post in ("paged","dom_pages"):
                     # Once the work is open the upstream entry scrolls comments.
                     assert clicks==["评论管理"] and delta==3000
                 else:
@@ -340,6 +352,8 @@ async def check_entry():
         await exercise_patched_entry(browser,released706,expect_rows=False,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,direct="delayed")
+        await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="paged",appear_after=3)
         await page.set_content('<div class="post-item" data-finder-export-id="A"><ul role="menu"><li id="menu">评论管理</li></ul></div>')
@@ -360,6 +374,8 @@ async def check_entry():
         assert await open_management_work(page,"A",click)=="opened"
         assert clicked[-1]=="nested-id"
         await page.set_content('<h2>评论管理</h2><ul role="listbox"><li data-finder-object-id="A" id="finder">目标作品</li></ul>')
+        assert await open_management_work(page,"A",click)=="opened" and clicked[-1]=="finder"
+        await page.locator("#finder").evaluate("e=>{e.removeAttribute('data-finder-object-id');e.setAttribute('data-finder-export-id','A')}")
         assert await open_management_work(page,"A",click)=="opened" and clicked[-1]=="finder"
         await page.locator("#finder").evaluate("e=>e.dataset.objectId='B'")
         assert await open_management_work(page,"A",click)=="no_control"

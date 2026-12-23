@@ -246,7 +246,7 @@ async def open_scoped_entry_when_ready(page, target, click, probe=None):
 
 MANAGEMENT_PATH="/platform/interaction/comment"
 MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
-WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id], [role="listbox"] [data-finder-object-id], [role="listbox"] [data-finder-objectid], [role="listbox"] [data-finderobjectid], [role="listbox"] [data-finder-object_id], [role="listbox"] li[data-row-key], [role="listbox"] li[data-rowkey]'
+WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id], [role="listbox"] [data-finder-export-id], [role="listbox"] [data-finder-exportid], [role="listbox"] [data-finderexportid], [role="listbox"] [data-object_id], [role="listbox"] [data-export_id], [role="listbox"] [data-finder-object-id], [role="listbox"] [data-finder-objectid], [role="listbox"] [data-finderobjectid], [role="listbox"] [data-finder-object_id], [role="listbox"] li[data-row-key], [role="listbox"] li[data-rowkey]'
 WORK_OPTION_MATCH=r"""(nodes,accepted)=>{
     const allowed=new Set(accepted);
     const hasHeading = node => {
@@ -257,7 +257,7 @@ WORK_OPTION_MATCH=r"""(nodes,accepted)=>{
         }
         return false;
     };
-    const attrs=['data-finder-object-id','data-finder-objectid','data-finderobjectid','data-finder-object_id','data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid','data-row-key','data-rowkey'];
+    const attrs=['data-finder-export-id','data-finder-exportid','data-finderexportid','data-finder-object-id','data-finder-objectid','data-finderobjectid','data-finder-object_id','data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid','data-row-key','data-rowkey'];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
@@ -762,8 +762,9 @@ async def advance_post_rows(page,route):
                     if(!row.getClientRects().length || row.closest('[hidden],[aria-hidden=true],nav,header,form'))continue;
                     if(!row.querySelector('img,[data-object-id],[data-export-id],[class*="cover"],[class*="comment"]')
                        && !row.matches('[data-object-id],[data-export-id],[data-row-key]'))continue;
+                    const before=row.getBoundingClientRect().top;
                     row.scrollIntoView({block:'end',behavior:'instant'});
-                    return true;
+                    return Math.abs(row.getBoundingClientRect().top-before)>0.5;
                 }
                 return false;
             }""")
@@ -811,8 +812,48 @@ POST_PAGE_EDITS=((POST_RENDER_EDITS[0][1],"""            if (route in POST_LIST_
                 continue"""),)
 
 
+# Keep the old staged edits reversible for in-place upgrades.
+POST_PROGRESS_EDITS=(
+    ('''            if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!="opened":
+                continue
+            stagnant = 0''',
+     '''            if (route==COMMENT_MGMT_URL and on_management_page(page.url)
+                    and not capture.verified and not capture.hard_error and not capture.overflow
+                    and max_scrolls>0 and capture.entry_status in ("missing","unscoped","identity_mismatch","no_control")):
+                await _scroll_all_frames(page,1200)
+                await human_wait(page,settle_ms)
+                await drain()
+                if _is_login_url(page.url):
+                    error="logged_out:视频号登录态已失效,请重新登录"
+                    break
+                if capture.hard_error or capture.overflow:
+                    break
+                if not capture.verified and on_management_page(page.url):
+                    capture.record_entry(await open_comment_work_when_ready(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture,immediate=True))
+                    if capture.entry_status=="opened":
+                        await human_wait(page,settle_ms)
+                        await drain()
+                        if capture.hard_error:
+                            break
+            if route != MANAGEMENT_ROUTE and not capture.verified and capture.entry_status!="opened":
+                continue
+            stagnant = 0'''),
+    ('            await page.goto(f"{route}?{query}", wait_until="domcontentloaded", timeout=30000)',
+     '''            # Use the official list route without a selection query.
+            # A comment still needs independent evidence for the exact object.
+            destination = route if route in POST_LIST_URLS else f"{route}?{query}"
+            await page.goto(destination, wait_until="domcontentloaded", timeout=30000)'''),
+    ("                    if not await advance_post_rows(page,route):",
+     """                    moved=await advance_post_rows(page,route)
+                    if not moved:"""),
+    ("                    if len(capture._entry_owners)<=before or capture.indexed_target():",
+     "                    if (not moved and len(capture._entry_owners)<=before) or capture.indexed_target():"),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
