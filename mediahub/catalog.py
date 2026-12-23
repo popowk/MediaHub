@@ -155,6 +155,7 @@ def upstream_error_reason(exc):
                     (("douyin_api_comments:verification_required","douyin_api_comments:risk_"),"抖音评论接口需要验证或处于冷却期"),
                     (("douyin_api_comments:",),"抖音评论接口读取失败"),
                     (("未拦截到评论(",),"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"),
+                    (("打开作品页失败: TargetClosedError(","打开作品页失败:TargetClosedError("),"读取评论时浏览器页面已关闭"),
                     (("打开作品页失败:",),"作品页打开或加载失败"),
                     (("未拦截到评论响应",),"未捕获评论接口响应"),
                     (("视频号评论作品归属未确认",),"视频号评论作品归属未确认"),

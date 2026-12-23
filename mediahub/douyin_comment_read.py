@@ -56,7 +56,37 @@ class OwnWorkPages:
         rows=_rows(page,aweme_id)
         if not rows and not cursor and page.get("total") not in (0,"0"):
             raise _PageRejected("unverified_empty")
-        return self._page(page,rows,cursor)
+        # The root response can already include all replies. Check each
+        # preview against its work and parent before using it. Only suppress
+        # a native request when the distinct IDs cover the stated total.
+        adjusted=[]
+        previews=[]
+        seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        for root in rows:
+            adjusted.append(root)
+            inline=root.get("reply_comment")
+            total=root.get("reply_comment_total")
+            if (not isinstance(inline,list) or not inline or len(inline)>100
+                    or type(total) not in (str,int) or not str(total).isascii()
+                    or not str(total).isdecimal() or len(str(total))>9 or int(total)<len(inline)):
+                continue
+            parent=str(root["cid"])
+            try:
+                replies=_rows({"status_code":0,"comments":inline},aweme_id,parent)
+            except _PageRejected:
+                continue
+            ids={str(row["cid"]) for row in replies}
+            if (len(ids)!=len(replies) or ids & seen or
+                    any(str(row.get("aweme_id"))!=str(aweme_id) for row in replies)):
+                continue
+            seen.update(ids)
+            previews.extend(replies)
+            if int(total)==len(ids) and all(root.get(key,0) in (0,"0") for key in
+                    ("has_more_reply","reply_comment_has_more","reply_has_more")):
+                adjusted[-1]=dict(root,reply_comment_total=0)
+        self._remember(rows)
+        self._remember(previews)
+        return self._page(dict(page,comments=adjusted),[],cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
         page=await super().fetch_replies_page(aweme_id,comment_id,cursor,count)

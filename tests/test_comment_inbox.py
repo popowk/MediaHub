@@ -566,6 +566,50 @@ class CommentInboxTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],now+900)
             self.assertEqual(self.wb.comment_notify_wake.is_set(),bool(added))
 
+    def test_stop_before_comment_dispatch_does_not_consume_slot(self):
+        self.inbox.configure(True)
+        def status(**kwargs):
+            if self.wb.upstream_status.status.call_count==2:
+                self.wb.stop_event.set()
+            return {"ready":True}
+        self.wb.upstream_status.status.side_effect=status
+        with patch("mediahub.comment_inbox.catalog.call") as post:
+            self.inbox.run(self.wb)
+            post.assert_not_called()
+        self.assertTrue(self.wb.stop_event.is_set())
+        with closing(self.inbox.connect()) as db:
+            for table in ("comment_account_pause","comment_inbox_scan"):
+                self.assertFalse(db.execute("SELECT * FROM "+table).fetchall())
+
+    def test_closed_read_schedules_a_single_scoped_recheck_after_restart(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from mediahub.catalog import upstream_error_reason
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+        route="POST /api/account-works/1/comments/sync"
+        def error(kind):
+            body={"detail":"抓评论失败:打开作品页失败: "+kind+"('Mouse.move: private')(详情见服务端控制台日志)"}
+            exc=HTTPError("http://127.0.0.1",400,"failed",{},BytesIO(json.dumps(body).encode()))
+            exc.creatorhub_route=route
+            exc.creatorhub_reason=upstream_error_reason(exc)
+            return exc
+        self.assertEqual(error("TimeoutError").creatorhub_reason,"作品页打开或加载失败")
+        closed=error("TargetClosedError")
+        self.assertNotIn("private",closed.creatorhub_reason)
+        self.inbox.configure(True)
+        with patch("mediahub.comment_inbox.time.time",return_value=10000) as now,patch(
+                "mediahub.comment_inbox.catalog.call",side_effect=closed) as call:
+            self.assertEqual(self.inbox.sync(self.wb,1),{"state":"deferred","next_due":10300})
+            restored=CommentInbox(self.path)
+            self.assertIsNone(restored.next_work(self.source,10299))
+            self.assertEqual(restored.next_work(self.source,10300)["work_id"],1)
+            now.return_value=10300
+            restored.run(self.wb)
+            self.assertEqual(call.call_count,2)
+            self.assertIsNone(restored.next_work(self.source,13899))
+            self.assertEqual(restored.next_work(self.source,13900)["work_id"],1)
+
     def test_partial_with_zero_catalog_count_is_eligible_after_cooldown(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=0")

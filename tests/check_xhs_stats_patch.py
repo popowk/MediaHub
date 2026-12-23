@@ -284,7 +284,22 @@ def main(root):
     for mode,reason,source in (("hybrid","network","browser_fallback"),("browser","","browser")):
         assert asyncio.run(exercise(mode,reason,[]))==(([{"comment_id":"browser"}],source,False,""),1,[])
     roots=[dict(cid=cid,aweme_id="work",reply_comment_total=1) for cid in ("one","two")]
+    child=dict(cid="embedded",aweme_id="work",reply_id="one")
+    complete=dict(roots[0],reply_comment=[child])
+    verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
     for mode in ("api","hybrid"):
+        result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))
+        assert result==(verified,"api",False,"") and not opened and not replies
+        for count in (1,2):
+            preview=dict(complete,reply_comment_total=count,reply_comment_has_more=1)
+            result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
+            assert result==(verified,"api",True,"douyin_api_comments:risk_empty_body")
+            assert not opened and replies==["one"]
+        for wrong in ([dict(child,aweme_id="other")],[dict(child,reply_id="two")],
+                      [dict(child,cid="one")],[child,child],[dict(cid="anon",reply_id="one")]):
+            root=dict(complete,reply_comment=wrong,reply_comment_total=len(wrong))
+            result,opened,replies=asyncio.run(exercise(mode,"",[root],reply_error="empty_body"))
+            assert result[0]==verified[:1] and result[2] and not opened and replies==["one"]
         for known in ((),("one","two")):
             result,opened,replies=asyncio.run(exercise(mode,"",roots,reply_error="empty_body",known=known))
             fresh=[] if known else [{"comment_id":"one"},{"comment_id":"two"}]

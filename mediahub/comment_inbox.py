@@ -136,7 +136,12 @@ class CommentInbox:
                     db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                (candidate["platform"],candidate["account_id"],now+300))
-                self.sync(wb,candidate["work_id"])
+                outcome=self.sync(wb,candidate["work_id"])
+                if wb.stop_event.is_set() and outcome.get("state")=="unavailable":
+                    # This scheduler did not dispatch. Never remove a newer pause.
+                    with closing(self.connect()) as db,db:
+                        db.execute("DELETE FROM comment_account_pause WHERE platform=? AND account_id=? AND due=?",
+                                   (candidate["platform"],candidate["account_id"],now+300))
         except Exception as exc:
             context={"platform":candidate.get("platform"),"account_id":candidate.get("account_id"),
                      "work_id":candidate.get("work_id")} if isinstance(candidate,dict) else {}
@@ -181,7 +186,7 @@ class CommentInbox:
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
-                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state='partial' OR n.latest>max(?,coalesce(s.due-300,0)))
+                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later') OR n.latest>max(?,coalesce(s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
@@ -190,6 +195,7 @@ class CommentInbox:
                        OR (w.create_time>=? AND s.due<=?))
                 ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
+                    WHEN s.state='interrupted' THEN -2
                     WHEN n.latest>max(?,coalesce(s.due-300,0)) THEN -1
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
@@ -462,7 +468,7 @@ class CommentInbox:
                     return {"state":"busy"}
                 reserved=w["account_id"]
             with closing(self.connect()) as db,db:
-                row=db.execute("SELECT due,seen_count FROM comment_inbox_scan WHERE platform=? AND account_id=? AND item_id=?",key).fetchone()
+                row=db.execute("SELECT due,seen_count,state FROM comment_inbox_scan WHERE platform=? AND account_id=? AND item_id=?",key).fetchone()
                 if row and row[0]>now:
                     task_detail(wb.logger,"comment_collect","deferred",**context,next_due=int(row[0]),state="deferred")
                     return {"state":"deferred","next_due":row[0]}
@@ -473,14 +479,34 @@ class CommentInbox:
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
                            (*key,now+3600,row[1] if row else None,"uncertain"))
-            if wb.stop_event.is_set():
-                task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
-                return {"state":"unavailable"}
+                if wb.stop_event.is_set():
+                    db.rollback()
+                    task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
+                    return {"state":"unavailable"}
             task_detail(wb.logger,"comment_collect","dispatch",**context)
             try:
                 result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
             except HTTPError as exc:
                 exc.mediahub_comment_platform=w["platform"]
+                if (w["platform"]=="douyin" and exc.code==400
+                        and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
+                        and getattr(exc,"creatorhub_reason","")=="读取评论时浏览器页面已关闭"):
+                    # A closed local target is distinct from an unknown read,
+                    # authentication failure or remote rate limit. At most one
+                    # early recheck, subject to the normal account admission.
+                    first=not row or row[2] not in ("interrupted","retry_later")
+                    stamp=time.time()
+                    due=stamp+(300 if first else 3600)
+                    with closing(self.connect()) as db,db:
+                        db.execute("UPDATE comment_inbox_scan SET due=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
+                                   (due,"interrupted" if first else "retry_later",*key))
+                        db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                                   "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
+                                   (w["platform"],w["account_id"],stamp+(300 if first else 900)))
+                    task_detail(wb.logger,"comment_collect","finished",**context,state="deferred",
+                                defer_reason="target_closed",next_due=int(due),http_status=400,
+                                elapsed_ms=round((time.monotonic()-started)*1000))
+                    return {"state":"deferred","next_due":due}
                 if w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
                     # Repeated failures across different works can indicate a
                     # shared browser or account fault. Pause only automatic

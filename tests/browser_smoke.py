@@ -460,6 +460,16 @@ def main():
                 expect(page.locator("#inbox-account option[value='1']")).to_contain_text("3 未读")
                 expect(page.locator(".inbox-conversation").filter(has_text="客户 A").locator(".inbox-conversation-badge")).to_have_text("1")
                 assert page.evaluate("""()=>inboxNativeStreams.get(2)?.url.endsWith("account_id=2")""")
+                page.evaluate("""()=>{
+                    const old=inboxNativeStreams.get(2);
+                    upstreamReady=false;inboxUpstreamChanged();inboxNativeSubscriptions(inboxAccounts);
+                    if(inboxNativeStreams.size||old.readyState!==2)throw Error("stream opened before readiness");
+                    upstreamReady=true;inboxUpstreamChanged();
+                    const restored=inboxNativeStreams.get(2);
+                    inboxNativeSubscriptions(inboxAccounts);
+                    if(!restored||restored===old||restored!==inboxNativeStreams.get(2)||!inboxNativeUnreadDirty)
+                      throw Error("startup did not restore the local inbox and its single stream");
+                }""")
                 conversations[1]["unread_count"]=2
                 xhs_unread["count"]=2
                 page.evaluate("()=>{inboxBusy=true;}")

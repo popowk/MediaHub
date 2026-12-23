@@ -104,8 +104,15 @@ async function inboxFlushNativeEvents(){
  await Promise.all(tasks);
  if((inboxNativeDirty||inboxNativeUnreadDirty)&&inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,inboxBusy||inboxReading||inboxUnreadPending?500:100);
 }
+function inboxUpstreamChanged(){
+ inboxNativeSubscriptions(inboxAccounts);
+ if(!upstreamReady||nativeMode||!inboxAccounts.length)return;
+ // Stream events missed during startup may already be in the local database.
+ inboxNativeDirty=true;inboxNativeUnreadDirty=true;inboxNativeThreadDirty=true;
+ if(inboxNativeEventTimer===null)inboxNativeEventTimer=setTimeout(inboxFlushNativeEvents,100);
+}
 function inboxNativeSubscriptions(rows){
- if(nativeMode||!("EventSource" in window)){inboxCloseNativeStreams();return;}
+ if(!upstreamReady||nativeMode||!("EventSource" in window)){inboxCloseNativeStreams();return;}
  const active=rows.filter(a=>a.platform==="xhs"&&a.status==="active");
  const selected=inboxAccount();
  const ordered=[...active.filter(a=>a.id===selected),...active.filter(a=>a.id!==selected)];

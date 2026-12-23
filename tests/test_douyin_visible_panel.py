@@ -234,6 +234,22 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
                 if now==100+auto.INTERVAL:
                     self.assertEqual(worker.latest[4]["reason"],"page_load")
 
+    def test_closed_creation_rechecks_once_without_shortening_remote_or_unknown_guards(self):
+        from mediahub import xhs_auto_notifications as auto
+        worker=auto.DouyinAuto()
+        wb=Mock(xhs_auto_token="token",upstream_port=1,source=None,interaction_probe=self.probe)
+        closed={"state":"browser_error","reason":"target_closed"}
+        replies=[dict(closed,reason="page_create"),dict(closed,blocked_status=429),closed,closed]
+        with patch("mediahub.catalog.accounts",return_value=[{"id":4,"status":"active","platform":"douyin"}]), \
+                patch.object(auto.time,"monotonic") as now,patch("mediahub.catalog.call",side_effect=replies):
+            stamp=100
+            for wait in (auto.READ_GUARD,auto.READ_GUARD,auto.INTERVAL,auto.READ_GUARD):
+                now.return_value=stamp
+                worker.tick(wb)
+                stamp+=wait
+                self.assertEqual(worker.due[4],stamp)
+            self.assertEqual(worker.latest[4]["reason"],"target_closed")
+
     def test_bridge_timeout_rechecks_once_then_backs_off(self):
         from mediahub import xhs_auto_notifications as auto
         worker=auto.DouyinAuto()

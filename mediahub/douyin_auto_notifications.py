@@ -29,6 +29,7 @@ READ_LIST=r"""async path => {
 READ_SOURCES=("page","supplement")
 ISSUES={
     "bridge_failed":"抖音本机通知接口不可用或超时",
+    "target_closed":"创建抖音通知页时浏览器已关闭",
     "page_load":"抖音临时通知页加载失败",
     "entry_missing":"未找到抖音网页顶部的通知入口",
     "count_only":"抖音本轮只返回了未读分组",
