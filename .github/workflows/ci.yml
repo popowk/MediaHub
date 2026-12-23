@@ -42,7 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # Parser-only updates already run the pinned HTTP replay on Linux.
+        # The release still builds the native DMG on macOS.
+        os: ${{ fromJSON(needs.scope.outputs.ks == 'true' && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
