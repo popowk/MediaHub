@@ -82,3 +82,13 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(args.args[0][-2:],["--ref","main"])
         args=self.check_dispatch([[],[],[]],parent="previous")
         self.assertEqual(args.args[0][-2:],["-f","merge_parent=previous"])
+
+    def test_main_observes_push_after_initial_empty_index(self):
+        push=dict(event="push",head_branch="main",head_sha="new",status="queued")
+        with patch.dict(merge.os.environ,{"GITHUB_REPOSITORY":merge.REPO,"GITHUB_EVENT_NAME":"workflow_run"}), \
+             patch.object(merge,"api",return_value={"object":{"sha":"new"}}), \
+             patch.object(merge,"ci_runs",side_effect=[[],[push]]) as lookup, \
+             patch.object(merge.subprocess,"run") as run:
+            merge.main()
+            self.assertEqual(lookup.call_count,2)
+            run.assert_not_called()

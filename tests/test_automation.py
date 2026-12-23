@@ -116,14 +116,14 @@ class AutomationTest(unittest.TestCase):
               {"name":"browser","status":"completed","conclusion":"success"}]
         for conclusion in ("cancelled","timed_out","stale","failure"):
             for genuine_failure in (False,True):
-                with self.subTest(conclusion=conclusion,genuine_failure=genuine_failure), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"run_jobs",return_value=jobs+([{"status":"completed","conclusion":"failure"}] if genuine_failure else [])), patch.object(a,"dispatch") as dispatch, patch.object(a.subprocess,"run") as rerun:
+                with self.subTest(conclusion=conclusion,genuine_failure=genuine_failure), patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"conclusion":conclusion}]), patch.object(a,"run_jobs",return_value=jobs+([{"status":"completed","conclusion":"failure"}] if genuine_failure else [])), patch.object(a,"dispatch_if_missing") as dispatch, patch.object(a.subprocess,"run") as rerun:
                     a.main()
                     dispatch.assert_not_called()
                     if genuine_failure:
                         rerun.assert_not_called()
                     else:
                         rerun.assert_called_once_with(["gh","run","rerun","123","--failed","--repo",a.REPO],check=True)
-        with patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"run_attempt":2}]), patch.object(a,"run_jobs") as inspect, patch.object(a,"dispatch") as dispatch, patch.object(a.subprocess,"run") as rerun:
+        with patch.dict(a.os.environ,{"GITHUB_REPOSITORY":a.REPO}), patch.object(a,"api",return_value={"object":{"sha":"main"}}), patch.object(a,"ci_runs",return_value=[{**run,"run_attempt":2}]), patch.object(a,"run_jobs") as inspect, patch.object(a,"dispatch_if_missing") as dispatch, patch.object(a.subprocess,"run") as rerun:
             a.main()
             inspect.assert_not_called()
             dispatch.assert_not_called()

@@ -42,7 +42,7 @@ jobs:
               diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"])
               paths = set(diff.decode("utf-8", "replace").split("\0")) - {""}
           parser = {"mediahub/ks_creator_works.py", "tests/check_ks_work_feed.py", "tests/test_ks_creator_identity.py"}
-          automation = {"packaging/auto_merge.py", "tests/test_main_ci_recovery.py",
+          automation = {"packaging/auto_merge.py", "tests/test_automation.py", "tests/test_main_ci_recovery.py",
                         ".github/workflows/ci.yml", ".github/workflows/auto-merge.yml"}
           mode = "full"
           if paths and paths <= parser:
@@ -143,7 +143,7 @@ jobs:
         run: |
           python -m pip install 'PyYAML>=6,<7'
           python -c "import pathlib, yaml; [yaml.load(p.read_text(), Loader=yaml.BaseLoader)['jobs'] for p in pathlib.Path('.github/workflows').glob('*.yml')]"
-          python -m unittest discover -s tests -p test_main_ci_recovery.py -v
+          python -m unittest discover -s tests -p test_automation.py -v
       - name: Resolve pinned CreatorHub revision
         if: needs.scope.outputs.mode != 'automation'
         id: native_revision
