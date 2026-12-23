@@ -33,6 +33,10 @@ class AIReportTest(unittest.TestCase):
                 req = opener.return_value.open.call_args.args[0]
                 self.assertEqual(req.full_url, "http://127.0.0.1:1234/v1/chat/completions")
                 self.assertNotIn(b"private-", req.data)
+                self.assertEqual(generate(r,ModelConfig("http://127.0.0.1:1234/v1","local"),stream=False),"运营报告")
+                fallback=opener.return_value.open.call_args.args[0]
+                self.assertFalse(json.loads(fallback.data)["stream"])
+                self.assertEqual(fallback.get_header("Accept"),"application/json")
                 self.assertNotIn("reasoning_effort",json.loads(req.data))
                 generate(r, ModelConfig("http://127.0.0.1:1234/v1","local","", "high","action"))
                 payload=json.loads(opener.return_value.open.call_args.args[0].data)
@@ -90,6 +94,17 @@ class AIReportTest(unittest.TestCase):
             stream_report(stream(delta(content="partial")),time.monotonic())
         with self.assertRaisesRegex(ValueError,"AI report was truncated"):
             stream_report(stream(delta(content="partial"),{"choices":[{"finish_reason":"length","delta":{}}]}),time.monotonic())
+
+    def test_json_envelope_with_stream_headers_and_transport_cutoff(self):
+        from http.client import IncompleteRead
+        from mediahub.ai import stream_report
+        response=io.BytesIO(b'{"choices":[{"message":{"content":"complete"},"finish_reason":"stop"}]}')
+        self.assertEqual(stream_report(response,time.monotonic()),"complete")
+        stream=MagicMock()
+        stream.readline.side_effect=[b'data: {"choices":[{"delta":{"content":"partial"}}]}\n',b'\n',
+                                     IncompleteRead(b"private fragment")]
+        with self.assertRaisesRegex(ValueError,"AI stream incomplete"):
+            stream_report(stream,time.monotonic())
 
     def test_stream_request_and_no_automatic_retry_on_524(self):
         with tempfile.TemporaryDirectory() as tmp:

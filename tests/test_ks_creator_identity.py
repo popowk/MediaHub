@@ -181,6 +181,25 @@ class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
             feed.consume("list",{"list":[dict(ROW,**{role:666})]})
             self.assertFalse(feed.works())
 
+    def test_cover_identity_requires_exact_known_key_and_a_photo_field(self):
+        photo="3x123456789abcd"
+        cover="https://p4.a.yximgs.com/upic/image.jpg?clientCacheKey="+photo+"_ev2.jpg"
+        row=dict(ROW,photoId=789,coverUrl=cover)
+        self.assertEqual(_work(row,{photo})["item_id"],photo)
+        for invalid in (cover.replace("yximgs.com","yximgs.com.example.org"),
+                        cover.replace("https:","http:"),cover+"&clientCacheKey=other.jpg"):
+            self.assertEqual(_work(dict(row,coverUrl=invalid),{photo})["item_id"],"789")
+        self.assertIsNone(_work(dict(row,photoId="different",workId=123),{photo}))
+        self.assertEqual(_work(row,set())["item_id"],"789")
+        self.assertEqual(_work({"id":789,"coverUrl":cover},{photo})["item_id"],"789")
+
+    def test_user_alone_never_becomes_an_author(self):
+        feed=ManagerFeed(UID)
+        feed.existing={"video1","video2"}
+        feed.consume("list",{"list":[dict(ROW,userId=789),dict(ROW,photoId="video2",userId=789)]})
+        feed.link_historical_author()
+        self.assertNotIn("789",feed.expected)
+
     def test_split_video_fields_use_existing_public_id(self):
         video={"photoId":"public","photoInfo":{"photoId":987,"caption":"title"},"photoStats":{"playCount":0}}
         self.assertEqual(_work(video,{"public"}),{"item_id":"public","desc":"title","play_count":0})

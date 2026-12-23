@@ -240,7 +240,7 @@ async def open_scoped_entry_when_ready(page, target, click, probe=None):
 
 MANAGEMENT_PATH="/platform/interaction/comment"
 MANAGEMENT_ROUTE="https://channels.weixin.qq.com"+MANAGEMENT_PATH
-WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id], [role="listbox"] li[data-row-key], [role="listbox"] li[data-rowkey]'
+WORK_OPTION_SELECTOR='[role="option"], [role="listbox"] [data-objectid], [role="listbox"] [data-exportid], [role="listbox"] [data-object-id], [role="listbox"] [data-export-id], [role="listbox"] [data-finder-object-id], [role="listbox"] [data-finder-objectid], [role="listbox"] [data-finderobjectid], [role="listbox"] [data-finder-object_id], [role="listbox"] li[data-row-key], [role="listbox"] li[data-rowkey]'
 WORK_OPTION_MATCH=r"""(nodes,accepted)=>{
     const allowed=new Set(accepted);
     const hasHeading = node => {
@@ -251,7 +251,7 @@ WORK_OPTION_MATCH=r"""(nodes,accepted)=>{
         }
         return false;
     };
-    const attrs=['data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid','data-row-key','data-rowkey'];
+    const attrs=['data-finder-object-id','data-finder-objectid','data-finderobjectid','data-finder-object_id','data-object-id','data-export-id','data-object_id','data-export_id','data-objectid','data-exportid','data-row-key','data-rowkey'];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
@@ -412,13 +412,17 @@ class CommentCapture:
         # Use ONLY the already-budgeted management-page scrolls. Stop on
         # ambiguity, a failed click, changed scope, or any verified response.
         if (self.management_rescans>=2 or self.hard_error or self.verified or
-                (self.entry_status=="unscoped" and not (self.indexed_target() or self.preview() or self.option_peak)) or
                 self.entry_status not in ("no_control","missing","identity_mismatch","unscoped") or
                 not on_management_page(page.url)):
             return False
         self.management_rescanned=True
         self.management_rescans+=1
-        self.record_entry(await open_comment_work_when_ready(page,target,click,self))
+        # Scrolling can attach a work ID to an already visible comment button
+        # without loading a post index. Recheck the live DOM without another wait.
+        if self.entry_status=="unscoped" and not (self.indexed_target() or self.preview() or self.option_peak):
+            self.record_entry(await open_scoped_entry(page,target,click,self))
+        else:
+            self.record_entry(await open_comment_work_when_ready(page,target,click,self))
         return True
 
     def indexed_target(self):
@@ -470,7 +474,10 @@ class CommentCapture:
                 if len(self._entry_owners)>=1000:
                     self._index_invalid=True
                     return
-                owner=work if work in object_ids else None
+                # CreatorHub falls back to exportId for posts without objectId.
+                # This permits only the exact stored ID, never a new alias.
+                export_only=not object_ids and work==self.object_id and work in export_ids
+                owner=work if work in object_ids or export_only else None
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
             for key in keys:

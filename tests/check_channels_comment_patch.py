@@ -93,6 +93,9 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     async def scroll(p,delta):
         scrolls.append(delta)
         if late_index and p.url.split("?")[0]==MANAGEMENT_ROUTE:
+            if late_index=="dom":
+                await p.locator(".post-item").evaluate("(row,id)=>row.dataset.objectId=id",obj)
+                return
             if late_index=="conflict":
                 await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
             await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
@@ -111,7 +114,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
     rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
     if late_index:
-        assert sum("/post/post_list" in url for url in calls)==1
+        assert sum("/post/post_list" in url for url in calls)==(0 if late_index=="dom" else 1)
         if expect_rows:
             assert rows==[{"commentId":"c1"}] and not err and clicks==["评论管理"],(rows,err,clicks)
         else:
@@ -317,6 +320,7 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
         for outcome in ("matched","conflict","wrong_receipt"):
             await exercise_patched_entry(browser,fixed,expect_rows=outcome=="matched",late_index=outcome)
+        await exercise_patched_entry(browser,fixed,expect_rows=True,late_index="dom")
         await exercise_nested_douyin_disclosure(browser)
         await page.set_content('<ul><li><a href="/#/platform/post/list?finderObjectId=A">作品</a>'
                                '<button id="hash-button">查看评论</button></li></ul>')
@@ -327,6 +331,11 @@ async def check_entry():
         await page.set_content('<h2>评论管理</h2><ul role="listbox"><li role="option" id="nested-id"><span data-exportid="A">目标作品</span></li></ul>')
         assert await open_management_work(page,"A",click)=="opened"
         assert clicked[-1]=="nested-id"
+        await page.set_content('<h2>评论管理</h2><ul role="listbox"><li data-finder-object-id="A" id="finder">目标作品</li></ul>')
+        assert await open_management_work(page,"A",click)=="opened" and clicked[-1]=="finder"
+        await page.locator("#finder").evaluate("e=>e.dataset.objectId='B'")
+        assert await open_management_work(page,"A",click)=="no_control"
+        await page.set_content('<h2>评论管理</h2><ul role="listbox"><li role="option" id="nested-id"><span data-exportid="A">目标作品</span></li></ul>')
         await page.locator("#nested-id").evaluate("e=>e.dataset.objectId='B'")
         assert await open_management_work(page,"A",click)=="no_control"
         await page.set_content('<div data-objectid="A"><span id="counter" class="commentCount">3</span></div>')

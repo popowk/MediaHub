@@ -480,6 +480,7 @@ class CommentInbox:
             try:
                 result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
             except HTTPError as exc:
+                exc.mediahub_comment_platform=w["platform"]
                 if w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
                     # Repeated failures across different works can indicate a
                     # shared browser or account fault. Pause only automatic
@@ -508,9 +509,14 @@ class CommentInbox:
                 raise
             except ValueError as exc:
                 raise RuntimeError("CreatorHub returned an invalid comment sync response") from exc
-            state="deferred" if isinstance(result,dict) and result.get("skipped") else "collected" if isinstance(result,dict) and result.get("ok") is True else "failed"
             from .native_gateway import safe_dm_defer_reason
             metrics=result if isinstance(result,dict) else {}
+            if metrics.get("skipped"):
+                state="deferred"
+            elif metrics.get("partial") is True:
+                state="partial"
+            else:
+                state="collected" if metrics.get("ok") is True else "failed"
             defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
             wait=300 if state=="collected" or defer_reason in ("kind_gap","operation_pacing") else 3600
             retry=metrics.get("retry_after_seconds")
@@ -520,6 +526,10 @@ class CommentInbox:
             with closing(self.connect()) as db,db:
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,state,*key))
+                if state=="partial" and w["platform"]=="douyin":
+                    db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                               "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
+                               (w["platform"],w["account_id"],time.time()+900))
             added=metrics.get("added")
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:

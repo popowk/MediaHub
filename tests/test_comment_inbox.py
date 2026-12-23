@@ -552,6 +552,20 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(send.call_count,2)
             self.assertTrue(any("另一条评论" in c.args[1] for c in send.call_args_list))
 
+    def test_partial_keeps_previous_scan_and_only_wakes_on_inserts(self):
+        self.wb.comment_notify_wake=threading.Event()
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',0,1,'collected')")
+        for now,added in ((10000,1),(14000,0)):
+            self.wb.comment_notify_wake.clear()
+            with patch("mediahub.comment_inbox.time.time",return_value=now),patch(
+                    "mediahub.comment_inbox.catalog.call",return_value={"ok":False,"partial":True,"added":added}):
+                self.assertEqual(self.inbox.sync(self.wb,1),{"state":"partial","next_due":now+3600})
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT seen_count,state FROM comment_inbox_scan").fetchone(),(1,"partial"))
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],now+900)
+            self.assertEqual(self.wb.comment_notify_wake.is_set(),bool(added))
+
     def test_sync_wakes_delivery_only_for_confirmed_new_comments(self):
         self.wb.comment_notify_wake=threading.Event()
         with patch("mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0}):
@@ -612,7 +626,10 @@ class CommentInboxTests(unittest.TestCase):
             error.creatorhub_route=route
             return error
         route="POST /api/account-works/3/comments/sync"
-        self.assertIn("未收到可核实",upstream_error_reason(exc("抓评论失败:未拦截到评论(secret)",route)))
+        for code in ("no_response","decode_failed","secret"):
+            actual=exc("抓评论失败:未拦截到评论("+code+")(详情见服务端控制台日志)",route)
+            self.assertIn("未收到可核实",upstream_error_reason(actual))
+            self.assertEqual(getattr(actual,"creatorhub_comment_failure",None),None if code=="secret" else code)
         self.assertEqual(upstream_error_reason(exc("抓评论失败:打开作品页失败: secret",route)),"作品页打开或加载失败")
         conflict=exc("Exact reply requires configured Douyin API mode","POST /api/mediahub/exact-comment-reply")
         conflict.code=409

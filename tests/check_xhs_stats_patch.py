@@ -229,26 +229,63 @@ def main(root):
     assert work_sync.count(b"CommentRecord.platform == platform")>=2
     assert b"await read_own_comments(" in work_sync
     assert b"hard_categories={RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}" in work_sync
-    async def exercise(mode,api_error,raw):
-        @asynccontextmanager
-        async def session():
-            yield
-        client=SimpleNamespace(last_error=api_error,fetch_all_comments=AsyncMock(return_value=raw),session_scope=session)
-        browser=AsyncMock(return_value=([{"comment_id":"browser"}],""))
-        ns={"DouyinClient":Mock(return_value=client),"dy_cookie_from_state":lambda state:"cookie",
-            "fetch_comments":browser,"parse_comment":lambda c:c}
-        src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    return fresh, source")
-        src.body[0].body[3:3]=douyin.body
+    # Exercise the pinned pagination loop itself. A rejected reply must stop
+    # subsequent calls before they can clear last_error or replace root rows.
+    import sys
+    from unittest.mock import patch
+    client_tree=ast.parse((root/"app/platforms/douyin/client.py").read_bytes())
+    native=next(n for n in ast.walk(client_tree) if isinstance(n,ast.AsyncFunctionDef)
+                and n.name=="fetch_all_comments")
+    native_ns={}
+    exec("from __future__ import annotations\n"+ast.unparse(native),native_ns)
+
+    async def exercise(mode,api_error,raw,*,reply_error="",known=(),status=0):
+        replies=[]
+        class Client:
+            fetch_all_comments=native_ns["fetch_all_comments"]
+            def __init__(self,*args,**kwargs):
+                self.last_error=""
+            @asynccontextmanager
+            async def session_scope(self):
+                yield
+            async def fetch_comments_page(self,work,cursor,count):
+                self.last_error=api_error
+                return dict(status_code=status,comments=raw,total=len(raw),has_more=0)
+            async def fetch_replies_page(self,work,parent,cursor,count):
+                replies.append(parent)
+                self.last_error=reply_error
+                return {} if reply_error else dict(status_code=0,has_more=0,
+                    comments=[dict(cid="reply",reply_id=parent,aweme_id=work)])
+        browser=AsyncMock(return_value=([{"cid":"browser"}],""))
+        ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie",
+            "fetch_comments":browser,"parse_comment":lambda c:{"comment_id":c["cid"]}}
+        src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    partial = False\n    return fresh, source, partial, error")
+        src.body[0].body[4:4]=douyin.body
         ast.fix_missing_locations(src)
         exec(compile(src,"<own-work-douyin>","exec"),ns)
         service=SimpleNamespace(browser=object(),cfg=SimpleNamespace(engine=SimpleNamespace(
             request_timeout_seconds=5,comment_max_scrolls=1,block_media_resources=True)))
-        result=await ns["run"](service,{"configured_mode":mode,"effective_mode":mode},"state","ua","",{},"work",None,set())
-        return result,browser.await_count
-    assert asyncio.run(exercise("api","",[{"comment_id":"api"}]))==(([{"comment_id":"api"}],"api"),0)
-    assert asyncio.run(exercise("hybrid","",[]))==(([],"api"),0)
-    assert asyncio.run(exercise("hybrid","network",[]))==(([{"comment_id":"browser"}],"browser_fallback"),1)
-    assert asyncio.run(exercise("browser","",[]))==(([{"comment_id":"browser"}],"browser"),1)
+        pacing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=AsyncMock()),jittered_sleep=AsyncMock())
+        with patch.dict(sys.modules,{"app.pacing":pacing}):
+            result=await ns["run"](service,{"configured_mode":mode,"effective_mode":mode},"state","ua","",{},"work",None,set(known))
+        return result,browser.await_count,replies
+
+    assert asyncio.run(exercise("api","",[{"cid":"api"}]))==(([{"comment_id":"api"}],"api",False,""),0,[])
+    assert asyncio.run(exercise("hybrid","",[]))==(([],"api",False,""),0,[])
+    for mode,reason,source in (("hybrid","network","browser_fallback"),("browser","","browser")):
+        assert asyncio.run(exercise(mode,reason,[]))==(([{"comment_id":"browser"}],source,False,""),1,[])
+    roots=[dict(cid=cid,aweme_id="work",reply_comment_total=1) for cid in ("one","two")]
+    for mode in ("api","hybrid"):
+        for known in ((),("one","two")):
+            result,opened,replies=asyncio.run(exercise(mode,"",roots,reply_error="empty_body",known=known))
+            fresh=[] if known else [{"comment_id":"one"},{"comment_id":"two"}]
+            assert result==(fresh,"api",True,"douyin_api_comments:empty_body"),result
+            assert not opened and replies==["one"]
+    assert asyncio.run(exercise("hybrid","",roots[:1]))[0][0]==[{"comment_id":"one"},{"comment_id":"reply"}]
+    for reason,rows,status in (("http_429",[],0),("logged_out",[],0),("",[],7),
+                               ("",[dict(cid="wrong",aweme_id="other")],0)):
+        result,opened,replies=asyncio.run(exercise("hybrid",reason,rows,status=status))
+        assert result["ok"] is False and not opened and not replies
 
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)

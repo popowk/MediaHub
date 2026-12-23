@@ -144,7 +144,7 @@ def upstream_error_reason(exc):
                                                getattr(exc,"creatorhub_route",""))
                     and value.startswith("抓评论失败:")):
                 # Preserve only known failure categories, never the raw suffix.
-                reason=value[len("抓评论失败:"):]
+                reason=value[len("抓评论失败:"):].removesuffix("(详情见服务端控制台日志)")
                 if reason.startswith("未拦截到评论(") and reason.endswith(")"):
                     from .xhs_stats_patch import DOUYIN_COMMENT_FAILURES
                     code=reason[len("未拦截到评论("):-1]

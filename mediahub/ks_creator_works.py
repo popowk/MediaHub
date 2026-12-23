@@ -9,7 +9,7 @@ import asyncio
 import json
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
 from .work_timing import mark_first_verified_page
@@ -17,7 +17,7 @@ from .work_timing import mark_first_verified_page
 MANAGER = "https://cp.kuaishou.com/article/manage/video"
 _USER_KEYS = ("encryptedUserId","encrypted_user_id","userId","userIdStr","user_id")
 _AUTHOR_KEYS = ("authorId","author_id","ownerId","owner_id","encryptedAuthorId","authorEid")
-_PHOTO_KEYS = ("encryptedPhotoId","photoEid","photoIdStr","photoId","photo_id","photoID","workId","work_id")
+_PHOTO_KEYS = ("encryptedPhotoId","photoEid","photoIdStr","photo_id_str","photoId","photo_id","photoID","workId","work_id")
 _PHOTO_NODES = ("photo","photoInfo","videoInfo","workInfo")
 _LISTS = ("list","photos","photoList","videoList","works","worksList","items","records","feeds")
 _OWNER_NO = re.compile(r"[1-9][0-9]{0,19}\Z")
@@ -69,7 +69,7 @@ def _owner_groups(envelope,kind):
                     yield _user_ids(child["profile"])
 
 
-def _row_identity(row):
+def _row_identity(row, *, secondary=False):
     """Separate the author from the operator/viewer attached to a work."""
     explicit=set()
     fallback=set()
@@ -88,15 +88,37 @@ def _row_identity(row):
             user=node.get(key)
             if isinstance(user,dict):
                 fallback.update(_user_ids(user) or _ids(user,("id",)))
-    if explicit:
+    if explicit and not secondary:
         return "author",explicit
     if fallback:
         return "user",fallback
     return "principal",_ids(row,("principalId",))
 
 
-def _row_owners(row):
-    return _row_identity(row)[1]
+def _historical_cover_ids(nodes, existing):
+    """Read only a known public photo key from a first-party cover, never fetch it."""
+    matches=set()
+    if not existing or not any(_OWNER_NO.fullmatch(str(n.get(k,"")))
+                               for n in nodes for k in _PHOTO_KEYS):
+        return matches
+    for node in nodes:
+        for field in ("coverUrl","photoCoverUrl","cover_url"):
+            value=node.get(field)
+            if not isinstance(value,str) or len(value)>2048:
+                continue
+            try:
+                url=urlsplit(value)
+                if (url.scheme!="https" or not re.fullmatch(r"p[0-9]+\.a\.yximgs\.com",url.netloc)
+                        or not url.path.startswith("/upic/")):
+                    continue
+                keys=parse_qs(url.query,keep_blank_values=True,max_num_fields=64).get("clientCacheKey",[])
+            except ValueError:
+                continue
+            if len(keys)==1:
+                match=re.fullmatch(r"(3[A-Za-z0-9]{14})(?:_ccc|_ev2)?\.jpg",keys[0])
+                if match and match[1] in existing:
+                    matches.add(match[1])
+    return matches
 
 
 def _work(row,existing=()):
@@ -108,6 +130,13 @@ def _work(row,existing=()):
                  for n in nodes if (k!="id" or n is photo) and type(n.get(k)) in (str,int)
                  and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(n[k])) and str(n[k])!="0"]
     known=set(identifiers).intersection(existing)
+    cover_ids=_historical_cover_ids(nodes,existing)
+    if cover_ids:
+        # A cache key may bridge a numeric manager photo ID to an existing
+        # public ID. Never replace a different explicit public identity.
+        if any(not i.isdecimal() and i not in cover_ids for i in identifiers):
+            return None
+        known.update(cover_ids)
     if not identifiers or len(known)>1:
         return None
     ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
@@ -310,7 +339,9 @@ class ManagerFeed:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
-                owners=_row_owners(row)
+                role,owners=_row_identity(row)
+                if role!="author":
+                    continue
                 if self.conflicts(owners):
                     return
                 numbers={v for v in owners if v.isdecimal()}
@@ -321,7 +352,7 @@ class ManagerFeed:
                     return
                 # Require an explicit numeric author on the video itself.
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
-                if not any(_ids(n,_AUTHOR_KEYS+_USER_KEYS) & numbers for n in nodes):
+                if not any(_ids(n,_AUTHOR_KEYS) & numbers for n in nodes):
                     continue
                 public={str(n[k]) for n in nodes for k in _PHOTO_KEYS if k in n
                         and not str(n[k]).isdecimal() and str(n[k]) in self.existing}
@@ -353,7 +384,9 @@ class ManagerFeed:
                 if role=="author":
                     if not self.match(owners):
                         return None
-                    continue
+                    role,owners=_row_identity(row,secondary=True)
+                    if not owners or self.match(owners):
+                        continue
                 if len(owners)!=1:
                     return None
                 current=(role,next(iter(owners)))
@@ -363,7 +396,8 @@ class ManagerFeed:
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 work=_work(row,self.existing)
                 if (work and work["item_id"] in self.existing and not work["item_id"].isdecimal()
-                        and any(n.get(k)==work["item_id"] for n in nodes for k in _PHOTO_KEYS)):
+                        and (any(n.get(k)==work["item_id"] for n in nodes for k in _PHOTO_KEYS)
+                             or work["item_id"] in _historical_cover_ids(nodes,self.existing))):
                     matched.add(work["item_id"])
         return alias if len(matched)>=2 else None
 
@@ -578,9 +612,9 @@ async def read_creator_works(mgr,identity,uid):
                 if error:=await check():
                     return [],error
                 current_works=feed.works(previous)
+            if feed.row_mismatch:
+                return [],feed.row_error or "ks_manager_owner_row"
             if not current_works:
-                if feed.row_mismatch:
-                    return [],feed.row_error or "ks_manager_owner_row"
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
                 if feed.pending:
@@ -622,7 +656,10 @@ async def read_creator_works(mgr,identity,uid):
             return [],"ks_manager_owner_session"
         if error:=await check():
             return [],error
-        return feed.works(),""
+        works=feed.works()
+        if feed.row_mismatch:
+            return [],feed.row_error or "ks_manager_owner_row"
+        return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"
     finally:
