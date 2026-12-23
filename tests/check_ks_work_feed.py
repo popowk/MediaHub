@@ -400,7 +400,7 @@ def verify(root):
            expected="ks_manager_owner_profile")
     replay([dict(newest,authorId=123),{"photoId":"other","authorId":456,"photoStats":{"playCount":73}}],
            live=["123"]*2,expected="ks_manager_owner_row")
-    replay([dict(newest,authorId=123),{"photoId":"empty"}],live=["123"]*2,expected="ks_manager_rows")
+    replay([dict(newest,authorId=123),{"photoId":"empty"}],live=["123"]*3,expected="ks_manager_rows")
     direct=tuple("3x%013d"%i for i in range(26))
     # Match the observed shape, without replaying private account data.
     anchors=[dict(newest,photoId=key,encryptedUserId=uid) for key in direct]
