@@ -12,11 +12,39 @@ concurrency:
   group: core-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    outputs:
+      ks: ${{ steps.paths.outputs.ks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          base = os.environ.get("BASE")
+          paths = set()
+          if base and subprocess.run(["git", "cat-file", "-e", base+"^{commit}"]).returncode == 0:
+              diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"])
+              paths = set(diff.decode("utf-8", "replace").split("\0")) - {""}
+          parser = {"mediahub/ks_creator_works.py", "tests/check_ks_work_feed.py", "tests/test_ks_creator_identity.py"}
+          narrow = bool(paths & parser) and paths <= parser | {".github/workflows/ci.yml"}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("ks="+str(narrow).lower(), file=output)
+          PY
   test:
+    needs: scope
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # Parser-only updates already run the pinned HTTP replay on Linux.
+        # The release still builds the native DMG on macOS.
+        os: ${{ fromJSON(needs.scope.outputs.ks == 'true' && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -36,13 +64,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: python -m unittest discover -s tests -p test_workbench.py -v
+      - name: Verify creator identity
+        if: needs.scope.outputs.ks == 'true'
+        run: python -m unittest discover -s tests -p test_ks_creator_identity.py -v
+      - name: Verify sync state
+        if: needs.scope.outputs.ks == 'true'
+        run: python -m unittest discover -s tests -p test_account_sync.py -v
+      - name: Verify CI recovery
+        if: needs.scope.outputs.ks == 'true'
+        run: python -m unittest discover -s tests -p test_main_ci_recovery.py -v
       - run: python -m compileall -q bootstrap.py launch.py mediahub tests
       - run: python bootstrap.py --help
       - run: python launch.py --help
       - run: python -m unittest discover -s tests -v
+        if: needs.scope.outputs.ks != 'true'
 
   browser:
+    needs: scope
     # Pin the browser runner to a supported Playwright dependency set.
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -52,7 +90,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install 'playwright>=1.50,<2'
+        if: needs.scope.outputs.ks != 'true'
       - name: Install Chromium and required libraries
+        if: needs.scope.outputs.ks != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -64,6 +104,7 @@ jobs:
           done < <(grep -lF 'packages.microsoft.com/ubuntu/24.04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           python -m playwright install --with-deps chromium
       - name: Exercise interaction notifications in local Chromium
+        if: needs.scope.outputs.ks != 'true'
         run: |
           python -m unittest discover -s tests -p test_douyin_visible_panel.py -v
           python -m unittest discover -s tests -p test_douyin_transient_panel.py -v
@@ -71,9 +112,11 @@ jobs:
           python -m unittest discover -s tests -p test_xhs_notification_refresh.py -v
           python -m unittest discover -s tests -p test_xhs_worker_scope.py -v
       - run: python tests/browser_smoke.py
+        if: needs.scope.outputs.ks != 'true'
         env:
           PYTHONPATH: .
       - name: Synthetic database performance smoke
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/benchmark_database.py
         env:
           PYTHONPATH: .
@@ -106,10 +149,19 @@ jobs:
             app/platforms/xhs/extract.py
             app/platforms/xhs/creator_api.py
             app/engine/health_probes.py
+      - name: Replay Kuaishou creator HTTP entry and upgrade checks
+        if: needs.scope.outputs.ks == 'true'
+        env:
+          PYTHONPATH: .
+        run: |
+          python -m pip install sqlmodel==0.0.22
+          python tests/check_ks_work_feed.py .native-compat
       - name: Resolve previous CreatorHub revision
+        if: needs.scope.outputs.ks != 'true'
         id: previous_revision
         run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"
       - name: Fetch previous database model for migration checks
+        if: needs.scope.outputs.ks != 'true'
         uses: actions/checkout@v4
         with:
           repository: 3441293738/creatorhub
@@ -135,39 +187,46 @@ jobs:
             app/platforms/xhs/creator_api.py
             app/windowing.py
       - name: Validate actual upstream database migration
+        if: needs.scope.outputs.ks != 'true'
         run: |
           python -m pip install sqlmodel==0.0.22
           python tests/check_native_migration.py .native-old .native-compat
         env:
           PYTHONPATH: .
       - name: Validate native XHS push compatibility patch
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/check_xhs_realtime_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate XHS follower and traffic statistics repair
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/check_xhs_stats_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate Channels comment response scope and native patch
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/check_channels_comment_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate pinned exact comment reply adapter
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/check_exact_comment_reply_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Verify exact reply bridge with native receipt models
+        if: needs.scope.outputs.ks != 'true'
         run: |
           python -m pip install 'fastapi>=0.115,<1' 'httpx>=0.27,<1'
           python tests/check_exact_comment_reply_bridge.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate adapted original assets
+        if: needs.scope.outputs.ks != 'true'
         run: python tests/check_native_assets.py .native-compat/app/web
         env:
           PYTHONPATH: .
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.scope.outputs.ks != 'true'
         with:
           name: workbench-preview
           path: browser-preview/

@@ -405,6 +405,22 @@ def verify(root):
     # Match the observed shape, without replaying private account data.
     anchors=[dict(newest,photoId=key,encryptedUserId=uid) for key in direct]
     gaps=[dict(photoId="gap"+str(i),userId=789,encryptedUserId=uid) for i in range(4)]
+    recovered=[dict(v,video_info={"photo_stats":{"photo_view_count":73}}) for v in gaps]
+    replay(anchors+recovered,history=direct,stored=direct,live=["123"]*3,
+           expected_items=direct+tuple(v["photoId"] for v in gaps))
+    replay(anchors+[dict(gaps[0],photo_info={"author_info":{"id":456},"play_count":73})],
+           history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    for nested in ({"author_id":456},{"id":123,"userId":123,"author_id":456},
+                   {"encrypted_author_id":"3xother","author_eid":uid}):
+        replay([dict(photoId="clash",userId=123,video_info={"author_info":nested,
+                "photo_stats":{"photo_view_count":73}})],history=direct,
+               live=["123"]*2,expected="ks_manager_owner_row")
+    with patch("mediahub.ks_creator_works.logging.getLogger") as log:
+        replay(anchors+recovered[:2]+[gaps[2],dict(gaps[3],playCount="--")],
+               history=direct,stored=direct,live=["123"]*3,omitted=2,
+               expected_items=direct+tuple(v["photoId"] for v in gaps[:2]))
+        assert any("id_only=1 other_fields=1 parsed_outside_history=2" in (args[0]%args[1:])
+                   for args,_ in log.return_value.warning.call_args_list if args and "KS creator partial" in args[0])
     replay(anchors+gaps,history=direct,stored=direct,live=["123"]*3,
            expected_items=direct,background=True,omitted=4)
     replay(anchors+gaps,pages=[[(cp_list,200,{"list":[dict(v,photo={},videoInfo={"photoStats":{"playCount":73}}) for v in gaps]})]],
