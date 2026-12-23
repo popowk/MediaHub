@@ -305,6 +305,13 @@ def main(root):
     for mode in ("api","hybrid"):
         result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))
         assert result==(verified,"api",False,"") and not opened and not replies
+        for key in ("reply_comments","reply_comment_list"):
+            alternate=dict(roots[0],**{key:[child]})
+            result,opened,replies=asyncio.run(exercise(mode,"",[alternate],reply_error="empty_body"))
+            assert result==(verified,"api",False,"") and not opened and not replies
+            conflict=dict(complete,**{key:[dict(child,reply_id="other")]})
+            result,opened,replies=asyncio.run(exercise(mode,"",[conflict],reply_error="empty_body"))
+            assert result[2:] == (True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
         for count in (1,2):
             preview=dict(complete,reply_comment_total=count,reply_comment_has_more=1)
             result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))

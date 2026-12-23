@@ -337,7 +337,16 @@ class AccountSync:
                         omitted=result.get("ks_omitted_rows")
                         if row["platform"]=="kuaishou" and type(omitted) is int and omitted>0:
                             status="partial"
-                            detail=detail.replace("上游作品同步完成","已保存核实的作品")+f"，另有 {omitted} 行缺少有效编号或作品数据，未写入"
+                            detail=detail.replace("上游作品同步完成","已保存核实的作品")
+                            missing=result.get("ks_missing_id")
+                            if type(missing) is int and 0<missing<=omitted:
+                                detail+=f"，{missing} 行暂无作品编号，可能为预约作品，发布后再同步"
+                                omitted-=missing
+                            if omitted:
+                                detail+=f"，另有 {omitted} 行缺少有效编号或作品数据，未写入"
+                        scheduled=result.get("ks_scheduled_rows")
+                        if row["platform"]=="kuaishou" and type(scheduled) is int and scheduled>0:
+                            detail+=f"，预约待发布 {scheduled} 条，发布后自动同步"
                         if row["platform"]=="xhs":
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed.append(row)

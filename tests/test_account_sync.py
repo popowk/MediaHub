@@ -310,6 +310,22 @@ class AccountSyncTest(unittest.TestCase):
             self.assertIn("26 条",row["detail"])
             self.assertIn("4 行",row["detail"])
 
+    def test_scheduled_creator_row_is_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),refresh=Mock())
+            account={"id":1,"platform":"kuaishou","status":"active"}
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]),patch("mediahub.account_sync.catalog.sync_account"):
+                self.assertTrue(service.submit(wb,1,now=10000,progress={})["accepted"])
+            result={"fetched":26,"added":0,"ks_scheduled_rows":1}
+            progress={"works_sync:1":{"started_at":"new","status":"completed","extra":{"result":result}}}
+            self.assertTrue(service.reconcile(progress,10030,wb.logger,refresh=wb.refresh))
+            wb.refresh.assert_called_once()
+            row=service.public()["runs"][0]
+            self.assertEqual(row["status"],"completed")
+            self.assertIn("26 条",row["detail"])
+            self.assertIn("预约待发布 1 条",row["detail"])
+
     def test_mismatched_work_progress_cannot_finish_another_account(self):
         with tempfile.TemporaryDirectory() as tmp:
             service=AccountSync(Path(tmp)/"state.db")

@@ -21,6 +21,17 @@ def track_verified_page(reader, stages):
     return read
 
 
+def mark_creator_exclusions(scheduled, missing_id):
+    stages = _page_stages.get()
+    if stages is not None:
+        if scheduled:
+            stages["ks_scheduled_rows"] = scheduled
+        if missing_id:
+            stages["ks_missing_id"] = missing_id
+        return True
+    return False
+
+
 def mark_incomplete_rows(count):
     stages = _page_stages.get()
     if stages is not None and type(count) is int and count > 0:
