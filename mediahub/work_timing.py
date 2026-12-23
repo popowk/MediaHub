@@ -1,0 +1,27 @@
+"""Stage timestamps for one upstream account-work sync."""
+from contextvars import ContextVar
+from time import time_ns
+
+
+_page_stages = ContextVar("mediahub_work_page_stages", default=None)
+
+
+def epoch_ms():
+    return time_ns() // 1_000_000
+
+
+def track_verified_page(reader, stages):
+    async def read():
+        # Bind inside the callback, including when the engine schedules its own task.
+        token = _page_stages.set(stages)
+        try:
+            return await reader()
+        finally:
+            _page_stages.reset(token)
+    return read
+
+
+def mark_first_verified_page():
+    stages = _page_stages.get()
+    if stages is not None and "first_verified_page_ms" not in stages:
+        stages["first_verified_page_ms"] = epoch_ms()

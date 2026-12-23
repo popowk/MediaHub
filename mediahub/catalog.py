@@ -145,6 +145,11 @@ def upstream_error_reason(exc):
                     and value.startswith("抓评论失败:")):
                 # Preserve only known failure categories, never the raw suffix.
                 reason=value[len("抓评论失败:"):]
+                if reason.startswith("未拦截到评论(") and reason.endswith(")"):
+                    from .xhs_stats_patch import DOUYIN_COMMENT_FAILURES
+                    code=reason[len("未拦截到评论("):-1]
+                    if code in DOUYIN_COMMENT_FAILURES:
+                        exc.creatorhub_comment_failure=code
                 for prefixes,label in (
                     (("douyin_api_comments:api_missing_cookie",),"抖音评论接口缺少登录信息"),
                     (("douyin_api_comments:verification_required","douyin_api_comments:risk_"),"抖音评论接口需要验证或处于冷却期"),

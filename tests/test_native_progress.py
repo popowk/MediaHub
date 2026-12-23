@@ -40,6 +40,23 @@ class NativeProgressTest(unittest.TestCase):
         self.assertEqual(len(rows),1)
         self.assertEqual((rows[0]["task"],rows[0]["work_id"],rows[0]["state"]),("comment_collect",123,"skipped"))
 
+    def test_shared_snapshot_preserves_dm_and_comment_observers(self):
+        from mediahub.account_sync import tasks
+        observer=NativeProgress()
+        wb=Mock(upstream_port=8000)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        work={"category":"works_sync","task_key":"works_sync:1","status":"running"}
+        comment={**dm(),"task_key":"work_comments_sync:77","category":"works_sync",
+                 "extra":{"kind":"work_comments","work_id":77}}
+        with patch("mediahub.native_progress.catalog.call",return_value={"tasks":[dm(),work,comment]}) as call:
+            progress=tasks(8000,on_snapshot=lambda rows:observer.tick(wb,100,rows=rows))
+            observer.tick(wb,100)
+            call.assert_called_once()
+            self.assertIn("works_sync:1",progress)
+            events=self.details(wb.logger)
+            self.assertEqual([row["task"] for row in events],["dm_collect","comment_collect"])
+
     def test_bounded_read_only_poll(self):
         observer=NativeProgress()
         wb=Mock(upstream_port=8000)

@@ -412,7 +412,7 @@ class CommentCapture:
         # Use ONLY the already-budgeted management-page scrolls. Stop on
         # ambiguity, a failed click, changed scope, or any verified response.
         if (self.management_rescans>=2 or self.hard_error or self.verified or
-                (self.entry_status=="unscoped" and not (self.preview() or self.entry_aliases() or self.option_peak)) or
+                (self.entry_status=="unscoped" and not (self.indexed_target() or self.preview() or self.option_peak)) or
                 self.entry_status not in ("no_control","missing","identity_mismatch","unscoped") or
                 not on_management_page(page.url)):
             return False

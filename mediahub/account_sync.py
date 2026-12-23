@@ -1,6 +1,7 @@
 """Default-on guarded account-work synchronization via CreatorHub task API."""
 from __future__ import annotations
 from contextlib import closing
+from datetime import datetime
 import sqlite3
 import logging
 import re
@@ -140,10 +141,22 @@ def xhs_traffic_detail(value):
         suffix+="；使用已登录浏览器，按本人作品ID匹配"
     return suffix+("；"+messages[reason] if isinstance(reason,str) and reason in messages else "")
 
-def tasks(port):
+def upstream_finish_ms(value):
+    """The pinned progress hub reports its terminal timestamp as UTC ISO 8601."""
+    if not isinstance(value,str) or not 10<=len(value)<=40:
+        return None
+    try:
+        stamp=datetime.fromisoformat(value.replace("Z","+00:00"))
+        return round(stamp.timestamp()*1000) if stamp.tzinfo is not None else None
+    except (ValueError,OverflowError,OSError):
+        return None
+
+def tasks(port, *, on_snapshot=None):
     response=catalog.call(port,"/api/progress/tasks",method="GET")
     if not isinstance(response,dict) or not isinstance(response.get("tasks"),list):
         raise ValueError("invalid upstream progress response")
+    if on_snapshot is not None:
+        on_snapshot(response["tasks"])
     return {r["task_key"]:r for r in response["tasks"] if isinstance(r,dict)
             and r.get("category")=="works_sync" and isinstance(r.get("task_key"),str)}
 
@@ -161,7 +174,7 @@ class AccountSync:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
                 platform TEXT NOT NULL, trigger TEXT NOT NULL, started REAL NOT NULL,
                 status TEXT NOT NULL, previous_start TEXT NOT NULL DEFAULT '',
-                detail TEXT NOT NULL DEFAULT '', finished REAL);
+                detail TEXT NOT NULL DEFAULT '', finished REAL, ui_ack_ms INTEGER);
             CREATE INDEX IF NOT EXISTS account_sync_plan_due
                 ON account_sync_plan(due,account_id) WHERE enabled=1;
             CREATE INDEX IF NOT EXISTS account_sync_run_pending
@@ -169,6 +182,9 @@ class AccountSync:
             CREATE INDEX IF NOT EXISTS account_sync_run_uncertain
                 ON account_sync_run(account_id,started) WHERE status='uncertain';
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "ui_ack_ms" not in {col[1] for col in db.execute("PRAGMA table_info(account_sync_run)")}:
+                db.execute("ALTER TABLE account_sync_run ADD COLUMN ui_ack_ms INTEGER")
             db.execute("UPDATE account_sync_run SET status='uncertain',detail='服务重启，之前任务结果未知',finished=? WHERE status IN ('submitting','running')",(time.time(),))
 
     def connect(self):
@@ -224,8 +240,22 @@ class AccountSync:
             db.execute("UPDATE account_sync_run SET status=?,detail=?,finished=? WHERE id=?",
                        (status,detail[:1000],now,ident))
 
-    def reconcile(self,progress,now,logger=None):
-        completed=False
+    def mark_rendered(self,run_id,logger):
+        if type(run_id) is not int or not 0<run_id<=2**53-1:
+            raise ValueError("invalid sync run")
+        with closing(self.connect()) as db,db:
+            stamp=time.time_ns()//1_000_000
+            changed=db.execute("""UPDATE account_sync_run SET ui_ack_ms=?
+                WHERE id=? AND finished IS NOT NULL AND ui_ack_ms IS NULL""",(stamp,run_id)).rowcount
+            if not changed:
+                return False
+            row=db.execute("SELECT platform,account_id FROM account_sync_run WHERE id=?",(run_id,)).fetchone()
+        task_detail(logger,"work_sync","ui_updated",task_id=run_id,platform=row["platform"],
+                    account_id=row["account_id"],ui_ack_ms=stamp)
+        return True
+
+    def reconcile(self,progress,now,logger=None,*,refresh=None):
+        completed=[]
         with closing(self.connect()) as db:
             pending=list(db.execute("SELECT * FROM account_sync_run WHERE status IN ('submitting','running')"))
         for row in pending:
@@ -234,6 +264,7 @@ class AccountSync:
                    and task.get("platform",row["platform"])==row["platform"]
                    and task.get("account_id",row["account_id"])==row["account_id"])
             if fresh and task.get("status") in TERMINAL:
+                observed_ms=time.time_ns()//1_000_000
                 status=task["status"]
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
@@ -248,18 +279,24 @@ class AccountSync:
                             detail+=f"：读取 {counts[0]} 条，新增 {counts[1]} 条"
                         if row["platform"]=="xhs":
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
-                    completed=True
+                    completed.append(row)
                 self.finish(row["id"],status,detail,now)
+                committed_ms=time.time_ns()//1_000_000
                 if logger is not None:
-                    extra=task.get("extra") if status=="completed" else None
-                    result=extra.get("result") if isinstance(extra,dict) else {}
-                    traffic=result.get("xhs_traffic") if isinstance(result,dict) and row["platform"]=="xhs" else None
+                    extra=task.get("extra")
+                    observed=extra.get("result") if isinstance(extra,dict) else None
+                    timing=observed if isinstance(observed,dict) else {}
+                    result=timing if status=="completed" else {}
+                    traffic=result.get("xhs_traffic") if row["platform"]=="xhs" else None
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
-                        state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
+                        task_id=row["id"],state=status,elapsed_ms=max(0,round((now-row["started"])*1000)),
+                        upstream_finished_ms=upstream_finish_ms(task.get("finished_at")),
+                        result_observed_ms=observed_ms,history_committed_ms=committed_ms,
+                        first_verified_page_ms=timing.get("first_verified_page_ms") if row["platform"]=="kuaishou" else None,
+                        reader_result_ms=timing.get("reader_result_ms"),source_db_committed_ms=timing.get("source_db_committed_ms"),
                         failure_code=work_failure_code(detail) if status=="failed" else None,
                         business_code=ks_business_code(task) if status=="failed" and row["platform"]=="kuaishou" else None,
-                        fetched=result.get("fetched") if isinstance(result,dict) else None,
-                        added=result.get("added") if isinstance(result,dict) else None,
+                        fetched=result.get("fetched"),added=result.get("added"),
                         **({k:traffic.get(v) for k,v in (
                             ("traffic_pages","pages"),("traffic_expected_notes","expected_notes"),("traffic_page_http","page_http"),
                             ("traffic_notes","notes"),("traffic_reads","reads"),("traffic_plays","plays"),
@@ -282,7 +319,14 @@ class AccountSync:
                 if logger is not None:
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state="uncertain",elapsed_ms=max(0,round((now-row["started"])*1000)))
-        return completed
+        if completed and refresh is not None:
+            snapshot=refresh()
+            if isinstance(snapshot,dict) and snapshot.get("status")=="ok" and logger is not None:
+                ready_ms=time.time_ns()//1_000_000
+                for row in completed:
+                    task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
+                                account_id=row["account_id"],snapshot_ready_ms=ready_ms)
+        return bool(completed)
 
     def begin_comment_read(self,account_id):
         # Serialize admission, not the entire HTTP/browser read. A work
@@ -311,8 +355,7 @@ class AccountSync:
             if type(account_id) is not int or account is None:
                 raise ValueError("account missing or inactive")
             progress=tasks(wb.upstream_port) if progress is None else progress
-            if self.reconcile(progress,now,logger):
-                wb.refresh()
+            self.reconcile(progress,now,logger,refresh=getattr(wb,"refresh",None))
             # A single active works sync across accounts, including upstream UI.
             if any(t.get("status") not in TERMINAL for t in progress.values()):
                 return {"accepted":False,"status":"busy","message":"已有作品同步任务，稍后再试"}
@@ -330,22 +373,23 @@ class AccountSync:
                     (account_id,account["platform"],trigger,now,"submitting",previous)).lastrowid
                 db.execute("UPDATE account_sync_plan SET due=?+hours*3600 WHERE account_id=?",(now,account_id))
             sync_started=time.monotonic()
-            task_detail(logger,"work_sync","dispatch",platform=account["platform"],account_id=account_id)
+            task_detail(logger,"work_sync","dispatch",platform=account["platform"],account_id=account_id,
+                        task_id=ident,dispatched_ms=time.time_ns()//1_000_000)
             try:
                 catalog.sync_account(wb.source,wb.upstream_port,account_id)
                 task_detail(logger,"work_sync","finished",platform=account["platform"],account_id=account_id,
-                            state="submitted",elapsed_ms=round((time.monotonic()-sync_started)*1000))
+                            task_id=ident,state="submitted",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE account_sync_run SET status='running',detail='已提交上游，等待实际完成' WHERE id=?",(ident,))
                 return {"accepted":True,"status":"running","run_id":ident}
             except Exception as exc:
                 detail=record(logger,exc,"CreatorHub","提交作品同步",account=str(account_id),platform=account["platform"])
                 task_detail(logger,"work_sync","failed",platform=account["platform"],account_id=account_id,
-                            incident=detail.get("incident"),state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
+                            task_id=ident,incident=detail.get("incident"),state="uncertain",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 self.finish(ident,"uncertain",display(detail),now)
                 raise
 
-    def tick(self,wb,now=None):
+    def tick(self,wb,now=None,*,on_snapshot=None):
         now=time.time() if now is None else now
         if wb.stop_event.is_set():
             return
@@ -366,9 +410,9 @@ class AccountSync:
                     if plan["account_id"] not in self.comment_readers),None)
             if not pending and not due:
                 return
-            progress=tasks(wb.upstream_port)
-            if pending and self.reconcile(progress,now,logger):
-                wb.refresh()
+            progress=tasks(wb.upstream_port,on_snapshot=on_snapshot)
+            if pending:
+                self.reconcile(progress,now,logger,refresh=getattr(wb,"refresh",None))
             if due:
                 account=next((a for a in accounts if a["id"]==due["account_id"]),None)
                 if not account or account["platform"]!=due["platform"] or account["status"]!="active":

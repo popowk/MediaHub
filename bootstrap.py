@@ -497,9 +497,10 @@ def main() -> int:
                                                     bufsize=1)
                             def read_output(child):
                                 from mediahub.xhs_dm_trace import relay as relay_xhs_dm_trace
+                                from mediahub.douyin_realtime_patch import relay_contact_trace
                                 with child.stdout:
                                     for line in child.stdout:
-                                        if relay_xhs_dm_trace(workbench.logger, line):
+                                        if relay_xhs_dm_trace(workbench.logger,line) or relay_contact_trace(workbench.logger,line):
                                             continue
                                         print(line.rstrip(), flush=True)
                                         state.output(line)

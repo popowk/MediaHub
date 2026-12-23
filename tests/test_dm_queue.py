@@ -227,6 +227,140 @@ class QueueTest(unittest.TestCase):
                 for forbidden in ("0558","昵称待同步","本地入队时间","本次发送时间"):
                     self.assertNotIn(forbidden,body)
 
+    def test_merged_douyin_heading_uses_only_verified_names_available_during_render(self):
+        import json
+        from mediahub import dm_queue
+        from mediahub.notifications import beijing_time
+        now=int(time.time())
+        conv="0:1:123456:650558"
+        pending="抖音用户（尾号 0558，昵称待同步）"
+        cases=(("matched","客户乙","conversation"),("wrong_peer",pending,"conflict"),
+               ("wrong_account",pending,"pending"),("changed_name",pending,"conflict"),
+               ("missing_first","客户乙","conversation"),("secure_conflict",pending,"conflict"),
+               ("stored_pending","客户乙","conversation"))
+        for mode,expected,status in cases:
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"source.db"
+                queue=DMQueue(Path(tmp)/"queue.db")
+                n=Notifications()
+                with patch("mediahub.notifications.time.time",return_value=now-60):
+                    n.add("test","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.executescript("""
+                        CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,
+                            conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT);
+                        CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,
+                            conv_id TEXT,peer_uid TEXT,peer_sec_uid TEXT,peer_nickname TEXT);
+                        CREATE TABLE douyinaccount(id INTEGER,uid TEXT,platform TEXT,status TEXT);
+                        INSERT INTO douyinaccount VALUES(1,'123456','douyin','active');
+                    """)
+                    db.executemany("INSERT INTO dmmessage VALUES(?,'douyin',1,?,?,?,'in',?)",
+                                   [(1,conv,"m1",now-2,"第一条"),(2,conv,"m2",now-1,"第二条")])
+                    if mode in ("changed_name","secure_conflict","stored_pending"):
+                        before={"changed_name":"旧名字","secure_conflict":"","stored_pending":pending}[mode]
+                        db.execute("INSERT INTO dmconversation VALUES(1,'douyin',1,?,'650558','MS4wFirst',?)",(conv,before))
+                read=dm_queue._notice_member
+                def read_then_commit(path,row):
+                    member=read(path,row)
+                    if row["source_id"]==1:
+                        self.assertEqual(member.lookup,{"changed_name":"conversation","missing_first":"unverified"}.get(mode,"pending"))
+                        with closing(sqlite3.connect(path)) as db,db:
+                            if mode in ("changed_name","secure_conflict","stored_pending"):
+                                sec="MS4wSecond" if mode=="secure_conflict" else "MS4wFirst"
+                                db.execute("UPDATE dmconversation SET peer_nickname='客户乙',peer_sec_uid=? WHERE id=1",(sec,))
+                            else:
+                                account=2 if mode=="wrong_account" else 1
+                                peer="770558" if mode=="wrong_peer" else "650558"
+                                db.execute("INSERT INTO dmconversation VALUES(1,'douyin',?,?,?,'','客户乙')",
+                                           (account,conv,peer))
+                    return member
+                with self.assertLogs("mediahub.workbench",level="INFO") as logs:
+                    with patch("mediahub.dm_queue.time.time",return_value=now):
+                        self.assertEqual(queue.scan(source,n,merge_window=10),2)
+                    if mode=="missing_first":
+                        with closing(sqlite3.connect(source)) as db,db:
+                            db.execute("DELETE FROM dmmessage WHERE id=1")
+                    with patch("mediahub.dm_queue.time.time",return_value=now+9),patch("mediahub.dm_queue.deliver") as send:
+                        self.assertEqual(queue.drain_live(n,source=source),0)
+                        send.assert_not_called()
+                    with patch("mediahub.dm_queue.time.time",return_value=now+10),patch(
+                            "mediahub.dm_queue._notice_member",side_effect=read_then_commit),patch("mediahub.dm_queue.deliver") as send:
+                        self.assertEqual(queue.drain_live(n,source=source),2)
+                        self.assertEqual(queue.drain_live(n,source=source),0)
+                        send.assert_called_once()
+                        body=send.call_args.args[1]
+                self.assertIn("客户："+expected+"\n",body)
+                self.assertIn("时间（北京时间）："+beijing_time(now-2),body)
+                self.assertIn(beijing_time(now-1)[11:]+"  第二条",body)
+                self.assertIn("合并消息：2 条",body)
+                self.assertNotIn("本次发送时间",body)
+                self.assertNotIn("本地入队时间",body)
+                details=[json.loads(line.split("detail ",1)[1]) for line in logs.output if "detail " in line]
+                queued=next(d for d in details if "nickname_enqueued_ms" in d)
+                rendered=next(d for d in details if "nickname_rendered_ms" in d)
+                self.assertEqual(rendered["nickname_status"],status)
+                self.assertLessEqual(queued["nickname_enqueued_ms"],rendered["nickname_rendered_ms"])
+                expected_refs=[dm_queue.message_identity(dict(platform="douyin",account_id=1,conv_id=conv,msg_id=mid))[:16]
+                               for mid in ("m1","m2")]
+                self.assertEqual(queued["nickname_members"],[dict(trace=key,queued_at=now) for key in expected_refs])
+                self.assertEqual(queued["nickname_members"],rendered["nickname_members"])
+                for private in (conv,'"650558"','"770558"',"MS4wFirst","MS4wSecond","客户乙","旧名字","第一条","第二条"):
+                    self.assertNotIn(private," ".join(logs.output))
+
+    def test_douyin_partial_contact_never_bridges_conflicting_secure_ids(self):
+        import json
+        now=int(time.time())
+        peer,conv="650558","0:1:123456:650558"
+        pending="抖音用户（尾号 0558，昵称待同步）"
+        # Exact row, additional account conversations, account follows, expected heading and status.
+        cases=(
+            (("","SecureCurrent","未核实名称"),(),((peer,"SecureOther","旧名字"),),pending,"conflict"),
+            ((peer,"",""),((peer,"SecureCurrent",""),(peer,"","旧名字")),
+             ((peer,"SecureOther",""),),pending,"conflict"),
+            (("","SecureCurrent","未核实名称"),(),(),pending,"pending"),
+            (("","SecureCurrent","未核实名称"),(),((peer,"SecureCurrent","正确客户"),),"正确客户","linked"),
+            ((peer,"SecureCurrent",""),(),((peer,"SecureCurrent","正确客户"),),"正确客户","linked"),
+        )
+        for case,(current,history,follows,expected,status) in enumerate(cases):
+            for count in (1,2):
+                with self.subTest(case=case,count=count),tempfile.TemporaryDirectory() as tmp:
+                    source=Path(tmp)/"source.db"
+                    queue=DMQueue(Path(tmp)/"queue.db")
+                    notices=Notifications()
+                    with patch("mediahub.notifications.time.time",return_value=now-60):
+                        notices.add("test","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh",dm_enabled=True)
+                    with closing(sqlite3.connect(source)) as db,db:
+                        db.executescript("""
+                            CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,
+                                conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT);
+                            CREATE TABLE dmconversation(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,
+                                conv_id TEXT,peer_uid TEXT,peer_sec_uid TEXT,peer_nickname TEXT);
+                            CREATE TABLE followedge(platform TEXT,account_id INTEGER,uid TEXT,sec_uid TEXT,nickname TEXT);
+                            CREATE TABLE douyinaccount(id INTEGER,uid TEXT,platform TEXT,status TEXT);
+                            INSERT INTO douyinaccount VALUES(1,'123456','douyin','active');
+                            INSERT INTO followedge VALUES('douyin',2,'650558','SecureOther','其他账号');
+                        """)
+                        db.execute("INSERT INTO dmconversation VALUES(1,'douyin',1,?,?,?,?)",(conv,*current))
+                        db.executemany("INSERT INTO dmconversation VALUES(?,'douyin',1,?,?,?,?)",
+                                       [(i+2,"history"+str(i),*row) for i,row in enumerate(history)])
+                        db.executemany("INSERT INTO followedge VALUES('douyin',1,?,?,?)",follows)
+                        db.executemany("INSERT INTO dmmessage VALUES(?,'douyin',1,?,?,?,'in','合成正文')",
+                                       [(i,conv,"m"+str(i),now-3+i) for i in range(1,count+1)])
+                    with patch("mediahub.dm_queue.time.time",return_value=now):
+                        self.assertEqual(queue.scan(source,notices,merge_window=10),count)
+                    with patch("mediahub.dm_queue.time.time",return_value=now+10),patch(
+                            "mediahub.dm_queue.deliver") as send,self.assertLogs("mediahub.workbench",level="INFO") as logs:
+                        self.assertEqual(queue.drain_live(notices,source=source),count)
+                        self.assertEqual(queue.drain_live(notices,source=source),0)
+                    send.assert_called_once()
+                    body=send.call_args.args[1]
+                    self.assertIn("客户："+expected+"\n",body)
+                    self.assertEqual("合并消息：" in body,count==2)
+                    for private in ("旧名字","其他账号","未核实名称","SecureCurrent","SecureOther"):
+                        self.assertNotIn(private,body)
+                    renders=[json.loads(line.split("detail ",1)[1]) for line in logs.output if "nickname_rendered_ms" in line]
+                    self.assertEqual([r["nickname_status"] for r in renders],[status])
+
     def test_webhook_customer_nickname_is_scoped_and_not_persisted(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.db"

@@ -180,7 +180,14 @@ def describe(exc, component, operation, **context):
                 reason=getattr(exc,"creatorhub_reason","")
                 if reason:
                     message+="："+reason
-                else:
+                comment_failure=getattr(exc,"creatorhub_comment_failure",None)
+                if (exc.code==400 and detail.get("platform")=="douyin"
+                        and re.fullmatch(r"POST /api/account-works/[0-9]+/comments/sync",route)):
+                    from .xhs_stats_patch import DOUYIN_COMMENT_FAILURES
+                    if isinstance(comment_failure,str) and comment_failure in DOUYIN_COMMENT_FAILURES:
+                        detail["comment_failure"]=comment_failure
+                        message+=" · "+DOUYIN_COMMENT_FAILURES[comment_failure]
+                if not reason and "comment_failure" not in detail:
                     message+="；未返回可安全显示的具体原因，请查看 CreatorHub 日志"
         try:
             data = json.loads(exc.read(16384))
@@ -289,7 +296,8 @@ def task_detail(logger,task,stage,**fields):
     if task not in ("comment_collect","comment_delivery","dm_delivery","dm_send","dm_collect","dm_realtime","dm_queue_scan","work_sync","interaction_delivery","interaction_collect"):
         return
     if stage not in ("dispatch","finished","deferred","failed","unavailable"):
-        return
+        if task!="work_sync" or stage not in ("snapshot_ready","ui_updated"):
+            return
     data={"task":task,"stage":stage}
     for key in ("account_id","work_id","task_id","elapsed_ms","fetched","added","sent","http_status","delay_seconds","next_due","remote_http","business_code","messages","under_ten","events","queued","history_checked","history_fetched","history_deferred","history_failed","heartbeat","last_response","last_message","native_rows","verified_rows","identity_pending","heartbeats","network_failures","traffic_notes","traffic_reads","traffic_plays","traffic_impressions","traffic_saved_notes","socket_signals","sockets_observed","observed_at","persisted_changes","tabs_live","tabs_notification","tabs_explore","tabs_auth_route","tabs_other_xhs","page_eval_timeout","page_eval_failed","page_route_changed","page_write_failed","verified_categories"):
         value=fields.get(key)
@@ -319,8 +327,28 @@ def task_detail(logger,task,stage,**fields):
             data["xhs_auto_enabled"]=True
     if task=="dm_delivery" and fields.get("platform")=="douyin":
         status=fields.get("nickname_status")
-        if status in ("conversation","linked","pending","missing","unverified"):
+        if status in ("conversation","linked","pending","missing","unverified","conflict"):
             data["nickname_status"]=status
+        trace=fields.get("nickname_trace")
+        if isinstance(trace,str) and re.fullmatch(r"[0-9a-f]{16}",trace):
+            data["nickname_trace"]=trace
+        members=fields.get("nickname_members")
+        if isinstance(members,list) and 1<=len(members)<=20:
+            if all(isinstance(m,dict) and m.keys()=={"trace","queued_at"}
+                   and isinstance(m["trace"],str) and re.fullmatch(r"[0-9a-f]{16}",m["trace"])
+                   and type(m["queued_at"]) is int and 0<m["queued_at"]<=10**12 for m in members):
+                data["nickname_members"]=members
+        if "nickname_trace" in data or "nickname_members" in data:
+            for key in ("nickname_enqueued_ms","nickname_read_ms","nickname_resolved_ms","nickname_committed_ms","nickname_rendered_ms"):
+                value=fields.get(key)
+                if type(value) is int and 0<value<=10**15:
+                    data[key]=value
+    if task=="work_sync":
+        for key in ("dispatched_ms","first_verified_page_ms","reader_result_ms","source_db_committed_ms",
+                    "upstream_finished_ms","result_observed_ms","history_committed_ms","snapshot_ready_ms","ui_ack_ms"):
+            value=fields.get(key)
+            if type(value) is int and 0<value<=10**15:
+                data[key]=value
     if task=="work_sync" and fields.get("platform")=="xhs":
         for key in ("traffic_pages","traffic_expected_notes","traffic_page_http","traffic_list_http","traffic_detail_http","traffic_matched_notes","traffic_visible_notes","traffic_visible_ids"):
             value=fields.get(key)

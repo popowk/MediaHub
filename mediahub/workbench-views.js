@@ -542,6 +542,17 @@ function updateAccountSyncState(){
    if(caption.title!==detail)caption.title=detail;
    const whiteSpace=showDetail?"normal":"";
    if(caption.style.whiteSpace!==whiteSpace)caption.style.whiteSpace=whiteSpace;
+   if(visibleView("view-account-list")&&Number.isSafeInteger(row?.id)){
+     const run=String(row.id);
+     if(["running","submitting"].includes(state)){
+       if(b.dataset.pendingSyncRun!==run)b.dataset.pendingSyncRun=run;
+     }else if(row.finished!=null&&b.dataset.pendingSyncRun===run){
+       delete b.dataset.pendingSyncRun;
+       postJSON("/api/account-sync/rendered",{run_id:row.id}).catch(()=>{
+         if(b.isConnected&&!b.dataset.pendingSyncRun)b.dataset.pendingSyncRun=run;
+       });
+     }
+   }
  }
  const count=$("account-sync-history-count"),countText=accountSyncData.runs.length?accountSyncData.runs.length+" 条记录":"";
  if(count.textContent!==countText)count.textContent=countText;
@@ -554,7 +565,7 @@ async function loadAccountSyncRuns(){try{await refreshAccountSyncData();}catch(e
 async function submitAccountSync(a){
  if(accountSubmitPending)return;accountSubmitPending=true;updateAccountSyncState();
  try{const result=await postJSON("/api/catalog/sync-account",{account_id:a.id});$("accounts-status").textContent=result.accepted?"已提交，等待作品同步完成":result.message;
- if(result.accepted){accountSyncData.runs=[{account_id:a.id,status:"running",started:Date.now()/1000,detail:"已提交上游"},...accountSyncData.runs];}
+ if(result.accepted){accountSyncData.runs=[{id:result.run_id,account_id:a.id,status:"running",started:Date.now()/1000,detail:"已提交上游"},...accountSyncData.runs];updateAccountSyncState();}
  await refreshAccountSyncData();
  }catch(e){$("accounts-status").textContent=e.message;}finally{accountSubmitPending=false;updateAccountSyncState();}
 }

@@ -126,9 +126,14 @@ def direct_peer(conv, uid):
     return members[1-members.index(str(uid))] if members.count(str(uid))==1 else ""
 
 
+def douyin_profile_name(value):
+    from .contact_details import clean_nickname
+    name=clean_nickname(value)
+    return "" if name.startswith("抖音用户（尾号 ") and name.endswith("，昵称待同步）") else name
+
+
 def matching_profile(rows,conv,uid,peer):
     import json
-    from .contact_details import clean_nickname
     if not peer or direct_peer(conv,uid)!=peer:
         return None
     matches=[r for r in rows if isinstance(r,dict) and r.get("conv_id")==conv]
@@ -141,13 +146,59 @@ def matching_profile(rows,conv,uid,peer):
         return None
     if not isinstance(meta,dict) or str(meta.get("self_uid"))!=str(uid):
         return None
-    name=clean_nickname(row.get("peer_nickname"))
+    name=douyin_profile_name(row.get("peer_nickname"))
     return dict(row,peer_nickname=name) if name else None
 
 
 def _secure_id(value):
     import re
     return value if isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,256}",value) else ""
+
+
+_CONTACT_PREFIX="[MediaHub Douyin contact] "
+_CONTACT_TIMES=("nickname_read_ms","nickname_resolved_ms","nickname_committed_ms")
+
+
+def relay_contact_trace(logger,line):
+    """Relay only a local message reference and one clock sample per stage."""
+    import json
+    import re
+    from .diagnostics import task_detail
+    if not isinstance(line,str) or not line.startswith(_CONTACT_PREFIX):
+        return False
+    # An invalid private diagnostic must not fall through to the raw launcher log.
+    if len(line)>256:
+        return True
+    try:
+        data=json.loads(line[len(_CONTACT_PREFIX):])
+    except (TypeError,ValueError,RecursionError):
+        return True
+    if not isinstance(data,dict):
+        return True
+    fields=set(data)-{"account_id","nickname_trace"}
+    if len(fields)!=1 or not fields.issubset(_CONTACT_TIMES):
+        return True
+    name=fields.pop()
+    account,trace,stamp=data.get("account_id"),data.get("nickname_trace"),data.get(name)
+    if (type(account) is not int or not 0<account<2**31 or not isinstance(trace,str)
+            or not re.fullmatch(r"[a-f0-9]{16}",trace) or type(stamp) is not int or not 0<stamp<=10**15):
+        return True
+    task_detail(logger,"dm_delivery","dispatch" if name=="nickname_read_ms" else "finished",
+                platform="douyin",**data)
+    return True
+
+
+def _contact_time(account,details,field,stamp=None):
+    import json
+    import time
+    if len(details)<3 or not details[2]:
+        return
+    try:
+        stamp=time.time_ns()//1_000_000 if stamp is None else stamp
+        print(_CONTACT_PREFIX+json.dumps({"account_id":account,"nickname_trace":details[2],
+              field:stamp},separators=(",",":")),flush=True)
+    except (OSError,ValueError):
+        pass
 
 
 def schedule_contact(receiver,account_id,message):
@@ -169,8 +220,19 @@ def schedule_contact(receiver,account_id,message):
     if conv in pending and (pending[conv]!=message["sender_uid"] or
             (sec and details[conv][0] and details[conv][0]!=sec)):
         return
+    previous=details.get(conv,("","",""))
+    # Reference the exact persisted message, including its unique server message ID.
+    # Prefer the frame which supplied the secure peer ID used by a targeted read.
+    trace=previous[2]
+    if (not trace or (sec and not previous[0])) and message.get("server_msg_id"):
+        try:
+            from .dm_queue import message_identity
+            trace=message_identity({"platform":"douyin","account_id":account_id,
+                                    "conv_id":conv,"msg_id":message["server_msg_id"]})[:16]
+        except Exception:
+            trace=""  # Optional timing cannot stop an existing contact lookup.
     pending[conv]=message["sender_uid"]
-    details[conv]=(sec or details.get(conv,("",))[0],str(message.get("conv_short_id") or ""))
+    details[conv]=(sec or previous[0],str(message.get("conv_short_id") or ""),trace)
     if state.get("contact_task"):
         return
 
@@ -197,6 +259,7 @@ def schedule_contact(receiver,account_id,message):
 async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapshot_only=False):
     import asyncio
     import json
+    import time
     from datetime import datetime, timezone
     from app import runtime
     from app.db import get_session
@@ -225,16 +288,19 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
         due={k:v for k,v in state.get("peer_due",{}).items() if v>now}
         state["peer_due"]=due
         for conv,peer in (batch if batch is not None else state["contact_pending"]).items():
-            if direct_peer(conv,uid)!=peer:
+            if not peer or direct_peer(conv,uid)!=peer:
                 continue
             old=conversation(session,conv)
-            if old and (clean_nickname(old.peer_nickname) or old.peer_uid not in ("",peer)):
+            old_uid=str(old.peer_uid or "") if old else ""
+            old_sec=(old.peer_sec_uid or "") if old else ""
+            if old_uid and old_uid!=peer or old_uid==peer and douyin_profile_name(old.peer_nickname):
                 continue
-            sec,short=info.get(conv,("",""))
-            existing=_secure_id(old.peer_sec_uid) if old else ""
-            if existing and sec and existing!=sec:
+            sec,short=info.get(conv,("",""))[:2]
+            if old_sec and (not _secure_id(old_sec) or sec and old_sec!=sec):
                 continue
-            sec=sec or existing
+            # Without a verified UID the stored secure ID is a constraint. Only
+            # the live sender or an owned snapshot can establish a new binding.
+            sec=sec or (old_sec if old_uid==peer else "")
             if not snapshot_only and sec and (conv,sec) in due:
                 continue
             if sec and not snapshot_only:
@@ -264,6 +330,9 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
 
     async def read():
         async with client.session_scope():
+            read_ms=time.time_ns()//1_000_000
+            for conv in targets or needed:
+                _contact_time(account_id,info.get(conv,()),"nickname_read_ms",read_ms)
             if not targets:
                 rows=await client.fetch_dm_conversations()
                 return rows,client.last_error or ""
@@ -276,7 +345,9 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                 if ids.count(sec)!=1:
                     continue
                 profile=profiles.get(sec) or {}
-                if profile.get("sec_uid")!=sec or not clean_nickname(profile.get("nickname")):
+                profile_uid=str(profile.get("uid") or "")
+                if (profile.get("sec_uid")!=sec or profile_uid and profile_uid!=needed[conv]
+                        or not douyin_profile_name(profile.get("nickname"))):
                     continue
                 rows.append(dict(conv_id=conv,peer_uid=needed[conv],peer_sec_uid=sec,
                     peer_nickname=profile["nickname"],peer_avatar=profile.get("avatar") or "",
@@ -289,6 +360,7 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
     if error or receiver._accts.get(account_id) is not state:
         return
     remaining=dict(needed)
+    written=[]
     with get_session() as session:
         acc=session.get(DouyinAccount,account_id)
         if not acc or (acc.platform,acc.status,str(acc.uid),acc.login_revision)!=("douyin","active",uid,revision):
@@ -300,6 +372,7 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
             sender_sec=info.get(conv,("",""))[0]
             if sender_sec and row.get("peer_sec_uid")!=sender_sec:
                 continue
+            _contact_time(account_id,info.get(conv,()),"nickname_resolved_ms")
             remaining.pop(conv,None)
             old=conversation(session,conv)
             if old is None:
@@ -312,16 +385,27 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
                         continue
                     row.update(last_text=latest.text,last_time=latest.create_time,unread_count=1)
                 old=DmConversation(platform="douyin",account_id=account_id,fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),**row)
-            elif (old.peer_uid not in ("",peer) or clean_nickname(old.peer_nickname)
-                  or (old.peer_sec_uid and row.get("peer_sec_uid")!=old.peer_sec_uid)):
-                continue
             else:
-                old.peer_nickname=row["peer_nickname"]
+                old_uid=str(old.peer_uid or "")
+                sec=_secure_id(row.get("peer_sec_uid"))
+                name=douyin_profile_name(old.peer_nickname)
+                if (old_uid and old_uid!=peer or old.peer_sec_uid and old.peer_sec_uid!=sec
+                        or old_uid==peer and name
+                        or not old_uid and not sec and clean_nickname(old.peer_nickname)):
+                    continue
+                # A real existing name bound by the same secure ID stays intact.
+                # An unbound old label or a waiting placeholder can be refreshed.
+                if not (name and old.peer_sec_uid and old.peer_sec_uid==sec):
+                    old.peer_nickname=row["peer_nickname"]
                 old.peer_uid=peer
-                if not old.peer_sec_uid and row.get("peer_sec_uid"):
-                    old.peer_sec_uid=row["peer_sec_uid"]
+                if not old.peer_sec_uid and sec:
+                    old.peer_sec_uid=sec
             session.add(old)
+            written.append(conv)
         session.commit()
+        committed_ms=time.time_ns()//1_000_000
+        for conv in written:
+            _contact_time(account_id,info.get(conv,()),"nickname_committed_ms",committed_ms)
     # Mixed batches can contain an older frame without a sender profile.
     # Keep the ordinary guarded snapshot as a bounded fallback for those
     # threads. A blocked or failed operation never triggers another read.
