@@ -202,7 +202,8 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
     attempted=set()
     snapshots=set()
     verified_ids=set()
-    tasks=set()
+    tasks={}
+    response_grace=1.5
     stop={}
     read_problem=""
 
@@ -309,16 +310,25 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 read_problem="read_failed"
                 return
             task=asyncio.create_task(read(response,category))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            tasks[task]=category
+            task.add_done_callback(lambda done:tasks.pop(done,None))
         except Exception:
             read_problem="read_failed"
 
     async def wait_briefly(category):
+        nonlocal response_grace
         for _ in range(6):
             if not at_notification() or category in http_categories:
                 break
             await asyncio.sleep(.25)
+        # Switching tabs can abort a still-downloading response. Reuse
+        # part of the final drain budget; do not initiate another request.
+        pending=[task for task,name in tasks.items() if name==category and not task.done()]
+        if pending and response_grace>0 and at_notification():
+            loop=asyncio.get_running_loop()
+            start=loop.time()
+            await asyncio.wait(pending,timeout=response_grace)
+            response_grace=max(0,response_grace-(loop.time()-start))
         # A server-rendered notification page may have no /you/ response.
         # Use the same bounded first-party state reader as the resident path.
         # Ignore placeholder empty arrays; they do not verify a category.
@@ -382,10 +392,12 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
                 attempted.add(category)
                 await wait_briefly(category)
         if tasks:
-            await asyncio.wait(tuple(tasks),timeout=3)
+            await asyncio.wait(tuple(tasks),timeout=1.5+response_grace)
+            if any(not task.done() and name in LABELS for task,name in tasks.items()):
+                read_problem="read_failed"
         if not at_notification():
             return stop
-        if len(http_categories)==len(LABELS):
+        if len(http_categories)==len(LABELS) and not read_problem:
             return result("ok")
         state="partial" if observed else "no_detail" if attempted or read_problem else "selector_missing"
         return result(state,read_problem or ("partial_tabs" if observed and not selectors else
@@ -555,7 +567,9 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                     risk.record_failure(account_id,kind,RuntimeError(platform+" notification read HTTP "+str(status)),
                                         status_code=status)
                 return result
-    except Exception:
+    except Exception as exc:
+        if platform=="douyin" and stage=="page_create" and type(exc).__name__=="TargetClosedError":
+            return outcome("browser_error","target_closed")
         return outcome("guarded" if stage=="account_guard" else "browser_error",stage)
 
 
@@ -668,7 +682,7 @@ class NotificationAuto:
         # A single local navigation failure should not suppress a whole
         # half-hour of Douyin notifications. Never shorten a platform guard.
         load_failure=(self.platform=="douyin" and state=="browser_error"
-                      and details.get(reason_key) in ("page_load","bridge_failed") and "remote_http" not in details)
+                      and details.get(reason_key) in ("page_load","bridge_failed","target_closed") and "remote_http" not in details)
         if state in ("ok","partial"):
             self._load_failed.discard(account)
         # Startup may expose a worker before its origin is available. One

@@ -19,6 +19,16 @@ class ChannelsCommentScopeTest(unittest.TestCase):
         probe.index_posts(200,{"list":[{"exportId":"E"}]})
         self.assertFalse(probe.indexed_target())
 
+    def test_finder_ids_cannot_inherit_conflicting_request_or_parent_scope(self):
+        for field in ("finderExportId","finder_export_id","finderObjectId","finder_object_id"):
+            probe=CommentCapture("A")
+            probe.index_posts(200,{"list":[{"objectId":"B","exportId":"EB"}]})
+            wrong={"commentId":"2",field:"EB"}
+            probe.ingest(URL+"?objectId=A",200,None,{"list":[wrong,{"commentId":"1","replyList":[wrong]}]})
+            self.assertEqual(probe.rows,{"1":{"commentId":"1","replyList":[]}})
+            probe.ingest(URL+"?objectId=A&"+field+"=EB",200,None,{"list":[{"commentId":"3"}]})
+            self.assertNotIn("3",probe.rows)
+
     def test_unscoped_empty_invalid_and_rejected_are_not_success(self):
         for status,body,payload,expected in [
             (200,None,{"data":{"list":[]}},"视频号评论作品归属未确认"),

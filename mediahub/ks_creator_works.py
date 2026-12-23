@@ -134,9 +134,6 @@ def _work(row,existing=()):
     if not identifiers or len(known)>1:
         return None
     ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
-    if not any(k in n for n in nodes for k in ("caption","title","photoCaption","createTime","timestamp",
-                                              "publishTime","photoCreateTime","coverUrl","photoCoverUrl","viewCount","playCount","photoViewCount")):
-        return None
     work={"item_id":ident}
     for field,aliases in (("desc",("caption","photoCaption","title")),("cover_url",("coverUrl","photoCoverUrl","cover_url"))):
         val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
@@ -380,7 +377,7 @@ class ManagerFeed:
                 numbers={v for v in ids if _OWNER_NO.fullmatch(v)}
                 public={v for v in ids if not v.isdecimal()}
                 hints=_historical_cover_ids(nodes,self.existing)
-                if len(ids & self.existing)>1 or (hints and len(public|hints)>1):
+                if len(ids & self.existing)>1 or len(public|hints)>1:
                     return None
                 if not numbers or not (public or hints):
                     continue
@@ -397,9 +394,12 @@ class ManagerFeed:
             return None
         return linked
 
-    def record_mismatch(self):
+    def record_mismatch(self,stage="page",page=0):
         # Keep payloads, account numbers and photo IDs out of diagnostic logs.
         roles=set()
+        shapes=set()
+        usable=set()
+        unresolved=0
         matched=set()
         covers=set()
         for batch in self.batches:
@@ -409,14 +409,78 @@ class ManagerFeed:
                 role,owners=_row_identity(row)
                 if owners:
                     roles.add(role)
+                    shapes.add((sum(v.isdecimal() for v in owners),sum(not v.isdecimal() for v in owners),
+                                len(owners & self.expected)))
+                work=_work(row,self.existing)
+                if work and self._direct_history(row,work["item_id"]):
+                    usable.add(work["item_id"])
+                elif owners and not self.match(owners):
+                    unresolved+=1
                 nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                 matched.update(str(n[k]) for n in nodes for k in _PHOTO_KEYS
                                if k in n and str(n[k]) in self.existing)
                 covers.update(_historical_cover_ids(nodes,self.existing))
         logging.getLogger(__name__).warning(
-            "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d",
+            "KS creator work evidence: reason=%s bound=%s profile_pair=%s roles=%s history=%d direct=%d cover=%d "
+            "stage=%s page=%d usable=%d unresolved=%d user_shapes=%s",
             self.row_error,self.session_bound,bool(self.profile_number),sorted(roles),
-            len(self.existing),len(matched),len(covers))
+            len(self.existing),len(matched),len(covers),stage,page,len(usable),unresolved,sorted(shapes)[:8])
+
+    def _direct_history(self,row,photo):
+        # A generic id may be a record ID. Require an unambiguous named
+        # work key, exclusive to this account, with no competing public key.
+        if photo not in self.existing:
+            return False
+        nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+        ids={str(n[k]) for n in nodes for k in _PHOTO_KEYS
+             if type(n.get(k)) in (str,int) and str(n[k]) not in ("","0")}
+        return ids & self.existing=={photo} and all(v==photo or v.isdecimal() and not photo.isdecimal()
+                                                   for v in ids)
+
+    def _known_user_rows(self):
+        # Per-row user fields can describe different operators. This path
+        # updates only existing works, never infers an alias for a neighbour.
+        if not self.session_bound:
+            return set()
+        known=set()
+        for batch in self.batches:
+            for row in batch:
+                if not isinstance(row,dict):
+                    continue
+                role,owners=_row_identity(row)
+                if self.match(owners):
+                    continue
+                work=_work(row,self.existing)
+                if not owners:
+                    if not work or not self._direct_history(row,work["item_id"]):
+                        return set()
+                    continue
+                if role!="user" or not work or not self._direct_history(row,work["item_id"]):
+                    return set()
+                known.add(work["item_id"])
+        return known if len(known)>=2 else set()
+
+    def _secondary_key(self,row,role,owners):
+        # A row can carry the bound ID alongside the operator, or the same
+        # operator in numeric and public form. Require the same field paths
+        # and bound values on every row, including a potential new work.
+        extra=owners-self.expected
+        if role=="author" or not extra or len({v.isdecimal() for v in extra})!=len(extra):
+            return None
+        fields=set()
+        for path in ("",*_PHOTO_NODES):
+            node=row.get(path) if path else row
+            if not isinstance(node,dict):
+                continue
+            for child in ("","userInfo","user"):
+                source=node.get(child) if child else node
+                if not isinstance(source,dict):
+                    continue
+                keys=_USER_KEYS+("eid","principalId","id") if child else _USER_KEYS+("principalId",)
+                for key in keys:
+                    if key in source and str(source[key]) in owners:
+                        fields.add((path,child,key,str(source[key])))
+        return (role,frozenset(fields)) if fields else None
 
     def _manager_alias(self,links):
         """Scope a secondary manager identifier to this response only.
@@ -442,9 +506,11 @@ class ManagerFeed:
                     role,owners=_row_identity(row,secondary=True)
                     if not owners or self.match(owners):
                         continue
-                if len(owners)!=1:
+                if self.match(owners):
+                    continue
+                current=self._secondary_key(row,role,owners)
+                if current is None:
                     return None
-                current=(role,next(iter(owners)))
                 if alias is not None and alias!=current:
                     return None
                 alias=current
@@ -455,7 +521,9 @@ class ManagerFeed:
                 original=work["item_id"]
                 photo=links.get(original,original)
                 if (photo in self.existing and not photo.isdecimal()
-                        and any(str(n.get(k,""))==original for n in nodes for k in _PHOTO_KEYS)):
+                        and (self._direct_history(row,original) or
+                             (original in links and any(str(n.get(k,""))==original
+                                                        for n in nodes for k in _PHOTO_KEYS)))):
                     matched.add(photo)
         return alias if len(matched)>=2 else None
 
@@ -470,24 +538,36 @@ class ManagerFeed:
             self.row_error="ks_manager_photo_link"
             return []
         alias=None
+        known=set()
         checked_alias=False
         out={}
         for batch in self.batches[start:]:
             for row in batch:
                 if not isinstance(row,dict):
                     continue
+                role,owners=_row_identity(row)
+                if role=="author" and self.conflicts(owners):
+                    self.row_mismatch=True
+                    self.row_error="ks_manager_owner_row"
+                    continue
                 work=_work(row,self.existing)
                 if not work:
+                    if any(k in node for node in (row,*(row.get(n) for n in _PHOTO_NODES))
+                           if isinstance(node,dict) for k in _PHOTO_KEYS):
+                        self.row_mismatch=True
+                        self.row_error=self.row_error or "ks_manager_rows"
                     continue
                 original=work["item_id"]
                 if original in links and original not in self.existing:
                     work["item_id"]=links[original]
-                role,owners=_row_identity(row)
                 if owners and not self.match(owners):
                     if role!="author" and not checked_alias:
                         alias=self._manager_alias(links)
+                        if not alias:
+                            known=self._known_user_rows()
                         checked_alias=True
-                    if not alias or alias[0]!=role or owners!={alias[1]}:
+                    existing_user=role=="user" and original in known and self._direct_history(row,original)
+                    if not existing_user and (not alias or self._secondary_key(row,role,owners)!=alias):
                         if self.conflicts(owners):
                             self.row_mismatch=True
                             if role=="author":
@@ -562,23 +642,25 @@ async def read_creator_works(mgr,identity,uid):
         return [],"ks_manager_owner_saved"
     queue=asyncio.Queue(maxsize=64)
     page_number=1
-    list_requests=set()
+    list_requests={}
+    late_batches=[]
 
     def request_started(request):
         if (request.resource_type in ("xhr","fetch") and request.method in ("GET","POST")
                 and _kind(request.url)=="list"):
-            list_requests.add(request)
+            list_requests[request]=page_number
 
     def capture(resp):
         kind=_kind(resp.url)
         request=resp.request
         if not kind or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST"):
             return
+        origin=page_number
         if kind=="list":
-            # A slow response from the preceding page cannot acknowledge a new click.
-            current=request in list_requests
-            list_requests.discard(request)
-            if not current and resp.status not in (401,403,429):
+            # Retain provenance across clicks. A late list still carries
+            # ownership evidence but cannot acknowledge the next page.
+            origin=list_requests.pop(request,None)
+            if origin is None and resp.status not in (401,403,429):
                 return
         if resp.status in (401,403,429):
             feed.error={401:"ks_manager_login",403:"ks_feed_forbidden",429:"rate_limit"}[resp.status]
@@ -593,7 +675,7 @@ async def read_creator_works(mgr,identity,uid):
         if queue.full():
             feed.error=feed.error or "ks_manager_unreadable"
         else:
-            queue.put_nowait((page_number,kind,resp))
+            queue.put_nowait((origin,kind,resp))
 
     async def drain(previous):
         loop=asyncio.get_running_loop()
@@ -610,8 +692,7 @@ async def read_creator_works(mgr,identity,uid):
                 break
             if feed.error:
                 return
-            if kind=="list" and received_page!=page_number:
-                continue
+            late=kind=="list" and received_page!=page_number
             try:
                 payload=await asyncio.wait_for(resp.json(),3)
             except Exception:
@@ -622,7 +703,15 @@ async def read_creator_works(mgr,identity,uid):
             if kind=="list" and not isinstance(payload,dict):
                 feed.unknown_shape=True
                 continue
-            feed.consume(kind,payload)
+            if late:
+                flags=feed.empty_list,feed.unknown_shape,feed.unreadable
+                count=len(feed.batches)
+                feed.consume(kind,payload)
+                late_batches.extend(feed.batches[count:])
+                del feed.batches[count:]
+                feed.empty_list,feed.unknown_shape,feed.unreadable=flags
+            else:
+                feed.consume(kind,payload)
 
     async def check():
         if feed.error:
@@ -660,6 +749,7 @@ async def read_creator_works(mgr,identity,uid):
                 feed.session_bound=True
                 feed.verified=True
         checked_creator=False
+        verified_page=False
         previous=0
         seen_ids=set()
         for index in range(20):
@@ -678,10 +768,21 @@ async def read_creator_works(mgr,identity,uid):
                 if error:=await check():
                     return [],error
                 current_works=feed.works(previous)
-            if feed.row_mismatch:
-                feed.record_mismatch()
+            # A new first page may precede the two historical anchors.
+            # Follow only the existing CP paginator, without accepting these
+            # rows or marking a verified result until evidence is available.
+            waiting=(feed.session_bound and len(feed.existing)>=2 and
+                     feed.row_error=="ks_manager_conflict_user")
+            if feed.row_mismatch and not waiting:
+                feed.record_mismatch(page=page_number)
                 return [],feed.row_error or "ks_manager_owner_row"
-            if not current_works:
+            if waiting:
+                provisional={w["item_id"] for batch in feed.batches[previous:] for row in batch
+                             if isinstance(row,dict) and (w:=_work(row,feed.existing))}
+                if not provisional-seen_ids:
+                    return [],"ks_manager_page_repeat"
+                seen_ids.update(provisional)
+            elif not current_works:
                 if feed.unlinked and not feed.pending:
                     return [],"ks_manager_row_unlinked"
                 if feed.pending:
@@ -697,8 +798,9 @@ async def read_creator_works(mgr,identity,uid):
                 if page_ids<=seen_ids:
                     return [],"ks_manager_page_repeat"
                 seen_ids.update(page_ids)
-                if index==0:
+                if not verified_page:
                     mark_first_verified_page()
+                    verified_page=True
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
             count=await buttons.count()
             if count>1:
@@ -713,20 +815,34 @@ async def read_creator_works(mgr,identity,uid):
                 return [],"ks_manager_page_limit"
             previous=len(feed.batches)
             page_number+=1
-            list_requests.clear()
             feed.start_page()
             await buttons.first.click(timeout=2500)
             await drain(previous)
         if error:=await check():
             return [],error
+        if feed.row_mismatch:
+            feed.record_mismatch("last_page",page_number)
+            return [],feed.row_error or "ks_manager_owner_row"
         if feed.session_bound and await _live_number(page)!=binding:
             return [],"ks_manager_owner_session"
         if error:=await check():
             return [],error
+        # The last live check yields to response callbacks. Never commit
+        # against stale profile evidence or an unfinished final list.
+        if not queue.empty():
+            await drain(previous)
+            if error:=await check():
+                return [],error
+        if list_requests or not queue.empty():
+            return [],"ks_manager_unreadable"
+        feed.batches.extend(late_batches)
         works=feed.works()
         if feed.row_mismatch:
-            feed.record_mismatch()
+            feed.record_mismatch("final",page_number)
             return [],feed.row_error or "ks_manager_owner_row"
+        if feed.pending or feed.unlinked or feed.anonymous:
+            return [],("ks_manager_unlinked" if feed.pending else
+                       "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
         return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"

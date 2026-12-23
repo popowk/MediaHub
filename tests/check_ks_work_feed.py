@@ -157,7 +157,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=()):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None):
         timeline=[]
         landmarks={}
         def tick():
@@ -171,7 +171,7 @@ def verify(root):
             landmarks["guard_return"]=tick()
             return value
 
-        seen=[]; opened=[]; clicks=[]
+        seen=[]; opened=[]; clicks=[]; tabs=[]
         class ReplayQueue(asyncio.Queue):
             async def get(self):
                 # Each replay step emits its recorded events before returning.
@@ -182,6 +182,7 @@ def verify(root):
         class FakePage:
             context=object()
             def __init__(self):
+                tabs.append(self)
                 self.callbacks={}
                 self.pending=None
             def on(self, event, callback):
@@ -231,7 +232,9 @@ def verify(root):
         acc=SimpleNamespace(id=3,status="active",nickname="fixture",douyin_id="",platform=platform,
                             proxy="",sec_uid=incoming,aweme_count=0)
         db=Mock(); db.get.side_effect=[acc,None]
-        db.exec.return_value.first.return_value=None
+        prior={item:SimpleNamespace(item_id=item,account_id=3,platform="kuaishou",play_count=2)
+               for item in stored}
+        db.exec.return_value.first.side_effect=lambda:prior.get(expected_items[len(seen)]) if prior else None
         db.add.side_effect=seen.append
         def commit():
             landmarks["db_commit"]=tick()
@@ -247,6 +250,14 @@ def verify(root):
             reader._read_ks_creator_cookies=AsyncMock(side_effect=[
                 ([{"name":"userId","value":number},{"name":"kuaishou.web.cp.api_st"}],True) for number in live])
             reader._is_ks_creator_auth_cookie=lambda key:key=="kuaishou.web.cp.api_st"
+            if late_profile:
+                original=reader._read_ks_creator_cookies
+                async def emit_late(context):
+                    result=await original(context)
+                    if original.await_count==3:
+                        tabs[0].emit([late_profile])
+                    return result
+                reader._read_ks_creator_cookies=emit_late
         try:
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
                     "mediahub.ks_creator_works._previous_works",return_value=set(history)), patch(
@@ -279,9 +290,14 @@ def verify(root):
                 assert guarded_result and not keys and not seen
                 db.commit.assert_not_called()
             else:
-                assert ret["ok"] and ret["fetched"]==ret["added"]==len(expected_items),ret
-                assert tuple(row["item_id"] for row in seen)==expected_items
-                assert all(row["play_count"]==73 for row in seen)
+                assert ret["ok"] and ret["fetched"]==len(expected_items),ret
+                assert ret["added"]==len(expected_items)-len(prior),ret
+                for row,item in zip(seen,expected_items,strict=True):
+                    if item in prior:
+                        assert row is prior[item] and row.item_id==item and row.play_count==73
+                        assert row.account_id==3 and row.platform=="kuaishou"
+                    else:
+                        assert row["item_id"]==item and row["play_count"]==73
                 assert ret["reader_result_ms"]>landmarks["guard_return"]
                 expected_keys={"reader_result_ms"}
                 if expected_items:
@@ -292,7 +308,7 @@ def verify(root):
                         expected_keys.add("first_verified_page_ms")
                         assert ret["first_verified_page_ms"]<landmarks["guard_return"]
                         if clicks:
-                            assert ret["first_verified_page_ms"]<clicks[0]
+                            assert (ret["first_verified_page_ms"]>clicks[0])==late_anchor
                 else:
                     assert ret["empty"]
                     db.commit.assert_not_called()
@@ -350,6 +366,35 @@ def verify(root):
     newest={"photoId":"new","userId":789,"playCount":73}
     def replay(rows,history=historical,**options):
         return asyncio.run(run([(cp_list,200,{"list":rows})],uid,saved="123",history=history,**options))
+    # A stable signed-in manager can include both a user number and a
+    # public identifier alongside the work. Neither is saved as the author.
+    paired=[dict(newest,photoId=key,encryptedUserId="3xoperator") for key in historical]
+    paired_new=dict(newest,encryptedUserId="3xoperator")
+    replay(paired+[paired_new],live=["123"]*3,stored=historical,
+           expected_items=historical+("new",),background=True)
+    replay([paired_new],pages=[[(cp_list,200,{"list":paired})]],live=["123"]*3,
+           expected_items=("new",)+historical,stored=historical,late_anchor=True)
+    replay([paired_new],pages=[[(cp_list,200,{"list":[dict(paired[0],authorId=456)]})]],
+           live=["123"]*2,expected="ks_manager_owner_row")
+    replay(paired+[dict(paired_new,encryptedUserId="3xother")],live=["123"]*2,
+           expected="ks_manager_conflict_user")
+    bound_pair=[dict(r,encryptedUserId=uid) for r in paired]
+    for candidate in (newest,dict(newest,user={"eid":uid})):
+        replay(bound_pair+[candidate],live=["123"]*2,expected="ks_manager_conflict_user")
+    replay(paired,live=["123"]*3,late_profile=(cp_profile[0],200,{"userId":456}),
+           expected="ks_manager_owner_profile")
+    replay([dict(newest,authorId=123),{"photoId":"other","authorId":456,"photoStats":{"playCount":73}}],
+           live=["123"]*2,expected="ks_manager_owner_row")
+    replay([dict(newest,authorId=123),{"photoId":"empty"}],live=["123"]*2,expected="ks_manager_rows")
+    direct=tuple("3x%013d"%i for i in range(26))
+    mixed=[dict(newest,photoId=key,userId=500+i) for i,key in enumerate(direct)]
+    replay(mixed,history=direct,stored=direct,live=["123"]*3,expected_items=direct)
+    replay(mixed+[newest],history=direct,live=["123"]*2,expected="ks_manager_conflict_user")
+    replay(mixed,history=direct,live=["123","123","456"],expected="ks_manager_owner_session")
+    replay([dict(newest,photoId=100+i,userId=500+i) for i in range(2)],
+           history=("100","101"),stored=("100","101"),live=["123"]*3,expected_items=("100","101"))
+    mixed_owner=[dict(newest,authorId=uid),dict(newest,photoId="unlinked")]
+    asyncio.run(run([(cp_list,200,{"list":mixed_owner})],uid,expected="ks_manager_row_unlinked"))
     replay(covers+[newest],live=["123"]*3,expected_items=historical+("new",))
     replay([dict(r,authorId=123) for r in covers]+[newest],live=["123"]*3,
            expected_items=historical+("new",))
@@ -419,6 +464,9 @@ def verify(root):
         asyncio.run(run(first,uid,pages=[batch],expected=reason))
     asyncio.run(run(first,uid,pages=[[work_page("foreign",456)]],expected="ks_manager_owner_row"))
     asyncio.run(run(first,uid,pages=[[]],delayed_from_first=second,expected="ks_manager_absent"))
+    asyncio.run(run(first,uid,pages=[[second]],delayed_from_first=work_page("foreign",456),
+                    expected="ks_manager_owner_row"))
+    asyncio.run(run(first,uid,pages=[[second]],delayed_from_first=cp_good,expected_items=("work1","work2")))
     asyncio.run(run(first,uid,pages=[[cp_good]],expected="ks_manager_page_repeat"))
     asyncio.run(run(first,uid,pages=[[cp_good],[second]],expected="ks_manager_page_repeat",expected_clicks=1))
     capped=[[work_page("work"+str(i))] for i in range(2,22)]

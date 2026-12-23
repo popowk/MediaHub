@@ -371,7 +371,7 @@ def task_detail(logger,task,stage,**fields):
         ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
         ("configured_mode",("api","browser","hybrid","auto","protocol","native","direct")),
         ("remote_stage",("navigate","get-finder-username","get-history-msg","get-new-msg","get-session-info","normalize")),
-        ("defer_reason",("kind_gap","operation_pacing","network_backoff","cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing","auth_required","proxy_unavailable","manual_review_required","busy","already_running","unknown")),
+        ("defer_reason",("target_closed","kind_gap","operation_pacing","network_backoff","cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing","auth_required","proxy_unavailable","manual_review_required","busy","already_running","unknown")),
         ("exit_reason",("rotation","receiver_stopped","superseded","eof","oversized","exception","cancelled","local_refused","invalid_response","unknown","disabled","guard","closed","navigation","platform_error","identity_changed","shutdown","response_overflow","response_idle","network_error","page_crashed","local_read_error")),
         ("native_schema",("missing_msg_list","valid_msg_list")),
         ("traffic_save_status",("saved","failed")),

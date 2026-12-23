@@ -30,6 +30,20 @@ def _rows(page, work_id, parent=None):
     return comments
 
 
+def _usable_preview(row,work_id):
+    # A CID-only placeholder would be stored forever but hidden by the
+    # inbox. Require the native parser's display fields before deduplication.
+    if (str(row.get("aweme_id",row.get("item_id")))!=str(work_id) or
+            not isinstance(row.get("text"),str) or not row["text"].strip() or
+            not isinstance(row.get("user"),dict) or
+            not isinstance(row["user"].get("nickname"),str) or not row["user"]["nickname"].strip()):
+        return False
+    stamp=str(row.get("create_time"))
+    likes=str(row.get("digg_count") or 0)
+    return (stamp.isascii() and stamp.isdecimal() and len(stamp)<=10 and int(stamp)>0 and
+            likes.isascii() and likes.isdecimal() and len(likes)<=18)
+
+
 class OwnWorkPages:
     """Mixin for the per-read client. Keep CreatorHub's pagination and pacing."""
 
@@ -56,13 +70,53 @@ class OwnWorkPages:
         rows=_rows(page,aweme_id)
         if not rows and not cursor and page.get("total") not in (0,"0"):
             raise _PageRejected("unverified_empty")
-        return self._page(page,rows,cursor)
+        # The root response can already include all replies. Check each
+        # preview against its work and parent before using it. Only suppress
+        # a native request when the distinct IDs cover the stated total.
+        adjusted=[]
+        previews=[]
+        seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        for root in rows:
+            adjusted.append(root)
+            inline=root.get("reply_comment")
+            total=root.get("reply_comment_total")
+            if (not isinstance(inline,list) or not inline or len(inline)>100
+                    or type(total) not in (str,int) or not str(total).isascii()
+                    or not str(total).isdecimal() or len(str(total))>9 or int(total)<len(inline)):
+                continue
+            parent=str(root["cid"])
+            try:
+                replies=_rows({"status_code":0,"comments":inline},aweme_id,parent)
+            except _PageRejected:
+                continue
+            ids={str(row["cid"]) for row in replies}
+            if (len(ids)!=len(replies) or ids & seen or
+                    any(not _usable_preview(row,aweme_id) for row in replies)):
+                continue
+            seen.update(ids)
+            previews.extend(replies)
+            if int(total)==len(ids) and all(root.get(key,0) in (0,"0") for key in
+                    ("has_more_reply","reply_comment_has_more","reply_has_more")):
+                adjusted[-1]=dict(root,reply_comment_total=0)
+        self._remember(rows)
+        self._remember(previews)
+        self._preview_ids.update(str(v["cid"]) for v in previews)
+        return self._page(dict(page,comments=adjusted),[],cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
         page=await super().fetch_replies_page(aweme_id,comment_id,cursor,count)
         if self.last_error:
             raise _PageRejected(self.last_error)
-        return self._page(page,_rows(page,aweme_id,comment_id),cursor,comment_id)
+        rows=_rows(page,aweme_id,comment_id)
+        for row in rows:
+            cid=str(row["cid"])
+            if cid in self._preview_ids:
+                if str(self._confirmed[cid]["reply_id"])!=str(comment_id):
+                    raise _PageRejected("scope_mismatch")
+                if _usable_preview(row,aweme_id):
+                    self._confirmed[cid]=row
+                    self._preview_ids.discard(cid)
+        return self._page(page,rows,cursor,comment_id)
 
     def _remember(self,rows):
         for row in rows:
@@ -70,6 +124,7 @@ class OwnWorkPages:
 
     async def read_work(self,item_id):
         self._confirmed={}
+        self._preview_ids=set()
         self._pages={}
         try:
             await super().fetch_all_comments(item_id)
