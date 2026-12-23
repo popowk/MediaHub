@@ -511,7 +511,7 @@ $("platform").onchange=()=>{const metric=$("platform").value==="xhs"?"reads":"pl
 $("report-accounts-clear").onclick=()=>{renderReportAccountOptions(true);updateReportActions();};
 $("filters").addEventListener("change",()=>{updateReportActions();if(!reportScopeReady()&&!reportLoading&&current){const state=$("report-state");state.dataset.state="ready";state.textContent="筛选已更改，点击查询更新数据。";}});
 document.addEventListener("click",e=>{const picker=$("report-account-picker");if(picker.open&&!picker.contains(e.target))picker.open=false;});document.addEventListener("keydown",e=>{const picker=$("report-account-picker");if(e.key==="Escape"&&picker.open){picker.open=false;$("report-account-summary").focus();}});
-const syncStates={submitting:"提交中",running:"同步中",completed:"完成",failed:"失败",skipped:"暂缓",canceled:"取消",uncertain:"结果未知"};
+const syncStates={partial:"部分同步",submitting:"提交中",running:"同步中",completed:"完成",failed:"失败",skipped:"暂缓",canceled:"取消",uncertain:"结果未知"};
 let accountRunsFingerprint=null;
 function renderAccountSyncRuns(runs){
  if(!$("account-sync-history").open)return;
@@ -538,7 +538,7 @@ function updateAccountSyncState(){
    if(b.textContent!==buttonText)b.textContent=buttonText;
    const caption=b.closest("td").querySelector(".sync-inline");
    if(caption.dataset.state!==state)caption.dataset.state=state;
-   const detail=row?.detail||"",showDetail=!!(row&&["failed","uncertain","skipped"].includes(state)&&detail);
+   const detail=row?.detail||"",showDetail=!!(row&&["failed","uncertain","skipped","partial"].includes(state)&&detail);
    const pause=cooling&&hold.manual?"暂缓同步 · 平台要求人工验证":cooling?(hold.shared?"共享网络出口冷却":"平台风险冷却")+" · 预计至 "+new Date(hold.until*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+"（北京时间）":"";
    const captionText=cooling?pause:(row?(syncStates[state]||state)+" · "+new Date(row.started*1000).toLocaleString():"")+(showDetail?" · "+detail:"");
    if(caption.textContent!==captionText)caption.textContent=captionText;

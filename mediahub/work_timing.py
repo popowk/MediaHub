@@ -21,6 +21,14 @@ def track_verified_page(reader, stages):
     return read
 
 
+def mark_incomplete_rows(count):
+    stages = _page_stages.get()
+    if stages is not None and type(count) is int and count > 0:
+        stages["ks_omitted_rows"] = count
+        return True
+    return False
+
+
 def mark_first_verified_page():
     stages = _page_stages.get()
     if stages is not None and "first_verified_page_ms" not in stages:

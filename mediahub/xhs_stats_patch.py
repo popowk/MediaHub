@@ -873,10 +873,46 @@ COMMENT_PAGE_EDITS = {
 }
 
 
+KS_COVERAGE_EDITS = {
+    "app/api/account_works.py": (
+        ('''                    for k, v in w.items():
+                        # XHS public note cards''',
+         '''                    # One timestamp covers every metric. Preserve the whole
+                    # previous sample if this partial result omits a known value.
+                    metric_keys = ("play_count", "like_count", "comment_count", "share_count", "collect_count")
+                    preserve_sample = work_stages.get("ks_omitted_rows") and any(
+                        key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)
+                    for k, v in w.items():
+                        if preserve_sample and k in metric_keys:
+                            continue
+                        # XHS public note cards'''),
+        ('''                    existing.fetched_at = now
+                    s.add(existing)''',
+         '''                    if not preserve_sample:
+                        existing.fetched_at = now
+                    s.add(existing)'''),
+        ('''            if acc_row is not None:
+                all_works = s.exec(''',
+         '''            if acc_row is not None and not work_stages.get("ks_omitted_rows"):
+                all_works = s.exec('''),
+        ('''                st = "completed"
+                phase = "done"
+                err_msg = ""
+            progress_hub.upsert(''',
+         '''                st = "completed"
+                phase = "done"
+                err_msg = ""
+                if res.get("ks_omitted_rows"):
+                    label = f"部分快手作品已同步 · 读取 {res['fetched']} 条，另有 {res['ks_omitted_rows']} 行未写入"
+            progress_hub.upsert('''),
+    ),
+}
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ())
 
 
 
