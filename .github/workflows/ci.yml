@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      merge_parent:
+        description: "Previous main for an automated squash merge"
+        type: string
+        required: false
 permissions:
   contents: read
 # Only the current revision needs a complete release-gating CI run.
@@ -15,7 +20,7 @@ jobs:
   scope:
     runs-on: ubuntu-24.04
     outputs:
-      ks: ${{ steps.paths.outputs.ks }}
+      mode: ${{ steps.paths.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,27 +29,37 @@ jobs:
       - id: paths
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          MERGE_PARENT: ${{ github.actor == 'github-actions[bot]' && inputs.merge_parent || '' }}
         run: |
           python3 - <<'PY'
           import os, subprocess
           base = os.environ.get("BASE")
+          parent = os.environ.get("MERGE_PARENT")
+          if parent and subprocess.check_output(["git","show","-s","--format=%P","HEAD"],text=True).strip()==parent:
+              base = parent
           paths = set()
           if base and subprocess.run(["git", "cat-file", "-e", base+"^{commit}"]).returncode == 0:
               diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"])
               paths = set(diff.decode("utf-8", "replace").split("\0")) - {""}
           parser = {"mediahub/ks_creator_works.py", "tests/check_ks_work_feed.py", "tests/test_ks_creator_identity.py"}
-          narrow = bool(paths & parser) and paths <= parser | {".github/workflows/ci.yml"}
+          automation = {"packaging/auto_merge.py", "tests/test_main_ci_recovery.py",
+                        ".github/workflows/ci.yml", ".github/workflows/auto-merge.yml"}
+          mode = "full"
+          if paths and paths <= parser:
+              mode = "ks"
+          elif paths and paths <= automation:
+              mode = "automation"
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("ks="+str(narrow).lower(), file=output)
+              print("mode="+mode, file=output)
           PY
   test:
     needs: scope
     strategy:
       fail-fast: false
       matrix:
-        # Parser-only updates already run the pinned HTTP replay on Linux.
+        # Targeted suites run on Windows and Linux.
         # The release still builds the native DMG on macOS.
-        os: ${{ fromJSON(needs.scope.outputs.ks == 'true' && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
+        os: ${{ fromJSON((needs.scope.outputs.mode == 'ks' || needs.scope.outputs.mode == 'automation') && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -65,19 +80,19 @@ jobs:
         with:
           node-version: "22"
       - name: Verify creator identity
-        if: needs.scope.outputs.ks == 'true'
+        if: needs.scope.outputs.mode == 'ks'
         run: python -m unittest discover -s tests -p test_ks_creator_identity.py -v
       - name: Verify sync state
-        if: needs.scope.outputs.ks == 'true'
+        if: needs.scope.outputs.mode == 'ks'
         run: python -m unittest discover -s tests -p test_account_sync.py -v
       - name: Verify CI recovery
-        if: needs.scope.outputs.ks == 'true'
+        if: needs.scope.outputs.mode == 'automation'
         run: python -m unittest discover -s tests -p test_main_ci_recovery.py -v
       - run: python -m compileall -q bootstrap.py launch.py mediahub tests
       - run: python bootstrap.py --help
       - run: python launch.py --help
       - run: python -m unittest discover -s tests -v
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
 
   browser:
     needs: scope
@@ -90,9 +105,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install 'playwright>=1.50,<2'
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
       - name: Install Chromium and required libraries
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         shell: bash
         run: |
           set -euo pipefail
@@ -104,7 +119,7 @@ jobs:
           done < <(grep -lF 'packages.microsoft.com/ubuntu/24.04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           python -m playwright install --with-deps chromium
       - name: Exercise interaction notifications in local Chromium
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: |
           python -m unittest discover -s tests -p test_douyin_visible_panel.py -v
           python -m unittest discover -s tests -p test_douyin_transient_panel.py -v
@@ -112,21 +127,29 @@ jobs:
           python -m unittest discover -s tests -p test_xhs_notification_refresh.py -v
           python -m unittest discover -s tests -p test_xhs_worker_scope.py -v
       - run: python tests/browser_smoke.py
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         env:
           PYTHONPATH: .
       - name: Synthetic database performance smoke
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/benchmark_database.py
         env:
           PYTHONPATH: .
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Validate merge workflow and run dispatch regressions
+        if: needs.scope.outputs.mode == 'automation'
+        run: |
+          python -m pip install 'PyYAML>=6,<7'
+          python -c "import pathlib, yaml; [yaml.load(p.read_text(), Loader=yaml.BaseLoader)['jobs'] for p in pathlib.Path('.github/workflows').glob('*.yml')]"
+          python -m unittest discover -s tests -p test_main_ci_recovery.py -v
       - name: Resolve pinned CreatorHub revision
+        if: needs.scope.outputs.mode != 'automation'
         id: native_revision
         run: echo "sha=$(python -c 'from bootstrap import REVISION; print(REVISION)')" >> "$GITHUB_OUTPUT"
       - name: Fetch original UI for compatibility checks only
+        if: needs.scope.outputs.mode != 'automation'
         uses: actions/checkout@v4
         with:
           repository: 3441293738/creatorhub
@@ -150,18 +173,18 @@ jobs:
             app/platforms/xhs/creator_api.py
             app/engine/health_probes.py
       - name: Replay Kuaishou creator HTTP entry and upgrade checks
-        if: needs.scope.outputs.ks == 'true'
+        if: needs.scope.outputs.mode == 'ks'
         env:
           PYTHONPATH: .
         run: |
           python -m pip install sqlmodel==0.0.22
           python tests/check_ks_work_feed.py .native-compat
       - name: Resolve previous CreatorHub revision
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         id: previous_revision
         run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"
       - name: Fetch previous database model for migration checks
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         uses: actions/checkout@v4
         with:
           repository: 3441293738/creatorhub
@@ -187,46 +210,46 @@ jobs:
             app/platforms/xhs/creator_api.py
             app/windowing.py
       - name: Validate actual upstream database migration
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: |
           python -m pip install sqlmodel==0.0.22
           python tests/check_native_migration.py .native-old .native-compat
         env:
           PYTHONPATH: .
       - name: Validate native XHS push compatibility patch
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_xhs_realtime_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate XHS follower and traffic statistics repair
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_xhs_stats_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate Channels comment response scope and native patch
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_channels_comment_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate pinned exact comment reply adapter
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_exact_comment_reply_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Verify exact reply bridge with native receipt models
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: |
           python -m pip install 'fastapi>=0.115,<1' 'httpx>=0.27,<1'
           python tests/check_exact_comment_reply_bridge.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate adapted original assets
-        if: needs.scope.outputs.ks != 'true'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_native_assets.py .native-compat/app/web
         env:
           PYTHONPATH: .
       - uses: actions/upload-artifact@v4
-        if: always() && needs.scope.outputs.ks != 'true'
+        if: always() && needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         with:
           name: workbench-preview
           path: browser-preview/

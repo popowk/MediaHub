@@ -4,6 +4,7 @@ Run exclusively from the default branch, never execute the candidate's code.
 from __future__ import annotations
 import os
 import subprocess
+import time
 from prune_releases import REPO, api
 
 PREFIXES=("feat/","fix/","chore/","refactor/","compat/","perf/")
@@ -128,8 +129,26 @@ def recoverable_main_run(runs, main_sha):
     return run_id
 
 
-def dispatch():
-    subprocess.run(["gh","workflow","run","ci.yml","--repo",REPO,"--ref","main"],check=True)
+def dispatch_if_missing(sha, *, parent=None):
+    """A newly pushed ref can become visible before its Actions run."""
+    ref=f"repos/{REPO}/git/ref/heads/main"
+    for delay in (0,3,7):
+        if delay:
+            time.sleep(delay)
+        if api(ref)["object"]["sha"]!=sha or main_ci_state(ci_runs(sha))!="missing":
+            return False
+    # Only our own squash merge is known to suppress the push event.
+    # Other workflow completions must never race a delayed push. The
+    # scheduled/manual recovery will pick up a genuinely missing run.
+    if parent is None and os.environ.get("GITHUB_EVENT_NAME")=="workflow_run":
+        return False
+    if api(ref)["object"]["sha"]!=sha:
+        return False
+    cmd=["gh","workflow","run","ci.yml","--repo",REPO,"--ref","main"]
+    if parent is not None:
+        cmd.extend(["-f","merge_parent="+parent])
+    subprocess.run(cmd,check=True)
+    return True
 
 def main():
     if os.environ.get("GITHUB_REPOSITORY")!=REPO:
@@ -139,8 +158,10 @@ def main():
     main_runs=ci_runs(main_sha)
     state=main_ci_state(main_runs)
     if state=="missing":
-        dispatch()
-        print("Dispatched missing main CI; merge deferred")
+        if dispatch_if_missing(main_sha):
+            print("Dispatched missing main CI; merge deferred")
+        else:
+            print("Waiting for current main CI; no duplicate dispatch")
         return
     if state in INTERRUPTED|{"failure"}:
         # GitHub can mark an entire matrix run as failure when a runner was
@@ -191,7 +212,7 @@ def main():
             raise RuntimeError("GitHub declined merge")
         print("Merged PR",pr["number"],result.get("sha"))
         # GITHUB_TOKEN merges do not emit a new push-triggered CI run.
-        dispatch()
+        dispatch_if_missing(result["sha"],parent=main_sha)
         return
     print("No eligible tested PR")
 

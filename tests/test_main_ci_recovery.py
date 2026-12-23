@@ -52,3 +52,33 @@ class MainRecoveryTests(unittest.TestCase):
         with patch.object(merge,"run_jobs",return_value=jobs):
             self.assertEqual(merge.recoverable_main_run([self.run_info(conclusion="cancelled")],"current"),41)
             self.assertIsNone(merge.recoverable_main_run([self.run_info(conclusion="cancelled",run_attempt=2)],"current"))
+
+
+class DispatchTests(unittest.TestCase):
+    def check_dispatch(self, runs, *, event="workflow_run", parent=None, refs=None):
+        with patch.dict(merge.os.environ,{"GITHUB_EVENT_NAME":event}), \
+             patch.object(merge,"api",side_effect=[{"object":{"sha":x}} for x in (refs or ["new"]*4)]), \
+             patch.object(merge,"ci_runs",side_effect=runs), patch.object(merge.time,"sleep"), \
+             patch.object(merge.subprocess,"run") as run:
+            sent=merge.dispatch_if_missing("new",parent=parent)
+            self.assertEqual(run.call_count,int(sent))
+            return run.call_args
+
+    def test_late_push_and_existing_runs_are_not_dispatched(self):
+        for status in ("queued","in_progress","completed"):
+            for event in ("push","workflow_dispatch"):
+                row=dict(event=event,head_branch="main",status=status,conclusion="failure")
+                self.assertIsNone(self.check_dispatch([[],[],[row]],event="schedule"))
+                self.assertIsNone(self.check_dispatch([[row]],parent="previous"))
+
+    def test_workflow_completion_waits_even_when_index_is_still_empty(self):
+        self.assertIsNone(self.check_dispatch([[],[],[]]))
+
+    def test_ref_advance_aborts_even_after_last_lookup(self):
+        self.assertIsNone(self.check_dispatch([[],[],[]],parent="previous",refs=["new"]*3+["next"]))
+
+    def test_scheduled_recovery_and_token_merge_dispatch_once(self):
+        args=self.check_dispatch([[],[],[]],event="schedule")
+        self.assertEqual(args.args[0][-2:],["--ref","main"])
+        args=self.check_dispatch([[],[],[]],parent="previous")
+        self.assertEqual(args.args[0][-2:],["-f","merge_parent=previous"])
