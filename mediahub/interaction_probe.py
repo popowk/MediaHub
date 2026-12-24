@@ -490,7 +490,7 @@ def recent_douyin_comments(source,path,account,state,accounts):
                 WHERE (?='' OR CAST(w.account_id AS TEXT)=?) AND trim(w.item_id)<>''
                   AND trim(c.comment_id)<>'' AND typeof(c.create_time)='integer'
                   AND c.create_time BETWEEN ? AND ?)
-                SELECT account_id,stamp,body,actor,title,status FROM recent
+                SELECT account_id,item_id,comment_id,stamp,body,actor,title,status FROM recent
                 WHERE rn=1 AND (?='' OR status=?) ORDER BY stamp DESC,source_id DESC LIMIT 5""",
                 ("douyin","douyin",account,account,now-30*86400,now,state,state))
             return {"enabled":bool(setting and setting[0]),"rows":[

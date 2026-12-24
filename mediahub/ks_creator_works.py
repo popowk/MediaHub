@@ -149,11 +149,17 @@ def _reservation_state(nodes,has_reservation):
     """Classify explicit creator fields; all other return values are diagnostic categories."""
     states={value.strip().lower() for node in nodes for key in _PUBLISH_STATES
             if isinstance(value:=node.get(key),str)}
+    for node in nodes:
+        for key in _PUBLISH_STATES:
+            value=node.get(key)
+            if isinstance(value,dict):
+                states.update(v.strip().lower() for name in ("text","label","name","statusText")
+                              if isinstance((v:=value.get(name)),str))
     # An early release may retain its original reservation timestamp.
     if states & {"published","publish_success","已发布","发布成功"}:
         return "published"
     if states & {"scheduled","pending_publish","scheduled_publish","定时发布中","预约中","待定时发布",
-                 "预约待发布","已预约发布","定时待发布"}:
+                 "预约待发布","已预约发布","定时待发布","预约发布","定时发布","已预约","已定时","等待定时发布","待预约发布"}:
         return "scheduled"
     has_time=False
     now=time.time()

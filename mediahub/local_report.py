@@ -108,7 +108,7 @@ def advice(w):
 
 
 def generate(report,wb):
-    from .report_insights import cached
+    from .report_insights import cached, collection_note
     start,end,last,kind=period(report)
     accounts=scope(report)
     works=published(wb.source,start,end,accounts)
@@ -152,6 +152,10 @@ def generate(report,wb):
             if "plays" in home:
                 conclusion+="，按相加口径参考 "+num(home["plays"]+total," 次")+"（时间范围不同且可能重叠，不能作为去重总播放）"
         lines+=["### 汇报结论",conclusion+"。","### 账号表现"]
+        if aligned:
+            note=collection_note(wb,key,start,last)
+            if note:
+                lines.append(note)
         data=[]
         if key[0]=="douyin":
             for field,name in (("plays","首页播放"),("visits","主页访问"),("likes","点赞"),("comments","评论"),("shares","分享")):

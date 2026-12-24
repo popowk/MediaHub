@@ -58,6 +58,74 @@ class LocalReportTests(unittest.TestCase):
             self.assertNotEqual(_key(*args),_key(*args))
             self.assertIsNone(_key(*args))
 
+    def test_creator_guarded_page_and_late_header(self):
+        import asyncio
+        from contextlib import nullcontext
+        from unittest.mock import Mock, AsyncMock
+        from mediahub.report_insights import read_creator
+        item="1234567890123456789"
+        body=dict(revision=1,start="2026-12-14",last="2026-12-20",items=[item])
+        account=SimpleNamespace(platform="douyin",status="active",storage_state=True,douyin_id="owner",login_revision=1)
+        db=Mock()
+        db.get.return_value=account
+        runtime=Mock(open_browsers={})
+        page=Mock()
+        runtime.browser.new_page=AsyncMock(return_value=page)
+        runtime.browser.finish_page=AsyncMock()
+        async def goto(url,**kwargs):
+            page.url=url
+            return SimpleNamespace(status=200)
+        page.goto=goto
+        page.wait_for_timeout=AsyncMock()
+        shell=Mock(inner_text=AsyncMock(side_effect=["载入中","抖音号：owner","明细"]))
+        app=Mock(count=AsyncMock(return_value=1),inner_text=AsyncMock(side_effect=[
+            "载入中","2026-12-14 至 2026-12-20\n播放量 100\n作品评论 0","平均播放时长 12秒"]))
+        page.locator=lambda name:shell if name=="body" else SimpleNamespace(first=app)
+        page.get_by_text.return_value.count=AsyncMock(side_effect=TimeoutError())
+        async def guard(a,k,f,fn,**kwargs):
+            return await fn()
+        runtime.engine.guarded_read_pair=guard
+        leases=Mock()
+        leases._lease_is_alive.return_value=False
+        def read():
+            return asyncio.run(read_creator(1,body,runtime,lambda:nullcontext(db),None,leases,"light"))
+        runtime.engine.risk.preflight.return_value=SimpleNamespace(allowed=False,signal="blocked")
+        self.assertEqual(read(),{"state":"guarded"})
+        runtime.browser.new_page.assert_not_called()
+        runtime.engine.risk.preflight.return_value=SimpleNamespace(allowed=True)
+        result=read()
+        self.assertEqual(result["home"],{"plays":100,"comments":0})
+        self.assertEqual(result["details"][item]["average_seconds"],12)
+        self.assertEqual(result["state"],"interrupted")
+        runtime.browser.finish_page.assert_awaited_once()
+        shell.inner_text=AsyncMock(return_value="抖音号：other")
+        self.assertEqual(read(),{"state":"identity"})
+
+    def test_pacing_rechecks_once_and_caches_only_verified_fields(self):
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        first=datetime.fromisoformat("2026-12-14T00:00:00+08:00")
+        last=datetime.fromisoformat("2026-12-20T00:00:00+08:00")
+        key=("douyin","2")
+        item="1234567890123456789"
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.stop_event.wait.return_value=False
+            with patch.object(ri,"period",return_value=(first,last,last,None)), \
+                 patch.object(ri,"scope",return_value={key:{}}), \
+                 patch.object(ri,"published",return_value=[{"key":key,"item_id":item}]), \
+                 patch.object(ri,"_key",return_value=("2/0","2026-12-14","2026-12-20")), \
+                 patch.object(ri.catalog,"call",side_effect=[{"state":"pacing","after":20},
+                        {"home":{},"details":{item:{"plays":321},"other":{"plays":777}}}]) as call:
+                ri.request_insights(wb,{}).join(5)
+                self.assertEqual(call.call_count,2)
+                self.assertEqual(ri.cached(wb,key,first,last),({},{item:{"plays":321}}))
+                self.assertIn("未核实所选周期",ri.collection_note(wb,key,first,last))
+                ri.request_insights(wb,{}).join(5)
+                self.assertEqual(call.call_count,2)
+
     def test_account_identity(self):
         self.assertTrue(matches("抖音号：video_123","video_123"))
         self.assertFalse(matches("抖音号：video_1234","video_123"))

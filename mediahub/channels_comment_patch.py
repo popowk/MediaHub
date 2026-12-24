@@ -751,7 +751,7 @@ POST_RENDER_EDITS=((
 
 async def advance_post_rows(page,route):
     """Scroll the visible work list inside its own trusted frame, without clicking."""
-    if page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/") or len(page.frames)>12:
+    if not on_post_list(page.url,route,allow_query=True) or len(page.frames)>12:
         return False
     for frame in page.frames:
         if not await _trusted_frame(page,frame):
@@ -856,56 +856,130 @@ POST_PROGRESS_EDITS=(
 
 
 _NATIVE_POST_LISTS = {
-    "https://channels.weixin.qq.com/platform/post/list",
-    "https://channels.weixin.qq.com/platform/post/finderNewLifePostList",
+    "https://channels.weixin.qq.com/platform/post/list": "动态管理",
+    "https://channels.weixin.qq.com/platform/post/finderNewLifePostList": "图文",
 }
 
 
+def on_post_list(url,route,*,allow_query=False):
+    if route not in _NATIVE_POST_LISTS:
+        return False
+    try:
+        parts=urlsplit(url)
+        if parts.scheme!="https" or parts.netloc!="channels.weixin.qq.com":
+            return False
+        path=urlsplit(route).path
+        if parts.fragment:
+            return (not parts.query and parts.path in ("","/","/platform","/platform/",path,path+"/")
+                    and parts.fragment in (path,path+"/"))
+        return (allow_query or not parts.query) and parts.path in (path,path+"/")
+    except ValueError:
+        return False
+
+
+_SIDEBAR = 'nav,aside,[role=navigation],[class*="sidebar" i],[class*="side-bar" i],.weui-desktop-menu'
+_MENU_CONTROL = 'a[href],button,[role=button],[role=menuitem],li,.weui-desktop-menu__link,.el-menu-item'
+_MENU_KIND = """(node,{route,label,sidebar,panelId})=>{
+    const nav=node.closest(sidebar);
+    if(!nav || node.closest('form,header[aria-hidden=true],[hidden],[inert],[aria-hidden=true],[aria-disabled=true],[contenteditable=true]')
+        || node.matches(':disabled,[download],[form],[formaction]'))return '';
+    const doc=node.ownerDocument;
+    if(panelId){
+        const panel=doc.getElementById(panelId);
+        if(!panel || !panel.contains(node))return '';
+    }
+    const actions='a[href],button,input,select,textarea,[role=button],[role=menuitem],[contenteditable=true]';
+    if(node.querySelector(actions+',.weui-desktop-menu__link,.el-menu-item'))return '';
+    const ancestors=node.matches('a[href]')?'a[href],button,[role=button]':actions;
+    if(node.parentElement?.closest(ancestors))return '';
+    const path=new URL(route).pathname;
+    const exact=value=>{
+        try{
+            if(value.trim()!==value || value.includes('?'))return false;
+            const u=new URL(value,doc.baseURI);
+            if(u.origin!=='https://channels.weixin.qq.com' || u.username || u.password || u.search)return false;
+            if(!u.hash)return [path,path+'/',route,route+'/'].includes(value);
+            return ['/','/platform','/platform/',path,path+'/'].includes(u.pathname)
+                && [path,path+'/'].includes(u.hash.slice(1));
+        }catch{return false;}
+    };
+    const attrs=['href','to','data-href','data-url','data-path','data-route'].filter(k=>node.hasAttribute(k));
+    if(attrs.some(k=>!node.getAttribute(k)?.trim() || !exact(node.getAttribute(k))))return '';
+    const target=node.getAttribute('target') ?? (node.matches('a')?doc.querySelector('base[target]')?.target:'');
+    if(target && target!=='_self')return '';
+    if(node.matches('a[href]'))return 'link';
+    if(node.matches('button') && node.type==='submit' && node.form)return '';
+    const visible=(node.innerText || '').trim(),accessible=(node.getAttribute('aria-label') || '').trim();
+    const named=name=>(visible===name || accessible===name) && (!visible || visible===name) && (!accessible || accessible===name);
+    if(named(label))return 'item';
+    if(!attrs.length && !panelId && named('内容管理') && node.getAttribute('aria-expanded')==='false'){
+        const id=node.getAttribute('aria-controls')||'';
+        if(!/^[A-Za-z_][A-Za-z0-9_:.-]{0,79}$/.test(id))return '';
+        const panel=doc.getElementById(id);
+        if(panel && nav.contains(panel) && !panel.contains(node) &&
+                doc.querySelectorAll('[id="'+id+'"]').length===1)return 'expand';
+    }
+    return '';
+}"""
+
+
 async def mount_post_sidebar(page,route,click,probe):
-    """A direct route may leave only the shell mounted. Activate its exact native list link once."""
+    """Mount a native work list from a trusted sidebar before resolving the exact work."""
     def still_on_list():
-        return (route in _NATIVE_POST_LISTS and page.url.rstrip("/")==route
-                and not (probe.verified or probe.post_responses or probe.hard_error or probe.overflow))
+        return (on_post_list(page.url,route) and
+                not (probe.verified or probe.post_responses or probe.hard_error or probe.overflow))
     if not still_on_list() or len(page.frames)>12:
         return "unavailable"
     work_rows=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.video-item,.post-card,"
                "tr[data-object-id],tr[data-row-key],[role=row][data-object-id]):visible")
-    path=urlsplit(route).path
-    hrefs=",".join('[href="'+href+'"]' for href in (path,path+"/",route,route+"/"))
-    selector=':is(nav,aside,[role=navigation],[class*="sidebar"],.weui-desktop-menu) a:is('+hrefs+'):visible'
-    safe="""(a,route)=>{
-        const target=a.getAttribute('target') ?? a.ownerDocument.querySelector('base[target]')?.target;
-        return (a.href===route || a.href===route+'/') && (!target || target==='_self') &&
-            !a.hasAttribute('download') && !a.closest('form,[hidden],[aria-hidden=true],[aria-disabled=true],[contenteditable=true]');
-    }"""
-    match=None
+    selector=f':is({_SIDEBAR}) :is({_MENU_CONTROL}):visible'
+    args={"route":route,"label":_NATIVE_POST_LISTS[route],"sidebar":_SIDEBAR,"panelId":""}
+    owner=None
     try:
-        for frame in page.frames:
-            if not await _trusted_frame(page,frame):
-                continue
-            if await frame.locator(work_rows).count():
-                return "rows_visible"
-            links=frame.locator(selector)
-            count=await links.count()
-            if count>8:
-                return "ambiguous"
-            for index in range(count):
-                candidate=links.nth(index)
-                if not await candidate.evaluate(safe,route):
+        for attempt in range(2):
+            leaves=[]
+            parents=[]
+            for frame in page.frames:
+                if not await _trusted_frame(page,frame):
                     continue
-                if match is not None:
+                if await frame.locator(work_rows).count():
+                    return "rows_visible"
+                if owner is not None and frame!=owner:
+                    continue
+                items=frame.locator(selector)
+                # Perform the classification in one frame evaluation. Keep the candidate
+                # index only long enough to resolve and recheck the same DOM element.
+                hits=await items.evaluate_all("""(nodes,args)=>{
+                    if(nodes.length>100)return null;
+                    const kind="""+_MENU_KIND+""";
+                    return nodes.map((n,i)=>[i,kind(n,args)]).filter(x=>x[1]);
+                }""",args)
+                if hits is None:
                     return "ambiguous"
-                match=frame,candidate
-        if match is None:
-            return "no_link"
-        frame,candidate=match
-        if (not await _trusted_frame(page,frame) or not await candidate.is_visible()
-                or not await candidate.evaluate(safe,route) or not still_on_list()):
-            return "changed"
-        await click(candidate,page=page,timeout=2500)
-        return "opened"
+                for index,kind in hits:
+                    (parents if kind=="expand" else leaves).append((frame,items.nth(index),kind))
+            matches=leaves or parents
+            if not matches:
+                return "no_link" if attempt==0 else "no_menu_item"
+            if len(matches)!=1:
+                return "ambiguous"
+            frame,item,kind=matches[0]
+            if (not await _trusted_frame(page,frame) or not await item.is_visible()
+                    or await item.evaluate(_MENU_KIND,args)!=kind or not still_on_list()):
+                return "changed"
+            if kind!="expand":
+                await click(item,page=page,timeout=2500)
+                return "opened"
+            panel_id=await item.evaluate("(n,arg)=>("+_MENU_KIND+")(n,arg)==='expand'?n.getAttribute('aria-controls'):null",args)
+            if not panel_id or not still_on_list():
+                return "changed"
+            await click(item,page=page,timeout=2500)
+            owner=frame
+            args=dict(args,panelId=panel_id)
+            await frame.locator('[id="'+panel_id+'"]').wait_for(state="visible",timeout=1200)
     except Exception:
         return "unavailable"
+    return "no_menu_item"
 
 
 POST_SIDEBAR_EDITS=((
@@ -934,8 +1008,21 @@ POST_SIDEBAR_EDITS=((
 ),)
 
 
+# Keep the previous native fetcher recognizable when upgrading an installed checkout.
+POST_MENU_EDITS=(
+    ("import advance_post_rows, mount_post_sidebar, open_scoped_entry",
+     "import advance_post_rows, mount_post_sidebar, on_post_list, open_scoped_entry"),
+    ('if not capture.verified and page.url.rstrip("/")==route:',
+     'if not capture.verified and on_post_list(page.url,route):'),
+    ('if (page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/") or capture.overflow',
+     'if (not on_post_list(page.url,route,allow_query=True) or capture.overflow'),
+    ('page.url.split("?",1)[0].rstrip("/")!=route.rstrip("/")):',
+     'not on_post_list(page.url,route,allow_query=True)):'),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

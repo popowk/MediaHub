@@ -344,18 +344,47 @@ function douyinReadHint(info){
  const detail=info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }
+$("interaction-all-comments").onclick=()=>{
+ $("comment-platform").value="douyin";
+ $("comment-account").value="";
+ $("comment-state").value="";
+ $("comment-search").value="";
+ commentOffset=0;
+ document.querySelector('[data-tab="comments-view"]').click();
+};
+function renderInteractionWorks(data,platform,account,category,state){
+ const panel=$("interaction-works"),box=$("interaction-work-rows");
+ panel.hidden=true;box.replaceChildren();
+ if(data.offset||!["","douyin"].includes(platform)||!["","mentions"].includes(category))return;
+ const source=data.douyin_comments;
+ if(!source)return;
+ if(source.available===false){
+  box.textContent="作品评论暂时读取失败，请到评论管理查看。";
+  panel.hidden=false;return;
+ }
+ for(const c of source.rows||[]){
+  if(!c.item_id||!c.comment_id||!c.account_id||!c.stamp||(account&&String(c.account_id)!==account)||(state&&state!==c.status))continue;
+  if((data.rows||[]).some(e=>e.platform==="douyin"&&e.account_id===c.account_id&&e.note_id===c.item_id&&e.comment_id===c.comment_id))continue;
+  const row=el("p","");
+  row.append(el("strong",(c.actor||"未知评论人")+"  "),document.createTextNode(c.body||"非文本评论"),
+   el("div",[c.account_name,c.title,commentTime(c.stamp),commentHandling[c.status]].filter(Boolean).join(" · "),"muted"));
+  box.append(row);
+ }
+ panel.hidden=!box.childElementCount;
+}
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
  const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value,state=$("interaction-state").value;
  try{
-  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset),include_work_comments:"0"}));
+  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset),include_work_comments:"1"}));
   if(rev!==interactionRevision)return;
   const select=$("interaction-account");
   const choices=(data.accounts||[]).filter(a=>!platform||a.platform===platform)
     .map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions(select,[["全部账号",""],...choices]);
   if(account&&select.value!==account){dyPanelSection.hidden=true;interactionOffset=0;interactionRevision++;return;}
+  renderInteractionWorks(data,platform,account,category,state);
   const previews=data.enabled&&Array.isArray(data.douyin_previews)?data.douyin_previews:[];
   renderDyPanels(data.enabled&&data.douyin_panels,previews);
   const sources=$("interaction-sources");
@@ -429,11 +458,11 @@ async function interactionLoad(){
   }
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){if(rev===interactionRevision){dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
+ }catch(e){if(rev===interactionRevision){$("interaction-works").hidden=true;dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
-$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+$("interaction-platform").onchange=()=>{$("interaction-works").hidden=true;$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{$("interaction-works").hidden=true;interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;

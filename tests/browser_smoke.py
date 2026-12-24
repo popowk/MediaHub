@@ -1099,7 +1099,7 @@ def main():
                 expect(page.locator("#comment-refresh")).to_be_visible()
                 page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
                     "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"},{"id":6,"platform":"douyin","name":"抖音测试账号"}],
-                    "douyin_comments":{"available":True,"enabled":True,"rows":[{"body":"重复评论预览，不应出现"}]},
+                    "douyin_comments":{"available":True,"enabled":True,"rows":[{"body":"重复评论预览，不应出现"},{"body":"作品评论示例","stamp":1760000001,"account_id":6,"account_name":"抖音测试账号","item_id":"work","comment_id":"confirmed","status":"handled"}]},
                     "source_status":[{"platform":"douyin","state":"count_only"},{"platform":"xhs","state":"list_seen"}],
                     "unread_snapshots":[{"platform":"douyin","account_id":6,"account_name":"抖音测试账号","category":"unreadCount","count":4,"stamp":1760000000}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
@@ -1114,6 +1114,9 @@ def main():
                 expect(page.locator("#interaction-auto")).to_be_checked()
                 expect(page.get_by_role("region",name="抖音作品评论",include_hidden=True)).to_have_count(0)
                 expect(page.locator("#view-interaction-view")).not_to_contain_text("重复评论预览")
+                expect(page.locator("#interaction-work-rows")).to_contain_text("作品评论示例")
+                expect(page.locator("#interaction-work-rows")).to_contain_text("已处理")
+                expect(page.locator("#interaction-rows")).not_to_contain_text("作品评论示例")
                 expect(page.locator("#interaction-sources")).not_to_be_visible()
                 page.locator("#view-interaction-view summary").filter(has_text="接收状态").click()
                 expect(page.locator("#interaction-sources")).to_contain_text("仅有未读计数，尚无通知明细")
