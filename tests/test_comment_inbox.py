@@ -572,6 +572,17 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(send.call_count,2)
             self.assertTrue(any("另一条评论" in c.args[1] for c in send.call_args_list))
 
+    def test_repeated_empty_reply_only_delays_that_work(self):
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',0,1,'partial')")
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":False,"partial":True,
+                    "added":0,"error":"douyin_api_comments:risk_empty_body"}):
+            self.assertEqual(self.inbox.sync(self.wb,1),{"state":"partial","next_due":17200})
+        with closing(self.inbox.connect()) as db:
+            self.assertEqual(db.execute("SELECT seen_count,state FROM comment_inbox_scan").fetchone(),(1,"partial"))
+            self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],10900)
+
     def test_partial_keeps_previous_scan_and_only_wakes_on_inserts(self):
         self.wb.comment_notify_wake=threading.Event()
         with closing(self.inbox.connect()) as db,db:

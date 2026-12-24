@@ -235,6 +235,16 @@ def main():
                 page.locator('#report-periods [data-period="total"]').click()
                 expect(page.locator("#cards .number").first).to_have_text("315")
                 page.locator("#tab-ai").click()
+                expect(page.locator("#tab-ai")).to_have_text("报告")
+                expect(page.locator("#local-output h2")).to_be_visible(timeout=15000)
+                expect(page.locator("#local-output")).to_contain_text("统计周期")
+                with page.expect_response(lambda r:"/api/local-report?" in r.url and "save=1" in r.url) as stored:
+                    page.locator("#local-save").click()
+                local_id=stored.value.json()["id"]
+                expect(page.locator("#history")).to_contain_text("本地自动报告")
+                printable=page.request.get(page.evaluate("location.origin")+"/api/history/"+local_id+"/print")
+                assert printable.ok and printable.body().count(b"<button")==1
+                page.locator("#optional-analysis summary").first.click()
                 expect(page.locator("#ai-pane")).to_be_visible()
                 expect(page.locator("#overview-pane")).not_to_be_visible()
                 expect(page.locator("#ai-manual-copy")).to_be_enabled()

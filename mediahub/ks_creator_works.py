@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
@@ -122,27 +123,70 @@ def _historical_cover_ids(nodes, existing):
     return matches
 
 
-def _scheduled(row):
+_RESERVATION_NODES = ("scheduleInfo","schedule_info","scheduledPublishInfo","scheduled_publish_info",
+                      "timingPublishInfo","timing_publish_info","reservePublishInfo","reserve_publish_info")
+_PUBLISH_STATES = ("publishStatus","publish_status","publishState","publish_state","status",
+                   "publishStatusText","publish_status_text","publishStatusDesc","publish_status_desc",
+                   "statusText","status_text")
+_RESERVATION_TIMES = ("scheduledPublishTime","schedulePublishTime","scheduled_publish_time","schedule_publish_time",
+                      "scheduledTime","scheduled_time","timingPublishTime","timing_publish_time",
+                      "reservePublishTime","reserve_publish_time","scheduledAt","scheduled_at","publishTime","publish_time")
+
+
+def _reservation_evidence(source):
+    details=[node[key] for node in source for key in ("publishInfo","publish_info") if isinstance(node.get(key),dict)]
+    reservation=[node[key] for node in source+details for key in _RESERVATION_NODES if isinstance(node.get(key),dict)]
+    # Metadata can veto a conflicting author but cannot establish ownership of a new work.
+    authors=set()
+    for node in details+reservation:
+        role,owners=_row_identity(node)
+        if role=="author":
+            authors.update(owners)
+    return _reservation_state(source+details+reservation,bool(reservation)),authors
+
+
+def _reservation_state(nodes,has_reservation):
+    """Classify explicit creator fields; all other return values are diagnostic categories."""
+    states={value.strip().lower() for node in nodes for key in _PUBLISH_STATES
+            if isinstance(value:=node.get(key),str)}
     # An early release may retain its original reservation timestamp.
-    nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
-    if any(str(node.get(k,"")).strip().lower() in ("published","已发布","发布成功")
-           for node in nodes for k in ("publishStatus","publish_status","publishState","publish_state","status")):
-        return False
-    # Do not infer scheduling from a missing ID or a numeric status code.
-    for node in (row,*(row.get(k) for k in _PHOTO_NODES)):
-        if not isinstance(node,dict):
-            continue
-        if any(str(node.get(k,"")).strip().lower() in ("scheduled","pending_publish","定时发布中","预约中","待定时发布")
-               for k in ("publishStatus","publish_status","publishState","publish_state","status")):
-            return True
-        for key in ("scheduledPublishTime","schedulePublishTime","scheduled_publish_time",
-                    "scheduledTime","timingPublishTime","publishTime","publish_time"):
-            stamp=str(node.get(key,""))
+    if states & {"published","publish_success","已发布","发布成功"}:
+        return "published"
+    if states & {"scheduled","pending_publish","scheduled_publish","定时发布中","预约中","待定时发布",
+                 "预约待发布","已预约发布","定时待发布"}:
+        return "scheduled"
+    has_time=False
+    now=time.time()
+    for node in nodes:
+        for key in _RESERVATION_TIMES:
+            if key not in node:
+                continue
+            has_time=True
+            value=node[key]
+            if type(value) not in (str,int):
+                continue
+            stamp=str(value)
             if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",stamp):
                 seconds=int(stamp)//(1000 if len(stamp)==13 else 1)
-                if time.time()+60 < seconds < time.time()+366*86400:
-                    return True
-    return False
+            elif key not in ("publishTime","publish_time") and 19<=len(stamp)<=40:
+                try:
+                    parsed=datetime.fromisoformat(stamp.replace("Z","+00:00"))
+                    if parsed.tzinfo is None:
+                        continue
+                    seconds=parsed.timestamp()
+                except (ValueError,OverflowError,OSError):
+                    continue
+            else:
+                continue
+            if now+60 < seconds < now+366*86400:
+                return "scheduled"
+    if has_time:
+        return "unconfirmed_time"
+    if any(key in node for node in nodes for key in _PUBLISH_STATES):
+        return "unconfirmed_status"
+    if any(key in node for node in nodes for key in ("isScheduled","is_scheduled","isScheduledPublish","is_scheduled_publish")):
+        return "unconfirmed_flag"
+    return "unconfirmed_schedule_info" if has_reservation else "no_marker"
 
 
 def _work(row,existing=()):
@@ -570,6 +614,7 @@ class ManagerFeed:
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
         self.missing_id=0
+        self.missing_schedule_signals={}
         self.row_error=""
         if self.error or self.pending:
             return []
@@ -589,18 +634,22 @@ class ManagerFeed:
                 if not isinstance(row,dict):
                     continue
                 role,owners=_row_identity(row)
-                if role=="author" and self.conflicts(owners):
+                nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+                reservation,meta_authors=_reservation_evidence(nodes)
+                if (role=="author" and self.conflicts(owners)) or self.conflicts(meta_authors):
                     self.row_mismatch=True
                     self.row_error="ks_manager_owner_row"
                     continue
-                if _scheduled(row):
+                if meta_authors and not self.match(meta_authors):
+                    self.unlinked=True
+                    continue
+                if reservation=="scheduled":
                     if not self.match(owners) and (role=="author" or not (self.session_bound or self.verified)):
                         self.unlinked=True
                     self.scheduled+=1
                     continue
                 work=_work(row,self.existing)
                 if not work:
-                    nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
                     if len(nodes)>1 or any(k in row for k in _PHOTO_KEYS+("photoStats","photoCaption","playCount","photoViewCount")):
                         # Never make a work from an ID alone. Keep the row in
                         # all ownership/link checks, then measure missing data
@@ -611,7 +660,7 @@ class ManagerFeed:
                         normalized={links.get(key,key) for key in ids}
                         bare=bool(ids) and all(set(node).issubset(_PHOTO_KEYS+_PHOTO_NODES+_USER_KEYS+_AUTHOR_KEYS+
                             ("id","user","userInfo","author","authorInfo","owner")) for node in nodes)
-                        sparse.append((normalized,bare))
+                        sparse.append((normalized,bare,reservation))
                         if role=="author" and not self.match(owners):
                             self.unlinked=True
                     continue
@@ -644,11 +693,14 @@ class ManagerFeed:
                 for key,value in work.items():
                     saved.setdefault(key,value)
         if sparse:
-            self.sparse_ids=set().union(*(ids for ids,_ in sparse))
-            omitted=[(ids,bare) for ids,bare in sparse if ids.isdisjoint(out)]
+            self.sparse_ids=set().union(*(ids for ids,_,_ in sparse))
+            omitted=[entry for entry in sparse if entry[0].isdisjoint(out)]
             self.incomplete=len(omitted)
-            self.missing_id=sum(not ids for ids,_ in omitted)
-            self.id_only=sum(bare for _,bare in omitted)
+            self.missing_id=sum(not ids for ids,_,_ in omitted)
+            self.id_only=sum(bare for _,bare,_ in omitted)
+            for ids,_,signal in omitted:
+                if not ids:
+                    self.missing_schedule_signals[signal]=self.missing_schedule_signals.get(signal,0)+1
             if self.incomplete and (not self.session_bound or (len(self.existing) if page_only else len(direct))<2):
                 self.row_mismatch=True
                 self.row_error=self.row_error or "ks_manager_rows"
@@ -936,10 +988,10 @@ async def read_creator_works(mgr,identity,uid):
                 return [],"ks_manager_rows"
             logging.getLogger(__name__).warning(
                 "KS creator partial: pages=%d verified=%d omitted_rows=%d missing_id=%d missing_fields=%d "
-                "id_only=%d other_fields=%d parsed_outside_history=%d",
+                "id_only=%d other_fields=%d parsed_outside_history=%d missing_id_markers=%s",
                 page_number,len(works),feed.incomplete,feed.missing_id,feed.incomplete-feed.missing_id,
                 feed.id_only,feed.incomplete-feed.missing_id-feed.id_only,
-                sum(w["item_id"] not in feed.existing for w in works))
+                sum(w["item_id"] not in feed.existing for w in works),feed.missing_schedule_signals)
         return works,""
     except Exception:
         return [],feed.error or "ks_manager_route"

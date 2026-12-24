@@ -452,6 +452,19 @@ async def mediahub_douyin_notification_read(account_id: int, request: Request):
 '''
 
 
+REPORT_HANDLER='''@router.post("/api/mediahub/report-read")
+async def mediahub_report_read(account_id: int, request: Request):
+    from mediahub.xhs_auto_notifications import token_matches, TOKEN_HEADER
+    if not token_matches(request.headers.get(TOKEN_HEADER)):
+        raise HTTPException(403, "MediaHub bridge only")
+    from mediahub.report_insights import read_creator
+    return await read_creator(account_id,await request.json(),app_runtime,get_session,
+                              DouyinAccount,login_sessions_service,OperationKind.READ_LIGHT)
+
+
+'''
+
+
 def pacing_delay(decision,now=None):
     """Only a known ordinary pacing decision has a short retry time.
     The pinned upstream uses naive UTC; never reinterpret it in local time.
@@ -583,6 +596,7 @@ def transform(raw):
     return transform_staged(raw,SHA,(
         ((FASTAPI_IMPORT,FASTAPI_IMPORT+", Request"),(ANCHOR,HANDLER+ANCHOR)),
         ((ANCHOR,DOUYIN_HANDLER+ANCHOR),),
+        ((ANCHOR,REPORT_HANDLER+ANCHOR),),
     ),PATH)
 
 

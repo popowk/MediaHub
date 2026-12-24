@@ -392,6 +392,8 @@ class CommentCapture:
         self._index_invalid=False
         self.post_responses=0
         self.post_scrolls=0
+        self.post_sidebar_status="not_attempted"
+        self.post_sidebar_opens=0
         self.post_row_peak=0
         self.rows={}
         self.seen=0
@@ -633,6 +635,7 @@ class CommentCapture:
                 "management_rescans":self.management_rescans,"option_peak":self.option_peak,
                 "post_responses":self.post_responses,"post_peak":self.post_row_peak,"post_scrolls":self.post_scrolls,
                 "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
+                "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
 
 EDITS=(( "    collected: Dict[str, dict] = {}\n    error = \"\"\n    api_seen: list = []\n    comment_resp_seen = 0\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n\n    async def on_response(resp):\n        nonlocal comment_resp_seen\n        url = resp.url\n        _record_api_seen(api_seen, url, resp.status)\n        if COMMENT_API not in url and FINDER_COMMENT_API not in url:\n            return\n        comment_resp_seen += 1\n        try:\n            data = await resp.json()\n        except Exception:\n            return\n        for c in _dig_comments(data):\n            if not isinstance(c, dict):\n                continue\n            row_oid = str(_rf(c, \"objectId\", \"exportId\", default=\"\") or \"\")\n            if row_oid and object_id and row_oid != str(object_id):\n                continue\n            cid = str(_rf(c, \"commentId\", \"comment_id\", \"id\", default=\"\") or \"\")\n            if cid:\n                collected[cid] = c\n\n    page.on(\"response\", on_response)\n    try:\n        candidate_urls = (\n            f\"{COMMENT_MGMT_URL}?objectId={object_id}\",\n            f\"{POST_LIST_URL}?objectId={object_id}\",\n        )\n        for nav_url in candidate_urls:\n            await page.goto(nav_url, wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if not collected:\n                await _click_in_frames(page, _OPEN_COMMENT_DRAWER_SEL, timeout=2500)\n                await human_wait(page, settle_ms)\n            stagnant = 0\n            for _ in range(max_scrolls):\n                before = len(collected)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                if len(collected) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if collected:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {e!r}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not collected and not error and comment_resp_seen == 0:\n        error = \"未拦截到评论响应(若需采集公开作品评论及全量二级回复，请连接桌面微信 Finder CDP 协议通道)\"\n        _log.debug(\"视频号评论未命中 object_id=%s api_seen(%d)=%s\", object_id, len(api_seen), api_seen[:40])\n    new = [c for cid, c in collected.items() if cid not in known_cids]\n    return new, error", "    from mediahub.channels_comment_patch import CommentCapture\n    from urllib.parse import urlencode\n    capture = CommentCapture(object_id)\n    error = \"\"\n    target_closed = False\n    page = await mgr.new_page(identity, block_media)\n    pending = set()\n\n    async def read_response(resp):\n        try:\n            payload = await resp.json() if resp.status == 200 else None\n        except Exception:\n            payload = None\n        try:\n            body = resp.request.post_data\n        except Exception:\n            body = None\n        capture.ingest(resp.url, resp.status, body, payload)\n\n    def on_response(resp):\n        if not capture.matches(resp.url):\n            return\n        if len(pending) >= 32:\n            capture.overflow = True\n            return\n        task = asyncio.create_task(read_response(resp))\n        pending.add(task)\n        task.add_done_callback(pending.discard)\n\n    async def drain():\n        if pending:\n            done, waiting = await asyncio.wait(tuple(pending), timeout=3)\n            for task in done:\n                with suppress(Exception):\n                    task.result()\n            for task in waiting:\n                task.cancel()\n            if waiting:\n                capture.overflow = True\n                await asyncio.gather(*waiting, return_exceptions=True)\n\n    page.on(\"response\", on_response)\n    try:\n        # Open only known native views. A query parameter alone does not prove\n        # the UI honored the selected work; each response must prove scope.\n        query = urlencode({\"objectId\": str(object_id)})\n        for route in (COMMENT_MGMT_URL, *POST_LIST_URLS):\n            await page.goto(f\"{route}?{query}\", wait_until=\"domcontentloaded\", timeout=30000)\n            await human_wait(page, settle_ms)\n            await drain()\n            if _is_login_url(page.url):\n                error = \"logged_out:视频号登录态已失效,请重新登录\"\n                break\n            if capture.hard_error:\n                break\n            # Do not click an unscoped first comment button on a list of works.\n            # Keep navigation read-only until the correct work is established.\n            if route != COMMENT_MGMT_URL and not capture.verified:\n                continue\n            stagnant = 0\n            for _ in range(min(max_scrolls, 6)):\n                before = len(capture.rows)\n                await _scroll_all_frames(page, 3000)\n                await human_wait(page, settle_ms)\n                await drain()\n                if capture.hard_error:\n                    break\n                if len(capture.rows) == before:\n                    stagnant += 1\n                    if stagnant >= 2:\n                        break\n                else:\n                    stagnant = 0\n            if capture.verified or capture.hard_error:\n                break\n    except Exception as e:\n        error = f\"打开评论页失败: {type(e).__name__}\"\n        target_closed = _is_target_closed_error(e)\n    finally:\n        with suppress(Exception):\n            page.remove_listener(\"response\", on_response)\n        await drain()\n        await _close_channels_page(mgr, identity, page)\n        if target_closed:\n            closer = getattr(mgr, \"close_context\", None)\n            if callable(closer):\n                with suppress(Exception):\n                    await closer(identity.key)\n\n    if not error:\n        error = capture.error()\n    _log.info(\"视频号评论读取诊断 %s\", capture.summary())\n    new = [c for cid, c in capture.rows.items() if cid not in known_cids]\n    return new, error" ),)
@@ -852,8 +855,87 @@ POST_PROGRESS_EDITS=(
 )
 
 
+_NATIVE_POST_LISTS = {
+    "https://channels.weixin.qq.com/platform/post/list",
+    "https://channels.weixin.qq.com/platform/post/finderNewLifePostList",
+}
+
+
+async def mount_post_sidebar(page,route,click,probe):
+    """A direct route may leave only the shell mounted. Activate its exact native list link once."""
+    def still_on_list():
+        return (route in _NATIVE_POST_LISTS and page.url.rstrip("/")==route
+                and not (probe.verified or probe.post_responses or probe.hard_error or probe.overflow))
+    if not still_on_list() or len(page.frames)>12:
+        return "unavailable"
+    work_rows=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.video-item,.post-card,"
+               "tr[data-object-id],tr[data-row-key],[role=row][data-object-id]):visible")
+    path=urlsplit(route).path
+    hrefs=",".join('[href="'+href+'"]' for href in (path,path+"/",route,route+"/"))
+    selector=':is(nav,aside,[role=navigation],[class*="sidebar"],.weui-desktop-menu) a:is('+hrefs+'):visible'
+    safe="""(a,route)=>{
+        const target=a.getAttribute('target') ?? a.ownerDocument.querySelector('base[target]')?.target;
+        return (a.href===route || a.href===route+'/') && (!target || target==='_self') &&
+            !a.hasAttribute('download') && !a.closest('form,[hidden],[aria-hidden=true],[aria-disabled=true],[contenteditable=true]');
+    }"""
+    match=None
+    try:
+        for frame in page.frames:
+            if not await _trusted_frame(page,frame):
+                continue
+            if await frame.locator(work_rows).count():
+                return "rows_visible"
+            links=frame.locator(selector)
+            count=await links.count()
+            if count>8:
+                return "ambiguous"
+            for index in range(count):
+                candidate=links.nth(index)
+                if not await candidate.evaluate(safe,route):
+                    continue
+                if match is not None:
+                    return "ambiguous"
+                match=frame,candidate
+        if match is None:
+            return "no_link"
+        frame,candidate=match
+        if (not await _trusted_frame(page,frame) or not await candidate.is_visible()
+                or not await candidate.evaluate(safe,route) or not still_on_list()):
+            return "changed"
+        await click(candidate,page=page,timeout=2500)
+        return "opened"
+    except Exception:
+        return "unavailable"
+
+
+POST_SIDEBAR_EDITS=((
+    """                from mediahub.channels_comment_patch import advance_post_rows, open_scoped_entry
+                for step in range(min(max_scrolls,6)):""",
+    """                from mediahub.channels_comment_patch import advance_post_rows, mount_post_sidebar, open_scoped_entry
+                if not capture.post_responses:
+                    capture.post_sidebar_status=await mount_post_sidebar(
+                        page,route,DEFAULT_HUMAN_ENGINE.click_locator,capture)
+                    if capture.post_sidebar_status=="opened":
+                        capture.post_sidebar_opens+=1
+                        await human_wait(page,settle_ms)
+                        await drain()
+                        if _is_login_url(page.url):
+                            error="logged_out:视频号登录态已失效,请重新登录"
+                            break
+                        if capture.hard_error or capture.overflow:
+                            break
+                        if not capture.verified and page.url.rstrip("/")==route:
+                            capture.record_entry(await open_scoped_entry(
+                                page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))
+                            if capture.entry_status=="opened":
+                                await human_wait(page,settle_ms)
+                                await drain()
+                for step in range(min(max_scrolls,6)):""",
+),)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

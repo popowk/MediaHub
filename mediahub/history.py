@@ -160,6 +160,8 @@ class History:
 
 
 def markdown_bytes(record):
+    if record["model"]=="本地自动报告":
+        return (record["markdown"].rstrip()+"\n").encode("utf-8")
     return ("# AI 运营报告\n\n"
             + "模型：" + record["model"] + "\n\n"
             + "区间（UTC）：" + record["start"] + " — " + record["end"] + "\n\n"

@@ -1349,6 +1349,30 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     detail=log_error(workbench.logger,exc,"AI","手动报告",stage="本地数据")
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
+            if parts.path == "/api/local-report":
+                from .local_report import MODEL,generate as local_generate
+                from .report_collection import request_missing
+                from .report_insights import request_insights
+                query=parse_qs(parts.query)
+                query.pop("calendar",None)
+                query.pop("weeks",None)
+                try:
+                    report=workbench.report(query)
+                    collection={}
+                    if query.get("collect")==["1"]:
+                        collection=request_missing(workbench,report)
+                        request_insights(workbench,report)
+                    markdown=local_generate(report,workbench)
+                    result={"markdown":markdown,"collection":collection}
+                    if query.get("save")==["1"]:
+                        result["id"]=workbench.history.save(report,MODEL,markdown)["id"]
+                    self.response(result)
+                except (ValueError,KeyError,TypeError):
+                    self.response({"error":"请检查报告日期和账号范围"},400)
+                except Exception:
+                    workbench.logger.exception("Local report generation failed")
+                    self.response({"error":"本地报告暂时无法生成，请检查同步状态"},500)
+                return
             if parts.path != "/api/ai-report":
                 self.response({"error": "not found"}, 404)
                 return

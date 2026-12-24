@@ -112,6 +112,15 @@ def docx_bytes(record):
     normal.paragraph_format.space_after=Pt(6)
     for name in ("Heading 1","Heading 2"):
         doc.styles[name].font.color.rgb=RGBColor.from_string("24476A")
+    if record["model"]=="本地自动报告":
+        for level,line in report_lines(record):
+            if level:
+                doc.add_heading(clean(line),level-1)
+            else:
+                doc.add_paragraph(clean(line))
+        out=BytesIO()
+        doc.save(out)
+        return out.getvalue()
     doc.add_heading("AI 运营报告",0)
     for k,v in (("模型",record["model"]),("区间（UTC）",record["start"]+" — "+record["end"]),
                 ("生成时间",record["created_at"])):
@@ -147,9 +156,26 @@ def docx_bytes(record):
     return out.getvalue()
 
 
+def report_lines(record):
+    for line in record["markdown"].splitlines():
+        match=re.match(r"^(#{1,4}) (.+)$",line)
+        if line.strip():
+            yield (len(match[1]),match[2]) if match else (0,line)
+
+
 def printable_html(record):
     def esc(v):
         return escape(str(v))
+    if record["model"]=="本地自动报告":
+        body=["<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>运营报告</title>",
+              "<style>body{max-width:820px;margin:2em auto;font:15px/1.8 system-ui;color:#17243a;overflow-wrap:anywhere}"
+              "h1,h2,h3,h4{color:#24476a;break-after:avoid}h4{margin-bottom:0}p{margin-top:.4em}"
+              "@media print{button{display:none}body{margin:0}}</style>",
+              '<button onclick="window.print()">打印 / 保存 PDF</button>']
+        for level,line in report_lines(record):
+            tag="h"+str(level) if level else "p"
+            body.append(f"<{tag}>{esc(line)}</{tag}>")
+        return "".join(body).encode("utf-8")+b"</html>"
     parts=["<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>MediaHub AI 运营报告</title>",
            "<style>body{font:14px/1.7 system-ui,sans-serif;max-width:940px;margin:24px auto;padding:20px;color:#17243a}"
            "h1,h2{color:#24476a}h2{margin-top:24px;font-size:18px}table{border-collapse:collapse;width:100%;margin:10px 0;font-size:12px}"

@@ -9,7 +9,7 @@ import uuid
 
 from .metrics import PLATFORMS
 from .report import build_comparison, build_report, compare_reports
-from .ai import generate
+from .local_report import generate, MODEL
 from . import catalog
 from .followers import follower_report
 from .notifications import report_summary
@@ -136,7 +136,6 @@ class Schedules:
                 state="failed"
                 detail=""
                 try:
-                    model=workbench.settings.get()
                     if plan["frequency"]=="monthly" and plan["compare"]=="previous":
                         report=build_report(workbench.store,start,end,plan["platform"],plan["account"])
                         previous_start=(start-timedelta(days=1)).replace(day=1)
@@ -156,8 +155,21 @@ class Schedules:
                             directory={}
                         report["followers"]=follower_report(workbench.source,start,end,directory,
                                                             plan["platform"],plan["account"],now=now)
-                    markdown=generate(report,model)
-                    saved=workbench.history.save(report,model.model,markdown)
+                    if hasattr(workbench,"account_sync"):
+                        from .report_collection import request_missing
+                        from .report_insights import request_insights
+                        request_missing(workbench,report)
+                        worker=request_insights(workbench,report)
+                        # Only the scheduler waits. The workbench remains responsive.
+                        for _ in range(75):
+                            if not ((worker and worker.is_alive()) or getattr(workbench,"_report_collection",{}).get("running")):
+                                break
+                            if workbench.stop_event.wait(1):
+                                raise RuntimeError("report collection stopped")
+                        # generate() reads the refreshed publication rows, responses
+                        # and matched creator overview after the bounded wait.
+                    markdown=generate(report,workbench)
+                    saved=workbench.history.save(report,MODEL,markdown)
                     report_id=saved["id"]
                     state="completed"
                     detail="报告已保存"

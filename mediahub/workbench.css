@@ -167,3 +167,13 @@ body.native-mode #sync{display:none}
 @media(max-width:560px){#platform-chart .chart-coverage{grid-column:1/-1;margin-top:0}}
 
 @media(min-width:760px){#platform-chart .chart-row{grid-template-columns:76px minmax(0,1fr) 172px}}
+
+#local-output{max-width:860px;margin:20px auto;padding:0 clamp(0px,2vw,26px);overflow-wrap:anywhere}
+#local-output h2{font-size:23px;line-height:1.45;margin:0 0 8px}
+#local-output h3{border-top:1px solid #b6c6d6;padding-top:24px;margin-top:32px}
+#local-output h4{font-size:16px;margin:22px 0 8px;border-left:3px solid #3686ba;padding-left:10px}
+#local-output h5{font-size:15px;margin:18px 0 4px}
+#local-output p{font-size:14px;line-height:1.9;margin:6px 0 10px}
+#local-output h2+p,#local-output p:last-child{font-size:13px;opacity:.78}
+#optional-analysis>summary{cursor:pointer}
+.local-report-panel .section-title{flex-wrap:wrap;gap:10px}

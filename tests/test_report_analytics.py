@@ -1,0 +1,90 @@
+import unittest
+
+from mediahub.report_analytics import detail, home
+
+
+class DouyinVisibleAnalyticsTests(unittest.TestCase):
+    def test_home_binds_dates_and_keeps_metric_units_separate(self):
+        text = """数据周期：2026.12.01 — 12.07
+播放量
+1,281
+较前7日
+−26
+主页访问次数：80
+主页访客数：60
+新增粉丝数：12
+净增粉丝：-3
+总粉丝数：888
+点赞量：0
+评论数：9
+分享量：7
+收藏数：3"""
+        self.assertEqual(home(text, "2026-12-01", "2026-12-07"), {
+            "plays": 1281, "plays_change": -26, "visits": 80, "followers": 12,
+            "net_followers": -3, "likes": 0, "comments": 9, "shares": 7, "favorites": 3,
+        })
+        self.assertEqual(home(text, "2026-12-02", "2026-12-07"), {})
+
+    def test_home_requires_one_unambiguous_explicit_period(self):
+        for period in ("近7天", "12.01-12.07", "对比周期\n2026-12-01 至 2026-12-07",
+                       "标题中提到 2026-12-01 至 2026-12-07",
+                       "2026-12-01 至 2026-12-07\n2026-11-01 至 2026-11-07",
+                       "2026-12-01 至 2026-12-32"):
+            with self.subTest(period=period):
+                self.assertEqual(home(period + "\n播放量 100", "2026-12-01", "2026-12-07"), {})
+        split = "日期：2026年12月1日\n至\n2026年12月7日\n播放量：9"
+        self.assertEqual(home(split, "2026-12-01", "2026-12-07"), {"plays": 9})
+        self.assertEqual(home(split, "2026-12-07", "2026-12-01"), {})
+        self.assertEqual(home(split, "20261201", "2026-12-07"), {})
+
+    def test_home_does_not_promote_percent_or_other_metric_change_to_plays(self):
+        period = "2026-12-01~2026-12-07\n"
+        for body in ("播放量 70\n较前7日 +20%", "播放量 70\n点赞量 9\n较前7日 +8",
+                     "播放量 70\n播放量较前7日 88"):
+            with self.subTest(body=body):
+                self.assertNotIn("plays_change", home(period + body, "2026-12-01", "2026-12-07"))
+        self.assertEqual(home(period + "播放量较前7日增减：+180", "2026-12-01", "2026-12-07"),
+                         {"plays_change": 180})
+
+    def test_work_metrics_respect_units_and_explicit_evidence(self):
+        text = """播放次数：1002
+视频完播率 45.25%
+2秒跳出率
+8.7％
+平均观看时长
+1分02.5秒
+DOU+带来的播放次数：17
+是否共创作品：是
+主页访问量：7
+涨粉量：2"""
+        self.assertEqual(detail(text), {"plays": 1002, "completion_pct": 45.25, "bounce_pct": 8.7,
+                                       "average_seconds": 62.5, "dou_plus": 17, "co_created": True,
+                                       "visits": 7, "followers": 2})
+        self.assertEqual(detail("作品类型：非共创作品\nDOU+播放量：0"), {"co_created": False, "dou_plus": 0})
+        self.assertEqual(detail("平均播放时长（秒）：2.75"), {"average_seconds": 2.75})
+        self.assertEqual(detail("平均播放时长：0秒\n完播率：0%"), {"average_seconds": 0.0, "completion_pct": 0.0})
+
+    def test_missing_rounded_ambiguous_labels_or_conflicts_are_not_evidence(self):
+        text = """播放量：1.2万
+点赞量：12
+点赞数：13
+收藏数：--
+评论量：1,23
+主页访客数：70
+五秒完播率：60%
+2秒跳出率：110%
+完播率：12
+平均播放时长：1分98秒
+DOU+投放金额：200
+DOU+流量占比：26%
+作品类型：原创作品
+欢迎大家参与共创，使用DOU+"""
+        self.assertEqual(detail(text), {})
+        self.assertEqual(detail("播放量：0\n播放次数：--"), {})
+        self.assertEqual(detail("是否共创：是\n是否共创作品：否"), {})
+        self.assertEqual(detail("赞 \n100\n作品类型：原创作品\n播放量 -1"), {})
+        self.assertEqual(detail(None), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
