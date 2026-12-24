@@ -192,6 +192,8 @@ class Workbench:
         while not self.stop_event.is_set():
             try:
                 self.schedules.tick(self)
+                from .report_insights import resume_recent
+                resume_recent(self)
             except Exception as exc:
                 log_error(self.logger, exc, "自动运营报告", "计划任务调度")
             self.stop_event.wait(30)

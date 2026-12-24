@@ -79,6 +79,17 @@ class ReportCollectionTest(unittest.TestCase):
         x["metrics"]["reads"]["status_counts"] = {"no_new_observation": 1}
         self.assertIn(("works", "xhs", 3), collect._plan(report(x), NOW))
 
+    def test_old_complete_reads_refresh_only_for_current_account_period(self):
+        x = row("xhs", 3, 177, reads={"end_covered":177}, comments={"end":0,"end_covered":177})
+        data = report(x)
+        data["works"] = [row("xhs", 3, 1, reads={"end":12,"end_at":stamp(NOW-10800)})]
+        self.assertIn(("works","xhs",3),collect._plan(data,NOW))
+        data["end"] = stamp(NOW-600)
+        self.assertFalse(collect._plan(data,NOW))
+        data["end"] = stamp(NOW+30)
+        data["works"][0]["metrics"]["reads"]["end_at"] = stamp(NOW-900)
+        self.assertFalse(collect._plan(data,NOW))
+
     def test_request_returns_before_io_and_duplicate_calls_share_work(self):
         data = report(row("kuaishou", 4, 0))
         with patch.object(collect.time, "time", return_value=NOW), patch.object(collect.threading, "Thread") as thread:

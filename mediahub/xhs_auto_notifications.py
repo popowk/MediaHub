@@ -723,7 +723,8 @@ class NotificationAuto:
         if self.platform=="douyin":
             from .douyin_auto_notifications import ISSUES
             reason=details.get(reason_key)
-            self.latest[account]={"state":state,"at":int(time.time()),"verified":details.get("verified_rows",0),
+            self.latest[account]={"state":state,
+                **({"hold":details["defer_reason"]} if state=="guarded" and details.get("defer_reason") in ("cooldown","probe_gap","probe_only") else {}),"at":int(time.time()),"verified":details.get("verified_rows",0),
                 "reason":reason if isinstance(reason,str) and reason in ISSUES else "",
                 "read_source":details.get("douyin_read_source",""),
                 "next_at":int(time.time()+max(0,self.due[account]-time.monotonic()))}

@@ -50,7 +50,7 @@ jobs:
                            "mediahub/channels_comment_patch.py", "tests/check_channels_comment_patch.py",
                            "mediahub/douyin_comment_read.py", "tests/check_xhs_stats_patch.py",
                            "tests/test_channels_comment_scope.py", ".github/workflows/ci.yml"}
-          reports = {"mediahub/account_sync.py","tests/test_account_sync.py","mediahub/interaction_probe.py","tests/test_batch_limits.py","mediahub/workbench-views.js","mediahub/comment_inbox.py", "tests/test_comment_inbox.py", "mediahub/local_report.py","mediahub/web.py","mediahub/schedules.py","mediahub/workbench.html","mediahub/workbench-core.js","mediahub/workbench.css","mediahub/history.py","mediahub/exports.py","tests/browser_smoke.py","mediahub/report_analytics.py","tests/test_report_analytics.py","mediahub/xhs_auto_notifications.py","mediahub/catalog.py","mediahub/report_insights.py","mediahub/channels_comment_patch.py","tests/check_channels_comment_patch.py","mediahub/ks_creator_works.py","tests/check_ks_work_feed.py","tests/test_local_report.py","mediahub/report_collection.py","tests/test_report_collection.py",".github/workflows/ci.yml"}
+          reports = {"mediahub/xhs_creator_traffic.py","tests/test_xhs_creator_traffic.py","mediahub/account_sync.py","tests/test_account_sync.py","mediahub/interaction_probe.py","tests/test_batch_limits.py","mediahub/workbench-views.js","mediahub/comment_inbox.py", "tests/test_comment_inbox.py", "mediahub/local_report.py","mediahub/web.py","mediahub/schedules.py","mediahub/workbench.html","mediahub/workbench-core.js","mediahub/workbench.css","mediahub/history.py","mediahub/exports.py","tests/browser_smoke.py","mediahub/report_analytics.py","tests/test_report_analytics.py","mediahub/xhs_auto_notifications.py","mediahub/catalog.py","mediahub/report_insights.py","mediahub/channels_comment_patch.py","tests/check_channels_comment_patch.py","mediahub/ks_creator_works.py","tests/check_ks_work_feed.py","tests/test_local_report.py","mediahub/report_collection.py","tests/test_report_collection.py",".github/workflows/ci.yml"}
           mode = "full"
           if paths and paths <= parser:
               mode = "ks"
@@ -101,7 +101,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          for suite in batch_limits interaction_probe account_sync local_report comment_inbox report report_analytics report_collection schedules exports history_settings xhs_auto_notifications web ks_creator_identity; do
+          for suite in xhs_creator_traffic batch_limits interaction_probe account_sync local_report comment_inbox report report_analytics report_collection schedules exports history_settings xhs_auto_notifications web ks_creator_identity; do
             python -m unittest discover -s tests -p "test_${suite}.py" -v
           done
       - name: Verify CI recovery

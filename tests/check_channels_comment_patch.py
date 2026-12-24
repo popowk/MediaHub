@@ -41,11 +41,12 @@ from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 from mediahub.channels_comment_patch import POST_RENDER_EDITS
 released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
-from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, mount_post_sidebar, on_post_list
+from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, POST_MENU_EDITS, mount_post_sidebar, on_post_list
 released764,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
 released_previous,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
 released_sidebar,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
-for source in (released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+released_menu,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
+for source in (released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -78,9 +79,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     </script>"""
     sidebar_cases=("sidebar","sidebar_menu","sidebar_hash","sidebar_expand","sidebar_wrong")
     calls=[]; scrolls=[]; clicks=[]
+    wait_ticks=0
+    delayed_cases=("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline")
+    release_response=asyncio.Event()
     async def route(req):
         calls.append(req.request.url)
         if '/cgi-bin/mmfinderassistant-bin/post/post_list' in req.request.url:
+            if late_post=="wait_pending":
+                await release_response.wait()
             await req.fulfill(json={"data":{"list":[{"objectId":"older" if "?first" in req.request.url else obj}]}})
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
@@ -94,6 +100,12 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
+                if late_post in delayed_cases:
+                    markup+='<nav><button id="mount">动态管理</button></nav>'
+                    if late_post=="wait_pending":
+                        markup+='<script>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list").then(r=>r.json()).then(loaded)</script>'
+                    if late_post=="wait_comment":
+                        markup+='<script>loaded();document.querySelector("#list li").onclick=()=>{};</script>'
                 if late_post in sidebar_cases:
                     controls={
                         "sidebar":'<a id="mount" href="/platform/post/list">动态管理</a>',
@@ -137,7 +149,24 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                     });</script>'''
             await req.fulfill(status=200,content_type="text/html",body=markup)
     await page.route("**/*",route)
-    async def wait(*_): await asyncio.sleep(.05)
+    async def wait(p,ms):
+        nonlocal wait_ticks
+        if late_post=="deadline":
+            await asyncio.sleep(1)
+        if late_post in delayed_cases and "/platform/post/list" in p.url and 0<ms<=600:
+            wait_ticks+=1
+            if late_post=="wait_pending" and wait_ticks==2:
+                release_response.set()
+            if ((late_post in ("wait_list","wait_wrong") and wait_ticks==2)
+                    or (late_post=="wait_sidebar" and clicks==["动态管理"] and not await p.locator("#list li").count())):
+                await p.evaluate("""async wrong=>{
+                    await fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json());
+                    loaded();
+                    if(wrong)document.querySelector('#list li').onclick=()=>fetch('/cgi-bin/mmfinderassistant-bin/comment/list?objectId=other');
+                }""",late_post=="wait_wrong")
+            if late_post=="wait_comment" and clicks==["评论管理"] and wait_ticks==2:
+                await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/comment/list?objectId=local-test-work').then(r=>r.json())")
+        await asyncio.sleep(.03)
     async def scroll(p,delta):
         scrolls.append(delta)
         if late_index and p.url.split("?")[0]==MANAGEMENT_ROUTE:
@@ -151,6 +180,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await p.evaluate("loaded()")
         elif late_post:
             if "/platform/post/list" in p.url:
+                if late_post in delayed_cases:
+                    return
                 if late_post in sidebar_cases:
                     # Only the native sidebar control can mount this work list.
                     return
@@ -170,7 +201,32 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                    _close_channels_page=close)
     code=source.decode(); start=code.index('async def fetch_channels_comments(')
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
-    rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
+    direct_budget=8 if late_post in ("wait_list","wait_wrong","wait_pending") else .1
+    with patch.multiple("mediahub.channels_comment_patch",_POST_WINDOW=direct_budget,_MOUNT_WINDOW=.8,
+                        _COMMENT_WINDOW=.8 if late_post=="wait_comment" else .1,
+                        _READ_WINDOW=.1 if late_post=="deadline" else 60),patch.object(imports["_log"],"info") as logged:
+        rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
+    if late_post in delayed_cases:
+        summary=logged.call_args.args[1]
+        assert page.is_closed()
+        if late_post=="deadline":
+            assert not rows and "总时限" in err and summary["read_timeout"] and not clicks
+            return
+        expected=(["动态管理","评论管理"] if late_post=="wait_sidebar" else ["评论管理"])
+        assert clicks==expected and sum("/platform/post/list" in u for u in calls)==1,(calls,clicks)
+        assert sum("/comment/list?" in u for u in calls)==1
+        assert bool(rows)==expect_rows and bool(err)!=expect_rows,(rows,err)
+        if expect_rows:
+            assert rows==[{"commentId":"c1"}],rows
+        if late_post=="wait_comment":
+            assert summary["native_wait"]["comment"]["stop"]=="verified" and summary["post_requests"]==0,summary
+        else:
+            stage="video_sidebar" if late_post=="wait_sidebar" else "video_direct"
+            assert summary["post_requests"]==summary["post_responses"]==1,summary
+            assert summary["native_wait"][stage]["stop"] in ("response","rows_visible"),summary
+            if late_post!="wait_sidebar":
+                assert summary["post_sidebar_opens"]==0,summary
+        return
     if late_post in sidebar_cases:
         expected=["内容管理"] if late_post=="sidebar_expand" else []
         assert clicks==expected+["动态管理","评论管理"],clicks
@@ -392,6 +448,8 @@ async def check_entry():
         for case in ("sidebar","sidebar_menu","sidebar_hash","sidebar_expand"):
             await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=case)
         await exercise_patched_entry(browser,fixed,expect_rows=False,late_post="sidebar_wrong")
+        for case in ("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline"):
+            await exercise_patched_entry(browser,fixed,expect_rows=case not in ("wait_wrong","deadline"),late_post=case)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="indexed_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)

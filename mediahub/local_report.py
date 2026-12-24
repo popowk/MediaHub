@@ -107,6 +107,28 @@ def advice(w):
     return ""
 
 
+def reading_note(readings):
+    times=[]
+    values=[]
+    for obs in readings.values():
+        if type(obs.get("end")) is not int:
+            continue
+        values.append(obs["end"])
+        try:
+            at=datetime.fromisoformat(obs["end_at"].replace("Z","+00:00"))
+            if at.tzinfo:
+                times.append(at.astimezone(ZONE))
+        except (KeyError,AttributeError,TypeError,ValueError):
+            pass
+    if not values:
+        return "本期没有可核实的阅读快照。"
+    stamp="采集时间未核实"
+    if len(times)==len(values):
+        first,last=(t.strftime("%Y-%m-%d %H:%M") for t in (min(times),max(times)))
+        stamp="采集于 "+first+(" 至 "+last if first!=last else "")+"（北京时间）"
+    return f"阅读快照覆盖 {len(values)}/{len(readings)} 篇，累计阅读小计 {sum(values):,} 次。{stamp}，不代表本期新增阅读。"
+
+
 def generate(report,wb):
     from .report_insights import cached, collection_note
     start,end,last,kind=period(report)
@@ -134,7 +156,7 @@ def generate(report,wb):
         if not aligned:
             home={}
         if key[0]=="xhs":
-            readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{}).get("end")
+            readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{})
                       for v in report.get("works",[]) if (v["platform"],str(v["account_id"]))==key}
         for w in rows:
             w.update(details.get(str(w["item_id"]),{}))
@@ -152,6 +174,8 @@ def generate(report,wb):
             if "plays" in home:
                 conclusion+="，按相加口径参考 "+num(home["plays"]+total," 次")+"（时间范围不同且可能重叠，不能作为去重总播放）"
         lines+=["### 汇报结论",conclusion+"。","### 账号表现"]
+        if key[0]=="xhs":
+            lines.append(reading_note(readings))
         if aligned:
             note=collection_note(wb,key,start,last)
             if note:
@@ -180,7 +204,7 @@ def generate(report,wb):
             parts=[]
             for field,name in FIELDS:
                 if field=="plays" and key[0]=="xhs":
-                    parts.append("期末阅读 "+num(readings.get(str(w["item_id"]))))
+                    parts.append("阅读快照 "+num(readings.get(str(w["item_id"]),{}).get("end")))
                     continue
                 parts.append(name+" "+num(w.get(field)))
             if key[0]=="douyin":

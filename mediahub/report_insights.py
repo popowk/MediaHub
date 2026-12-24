@@ -1,5 +1,6 @@
 """Read a bounded selection of creator analytics through the guarded local bridge."""
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -9,7 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 from . import catalog
-from .local_report import period, published, scope
+from .local_report import ZONE, period, published, scope
 from .report_analytics import home, detail
 
 ORIGIN="https://creator.douyin.com"
@@ -20,6 +21,15 @@ _LOCK=threading.Lock()
 def matches(text,number):
     values=re.findall(r"(?m)^\s*抖音号\s*[:：]?\s*([A-Za-z0-9_.-]+)\s*$",text)
     return bool(number and values and set(values)=={number})
+
+
+def _preset(first,last,today):
+    monday=today-timedelta(days=today.weekday())
+    if (first,last)==((monday-timedelta(days=7)).isoformat(),(monday-timedelta(days=1)).isoformat()):
+        return "上周"
+    if first==last==(today-timedelta(days=1)).isoformat():
+        return "昨日"
+    return ""
 
 
 async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
@@ -49,6 +59,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
     from .xhs_auto_notifications import pacing_delay
     decision=runtime.engine.risk.preflight(account_id,kind)
     if not decision.allowed:
+        until=getattr(decision,"next_allowed_at",None)
+        if getattr(decision,"signal",None) in ("cooldown","probe_gap") and isinstance(until,datetime):
+            if until.tzinfo is None:
+                until=until.replace(tzinfo=timezone.utc)
+            due=int(until.timestamp())+1
+            if time.time()<due<time.time()+86400:
+                return {"state":"guarded","retry_at":due}
         delay=pacing_delay(decision)
         return {"state":"pacing","after":delay} if delay else {"state":"guarded"}
     async def collect():
@@ -66,6 +83,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 # Profile and counters hydrate independently. Re-read the same
                 # page only, never reload it or repeat a blocked navigation.
                 text=""
+                preset=_preset(first,last,datetime.now(ZONE).date()) if path==HOME else ""
                 for delay in (950,1000,1500,2000):
                     await page.wait_for_timeout(delay)
                     if not allowed():
@@ -85,6 +103,18 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                             return ""
                         if home(text,first,last):
                             break
+                        if (preset and delay<=1000 and preset in text and allowed()
+                                and page.url.split("?")[0].rstrip("/")==ORIGIN+HOME):
+                            # Select only an unambiguous analytics tab, never a link.
+                            tab=app.get_by_role("tab",name=preset,exact=True)
+                            preset=""
+                            if (await tab.count()==1 and await tab.is_visible() and
+                                    await tab.evaluate("""e=>e.getAttribute('aria-selected')==='false' &&
+                                        !e.closest('a,form,[disabled],[aria-disabled=true]') &&
+                                        !!e.closest('[role=tablist]')""") and allowed()):
+                                await tab.click(timeout=1800)
+                                text=""
+                                continue
                     elif detail(text):
                         break
                 current=urlsplit(page.url)
@@ -190,12 +220,57 @@ def collection_note(wb,key,start,last):
         status=payload.get("state","unavailable")
         if status in ("reading","waiting") and time.time()-row[1]>300:
             status="unavailable"
-        return "创作者中心补采 · "+STATES.get(status,STATES["unavailable"])+f" · 已核实作品明细 {len(payload.get('details',{}))} 条"
+        note=STATES.get(status,STATES["unavailable"])
+        if status=="guarded" and type(payload.get("retry_at")) is int:
+            note+=datetime.fromtimestamp(payload["retry_at"],ZONE).strftime("，%m-%d %H:%M 后复查（北京时间）")
+        return "创作者中心补采 · "+note+f" · 已核实作品明细 {len(payload.get('details',{}))} 条"
     except (sqlite3.Error,ValueError):
         return ""
 
 
-def request_insights(wb,report):
+def resume_recent(wb):
+    """Resume only the latest recent unfinished request. Never recreate a delivery."""
+    if _LOCK.locked() or not getattr(wb,"xhs_auto_token",None) or wb.stop_event.is_set():
+        return
+    now=int(time.time())
+    with closing(wb.history.connect()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creator_reports'").fetchone():
+            return
+        rows=db.execute("""SELECT account,first,last,checked,payload FROM creator_reports
+                           WHERE checked>=? ORDER BY checked DESC LIMIT 32""",(now-86400,)).fetchall()
+    selected={}
+    for account,first,last,checked,raw in rows:
+        if not re.fullmatch(r"[1-9][0-9]{0,15}/[0-9]+",account):
+            continue
+        try:
+            payload=json.loads(raw)
+            if not isinstance(payload,dict):
+                continue
+            if payload.get("state")=="guarded":
+                if type(payload.get("retry_at")) is not int or not checked<payload["retry_at"]<=now:
+                    continue
+            elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
+                continue
+            start=datetime.strptime(first,"%Y-%m-%d").replace(tzinfo=ZONE)
+            end=datetime.strptime(last,"%Y-%m-%d").replace(tzinfo=ZONE)+timedelta(days=1)
+        except (TypeError,ValueError,OverflowError):
+            continue
+        if start.timestamp()>now or not 0<(end-start).days<=31:
+            continue
+        key=("douyin",account.split("/")[0])
+        if _key(wb,key,start,end-timedelta(microseconds=1))!=(account,first,last):
+            continue
+        if not selected:
+            bounds=(start,end)
+        if bounds==(start,end):
+            selected[key]=(account,first,last,checked,raw)
+    if selected and wb.upstream_status.status(max_age=2).get("ready"):
+        report={"start":bounds[0].isoformat(),"end":bounds[1].isoformat(),
+                "accounts":[{"platform":p,"account_id":a} for p,a in selected]}
+        return request_insights(wb,report,resume=selected)
+
+
+def request_insights(wb,report,*,resume=None):
     token=getattr(wb,"xhs_auto_token",None)
     if not token:
         return
@@ -224,14 +299,19 @@ def request_insights(wb,report):
                     found=db.execute("SELECT checked,payload FROM creator_reports WHERE account=? AND first=? AND last=?",args).fetchone()
                     now=int(time.time())
                     previous=json.loads(found[1]) if found else {}
+                    if resume is not None and key not in retry and (
+                            not found or (*args,found[0],found[1])!=resume.get(key)):
+                        continue
                     if key in retry:
                         if wb.stop_event.wait(max(0,retry[key]-time.monotonic())):
                             return
-                    elif found and now-found[0] < (300 if not previous or previous.get("state") in ("reading","waiting","unavailable") else 1800):
+                    elif resume is None and found and now-found[0] < (300 if not previous or previous.get("state") in ("reading","waiting","unavailable") else 1800):
                         continue
                     items=[str(w["item_id"]) for w in rows if w["key"]==key and re.fullmatch("[0-9]{12,24}",str(w["item_id"]))]
                     known=previous.get("details",{})
                     items.sort(key=lambda item:item in known)
+                    if resume is not None and args!=resume[key][:3]:
+                        continue
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
                                    (*args,int(time.time()),json.dumps({**previous,"state":"reading"})))
@@ -255,6 +335,9 @@ def request_insights(wb,report):
                         if ident in items[:3] and fields:
                             known[ident]={**known.get(ident,{}),**fields}
                     payload={"home":result.get("home") or previous.get("home",{}),"details":known,"state":state}
+                    if (state=="guarded" and type(result.get("retry_at")) is int
+                            and "retry_at" not in previous and now<result["retry_at"]<now+86400):
+                        payload["retry_at"]=result["retry_at"]
                     getattr(wb,"logger",logging.getLogger(__name__)).info(
                         "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d",
                         key[1],state,len(result.get("home",{})),len(incoming),len(items[:3]))

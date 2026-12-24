@@ -43,6 +43,21 @@ def _plan(report, now):
     # accounts with zero observations. An explicitly empty selection stays empty.
     scope = followers.get("accounts", report.get("accounts", []))
     plan = {}
+    newest_reads = {}
+    if current:
+        for work in report.get("works", []):
+            key = _key(work)
+            if not key or key[0] != "xhs":
+                continue
+            obs = work.get("metrics", {}).get("reads", {})
+            if type(obs.get("end")) is not int:
+                continue
+            try:
+                stamp = datetime.fromisoformat(obs["end_at"].replace("Z", "+00:00"))
+                if stamp.tzinfo is not None:
+                    newest_reads[key] = max(newest_reads.get(key, 0), stamp.timestamp())
+            except (AttributeError, KeyError, ValueError, OverflowError):
+                continue
     for selected in scope:
         key = _key(selected)
         if not key:
@@ -66,7 +81,11 @@ def _plan(report, now):
         partial = any(0 < metrics.get(name, {}).get("end_covered", 0) < count
                       for name in ("likes", "comments", "shares", "favorites"))
         stale = traffic.get("status_counts", {}).get("no_new_observation", 0) > 0
-        if current and (not count or traffic.get("end_covered", 0) < count or partial or stale):
+        if current and key in newest_reads and now-newest_reads[key] >= 7200:
+            # All XHS counts can be present even after several failed list matches.
+            # Do not request another full read within the same hourly cycle.
+            plan[("works", platform, account)] = (end.timestamp(), 3600)
+        elif current and (not count or traffic.get("end_covered", 0) < count or partial or stale):
             plan[("works", platform, account)] = end.timestamp()
     return plan
 
@@ -146,7 +165,7 @@ def _run_job(wb, task, end):
     with closing(sync.connect()) as db:
         if db.execute("""SELECT 1 FROM account_sync_run
             WHERE platform=? AND account_id=? AND started>=? AND status<>'skipped' LIMIT 1""",
-                      (platform, account, now-COOLDOWN)).fetchone():
+                      (platform, account, now-(end[1] if isinstance(end, tuple) else COOLDOWN))).fetchone():
             return "already_requested"
     result = sync.submit(wb, account, "report", _accounts=accounts)
     if result.get("accepted") is True:
