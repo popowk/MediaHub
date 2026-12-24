@@ -1116,6 +1116,8 @@ def main():
                 expect(page.locator("#view-interaction-view")).not_to_contain_text("重复评论预览")
                 expect(page.locator("#interaction-work-rows")).to_contain_text("作品评论示例")
                 expect(page.locator("#interaction-work-rows")).to_contain_text("已处理")
+                expect(page.locator("#interaction-work-count")).to_contain_text("预览 1 条 · 其中待处理 0 条")
+                expect(page.locator("#interaction-status")).to_contain_text("互动通知 · 本页 1 条")
                 expect(page.locator("#interaction-rows")).not_to_contain_text("作品评论示例")
                 expect(page.locator("#interaction-sources")).not_to_be_visible()
                 page.locator("#view-interaction-view summary").filter(has_text="接收状态").click()

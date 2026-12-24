@@ -170,6 +170,15 @@ class CreatorReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result[0]["observed_plays"],result[0]["observed_reads"]),(173,223))
         self.assertEqual(labels.list_works(source,platform="xhs",sort="plays",offset=100)[-1]["observed_plays"],0)
 
+    async def test_v2_hex_case_retains_exact_owner_and_rejects_conflict(self):
+        await self.run_read(response({"data":{"noteList":[
+            {"noteId":OWN.upper(),"note_info":{"id":OWN},"readCount":33},
+            {"noteId":OWN.upper(),"note_info":{"id":OTHER},"readCount":90},
+            {"noteId":OTHER,"readCount":200}]}},V2))
+        self.assertEqual(self.observed[OWN][1],{"reads":33})
+        self.assertNotIn(OTHER,self.observed)
+        self.assertFalse(self.requested)
+
     async def test_v2_no_conflicting_ids_and_no_other_hosts(self):
         for url in (V2.replace(HOST,HOST+".invalid"),V2.replace("posted","preview"),
                     V2.replace("https:","http:"),V2.replace("v2/","v3/")):

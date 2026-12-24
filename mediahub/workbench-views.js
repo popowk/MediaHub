@@ -341,7 +341,8 @@ function douyinReadHint(info){
  const states={auth_required:"需登录抖音主站",guarded:"账号暂缓读取",manual_window:"手动窗口使用中",
   browser_error:"账号浏览器读取失败",unsupported:"读取通道未就绪",disabled:"暂停读取",
   selector_missing:"未找到通知入口",no_detail:"未收到通知明细",partial:"已读取部分内容"};
- const detail=info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
+ const hold={probe_gap:"等待恢复探测间隔结束",cooldown:"平台风控冷却中",probe_only:"账号正在逐步恢复"};
+ const detail=info.state==="guarded"&&hold[info.hold]?hold[info.hold]:info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }
 $("interaction-all-comments").onclick=()=>{
@@ -354,7 +355,7 @@ $("interaction-all-comments").onclick=()=>{
 };
 function renderInteractionWorks(data,platform,account,category,state){
  const panel=$("interaction-works"),box=$("interaction-work-rows");
- panel.hidden=true;box.replaceChildren();
+ panel.hidden=true;box.replaceChildren();$("interaction-work-count").textContent="";
  if(data.offset||!["","douyin"].includes(platform)||!["","mentions"].includes(category))return;
  const source=data.douyin_comments;
  if(!source)return;
@@ -362,14 +363,17 @@ function renderInteractionWorks(data,platform,account,category,state){
   box.textContent="作品评论暂时读取失败，请到评论管理查看。";
   panel.hidden=false;return;
  }
+ let pending=0;
  for(const c of source.rows||[]){
   if(!c.item_id||!c.comment_id||!c.account_id||!c.stamp||(account&&String(c.account_id)!==account)||(state&&state!==c.status))continue;
   if((data.rows||[]).some(e=>e.platform==="douyin"&&e.account_id===c.account_id&&e.note_id===c.item_id&&e.comment_id===c.comment_id))continue;
   const row=el("p","");
   row.append(el("strong",(c.actor||"未知评论人")+"  "),document.createTextNode(c.body||"非文本评论"),
    el("div",[c.account_name,c.title,commentTime(c.stamp),commentHandling[c.status]].filter(Boolean).join(" · "),"muted"));
+  if(c.status==="pending")pending++;
   box.append(row);
  }
+ $("interaction-work-count").textContent="· 预览 "+box.childElementCount+" 条 · 其中待处理 "+pending+" 条";
  panel.hidden=!box.childElementCount;
 }
 async function interactionLoad(){
@@ -449,12 +453,15 @@ async function interactionLoad(){
   const dy=$("douyin-interaction-auto");
   if(dy){dy.checked=!!data.douyin_auto;dy.disabled=!data.enabled;}
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
-  $("interaction-status").textContent=(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":previews.length?"暂无已核实的互动明细":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  $("interaction-status").textContent="互动通知 · "+(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":previews.length?"暂无已核实的互动明细":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
   if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知可在下方预览";
   if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
-   const accounts=data.douyin_sources, checked=accounts.filter(x=>x.automatic).length;
+   const accounts=data.douyin_sources;
+   const ok=accounts.filter(x=>x.automatic?.state==="ok").length;
+   const deferred=accounts.filter(x=>x.automatic?.state==="guarded").length;
+   const waiting=accounts.filter(x=>!x.automatic).length;
    $("interaction-status").textContent+=" · 抖音 "+(accounts.length===1?douyinReadHint(accounts[0].automatic):
-    "已检查 "+checked+"/"+accounts.length+" 个账号，详见接收状态");
+    "已核实 "+ok+"/"+accounts.length+" 个账号"+(deferred?" · 暂缓 "+deferred:"")+(waiting?" · 等待轮询 "+waiting:"")+"，详见接收状态");
   }
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;

@@ -126,6 +126,55 @@ class LocalReportTests(unittest.TestCase):
                 ri.request_insights(wb,{}).join(5)
                 self.assertEqual(call.call_count,2)
 
+    def test_resume_recent_empty_report_once_and_only_same_login(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        import time
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=int(time.time())
+            with closing(wb.history.connect()) as db, db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.executemany("INSERT INTO creator_reports VALUES (?,'2025-01-01','2025-01-07',?,?)",
+                    [("2/0",now-900,"{}"),("3/1",now-900,"{}"),("4/0",now-900,'{"state":"guarded"}'),
+                     ("5/0",now-90000,"{}"),("6/0",now-15,"{}"),
+                     ("7/0",now-900,'{"state":"guarded","retry_at":%d}'%(now+900))])
+            with patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]), \
+                 patch.object(ri,"published",return_value=[]), \
+                 patch.object(ri.catalog,"call",return_value={"home":{"plays":10},"details":{}}) as call:
+                ri.resume_recent(wb).join(5)
+                self.assertIsNone(ri.resume_recent(wb))
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[1],"/api/mediahub/report-read?account_id=2")
+                self.assertEqual(call.call_args.args[2]["last"],"2025-01-07")
+                with patch.object(ri.time,"time",return_value=now+901):
+                    with closing(wb.history.connect()) as db, db:
+                        db.execute("DELETE FROM creator_reports WHERE account='6/0'")
+                    call.return_value={"state":"guarded","retry_at":now+1800}
+                    ri.resume_recent(wb).join(5)
+                    self.assertEqual(call.call_count,2)
+                    self.assertEqual(call.call_args.args[1],"/api/mediahub/report-read?account_id=7")
+                with patch.object(ri.time,"time",return_value=now+3600):
+                    self.assertIsNone(ri.resume_recent(wb))
+
+    def test_reading_snapshot_shows_timestamp_and_coverage(self):
+        from mediahub.local_report import reading_note
+        text=reading_note({"one":{"end_at":"2026-12-24T02:57:19+00:00","end":1234},
+                           "two":{"end_at":"2026-12-24T02:57:19+00:00","end":0},"three":{}})
+        for marker in ("2/3","1,234","2026-12-24 10:57","不代表本期新增"):
+            self.assertIn(marker,text)
+
+    def test_week_preset_is_not_a_rolling_seven_days(self):
+        from mediahub.report_insights import _preset
+        today=datetime.fromisoformat("2026-12-24").date()
+        self.assertEqual(_preset("2026-12-14","2026-12-20",today),"上周")
+        self.assertEqual(_preset("2026-12-17","2026-12-23",today),"")
+        self.assertEqual(_preset("2026-12-23","2026-12-23",today),"昨日")
+
     def test_account_identity(self):
         self.assertTrue(matches("抖音号：video_123","video_123"))
         self.assertFalse(matches("抖音号：video_1234","video_123"))

@@ -6,6 +6,7 @@ endpoints, raw payload logs, or writes are introduced by this compatibility patc
 from __future__ import annotations
 import asyncio
 import json
+import time
 from urllib.parse import urlsplit, parse_qs
 from .source_patch import transform_staged, source_file, replace_source
 
@@ -383,6 +384,17 @@ async def open_comment_work_when_ready(page,target,click,probe=None,*,immediate=
             return work_status
     return status
 
+# The caller's single-work HTTP request has a 120 s timeout. Keep room for
+# draining, closing the page and returning the result, even across both lists.
+_READ_WINDOW=90.0
+_POST_WINDOW=12.0
+_MOUNT_WINDOW=5.4
+_COMMENT_WINDOW=5.4
+_EXTRA_WAIT_LIMIT=24.0
+_VISIBLE_POSTS=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.video-item,.post-card,"
+                "tr[data-object-id],tr[data-row-key],[role=row][data-object-id],li[data-object-id],li[data-export-id]):visible")
+
+
 class CommentCapture:
     def __init__(self, object_id):
         self.object_id=scalar(object_id)
@@ -390,6 +402,16 @@ class CommentCapture:
         self._target_keys=set()
         self._entry_owners={}
         self._index_invalid=False
+        self.started=time.monotonic()
+        self.route_started=self.started
+        self.post_route=""
+        self.route_receipts=0
+        self.post_requests=0
+        self.post_request_failures=0
+        self._post_pending={}
+        self.extra_wait=0.0
+        self.wait_stages={}
+        self.read_timeout=False
         self.post_responses=0
         self.post_scrolls=0
         self.post_sidebar_status="not_attempted"
@@ -409,6 +431,92 @@ class CommentCapture:
         self.option_peak=None
         self.trusted_frame_peak=0
         self.management_scroll_stop="not_observed"
+
+    def enter_route(self,route):
+        self.route_started=time.monotonic()
+        self.post_route=route if route in _NATIVE_POST_LISTS else ""
+        self.route_receipts=0
+
+    def post_requested(self,request):
+        if post_list(request.url):
+            self.post_requests+=1
+            if len(self._post_pending)>=32:
+                self.overflow=True
+            else:
+                self._post_pending[request]=self.post_route
+
+    def post_failed(self,request):
+        if request in self._post_pending:
+            self.post_request_failures+=1
+            self._post_pending.pop(request)
+
+    def response_read(self,request):
+        route=self._post_pending.pop(request,None)
+        if route and route==self.post_route:
+            self.route_receipts+=1
+
+    def post_busy(self):
+        if not self.post_route:
+            return bool(self.post_responses)
+        return bool(self.route_receipts or self.post_route in self._post_pending.values())
+
+    async def wait_native(self,page,route,stage,until,wait,login):
+        start=time.monotonic()
+        cutoff=min(until,self.started+_READ_WINDOW,start+max(0,_EXTRA_WAIT_LIMIT-self.extra_wait))
+        key=("comment" if stage=="comment" else
+             ("video_" if route.endswith("/list") else "article_")+stage)
+        reason="budget"
+        ticks=0
+        try:
+            while True:
+                if self.hard_error or self.overflow:
+                    reason="restricted" if self.hard_error else "overflow"
+                    break
+                if self.verified:
+                    reason="verified"
+                    break
+                if page.is_closed() or login(page.url):
+                    reason="closed_or_login"
+                    break
+                if stage!="comment":
+                    if not on_post_list(page.url,route,allow_query=True):
+                        reason="route_changed"
+                        break
+                    if self.route_receipts:
+                        reason="response"
+                        break
+                    if len(page.frames)>12:
+                        reason="frame_limit"
+                        break
+                    visible=False
+                    for frame in page.frames:
+                        try:
+                            if await _trusted_frame(page,frame) and await frame.locator(_VISIBLE_POSTS).count():
+                                visible=True
+                                break
+                        except Exception:
+                            continue
+                    if visible:
+                        reason="rows_visible"
+                        break
+                elif not _channels_frame(page):
+                    reason="route_changed"
+                    break
+                remaining=cutoff-time.monotonic()
+                if remaining<=0:
+                    if stage!="comment" and self.post_route in self._post_pending.values():
+                        reason="request_pending"
+                    break
+                ticks+=1
+                await wait(page,max(1,min(600,int(remaining*1000))))
+        except asyncio.CancelledError:
+            reason="cancelled"
+            raise
+        finally:
+            elapsed=max(0,time.monotonic()-start)
+            self.extra_wait+=elapsed
+            self.wait_stages[key]={"stop":reason,"ms":round(elapsed*1000),"ticks":ticks}
+        return reason,ticks
 
     def finish_management_scroll(self,page,stagnant):
         self.management_scroll_stop=("restricted" if self.hard_error else
@@ -635,6 +743,8 @@ class CommentCapture:
                 "management_rescans":self.management_rescans,"option_peak":self.option_peak,
                 "post_responses":self.post_responses,"post_peak":self.post_row_peak,"post_scrolls":self.post_scrolls,
                 "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
+                "post_requests":self.post_requests,"post_request_failures":self.post_request_failures,
+                "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
 
@@ -927,7 +1037,7 @@ async def mount_post_sidebar(page,route,click,probe):
     """Mount a native work list from a trusted sidebar before resolving the exact work."""
     def still_on_list():
         return (on_post_list(page.url,route) and
-                not (probe.verified or probe.post_responses or probe.hard_error or probe.overflow))
+                not (probe.verified or probe.post_busy() or probe.hard_error or probe.overflow))
     if not still_on_list() or len(page.frames)>12:
         return "unavailable"
     work_rows=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.video-item,.post-card,"
@@ -1021,8 +1131,68 @@ POST_MENU_EDITS=(
 )
 
 
+POST_WAIT_EDITS=(
+    ("    capture = CommentCapture(object_id)",
+     "    from mediahub.channels_comment_patch import _READ_WINDOW, _POST_WINDOW, _MOUNT_WINDOW, _COMMENT_WINDOW\n"
+     "    import time\n    capture = CommentCapture(object_id)"),
+    ("        capture.ingest(resp.url, resp.status, body, payload)",
+     "        capture.ingest(resp.url, resp.status, body, payload)\n        capture.response_read(getattr(resp,\"request\",None))"),
+    ("    page.on(\"response\", on_response)\n    try:\n        # Open only known native views.",
+     "    page.on(\"request\", capture.post_requested)\n    page.on(\"requestfailed\", capture.post_failed)\n"
+     "    page.on(\"response\", on_response)\n    async def scan():\n        nonlocal error\n        # Open only known native views."),
+    ("            await page.goto(destination, wait_until=\"domcontentloaded\", timeout=30000)",
+     "            capture.enter_route(route)\n            await page.goto(destination, wait_until=\"domcontentloaded\", timeout=30000)"),
+    ("""                if not capture.post_responses:
+                    capture.post_sidebar_status=await mount_post_sidebar(""",
+     """                initial,ticks=await capture.wait_native(page,route,"direct",capture.route_started+_POST_WINDOW,
+                                                  human_wait,_is_login_url)
+                if initial=="closed_or_login":
+                    if _is_login_url(page.url):
+                        error="logged_out:视频号登录态已失效,请重新登录"
+                    break
+                if capture.hard_error or capture.overflow:
+                    break
+                if (initial=="response" or (ticks and initial=="rows_visible")) and not capture.verified:
+                    capture.record_entry(await open_scoped_entry(
+                        page,str(object_id),DEFAULT_HUMAN_ENGINE.click_locator,capture))
+                    if capture.entry_status=="opened":
+                        await human_wait(page,settle_ms)
+                        await drain()
+                if initial=="budget" and not capture.post_busy() and not capture.verified:
+                    capture.post_sidebar_status=await mount_post_sidebar("""),
+    ("""                        capture.post_sidebar_opens+=1
+                        await human_wait(page,settle_ms)
+                        await drain()""",
+     """                        capture.post_sidebar_opens+=1
+                        mounted=time.monotonic()
+                        await human_wait(page,settle_ms)
+                        await drain()
+                        await capture.wait_native(page,route,"sidebar",mounted+_MOUNT_WINDOW,
+                                                  human_wait,_is_login_url)"""),
+    ('''            if capture.verified or capture.hard_error:
+                break
+    except Exception as e:
+        error = f"打开评论页失败: {type(e).__name__}"''',
+     '''            if capture.verified or capture.hard_error:
+                break
+        if capture.entry_status=="opened" and not capture.verified and not error:
+            await capture.wait_native(page,"","comment",time.monotonic()+_COMMENT_WINDOW,human_wait,_is_login_url)
+    try:
+        await asyncio.wait_for(scan(),timeout=max(0,_READ_WINDOW-(time.monotonic()-capture.started)))
+    except asyncio.TimeoutError:
+        capture.read_timeout=True
+        error="视频号评论读取达到总时限"
+    except Exception as e:
+        error = f"打开评论页失败: {type(e).__name__}"'''),
+    ("            page.remove_listener(\"response\", on_response)\n        await drain()",
+     "            page.remove_listener(\"request\", capture.post_requested)\n"
+     "            page.remove_listener(\"requestfailed\", capture.post_failed)\n"
+     "            page.remove_listener(\"response\", on_response)\n        await drain()"),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

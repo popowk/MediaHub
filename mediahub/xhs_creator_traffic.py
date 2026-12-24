@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import logging
 
 from .xhs_stats_patch import (
     collect_creator_pages, creator_list_version, creator_note_rows, is_creator_detail_response,
@@ -70,7 +71,7 @@ def manager_note_id(row):
         for key in ("noteId","note_id","id"):
             value = node.get(key)
             if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{24}", value.strip()):
-                candidates.add(value.strip())
+                candidates.add(value.strip().lower())
     return next(iter(candidates)) if len(candidates)==1 else ""
 
 
@@ -87,6 +88,13 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
     if restricted and not own:
         traffic["list_status"] = "id_mismatch"
         return [], ""
+    # Match only unambiguous hex ObjectIds. Retain the exact catalog key.
+    canonical={}
+    for original in own:
+        normalized=original.lower()
+        if canonical.setdefault(normalized,original)!=original:
+            canonical[normalized]=None
+    observed=set()
     rows, details, listed_ids = {}, {}, set()
     traffic["list_status"] = "absent"
     failure = ""
@@ -148,7 +156,10 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
                 if not ident:
                     continue
                 has_id = True
-                if not restricted or ident in own:
+                observed.add(ident)
+                if restricted:
+                    ident=canonical.get(ident)
+                if ident and (not restricted or ident in own):
                     listed_ids.add(ident)
                     # Canonical ID must survive a wrapper with its own row ID.
                     rows[ident] = merge_creator_note(rows.get(ident), {**row, "noteId": ident})
@@ -234,6 +245,10 @@ async def read_manager_traffic(page, account_id, own_note_ids, traffic, page_fai
                 break
         except Exception:
             break
+    if restricted and not listed_ids and observed:
+        logging.getLogger(__name__).info(
+            "XHS list unmatched account=%s distinct_list_ids=%d public_ids=%d visible_matches=%d pages=%d",
+            account_id,len(observed),len(own),traffic.get("visible_ids",0),list_responses)
     traffic["pages"]=list_responses
     traffic["matched_notes"] = len(listed_ids)
     if restricted:
