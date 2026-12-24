@@ -564,6 +564,13 @@ class CommentInbox:
                 wait=max(wait,retry)
             saved_state=state
             previous=row[2] if row else ""
+            # A second empty reply response should not consume another read
+            # each hour. Back off only this work, retaining its pending cursor.
+            if (w["platform"]=="douyin" and state==previous=="partial"
+                    and metrics.get("error")=="douyin_api_comments:risk_empty_body"
+                    and metrics.get("added")==0):
+                wait=max(wait,7200)
+                defer_reason="cooldown"
             pending=previous in ("interrupted","retry_later")
             if interrupted:
                 defer_reason="target_closed"

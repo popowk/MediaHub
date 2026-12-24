@@ -89,7 +89,8 @@ async function localReport(save=false,collect=true){
   const data=await request("/api/local-report?"+params,{method:"POST"});
   if(seq!==localSequence||q!==currentQuery||query()!==q)return;
   localText=data.markdown;displayReport(localText);
-  state.textContent=save?"已保存。可在报告历史中导出 Word、PDF 或 Markdown。":"本地自动生成 · 缺项按账号采集，未核实数据不计为零";
+  const note={queued:"已排队核对和补采",in_progress:"正在补采",cooldown:"本轮已核对，等待下次采集",unavailable:"补采暂不可用",not_needed:"无需追加作品或评论采集"}[data.collection?.state];
+  state.textContent=save?"已保存。可在报告历史中导出 Word、PDF 或 Markdown。":"本地自动生成 · "+(note||"已刷新可用数据")+" · 未核实数据不计为零";
   if(save)await historyLoad();
   if(!save&&!$("ai-pane").hidden&&localAttempts<3){
    localTimer=setTimeout(()=>{localAttempts++;localReport(false,false)},[20000,45000,90000][localAttempts]);

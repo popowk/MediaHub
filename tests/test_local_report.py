@@ -44,8 +44,9 @@ class LocalReportTests(unittest.TestCase):
                 self.assertNotIn(wrong,out)
             rec={"model":MODEL,"markdown":out}
             self.assertEqual(markdown_bytes(rec).decode().strip(),out.strip())
-            self.assertNotIn("AI 运营",printable_html(rec))
-            self.assertIn("6,714",printable_html(rec))
+            self.assertNotIn("AI 运营",printable_html(rec).decode())
+            self.assertIn("6,714",printable_html(rec).decode())
+            self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
     def test_account_identity(self):

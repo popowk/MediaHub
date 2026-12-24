@@ -79,8 +79,8 @@ def feedback(source,key,rows,start,end):
     try:
         comments=catalog.rows(source,"""SELECT c.aweme_id,c.text FROM commentrecord c
           WHERE c.platform=? AND c.watch_id=0 AND c.create_time>=? AND c.create_time<?
-          AND EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND w.account_id=?)
-          AND NOT EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND w.account_id<>?)
+          AND EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND CAST(w.account_id AS TEXT)=?)
+          AND NOT EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND CAST(w.account_id AS TEXT)<>?)
           ORDER BY c.create_time DESC LIMIT 2000""",(key[0],start.timestamp(),end.timestamp(),key[1],key[1]))
     except sqlite3.OperationalError:
         return "评论明细待补采。"
@@ -119,6 +119,11 @@ def generate(report,wb):
         title=label(next(iter(accounts)))
     date=lambda t:f"{t.year} 年 {t.month} 月 {t.day} 日"
     lines=["# "+title+kind,"统计周期（北京时间）  "+date(start)+" 至 "+date(last)]
+    aligned=not any((start.hour,start.minute,start.second,start.microsecond,end.hour,end.minute,end.second,end.microsecond))
+    if not aligned:
+        lines[1]=f"统计周期（北京时间）  {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}（不含结束时刻）"
+    if start.year==1970:
+        lines[1]="统计范围  全部已收录作品，截至 "+date(last)
     if not accounts:
         lines.append("当前范围没有可核实的账号，请检查账号选择和同步状态。")
     for key,acc in accounts.items():
@@ -126,6 +131,11 @@ def generate(report,wb):
         if len(accounts)>1:
             lines.append("## "+label(key))
         home,details=cached(wb,key,start,last)
+        if not aligned:
+            home={}
+        if key[0]=="xhs":
+            readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{}).get("end")
+                      for v in report.get("works",[]) if (v["platform"],str(v["account_id"]))==key}
         for w in rows:
             w.update(details.get(str(w["item_id"]),{}))
         collabs=[w for w in rows if w.get("co_created") is True]
@@ -160,12 +170,13 @@ def generate(report,wb):
         if changes:
             lines.append("作品快照区间变化  "+"，".join(changes)+"。")
         if rows:
-            lines+=["### 作品表现","以下为截至采集时的累计值，包含周期结束后的增长。账号首页数据与单条作品口径不同。"]
+            lines+=["### 作品表现","以下为截至采集时的累计值，可能包含周期结束后的增长。账号首页数据与单条作品口径不同。"]
         for w in rows[:30]:
             heading=plain(w["title"]) or "未命名作品"
             parts=[]
             for field,name in FIELDS:
                 if field=="plays" and key[0]=="xhs":
+                    parts.append("期末阅读 "+num(readings.get(str(w["item_id"]))))
                     continue
                 parts.append(name+" "+num(w.get(field)))
             if key[0]=="douyin":

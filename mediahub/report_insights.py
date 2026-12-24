@@ -167,4 +167,6 @@ def request_insights(wb,report):
                                    (json.dumps(payload),*args))
         finally:
             _LOCK.release()
-    threading.Thread(target=worker,name="creator-report",daemon=True).start()
+    thread=threading.Thread(target=worker,name="creator-report",daemon=True)
+    thread.start()
+    return thread

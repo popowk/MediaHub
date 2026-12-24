@@ -412,7 +412,7 @@ def verify(root):
     asyncio.run(run([cp_profile,(cp_list,200,{"list":[scheduled_named]})],uid,
                     expected_items=(),scheduled=1))
     import time
-    from datetime import datetime,timezone
+    from datetime import timezone
     future=datetime.fromtimestamp(time.time()+3600,timezone.utc).isoformat()
     nested=dict(gaps[0],photoId="",publish_info={"schedule_info":{"scheduled_at":future}})
     timed_text=dict(gaps[1],photoId="",photo_info={"publishStatusText":"预约待发布"})

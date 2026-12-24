@@ -159,7 +159,15 @@ class Schedules:
                         from .report_collection import request_missing
                         from .report_insights import request_insights
                         request_missing(workbench,report)
-                        request_insights(workbench,report)
+                        worker=request_insights(workbench,report)
+                        # Only the scheduler waits. The workbench remains responsive.
+                        for _ in range(75):
+                            if not ((worker and worker.is_alive()) or getattr(workbench,"_report_collection",{}).get("running")):
+                                break
+                            if workbench.stop_event.wait(1):
+                                raise RuntimeError("report collection stopped")
+                        # generate() reads the refreshed publication rows, responses
+                        # and matched creator overview after the bounded wait.
                     markdown=generate(report,workbench)
                     saved=workbench.history.save(report,MODEL,markdown)
                     report_id=saved["id"]
