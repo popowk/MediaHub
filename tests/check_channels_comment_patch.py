@@ -41,10 +41,11 @@ from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 from mediahub.channels_comment_patch import POST_RENDER_EDITS
 released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
-from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, mount_post_sidebar
+from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, mount_post_sidebar, on_post_list
 released764,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
 released_previous,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
-for source in (released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+released_sidebar,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
+for source in (released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -71,10 +72,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     body="""<meta charset="utf-8"><main id="list"></main><script>
       function loaded(){
         document.querySelector('#list').innerHTML='<ul><li data-object-id="local-test-work">评论管理</li></ul>';
-        const li=document.querySelector('li');
+        const li=document.querySelector('#list li');
         li.onclick=()=>fetch('/cgi-bin/mmfinderassistant-bin/comment/list?objectId=local-test-work')
       }
     </script>"""
+    sidebar_cases=("sidebar","sidebar_menu","sidebar_hash","sidebar_expand","sidebar_wrong")
     calls=[]; scrolls=[]; clicks=[]
     async def route(req):
         calls.append(req.request.url)
@@ -92,9 +94,22 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
-                if late_post in ("sidebar","sidebar_wrong"):
-                    markup+='''<nav><a id="mount" href="/platform/post/list">动态管理</a></nav><script>
-                    document.querySelector("#mount").onclick=e=>{e.preventDefault();loaded();};
+                if late_post in sidebar_cases:
+                    controls={
+                        "sidebar":'<a id="mount" href="/platform/post/list">动态管理</a>',
+                        "sidebar_hash":'<li role="menuitem"><a id="mount" href="/#/platform/post/list">动态管理</a></li>',
+                        "sidebar_expand":'<button aria-expanded="false" aria-controls="works">内容管理</button>'
+                                         '<div id="works" hidden><span id="mount" role="menuitem">动态管理</span></div>',
+                    }
+                    markup+='<nav>'+controls.get(late_post,'<ul><li id="mount" role="menuitem">动态管理</li></ul>')+'</nav>'
+                    markup+='''<script>
+                    const expand=document.querySelector('[aria-controls=works]');
+                    if(expand)expand.onclick=()=>{expand.setAttribute('aria-expanded','true');document.querySelector('#works').hidden=false};
+                    document.querySelector('#mount').onclick=e=>{
+                      e.preventDefault();
+                      if(e.currentTarget.matches('a[href^="/#"]'))history.replaceState(null,'',e.currentTarget.href);
+                      loaded();
+                    };
                     </script>'''
                     if late_post=="sidebar_wrong":
                         markup+='<script>document.addEventListener("click",e=>{if(e.target.id==="mount")document.querySelector("#list li").onclick=()=>fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId=other-work");});</script>'
@@ -136,8 +151,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await p.evaluate("loaded()")
         elif late_post:
             if "/platform/post/list" in p.url:
-                if late_post in ("sidebar","sidebar_wrong"):
-                    # The list fixture mounts only through the exact navigation link.
+                if late_post in sidebar_cases:
+                    # Only the native sidebar control can mount this work list.
                     return
                 if late_post in ("paged","dom_pages","indexed_pages"):
                     # Once the work is open the upstream entry scrolls comments.
@@ -156,10 +171,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     code=source.decode(); start=code.index('async def fetch_channels_comments(')
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
     rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
-    if late_post in ("sidebar","sidebar_wrong"):
-        assert clicks==["动态管理","评论管理"],clicks
+    if late_post in sidebar_cases:
+        expected=["内容管理"] if late_post=="sidebar_expand" else []
+        assert clicks==expected+["动态管理","评论管理"],clicks
         assert sum("/comment/list?" in url for url in calls)==1
-        if late_post=="sidebar":
+        if expect_rows:
             assert rows==[{"commentId":"c1"}] and not err,(rows,err)
         else:
             assert not rows and err,(rows,err)
@@ -373,7 +389,8 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=True,appear_after=2)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct=True)
         await exercise_patched_entry(browser,fixed,expect_rows=True,direct="delayed")
-        await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="sidebar")
+        for case in ("sidebar","sidebar_menu","sidebar_hash","sidebar_expand"):
+            await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=case)
         await exercise_patched_entry(browser,fixed,expect_rows=False,late_post="sidebar_wrong")
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="indexed_pages",appear_after=3)
@@ -386,6 +403,15 @@ async def check_entry():
         side_route="https://channels.weixin.qq.com/platform/post/list"
         await page.goto(side_route)
         for markup,status in (
+                ('<main><button>动态管理</button></main>',"no_link"),
+                ('<nav><button>图文</button><button>动态管理设置</button></nav>',"no_link"),
+                ('<nav><button data-route="/platform/post/finderNewLifePostList">动态管理</button></nav>',"no_link"),
+                ('<nav><a href="javascript:void(0)">动态管理</a></nav>',"no_link"),
+                ('<nav><a href="#">动态管理</a></nav>',"no_link"),
+                ('<nav><a href="/#/platform/post/list?objectId=other">动态管理</a></nav>',"no_link"),
+                ('<nav><button aria-expanded="false" aria-controls="other">内容管理</button></nav><main id="other"></main>',"no_link"),
+                ('<nav><button role="menuitem">动态管理</button><li>动态管理</li></nav>',"ambiguous"),
+                ('<form><nav><button>动态管理</button></nav></form>',"no_link"),
                 ('<nav><a href="https://example.invalid/platform/post/list">列表</a></nav>',"no_link"),
                 ('<nav><a href="/platform/post/list?objectId=other">列表</a></nav>',"no_link"),
                 ('<base target="_blank"><nav><a href="/platform/post/list">新窗口</a></nav>',"no_link"),
@@ -395,6 +421,15 @@ async def check_entry():
             async def unexpected_click(*args,**kwargs):
                 raise AssertionError("unexpected navigation")
             assert await mount_post_sidebar(page,side_route,unexpected_click,CommentCapture("A"))==status
+        article_route="https://channels.weixin.qq.com/platform/post/finderNewLifePostList"
+        assert on_post_list("https://channels.weixin.qq.com/#/platform/post/list",side_route)
+        assert not on_post_list(article_route+"#/platform/post/list",side_route)
+        assert not on_post_list(side_route+"?objectId=other#/platform/post/list",side_route)
+        assert not on_post_list("https://example.invalid/#/platform/post/list",side_route)
+        await page.goto(article_route)
+        await page.set_content('<aside><button>动态管理</button><button id="article-list">图文</button></aside>')
+        assert await mount_post_sidebar(page,article_route,click,CommentCapture("A"))=="opened"
+        assert clicked[-1]=="article-list"
         for outcome in ("matched","conflict","wrong_receipt"):
             await exercise_patched_entry(browser,fixed,expect_rows=outcome=="matched",late_index=outcome)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_index="dom")

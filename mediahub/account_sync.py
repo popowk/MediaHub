@@ -92,7 +92,10 @@ def xhs_traffic_detail(value):
         suffix=f"；创作者中心 {counts[0]} 条笔记，阅读量 {counts[1]} 条，曝光量 {counts[2]} 条"
     expected,matched=value.get("expected_notes"),value.get("matched_notes")
     if type(expected) is int and type(matched) is int and 0<=matched<expected<=100000:
-        suffix+=f"；笔记列表仅匹配 {matched}/{expected} 条作品，流量为部分作品小计"
+        if matched==0:
+            suffix+=f"；笔记列表匹配 0/{expected}，本轮未核实新流量，历史阅读量不作清零处理"
+        else:
+            suffix+=f"；笔记列表仅匹配 {matched}/{expected} 条作品，流量为部分作品小计"
     if value.get("list_version")=="v2":
         suffix+="；已收到新版笔记列表响应"
     plays=value.get("plays")

@@ -56,6 +56,11 @@ from .followers import follower_report
 from .upstream import sync, DEFAULT_DB, DEFAULT_STORE
 
 PAGE = Path(__file__).with_name("workbench.html")
+# Full pages carry up to 200 exact comment identities or 100 interaction identities.
+BATCH_JSON_LIMITS = {
+    "/api/comment-inbox/handle-page": 1024 * 1024,
+    "/api/interaction-inbox/mark-batch": 256 * 1024,
+}
 
 
 class Workbench:
@@ -786,9 +791,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 detail = log_error(workbench.logger, exc, "Web", "查询或导出")
                 self.response({"error": error_text(detail), "detail": detail}, 500)
 
-        def json_body(self,max_length=16384):
+        def json_body(self,max_length=None):
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 raise ValueError("expected JSON")
+            if max_length is None:
+                max_length = BATCH_JSON_LIMITS.get(urlsplit(self.path).path, 16 * 1024)
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= max_length:
                 raise ValueError("invalid body length")

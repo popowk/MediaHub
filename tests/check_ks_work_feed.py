@@ -408,6 +408,8 @@ def verify(root):
     gaps=[dict(photoId="gap"+str(i),userId=789,encryptedUserId=uid) for i in range(4)]
     scheduled=dict(gaps[0],photoId="",publishStatus="SCHEDULED")
     replay([scheduled],history=direct,live=["123"]*3,expected_items=(),scheduled=1)
+    replay([dict(scheduled,publishStatus={"text":"预约发布"})],history=direct,
+           live=["123"]*3,expected_items=(),scheduled=1)
     scheduled_named=dict(scheduled,authorId=123,photoId="reserved",caption="pending")
     asyncio.run(run([cp_profile,(cp_list,200,{"list":[scheduled_named]})],uid,
                     expected_items=(),scheduled=1))
