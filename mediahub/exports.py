@@ -112,6 +112,15 @@ def docx_bytes(record):
     normal.paragraph_format.space_after=Pt(6)
     for name in ("Heading 1","Heading 2"):
         doc.styles[name].font.color.rgb=RGBColor.from_string("24476A")
+    if record["model"]=="本地自动报告":
+        for level,line in report_lines(record):
+            if level:
+                doc.add_heading(clean(line),level-1)
+            else:
+                doc.add_paragraph(clean(line))
+        out=BytesIO()
+        doc.save(out)
+        return out.getvalue()
     doc.add_heading("AI 运营报告",0)
     for k,v in (("模型",record["model"]),("区间（UTC）",record["start"]+" — "+record["end"]),
                 ("生成时间",record["created_at"])):
@@ -147,6 +156,13 @@ def docx_bytes(record):
     return out.getvalue()
 
 
+def report_lines(record):
+    for line in record["markdown"].splitlines():
+        match=re.match(r"^(#{1,4}) (.+)$",line)
+        if line.strip():
+            yield (len(match[1]),match[2]) if match else (0,line)
+
+
 def printable_html(record):
     def esc(v):
         return escape(str(v))
@@ -159,6 +175,13 @@ def printable_html(record):
            "<button onclick='window.print()'>打印 / 保存 PDF</button><h1>AI 运营报告</h1>",
            "<p>模型："+esc(record["model"])+"</p><p>区间（UTC）："+esc(record["start"])+" — "+esc(record["end"])+"</p>",
            "<p>生成时间："+esc(record["created_at"])+"</p><h2>统计依据</h2>"]
+    if record["model"]=="本地自动报告":
+        body=[parts[0].replace("AI 运营报告","运营报告"),*parts[1:5],
+              '<button onclick="window.print()">打印 / 保存 PDF</button>']
+        for level,line in report_lines(record):
+            tag="h"+str(level) if level else "p"
+            body.append(f"<{tag}>{esc(line)}</{tag}>")
+        return "".join(body)+"</html>"
     parts.extend("<p>"+esc(line)+"</p>" for line in notes(record["evidence"]))
     for title,headers,rows in sections(record["evidence"]):
         parts.append("<h2>"+esc(title)+"</h2><table><thead><tr>"+"".join("<th>"+esc(v)+"</th>" for v in headers)+"</tr></thead><tbody>")

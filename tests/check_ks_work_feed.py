@@ -412,6 +412,27 @@ def verify(root):
     asyncio.run(run([cp_profile,(cp_list,200,{"list":[scheduled_named]})],uid,
                     expected_items=(),scheduled=1))
     import time
+    from datetime import datetime,timezone
+    future=datetime.fromtimestamp(time.time()+3600,timezone.utc).isoformat()
+    nested=dict(gaps[0],photoId="",publish_info={"schedule_info":{"scheduled_at":future}})
+    timed_text=dict(gaps[1],photoId="",photo_info={"publishStatusText":"预约待发布"})
+    replay(anchors+[nested,timed_text],history=direct,stored=direct,live=["123"]*3,
+           expected_items=direct,scheduled=2)
+    foreign=dict(nested,publish_info={"schedule_info":{"scheduled_at":future,"authorId":456}})
+    replay(anchors+[foreign],history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    already_published=dict(anchors[0],publishInfo={"publish_status_text":"已发布",
+                           "scheduleInfo":{"scheduledAt":future}})
+    replay([already_published]+anchors[1:],history=direct,stored=direct,live=["123"]*3,expected_items=direct)
+    hidden="private-customer-marker"
+    unknown=[dict(gaps[0],photoId="",statusText=hidden),
+             dict(gaps[1],photoId="",schedule_info={"scheduled_at":future.split("+")[0]}),
+             dict(gaps[2],photoId="",is_scheduled=True),dict(gaps[3],photoId="")]
+    with patch("mediahub.ks_creator_works.logging.getLogger") as logger:
+        replay(anchors+unknown,history=direct,stored=direct,live=["123"]*3,expected_items=direct,omitted=4)
+    partial=next(args[0]%args[1:] for args,_ in logger.return_value.warning.call_args_list
+                 if args and "KS creator partial" in args[0])
+    assert hidden not in partial and all(f"'{signal}': 1" in partial for signal in
+           ("unconfirmed_status","unconfirmed_time","unconfirmed_flag","no_marker")),partial
     early=dict(anchors[0],publishStatus="PUBLISHED",scheduledPublishTime=int(time.time())+3600)
     replay([early]+anchors[1:],history=direct,stored=direct,live=["123"]*3,expected_items=direct)
     replay(anchors+[scheduled],history=direct,stored=direct,live=["123"]*3,

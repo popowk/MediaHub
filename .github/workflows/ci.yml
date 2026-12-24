@@ -50,6 +50,7 @@ jobs:
                            "mediahub/channels_comment_patch.py", "tests/check_channels_comment_patch.py",
                            "mediahub/douyin_comment_read.py", "tests/check_xhs_stats_patch.py",
                            "tests/test_channels_comment_scope.py", ".github/workflows/ci.yml"}
+          reports = {"mediahub/local_report.py","mediahub/web.py","mediahub/schedules.py","mediahub/workbench.html","mediahub/workbench-core.js","mediahub/workbench.css","mediahub/history.py","mediahub/exports.py","tests/browser_smoke.py","mediahub/report_analytics.py","tests/test_report_analytics.py","mediahub/xhs_auto_notifications.py","mediahub/catalog.py","mediahub/report_insights.py","mediahub/channels_comment_patch.py","tests/check_channels_comment_patch.py","mediahub/ks_creator_works.py","tests/check_ks_work_feed.py","tests/test_local_report.py","mediahub/report_collection.py","tests/test_report_collection.py",".github/workflows/ci.yml"}
           mode = "full"
           if paths and paths <= parser:
               mode = "ks"
@@ -57,6 +58,8 @@ jobs:
               mode = "automation"
           elif paths and paths <= sync:
               mode = "sync"
+          elif paths and paths <= reports:
+              mode = "reports"
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("mode="+mode, file=output)
           PY
@@ -67,7 +70,7 @@ jobs:
       matrix:
         # Targeted suites run on Windows and Linux.
         # The release still builds the native DMG on macOS.
-        os: ${{ fromJSON((contains(fromJSON('["ks","automation","sync"]'), needs.scope.outputs.mode)) && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
+        os: ${{ fromJSON((contains(fromJSON('["ks","automation","sync","reports"]'), needs.scope.outputs.mode)) && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -93,6 +96,14 @@ jobs:
       - name: Verify sync state
         if: needs.scope.outputs.mode == 'ks' || needs.scope.outputs.mode == 'sync'
         run: python -m unittest discover -s tests -p test_account_sync.py -v
+      - name: Check local reports, exports, schedules and collection
+        if: needs.scope.outputs.mode == 'reports'
+        shell: bash
+        run: |
+          set -e
+          for suite in local_report report report_analytics report_collection schedules exports history_settings xhs_auto_notifications web ks_creator_identity; do
+            python -m unittest discover -s tests -p "test_${suite}.py" -v
+          done
       - name: Verify CI recovery
         if: needs.scope.outputs.mode == 'automation'
         run: python -m unittest discover -s tests -p test_main_ci_recovery.py -v
@@ -100,7 +111,7 @@ jobs:
       - run: python bootstrap.py --help
       - run: python launch.py --help
       - run: python -m unittest discover -s tests -v
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
 
   browser:
     needs: scope
@@ -127,7 +138,7 @@ jobs:
           done < <(grep -lF 'packages.microsoft.com/ubuntu/24.04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           python -m playwright install --with-deps chromium
       - name: Exercise interaction notifications in local Chromium
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: |
           python -m unittest discover -s tests -p test_douyin_visible_panel.py -v
           python -m unittest discover -s tests -p test_douyin_transient_panel.py -v
@@ -139,7 +150,7 @@ jobs:
         env:
           PYTHONPATH: .
       - name: Synthetic database performance smoke
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: python tests/benchmark_database.py
         env:
           PYTHONPATH: .
@@ -188,11 +199,11 @@ jobs:
           python -m pip install sqlmodel==0.0.22
           python tests/check_ks_work_feed.py .native-compat
       - name: Resolve previous CreatorHub revision
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         id: previous_revision
         run: echo "sha=$(python -c 'from bootstrap import PREVIOUS_REVISION; print(PREVIOUS_REVISION)')" >> "$GITHUB_OUTPUT"
       - name: Fetch previous database model for migration checks
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         uses: actions/checkout@v4
         with:
           repository: 3441293738/creatorhub
@@ -218,7 +229,7 @@ jobs:
             app/platforms/xhs/creator_api.py
             app/windowing.py
       - name: Validate actual upstream database migration
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: |
           python -m pip install sqlmodel==0.0.22
           python tests/check_native_migration.py .native-old .native-compat
@@ -230,7 +241,7 @@ jobs:
         env:
           PYTHONPATH: .
       - name: Verify focused comment scope and prepare pinned sync replay
-        if: needs.scope.outputs.mode == 'sync'
+        if: needs.scope.outputs.mode == 'sync' || needs.scope.outputs.mode == 'reports'
         run: |
           python -m pip install sqlmodel==0.0.22
           python -m unittest discover -s tests -p test_channels_comment_scope.py -v
@@ -245,24 +256,24 @@ jobs:
         env:
           PYTHONPATH: .
       - name: Validate pinned exact comment reply adapter
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: python tests/check_exact_comment_reply_patch.py .native-compat
         env:
           PYTHONPATH: .
       - name: Verify exact reply bridge with native receipt models
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: |
           python -m pip install 'fastapi>=0.115,<1' 'httpx>=0.27,<1'
           python tests/check_exact_comment_reply_bridge.py .native-compat
         env:
           PYTHONPATH: .
       - name: Validate adapted original assets
-        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         run: python tests/check_native_assets.py .native-compat/app/web
         env:
           PYTHONPATH: .
       - uses: actions/upload-artifact@v4
-        if: always() && needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync'
+        if: always() && needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation' && needs.scope.outputs.mode != 'sync' && needs.scope.outputs.mode != 'reports'
         with:
           name: workbench-preview
           path: browser-preview/
