@@ -92,7 +92,7 @@ def feedback(source,key,rows,start,end):
         for topic,pattern,action in TOPICS:
             if re.search(pattern,comment["text"] or ""):
                 totals.setdefault(topic,(title,action))
-    return "。".join(f"《{title}》有用户关注{topic}，{action}" for title,action in list(totals.values())[:5])+"。" if totals else "当期评论样本不足，暂不归纳用户诉求。"
+    return "。".join(f"《{title}》有用户关注{topic}，{action}" for topic,(title,action) in list(totals.items())[:5])+"。" if totals else "当期评论样本不足，暂不归纳用户诉求。"
 
 
 def advice(w):
@@ -123,7 +123,7 @@ def generate(report,wb):
     if not aligned:
         lines[1]=f"统计周期（北京时间）  {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}（不含结束时刻）"
     if start.year==1970:
-        lines[1]="统计范围  全部已收录作品，截至 "+date(last)
+        lines[1]="统计周期  全部已收录作品，截至 "+date(last)
     if not accounts:
         lines.append("当前范围没有可核实的账号，请检查账号选择和同步状态。")
     for key,acc in accounts.items():

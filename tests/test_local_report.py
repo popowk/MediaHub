@@ -40,7 +40,7 @@ class LocalReportTests(unittest.TestCase):
             for phrase in ("测试抖音账号周报","12 月 20 日","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
                            "DOU+ 播放 未核实","评论 0","评论 未核实"):
                 self.assertIn(phrase,out)
-            for wrong in ("13800000001","其他账户","下期","软件广告"):
+            for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
             rec={"model":MODEL,"markdown":out}
             self.assertEqual(markdown_bytes(rec).decode().strip(),out.strip())
