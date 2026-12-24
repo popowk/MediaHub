@@ -1,6 +1,5 @@
 """Read a bounded selection of creator analytics through the guarded local bridge."""
 from contextlib import closing
-from datetime import date
 import json
 import re
 import sqlite3
@@ -39,6 +38,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
         if not number:
             return {}
         revision=account.login_revision
+        if body.get("revision")!=revision:
+            return {}
         identity=runtime.browser.identity_for(account)
 
     def allowed():
@@ -77,6 +78,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 data=detail(text)
                 if not data:
                     break
+                values["details"][item]=data
                 tab=page.get_by_text("流量分析",exact=True)
                 if allowed() and await tab.count()==1 and await tab.is_visible():
                     # No link navigation, form submission or promotion actions.
@@ -85,13 +87,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         await page.wait_for_timeout(950)
                         traffic=await page.locator('div[id^="garfish_app_for_creator_mono_pc"]').first.inner_text(timeout=2000)
                         if (page.url.split("?")[0]!=ORIGIN+path or not allowed() or
+                                ("抖音号" in traffic and not matches(traffic,number)) or
                                 re.search("安全验证|请先登录|访问过于频繁",traffic)):
                             break
                         if not re.search("加载失败|页面出错|请求失败",traffic):
                             paid=detail(traffic).get("dou_plus")
                             if paid is not None:
                                 data["dou_plus"]=paid
-                values["details"][item]=data
             with get_session() as db:
                 current=db.get(model,account_id)
                 if not current or current.login_revision!=revision or current.douyin_id!=number or not allowed():
@@ -103,17 +105,26 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
     return data if not err else {}
 
 
-def _key(key,start,last):
-    return (key[1],start.date().isoformat(),last.date().isoformat())
+def _key(wb,key,start,last):
+    try:
+        records=catalog.rows(wb.source,"SELECT login_revision FROM douyinaccount WHERE platform='douyin' AND id=?",(key[1],))
+    except sqlite3.Error:
+        return None
+    if len(records)!=1 or type(records[0]["login_revision"]) is not int:
+        return None
+    return (key[1]+"/"+str(records[0]["login_revision"]),start.date().isoformat(),last.date().isoformat())
 
 
 def cached(wb,key,start,last):
     if key[0]!="douyin" or not hasattr(wb,"history"):
         return {},{}
     try:
+        args=_key(wb,key,start,last)
+        if not args:
+            return {},{}
         with closing(wb.history.connect()) as db:
             row=db.execute("SELECT payload FROM creator_reports WHERE account=? AND first=? AND last=?",
-                           _key(key,start,last)).fetchone()
+                           args).fetchone()
         data=json.loads(row[0]) if row else {}
         return data.get("home",{}),data.get("details",{})
     except (sqlite3.OperationalError,ValueError):
@@ -139,7 +150,9 @@ def request_insights(wb,report):
                 db.execute("""CREATE TABLE IF NOT EXISTS creator_reports(account TEXT,first TEXT,last TEXT,
                            checked INTEGER,payload TEXT,PRIMARY KEY(account,first,last))""")
                 for key in accounts:
-                    args=_key(key,start,last)
+                    args=_key(wb,key,start,last)
+                    if not args:
+                        continue
                     if wb.stop_event.is_set():
                         return
                     found=db.execute("SELECT checked,payload FROM creator_reports WHERE account=? AND first=? AND last=?",args).fetchone()
@@ -155,7 +168,7 @@ def request_insights(wb,report):
                                    (*args,now,json.dumps(previous)))
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
-                                    {"start":args[1],"last":args[2],"items":items[:3]},timeout=75,xhs_auto_token=token)
+                                    {"start":args[1],"last":args[2],"items":items[:3],"revision":int(args[0].split("/")[1])},timeout=75,xhs_auto_token=token)
                     except (OSError,ValueError):
                         continue
                     if not isinstance(result,dict) or not result:

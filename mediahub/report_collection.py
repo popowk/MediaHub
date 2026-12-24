@@ -56,7 +56,7 @@ def _plan(report, now):
         metrics = row.get("metrics", {})
         comments = metrics.get("comments", {}).get("end")
         if platform in COMMENT_PLATFORMS and (not count or comments is None or comments > 0):
-            plan[("comments", platform, account)] = end.timestamp()
+            plan[("comments", platform, account)] = (start.timestamp(), end.timestamp())
         # Reads and plays have separate meanings on XHS. Lack of an optional
         # play field must not refetch a complete set of native read endpoints.
         traffic = metrics.get("reads" if platform == "xhs" else "plays", {})
@@ -89,6 +89,7 @@ def _direct_hold(db, account, now, window):
 
 
 def _comment_job(wb, platform, account, end, now):
+    start,end = end if isinstance(end,tuple) else (0,end)
     inbox = wb.comment_inbox
     window = wb.account_sync.risk_policy()[1] if platform == "douyin" else 0
     with closing(sqlite3.connect(Path(wb.source).resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as db:
@@ -100,7 +101,7 @@ def _comment_job(wb, platform, account, end, now):
         # native count alone even if comments were removed on the platform.
         target = db.execute("""SELECT w.work_id FROM (""" + WORK_SQL + """
             AND a.status='active' AND w.account_id=? AND w.comment_count>0
-            AND w.create_time>0 AND w.create_time<=?) w
+            AND w.create_time>0 AND w.create_time>=? AND w.create_time<?) w
             LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform AND s.account_id=w.account_id
                 AND s.item_id=w.item_id
             WHERE coalesce(s.due,0)<=? AND (s.state IS NULL OR s.state<>'collected'
@@ -111,7 +112,7 @@ def _comment_job(wb, platform, account, end, now):
                 WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
                 AND c.comment_id<>'' AND c.create_time>0) < w.comment_count
             ORDER BY w.create_time DESC,w.work_id DESC LIMIT 1""",
-            (platform, platform, account, end, now, now)).fetchone()
+            (platform, platform, account, start, end, now, now)).fetchone()
     if not target:
         return "no_due_comments"
     # Share the same durable per-account pause as the automatic inbox worker.

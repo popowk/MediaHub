@@ -97,6 +97,8 @@ class ReportCollectionTest(unittest.TestCase):
         task = ("comments", "douyin", 1)
         with patch.object(collect.time, "time", return_value=NOW), patch.object(
                 self.inbox, "sync", return_value={"state": "collected"}) as sync:
+            self.assertEqual(collect._run_job(self.wb, task, (101,NOW)), "no_due_comments")
+            self.assertEqual(collect._run_job(self.wb, task, (1,100)), "no_due_comments")
             self.assertEqual(collect._run_job(self.wb, task, NOW), "collected")
             self.assertEqual(collect._run_job(self.wb, task, NOW), "no_due_comments")
             sync.assert_called_once_with(self.wb, 10)

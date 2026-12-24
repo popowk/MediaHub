@@ -49,6 +49,15 @@ class LocalReportTests(unittest.TestCase):
             self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
+    def test_revision_separates_reports_after_login_change(self):
+        from mediahub.report_insights import _key
+        when=datetime.fromisoformat("2026-12-14T00:00:00+08:00")
+        wb=SimpleNamespace(source="fixture")
+        with patch("mediahub.report_insights.catalog.rows",side_effect=[[{"login_revision":0}],[{"login_revision":1}],[]]):
+            args=(wb,("douyin","2"),when,when)
+            self.assertNotEqual(_key(*args),_key(*args))
+            self.assertIsNone(_key(*args))
+
     def test_account_identity(self):
         self.assertTrue(matches("抖音号：video_123","video_123"))
         self.assertFalse(matches("抖音号：video_1234","video_123"))
