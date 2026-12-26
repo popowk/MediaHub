@@ -263,6 +263,85 @@ def _work_seconds(raw):
         return None
 
 
+# Read only manager rows. The published time can be present in the UI
+# even when the list response omits it. Never open a caption or a cover.
+_RELEASE_ROWS=r"""targets=>{
+    const clean=s=>s.replace(/[\s\u200b-\u200d\ufeff]/g,'');
+    const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
+        !e.closest('form,nav,aside,dialog,[role=dialog],[aria-hidden=true],[contenteditable=true]');
+    const marks=[...document.querySelectorAll('span,div,p,td,strong,label,b,em,time,i')]
+        .filter(n=>n.textContent.length<72 && n.textContent.includes('已发布') && visible(n) &&
+            /^已发布(?:\d{4}[-/.年]|$)/.test(clean(n.innerText||'')));
+    const hits=new Map(), lookup=new Map(targets.map(t=>[t.title,t]));
+    const attrs=['data-photo-id','data-photoid','data-video-id','data-work-id','data-photo-eid',
+        'data-photo-id-str','data-encrypted-photo-id','data-row-key'];
+    const ids=attrs.map(k=>'['+k+']').join(',');
+    for(const el of marks.slice(0,180)){
+        if(marks.some(m=>m!==el && el.contains(m)))continue;
+        for(let row=el,d=0;row && row!==document.body && d<10;row=row.parentElement,d++){
+            const raw=row.innerText||'';
+            if(raw.length>3000 || raw.split('已发布').length>2 || /待发布|预约发布|定时发布|未通过|审核中|已取消/.test(raw))break;
+            const matches=[...raw.matchAll(/(\d{4}-\d{2}-\d{2})\s+(\d\d:\d\d(?::\d\d)?)(?!\d)/g)];
+            if(matches.length!==1)continue;
+            const [match]=matches;
+            const prefix=clean(raw.slice(0,match.index));
+            if(!prefix.endsWith('已发布'))continue;
+            const text=prefix.slice(0,-3).replace(/^(?:\d{1,2}:)?\d{2}:\d{2}/,'');
+            const target=lookup.get(text);
+            if(!target)continue;
+            const containing=row.closest(ids);
+            const nodes=[row,...row.querySelectorAll(ids)];
+            if(containing)nodes.push(containing);
+            const found=nodes.flatMap(n=>attrs.map(k=>n.getAttribute(k))).filter(Boolean);
+            const counters=raw.slice(match.index+match[0].length).match(/\d[\d,]*/g)||[];
+            const plays=target.plays && counters.some(x=>x.replace(/,/g,'')===target.plays);
+            if(!found.length && !plays && !counters.length)continue;
+            const valid=found.length ? found.every(id=>target.ids.includes(id)) : !!plays;
+            hits.set(target.key,!valid || hits.has(target.key)?'':match[1]+' '+match[2]);
+            break;
+        }
+    }
+    return [...hits].filter(([,stamp])=>stamp);
+}"""
+
+
+def _caption_key(work):
+    return re.sub(r"[\s\u200b-\u200d\ufeff]","",work.get("desc",""))
+
+
+def _release_targets(works,links):
+    from collections import Counter
+    counts=Counter(map(_caption_key,works))
+    targets=[]
+    for work in works:
+        title=_caption_key(work)
+        if work.get("create_time") or not 6<=len(title)<2000 or counts[title]!=1:
+            continue
+        item=work["item_id"]
+        ids={item}
+        for number,public in links.items():
+            if item in (number,public):
+                ids.update((number,public))
+        targets.append(dict(key=item,title=title,ids=sorted(ids),plays=str(work.get("play_count") or "")))
+    return targets
+
+
+def _apply_releases(works,observed,publications):
+    """Recheck against the complete catalog. Preserve better API precision."""
+    applied=0
+    eligible={t["key"]:t["title"] for t in _release_targets(works,{})}
+    for work in works:
+        key=work["item_id"]
+        if key not in eligible or publications.get(key) in ("scheduled","cancelled"):
+            continue
+        stamps=observed.get((key,eligible[key]),set())
+        if len(stamps)==1 and (stamp:=_work_seconds(next(iter(stamps)))) and stamp<=time.time():
+            work.update(create_time=stamp,status="published")
+            publications[key]="published"
+            applied+=1
+    return len(eligible),applied
+
+
 def _work_id(row,existing):
     photos=[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
     photo=photos[0] if photos else row
@@ -1017,6 +1096,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
         previous=0
         seen_ids=set()
         seen_sparse=set()
+        releases={}
         for index in range(20):
             if error:=await check():
                 return [],error
@@ -1073,6 +1153,24 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
                 if not verified_page:
                     mark_first_verified_page()
                     verified_page=True
+            # Capture before pagination, then validate once more after all
+            # ownership, late-response and appointment checks have passed.
+            if feed.session_bound and not waiting and current_works:
+                targets=_release_targets(current_works,feed._work_links() or {})
+                if targets:
+                    try:
+                        titles={t["key"]:t["title"] for t in targets}
+                        for attempt in range(2):
+                            found=await asyncio.wait_for(page.evaluate(_RELEASE_ROWS,targets),1.5)
+                            if found or attempt:
+                                break
+                            await page.wait_for_timeout(450)
+                        for key,stamp in found:
+                            if key in titles and isinstance(stamp,str):
+                                releases.setdefault((key,titles[key]),set()).add(stamp)
+                    except Exception:
+                        # A delayed or unavailable DOM must not discard API rows.
+                        logging.getLogger(__name__).debug("KS creator publication panel unavailable")
             # For one comment read keep the verified target row in the
             # current DOM. The full works job still traverses the catalog.
             if (comment_item is not None and feed.session_bound and not waiting
@@ -1121,6 +1219,11 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
+        if feed.session_bound and works:
+            missing,applied=_apply_releases(works,releases,feed.publications)
+            if missing:
+                logging.getLogger(__name__).info("KS creator publication missing=%d matched=%d applied=%d",
+                                                 missing,len(releases),applied)
         if comment_item is not None:
             # Keep the verified CP page open. Never hand a comment read off
             # to the public short-video reader or mark a work sync complete.
@@ -1141,8 +1244,13 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             cover,title=target.get("cover_url",""),target.get("desc","")
             if not cover or not title or sum((w.get("cover_url"),w.get("desc"))==(cover,title) for w in works)!=1:
                 cover=title=""
+            caption=_caption_key(target)
+            if not 6<=len(caption)<2000 or sum(_caption_key(w)==caption for w in works)!=1:
+                caption=""
             return await read_manager_comments(page,binding,aliases,target.get("comment_count"),
-                                               cover=cover,title=title)
+                                               cover=cover,title=title,caption=caption,
+                                               published=target.get("create_time",0),
+                                               minute=(comment_item,caption) in releases)
         tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id,feed.publications)
         if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.

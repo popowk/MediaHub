@@ -518,6 +518,20 @@ def verify(root):
     cover="https://p2.a.yximgs.com/upic/fixture.jpg"
     stamp=1704153600
     assert _work_seconds("2024-01-02T08:00:00+0800")==stamp
+    from mediahub.ks_creator_works import _release_targets,_apply_releases
+    undated=dict(item_id="fixture",desc="完整作品标题  #标签",play_count=73)
+    candidates=_release_targets([undated],{"123":"fixture"})
+    assert candidates==[dict(key="fixture",ids=["123","fixture"],title="完整作品标题#标签",plays="73")]
+    release={("fixture","完整作品标题#标签"):{"2024-01-02 08:00"}}
+    for conflict in ("scheduled","cancelled"):
+        assert _apply_releases([undated],release,{"fixture":conflict})==(1,0)
+    assert _apply_releases([undated,dict(undated,item_id="other")],release,{})==(0,0)
+    for stamps in ({future},{"2024-01-02 08:00","2024-01-02 09:00"},{"invalid"}):
+        assert _apply_releases([undated],{next(iter(release)):stamps},{})==(1,0)
+    states={}
+    assert _apply_releases([undated],release,states)==(1,1)
+    assert undated["create_time"]==stamp and states=={"fixture":"published"}
+    assert _apply_releases([undated],release,states)==(0,0)
     meta=dict(photoId=direct[0],publishedAt=stamp*1000,coverUrls=[{"url":cover}],playCount=73)
     recovered_row=dict(anchors[0],dataInfo=meta)
     replay([recovered_row]+anchors[1:],history=direct,stored=direct,live=["123"]*3,

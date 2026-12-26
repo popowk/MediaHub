@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _live_number, _work_seconds
@@ -338,17 +339,116 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
-async def read_manager_comments(page,binding,aliases,expected,*,cover="",title=""):
+_MANAGE="https://cp.kuaishou.com/article/comment"
+_PICK=r"""({caption,when,ids,mode})=>{
+    const clean=s=>(s||'').replace(/[\s\u200b-\u200d\ufeff]/g,'');
+    const blocked='a,[href],form,[role=link],[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true],input,textarea,[download],[target]';
+    const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
+        !e.closest('[aria-hidden=true]');
+    const labels=[...document.querySelectorAll('button,[role=button]')].filter(e=>visible(e) &&
+        clean(e.innerText)==='选择视频' && !e.closest(blocked) && !e.querySelector(blocked));
+    const open=labels.length===1?labels[0]:null;
+    if(mode==='open')return open;
+    const list=/作品列表共\d+个作品/.test(clean(document.body.innerText));
+    if(!caption || !when || (mode==='active' ? (!open || list) : !list))return null;
+    const matches=new Set();
+    const attrs=['data-photo-id','data-photoid','data-work-id','data-video-id','data-photo-eid','data-photo-id-str','data-encrypted-photo-id'];
+    const selector=attrs.map(k=>'['+k+']').join(',');
+    const clock=/^\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d$/;
+    const nodes=document.querySelectorAll('time,span,div,p,small,li');
+    if(nodes.length>6000)return null;
+    for(const stamp of nodes){
+        if(stamp.textContent.length>30 || !clock.test(stamp.textContent.trim()) ||
+           !visible(stamp) || !clean(stamp.innerText).startsWith(when))continue;
+        if([...stamp.children].some(c=>clock.test(c.textContent.trim())))continue;
+        // Only the isolated timestamp may select a video. Captions and
+        // thumbnails are public navigation, never a selection control.
+        for(let row=stamp.parentElement,d=0;row && row!==document.body && d<9;row=row.parentElement,d++){
+            const raw=clean(row.innerText);
+            if(raw.length>2500 || (raw.match(/\d{4}-\d\d-\d\d/g)||[]).length!==1 ||
+               /预约发布|待发布|未通过|作品列表共|已取消/.test(raw))break;
+            const before=raw.split(clean(stamp.innerText))[0].replace(/^(?:\d{1,2}:)?\d\d:\d\d/,'');
+            if(before!==caption)continue;
+            const refs=[row,...row.querySelectorAll(selector),row.closest(selector)].filter(Boolean)
+                .flatMap(n=>attrs.map(k=>n.getAttribute(k))).filter(Boolean);
+            if(refs.some(id=>!ids.includes(id)))return null;
+            if(mode!=='active'){
+                if(stamp.closest(blocked+',button,[role=button],[data-action]') ||
+                   stamp.querySelector('*') || getComputedStyle(stamp).cursor!=='pointer')return null;
+                let sheet=row.parentElement;
+                while(sheet && sheet!==document.body && !/作品列表共\d+个作品/.test(clean(sheet.innerText)))
+                    sheet=sheet.parentElement;
+                if(!sheet || sheet===document.body || sheet.contains(open))return null;
+            }
+            matches.add(stamp);
+            break;
+        }
+    }
+    return matches.size===1?[...matches][0]:null;
+}"""
+
+
+async def _select_video(page,params,stats,check):
+    async def find(mode):
+        if not _origin(page.url) or _origin(page.url).path.rstrip("/")!="/article/comment":
+            return None
+        handle=await page.evaluate_handle(_PICK,dict(params,mode=mode))
+        return handle.as_element()
+
+    for delay in (250,550,850):
+        await page.wait_for_timeout(delay)
+        if error:=await check():
+            return error
+        if await find("active") is not None:
+            stats["picker"]="current"
+            return ""
+        button=await find("open")
+        if button is not None:
+            break
+    else:
+        stats["picker"]="absent"
+        return ""
+    stats["picker"]="open"
+    await button.click(timeout=1400)
+    for delay in (350,700,1050):
+        await page.wait_for_timeout(delay)
+        if error:=await check():
+            return error
+        node=await find("row")
+        if node is None:
+            continue
+        # Pin the node and confirm it still belongs to the same row.
+        if not await node.evaluate("(el,args)=>("+_PICK+")(args)===el",dict(params,mode="row")):
+            return "ks_comments_scope"
+        await node.click(timeout=1400)
+        stats["picker"]="selected"
+        break
+    return ""
+
+
+async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="",caption="",published=0,minute=False):
     evidence=dict(ids=sorted(aliases),cover=cover,title=title)
     stats={}
     queue=asyncio.Queue(maxsize=12)
     received=0
+    blocked=""
+    when=(datetime.fromtimestamp(published,timezone(timedelta(hours=8))).strftime(
+        "%Y-%m-%d%H:%M" if minute else "%Y-%m-%d%H:%M:%S") if 0<published<=time.time() else "")
 
     def capture(response):
-        if _response(response) and not queue.full():
+        nonlocal blocked
+        if not _response(response):
+            return
+        if response.status in (403,429,461,471):
+            blocked="ks_comments_hold"
+        elif response.status==401:
+            blocked="ks_comments_login"
+        if not queue.full():
             queue.put_nowait(response)
 
     async def check():
+        if blocked:
+            return blocked
         u=_origin(page.url)
         if not u or "login" in u.path or await _live_number(page)!=binding:
             return "ks_comments_login"
@@ -388,20 +488,37 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             if kind=="expand":
                 await node.click(timeout=1500)
                 continue
-            page.on("response",capture)
-            await node.click(timeout=2400)
+            if kind=="work":
+                page.on("response",capture)
+                await node.click(timeout=2400)
             break
-        else:
-            return [],"ks_comments_entry"
-        if not found:
-            return [],"ks_comments_entry"
+        # CP's interaction menu is collapsed on first render. Use only
+        # the verified manager route, never the work title or public site.
+        if not found or kind!="work":
+            if stats.get("work") or stats.get("menu",0)>1 or stats.get("expand",0)>1:
+                return [],"ks_comments_entry"
+            if not found and not (caption and when):
+                return [],"ks_comments_entry"
+            if error:=await check():
+                return [],error
+            frame=page
+            page.on("response",capture)
+            stats["manager"]=1
+            nav=await page.goto(_MANAGE,wait_until="domcontentloaded",timeout=5500)
+            if nav and nav.status>=400:
+                return [],{401:"ks_comments_login",403:"ks_comments_hold",429:"ks_comments_hold"}.get(
+                    nav.status,"ks_comments_response")
+            if caption and when:
+                error=await _select_video(page,dict(caption=caption,when=when,ids=sorted(aliases)),stats,check)
+                if error:
+                    return [],error
         reason="ks_comments_response"
         combined={}
         advanced=0
         gap=False
         for _ in range(12):
             try:
-                response=await asyncio.wait_for(queue.get(),timeout=5 if not received else 1.2)
+                response=await asyncio.wait_for(queue.get(),timeout=4 if not received else (1.2 if combined else 2.5))
             except asyncio.TimeoutError:
                 break
             received+=1
@@ -425,12 +542,14 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     if isinstance(body.get(k),dict):
                         target.update(_ids(body[k]))
             if target-aliases:
+                stats["other"]=stats.get("other",0)+1
                 reason="ks_comments_scope"
                 continue
             try:
                 payload=await response.json()
             except Exception:
                 continue
+            stats["scoped"]=stats.get("scoped",0)+int(bool(target))
             page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined)
             if reason and not page_rows:
                 if combined and reason=="ks_comments_scope":

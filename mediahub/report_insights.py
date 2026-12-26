@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=11
+_READER=12
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -393,6 +393,52 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             // can date the whole section. Do not combine different sections
             // just because their dates or values happen to agree.
             stops.sectionMask=undated.reduce((n,c)=>n|(1<<c.index),0);
+            // Desktop creator home puts the time combobox beside the tabs,
+            // outside the account panel. Latest work and income are other
+            // widgets with the same labels and/or their own rolling period.
+            if(!result.bound && undated.length===6 && stops.sectionMask===63){
+                const tabSel='[role=tab],.semi-tabs-tab,.ant-tabs-tab';
+                const paneSel='[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane';
+                const selected='[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active';
+                const active=[...root.querySelectorAll(tabSel)].filter(t=>visible(t) &&
+                    t.matches(selected) && !t.matches(off) && tidy(t.innerText)==='账号总览');
+                stops.overview=active.length;
+                const tab=active.length===1 && active[0];
+                const bar=tab && tab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
+                const pane=undated[0].e.closest(paneSel);
+                const unique=(id,node)=>!!id && node.id===id && document.querySelectorAll('#'+CSS.escape(id)).length===1;
+                if(bar && pane && visible(pane) && !pane.closest(off) &&
+                   [...bar.querySelectorAll(tabSel)].filter(t=>visible(t) && t.matches(selected)).length===1 &&
+                   /近期作品|直播数据/.test(tidy(bar.innerText)) &&
+                   (!tab.hasAttribute('aria-controls') || unique(tab.getAttribute('aria-controls'),pane)) &&
+                   (!pane.hasAttribute('aria-labelledby') || unique(pane.getAttribute('aria-labelledby'),tab)) &&
+                   undated.every(c=>c.e.closest(paneSel)===pane) &&
+                   primary.filter(([e])=>pane.contains(e)).length===6 &&
+                   !reject.test(tidy(pane.innerText)) && !/最新作品|其他账号|近30[日天]/.test(tidy(pane.innerText))){
+                    stops.pane=1;
+                    for(let node=pane.parentElement,d=0;node && node!==root && d<12;node=node.parentElement,d++){
+                        if(!node.contains(bar))continue;
+                        if(node.innerText.length>3500 || /收入变现|最新作品|同行对比/.test(tidy(node.innerText)) ||
+                           [...node.querySelectorAll(paneSel)].filter(visible).length!==1)break;
+                        const nearby=leafDates.filter(([date])=>node.contains(date));
+                        if(!nearby.length)continue;
+                        stops.pickers=nearby.length;
+                        if(nearby.length!==1)break;
+                        const date=nearby[0][0];
+                        const combo=date.closest('[role=combobox],.semi-select,.ant-select');
+                        if(!combo || !node.contains(combo) || combo.closest('figure,table,[role=img],'+off) ||
+                           pane.contains(combo) || !visible(combo) || combo.matches('[aria-expanded=true]') ||
+                           !(combo.compareDocumentPosition(pane)&Node.DOCUMENT_POSITION_FOLLOWING))break;
+                        let caption=tidy(combo.innerText);
+                        if(caption===marker && combo.parentElement && node.contains(combo.parentElement))
+                            caption=tidy(combo.parentElement.innerText);
+                        if(caption!=='时间'+marker && caption!=='时间:'+marker)break;
+                        stops.time=1;
+                        return {...result,bound:6,candidates:1,grouped:true,period:marker,text:marker,
+                                selected:false,cards:undated.map(c=>[c.label,c.value])};
+                    }
+                }
+            }
             if(!result.bound && undated.length===6 && stops.sectionMask===63 &&
                localDates.length && localDates.length===leafDates.length){
                 const first=undated[0].e;
@@ -1101,7 +1147,7 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5,6,7,8,9,10) and (payload.get("state") in ("period","verified") or
+                             payload.get("reader") in (4,5,6,7,8,9,10,11) and (payload.get("state") in ("period","verified") or
                              (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
@@ -1181,7 +1227,7 @@ def request_insights(wb,report,*,resume=None):
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
                         summary_only=(previous.get("summary_only") is True or (
-                            previous.get("reader") in (4,7,8,9,10) and previous.get("state")=="period"
+                            previous.get("reader") in (4,7,8,9,10,11) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
                             items=[]

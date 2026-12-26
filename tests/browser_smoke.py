@@ -1386,6 +1386,35 @@ async def creator_report_smoke():
                 await page.set_content(html+other)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            # Home has a latest-work block before the tab bar and an
+            # independent income period afterwards. Neither owns the panel.
+            combo='<div role="combobox" aria-expanded="false"><span>时间</span><span>近7日</span></div>'
+            overview=('<div><div role="tablist"><button id="summary-tab" role="tab" aria-selected="true" '
+                      'aria-controls="summary">账号总览</button><button role="tab">近期作品</button>'
+                      '<button role="tab">直播数据</button></div>'+combo+
+                      '<div id="summary" role="tabpanel" aria-labelledby="summary-tab">'+
+                      ''.join(f'<div><span>{k}</span><b>{v}</b><p>较前7日 -3</p></div>' for k,v in
+                              zip(("播放量","主页访问量","作品点赞","作品分享","作品评论","净增粉丝"),
+                                  (2345,92,17,9,4,0)))+'</div></div>')
+            def desktop(fragment):
+                return ('<div>数据中心<div>最新作品'+cells(["播放量","点赞量","分享量","评论量"])+
+                        '</div>'+fragment+'<section>收入变现<div><span>近7日</span></div></section></div>')
+            for html in (overview,overview.replace(' aria-controls="summary"',''),
+                         overview.replace(' aria-labelledby="summary-tab"','')):
+                await page.set_content(desktop(html))
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+                assert not calendar and probe["layout"]["time"]==1 and rolling==dict(
+                    plays=2345,plays_change=-3,visits=92,likes=17,shares=9,comments=4,net_followers=0),probe
+            for html in (overview.replace('aria-selected="true"','aria-selected="false"'),
+                         overview.replace("账号总览","近期作品"),overview.replace(combo,""),
+                         overview.replace('aria-controls="summary"','aria-controls="different"'),
+                         overview.replace('aria-labelledby="summary-tab"','aria-labelledby="another"'),
+                         overview.replace(combo,combo*2),overview.replace("时间","收入"),
+                         overview.replace("作品分享","作品评论"),overview+overview):
+                await page.set_content(desktop(html))
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
@@ -1408,7 +1437,36 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert probe.get("inactive") and not probe.get("cards"),probe
-            from mediahub.ks_creator_comments import _ENTRY
+            from mediahub.ks_creator_works import _RELEASE_ROWS
+            target=dict(key="abc",title="完整测试标题#场景",plays="1234",ids=["abc","456"])
+            published=('<div><div>00:31</div><span>完整测试标题&nbsp;<span>#场景</span></span>'
+                       '<div><span>已发布</span><time>2025-01-03 17:12</time></div>'
+                       '<div><span>1,234</span><span>13</span><span>2</span></div></div>')
+            for html,ok in ((published,True),(published.replace("1,234","0").replace("<div>",'<div data-photo-id="456">',1),True),
+                            (published.replace("1,234","0"),False),(published.replace("已发布","待发布"),False),
+                            (published.replace("已发布","预约发布"),False),(published*2,False),
+                            (published.replace("<div>",'<div data-photo-id="other">',1),False),
+                            (published.replace("完整测试标题","非完整测试标题"),False)):
+                await page.set_content(html)
+                assert await page.evaluate(_RELEASE_ROWS,[target])==([["abc","2025-01-03 17:12"]] if ok else []),html
+            from mediahub.ks_creator_comments import _ENTRY,_PICK
+            choice=dict(ids=["abc"],caption="完整测试标题#场景",when="2025-01-0317:12",mode="row")
+            prompt='<button>选择视频</button>'
+            card=('<div style="cursor:pointer"><div>00:33</div><a href="https://example.invalid/">完整测试标题 #场景</a>'
+                  '<span>2025-01-03 17:12:08</span><b>23</b></div>')
+            for html,ok in ((card,True),(card*2,False),(card.replace("17:12","17:11"),False),
+                            (card.replace("完整测试","其他测试"),False),(card.replace("pointer","auto"),False),
+                            (card.replace("<span>",'<a href="/"><span>').replace("</span>","</span></a>"),False),
+                            (card.replace("<div style",'<div data-photo-id="other" style'),False)):
+                await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+html+"</section>")
+                handle=await page.evaluate_handle(_PICK,choice)
+                assert (handle.as_element() is not None)==ok,html
+                if ok:
+                    assert await handle.as_element().inner_text()=="2025-01-03 17:12:08"
+                await handle.dispose()
+            await page.set_content(prompt+card)
+            assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
+            assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))
             control='<div data-photo-id="123"><button>查看评论</button></div>'
             sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
                      '<td><a href="#">查看评论</a></td></tr></table>')

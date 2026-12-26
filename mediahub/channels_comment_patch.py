@@ -129,6 +129,10 @@ def post_identity(row):
 
 
 ENTRY_ROWS='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey],article,.weui-desktop-list__item,.finder-post-list__item,.post-list__item,.post-row,.video-card,.feed-card,.postItem,.feedItem,.videoItem,.postCard,div[data-object-id],div[data-export-id]'
+# Indexed cards can be rendered using CSS modules or custom table elements.
+ENTRY_ROWS+=',.weui-desktop-table__body-row,.weui-desktop-card__item,.finder-post-card,.finder-feed-item,div[data-objectid],div[data-exportid],div[data-finder-object-id],div[data-finder-export-id]'
+ENTRY_ROWS+=', '+', '.join('div[class*="'+token+'"]' for token in
+                         ('post-item_','postItem_','feed-item_','feedItem_','videoItem_','post-card_','postCard_','post-list-item_'))
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [role="menuitem"]:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','div')
                               for label in ('评论管理','查看评论','查看全部评论','评论'))
@@ -213,6 +217,9 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             if(node.matches('li') && (label!=='评论管理'||node.querySelector(
                 'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
             const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
+            if(node.closest('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') ||
+               /发送|回复|删除|关闭|开启|设置|举报|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|setting|block/i.test(
+                   [node.getAttribute('data-action'),node.getAttribute('aria-label'),node.title,label].join(' ')))continue;
             const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
             const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
                 node.getAttribute('data-e2e')==='comment';
@@ -319,11 +326,13 @@ async def open_scoped_entry(page, target, click, probe=None):
     if incomplete:
         return "scan_incomplete"
     if not matches:
+        # A global "评论管理" button can already be visible while the
+        # indexed work's own control is still hidden until hover.
+        if (probe and probe.post_route and probe.route_target and evidence["indexed"] and not probe.overflow
+                and not stats.get("hover") and on_post_list(page.url,probe.post_route,allow_query=True)):
+            if await _reveal_post_controls(page,probe,evidence,stats):
+                return await open_scoped_entry(page,target,click,probe)
         if not controls:
-            if (probe and probe.post_route and probe.route_target and evidence["indexed"] and not probe.overflow
-                    and not stats.get("hover") and on_post_list(page.url,probe.post_route,allow_query=True)):
-                if await _reveal_post_controls(page,probe,evidence,stats):
-                    return await open_scoped_entry(page,target,click,probe)
             return "no_control"
         if unscoped:
             return "unscoped"
