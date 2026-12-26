@@ -135,6 +135,30 @@ class AccountSyncTest(unittest.TestCase):
                 wb.refresh.assert_called_once()
                 self.assertEqual(service.public()["runs"][0]["status"],"completed")
 
+    def test_busy_snapshot_retries_only_local_refresh_after_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),
+                               stop_event=threading.Event(),refresh=Mock(side_effect=[{"status":"busy"},{"status":"ok"}]))
+            task={"category":"works_sync","task_key":"works_sync:1","status":"completed","started_at":"new"}
+            with patch("mediahub.account_sync.time.monotonic",return_value=0) as clock, \
+                 patch("mediahub.account_sync.catalog.accounts",return_value=[{"id":1,"platform":"douyin","status":"active"}]), \
+                 patch("mediahub.account_sync.catalog.sync_account") as send, \
+                 patch("mediahub.account_sync.catalog.call",return_value={"tasks":[task]}) as call:
+                def wait(seconds):
+                    clock.return_value+=seconds
+                    return False
+                with patch.object(service.progress_wake,"wait",side_effect=wait):
+                    run=service.submit(wb,1,progress={})["run_id"]
+                    service.wait_for_progress(wb,30)
+                    service.wait_for_progress(wb,30)
+                send.assert_called_once()
+                call.assert_called_once()
+                self.assertEqual(wb.refresh.call_count,2)
+                saved=[json.loads(entry.args[1]) for entry in wb.logger.info.call_args_list
+                       if entry.args[0]=="detail %s"]
+                self.assertEqual([row["task_id"] for row in saved if row["stage"]=="snapshot_ready"],[run])
+
     def test_progress_timeout_returns_to_regular_schedule_without_resubmission(self):
         with tempfile.TemporaryDirectory() as tmp:
             service=AccountSync(Path(tmp)/"state.db")

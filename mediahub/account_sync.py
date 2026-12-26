@@ -174,6 +174,7 @@ class AccountSync:
         self.comment_readers=set()
         self.progress_wake=threading.Event()
         self._following=None
+        self._snapshot_retry=None
         with closing(self.connect()) as db,db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS account_sync_plan(
@@ -318,13 +319,19 @@ class AccountSync:
             if remaining<=0 or wb.stop_event.is_set():
                 return
             observed=self._following
+            retry=self._snapshot_retry
             watching=observed and now+4<min(deadline,observed[2])
-            if self.progress_wake.wait(4 if watching else remaining):
+            retry_ready=retry and now+4<deadline
+            if self.progress_wake.wait(4 if watching or retry_ready else remaining):
                 # A manual submission can wake an otherwise idle scheduler.
                 continue
-            if not watching or wb.stop_event.is_set() or time.monotonic()>=deadline:
+            if wb.stop_event.is_set() or time.monotonic()>=deadline:
                 return
-            if self._following!=observed:
+            if retry_ready:
+                with self.lock:
+                    if self._snapshot_retry is retry and not wb.stop_event.is_set():
+                        self._refresh_completed(retry[0],wb.refresh,getattr(wb,"logger",None),retry[1])
+            if not watching or self._following!=observed:
                 continue
             try:
                 progress=tasks(wb.upstream_port,timeout=2)
@@ -434,13 +441,27 @@ class AccountSync:
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state="uncertain",elapsed_ms=max(0,round((now-row["started"])*1000)))
         if completed and refresh is not None:
-            snapshot=refresh()
-            if isinstance(snapshot,dict) and snapshot.get("status")=="ok" and logger is not None:
-                ready_ms=time.time_ns()//1_000_000
-                for row in completed:
-                    task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
-                                account_id=row["account_id"],snapshot_ready_ms=ready_ms)
+            if self._snapshot_retry:
+                completed=self._snapshot_retry[0]+completed
+            self._refresh_completed(completed,refresh,logger,time.monotonic()+90)
         return bool(completed)
+
+    def _refresh_completed(self,completed,refresh,logger,until):
+        # A concurrent manual snapshot may still contain the pre-commit view.
+        # Coalesce completed runs and retry only the local snapshot, never the
+        # platform request. After the short window, normal refresh takes over.
+        self._snapshot_retry=None
+        snapshot=refresh()
+        if not isinstance(snapshot,dict):
+            return
+        if snapshot.get("status")=="busy" and time.monotonic()<until:
+            self._snapshot_retry=(completed,until)
+            self.progress_wake.set()
+        elif snapshot.get("status")=="ok" and logger is not None:
+            ready_ms=time.time_ns()//1_000_000
+            for row in completed:
+                task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
+                            account_id=row["account_id"],snapshot_ready_ms=ready_ms)
 
     def begin_comment_read(self,account_id):
         # Serialize admission, not the entire HTTP/browser read. A work
