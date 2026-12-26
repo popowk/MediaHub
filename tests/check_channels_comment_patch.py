@@ -800,8 +800,20 @@ async def check_entry():
             probe=preview_probe()
             result=await open_scoped_entry(page,"A",click,probe)
             assert result=="opened" and clicked[-1]=="nested-count",(result,probe.entry_scans)
+        # The number can be static when only the icon opens the drawer.
+        active_icon=badge.replace('style="cursor:pointer"','style="cursor:default"').replace(
+            'style="display:inline-block;', 'id="comment-glyph" style="cursor:pointer;display:inline-block;')
+        await component([active_icon])
+        probe=preview_probe()
+        result=await open_scoped_entry(page,"A",click,probe)
+        assert result=="opened" and clicked[-1]=="comment-glyph",(result,probe.entry_scans)
+        assert probe.entry_scans["video"]["rowControls"]["hintActions"]==1
         count=len(clicked)
-        for card in (plain,badge.replace("icon-comment","icon-like"),badge.replace("icon-comment","icon-comment-edit"),
+        for card in (active_icon.replace("cursor:pointer","cursor:default"),
+                     active_icon.replace("icon-comment","icon-like"),active_icon.replace("完整标题","其他标题"),
+                     active_icon.replace("<i ",'<i title="删除" '),active_icon.replace("<i ",'<i aria-pressed="true" '),
+                     active_icon.replace("data-item","caption"),active_icon.replace("5</span>","查看</span>"),
+                     plain,badge.replace("icon-comment","icon-like"),badge.replace("icon-comment","icon-comment-edit"),
                      badge.replace("<i ",'<i data-action="delete" '),badge.replace("display:inline-block","display:none"),
                      badge.replace("data-item","caption"),badge.replace("完整标题","另一个标题"),
                      badge.replace('id="nested-count"','data-action="send"'),

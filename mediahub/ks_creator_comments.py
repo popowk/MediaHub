@@ -582,7 +582,10 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
     if(nodes.length>9000)return -2;
     const texts=new Map(), used=new Set(), leaves=new Map();
     const counts={repeated:0,emojiRows:0};
-    const finish=issue=>measure?{matched:used.size,issue,...counts}:used.size;
+    // Positions stay in this one evaluation. Never log comment IDs or text.
+    const positions=[];
+    let absent=false;
+    const finish=issue=>measure?{matched:used.size,issue,positions,...counts}:used.size;
     // innerText drops inline emoji. Reconstruct only short visible fragments
     // with an exact platform token. Never substitute arbitrary image alt text.
     const inline=n=>{
@@ -608,7 +611,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
         if(bodies.has(t) && ![...el.children].some(n=>texts.get(n)===t))leaves.set(el,t);
     }
     counts.repeated=items.length-bodies.size;
-    for(const {id,body,name,minute} of items){
+    for(const [index,{id,body,name,minute}] of items.entries()){
         const message=clean(body), author=clean(name), hits=new Set();
         const same=items.filter(x=>x.id!==id && clean(x.body)===message);
         let bodiesSeen=0;
@@ -643,12 +646,17 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
                 }
             }
         }
+        if(!hits.size && !bodiesSeen && measure){
+            absent=true;
+            continue;
+        }
         if(hits.size!==1)return finish(hits.size?'ambiguous':bodiesSeen?'metadata':'body');
         const [hit]=hits;
         if(used.has(hit))return finish('reuse');
         used.add(hit);
+        positions.push(index);
     }
-    return finish('');
+    return finish(absent?'body':'');
 }"""
 
 
@@ -658,6 +666,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     No alias survives this response. The regular parser continues to reject
     an unrelated numeric work ID even on a request carrying the public ID.
     """
+    stats["proof"]="selection"
     if (not isinstance(payload,dict) or not params.get("caption") or not params.get("when")
             or set(params.get("ids",[]))!=aliases or len(aliases)!=1 or target!=aliases
             or not re.fullmatch(r"3[xX][a-zA-Z0-9_-]{13}",next(iter(target)))
@@ -666,10 +675,12 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         return []
     if stats.get("picker")=="selected" and (stats.get("listId"),stats.get("listTitle"))!=(1,1):
         return []
+    stats["proof"]="envelope"
     data=payload.get("data",payload)
     if not isinstance(data,dict) or (_ids(payload,response=True)|_ids(data,response=True))-aliases:
         return []
     lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
+    stats.update(proof="list_size",expected=expected)
     if len(lists)!=1 or not 0<len(lists[0])<=expected:
         return []
     numbers=set()
@@ -709,7 +720,9 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     items=[dict(id=v["comment_id"],body=v["text"],name=v["user_nickname"],
                 minute=datetime.fromtimestamp(v["create_time"],timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"))
            for v in rows]
+    stats["proof"]="render"
     for delay in (0,300,550):
+        subset=None
         if delay:
             await page.wait_for_timeout(delay)
         origin=_origin(page.url)
@@ -729,6 +742,14 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
             for key in ("repeated","emojiRows"):
                 if type(seen.get(key)) is int and 0<=seen[key]<=9000:
                     stats[key]=seen[key]
+            # A missing body is not a conflicting identity. Only the
+            # positively matched rows from the final single snapshot may
+            # survive, never a union of transient or ambiguous evidence.
+            if (issue=="body" and not short and stats.get("picker")=="selected"
+                    and stats.get("videoList")==1 and stats.get("scoped")==1
+                    and len(lists[0])==len(rows) and not any(v["reply_to"] for v in rows)
+                    and seen.get("repeated")==0):
+                subset=seen.get("positions")
             seen=seen.get("matched")
             if issue and seen==len(rows):
                 return []
@@ -740,6 +761,11 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
             if short:
                 stats["counterGap"]=expected-len(rows)
             return rows
+    if (isinstance(subset,list) and 2<=seen==len(subset)<len(rows)
+            and all(type(i) is int and 0<=i<len(rows) for i in subset)
+            and subset==sorted(set(subset))):
+        stats.update(proof="visible_partial",counterGap=expected-seen)
+        return [rows[i] for i in subset]
     stats["proof"]="card" if seen<0 else "rows"
     return []
 
@@ -962,6 +988,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             stats["scoped"]=stats.get("scoped",0)+int(bool(target))
             page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined,
                                         reserved=reserved,stats=stats,verified_pair=verified_pair)
+            if reason=="ks_comments_scope" and stats.get("rejected")=="row":
+                stats["afterSelect"]=int(id(response) in selection_responses)
             if (reason=="ks_comments_scope" and not combined and not gap and stats.get("rejected")=="row"
                     and target and stats.get("scoped")==1 and stats.get("extraNumber")==1 and not stats.get("extraText")
                     and (stats.get("picker")=="current" or id(response) in selection_responses)):
