@@ -271,18 +271,22 @@ def _one(obj,names):
 def _record(row,root=""):
     cid=_one(row,("comment_id","commentId","commentIdStr","id"))
     parent=_one(row,("replyToCommentId","reply_to","parentCommentId","rootCommentId","parent_id"))
-    body=row.get("content") or row.get("text") or row.get("commentContent")
-    stamp=_work_seconds(row.get("timestamp") or row.get("createTime") or row.get("create_time"))
+    body=row.get("content") or row.get("text") or row.get("commentContent") or row.get("commentText")
+    stamp=_work_seconds(row.get("timestamp") or row.get("createTime") or row.get("create_time")
+                        or row.get("commentTimestamp") or row.get("commentTime"))
     if (not cid or parent is None or cid in (parent,root) or root and parent and root!=parent
             or not isinstance(body,str) or not body.strip() or not stamp or stamp>time.time()+300):
         return None
     user=next((row[k] for k in ("author","user","userInfo","authorInfo") if isinstance(row.get(k),dict)),{})
-    name=next((d[k] for d in (row,user) for k in ("authorName","author_name","userName","nickname","name")
+    name=next((d[k] for d in (row,user) for k in ("authorName","author_name","userName","nickname","name","authorNickName","userNickName")
                if isinstance(d.get(k),str) and d[k].strip()),"")
     likes=next((int(row[k]) for k in ("likedCount","realLikedCount","likeCount","like_count")
                 if re.fullmatch("[0-9]{1,15}",str(row.get(k)))),0)
     return dict(comment_id=cid,text=body.strip(),user_nickname=name.strip(),like_count=likes,
                 create_time=stamp,reply_to=parent or root)
+
+
+_COMMENT_LISTS=("commentList","comments","list","items","records","rootComments","rootCommentsV2")
 
 
 def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozenset(),stats=None,verified_pair=None):
@@ -305,8 +309,7 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
     if not statuses or not all(statuses):
         return [],"ks_comments_response"
     envelope=_ids(payload,response=True)|_ids(data,response=True)
-    lists=[data[k] for k in ("commentList","comments","list","items","records","rootComments","rootCommentsV2")
-           if isinstance(data.get(k),list)]
+    lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
     if len(lists)!=1 or len(lists[0])>500:
         return [],"ks_comments_shape"
     stats["listRows"]=len(lists[0])
@@ -533,6 +536,119 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
 }"""
 
 
+_VISIBLE_COMMENTS=r"""({params,items,number})=>{
+    // The chooser must have closed on this exact CP work. Do not treat
+    // a selected row, an account-wide list or a matching count as proof.
+    const selected=("""+_PICK+r""")({...params,mode:'active'});
+    if(!selected)return -1;
+    const workRefs="""+_ROW_REFS+r""";
+    const clean=v=>(v||'').trim().replace(/[\s\u200b-\u200d\ufeff]+/g,' ');
+    const hidden='nav,aside,dialog,form,header,button,a[href],textarea,input,[contenteditable=true],'+
+        '[aria-hidden=true],[hidden],[inert],[role=dialog],[role=listbox]';
+    const visible=n=>n.getClientRects().length && !n.closest(hidden) &&
+        getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
+    const nodes=document.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
+    if(nodes.length>9000)return -2;
+    const texts=new Map();
+    for(const n of nodes){
+        if(!visible(n) || n.contains(selected) || n.textContent.length>2600)continue;
+        const t=clean(n.innerText);
+        if(t)texts.set(n,t);
+    }
+    const used=new Set();
+    for(const {id,body,name,minute} of items){
+        const message=clean(body), author=clean(name), hits=new Set();
+        for(const [el,t] of texts){
+            if(t!==message || [...el.children].some(n=>texts.get(n)===message))continue;
+            for(let n=el,d=0;n && n!==document.body && d<8;n=n.parentElement,d++){
+                if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
+                    workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
+                const tags=[n,...n.querySelectorAll('[data-comment-id],[data-commentid]')];
+                const refs=tags.flatMap(e=>[e.getAttribute('data-comment-id'),e.getAttribute('data-commentid')]).filter(Boolean);
+                if(refs.some(v=>v!==id))break;
+                if(n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]').length>1)break;
+                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td')];
+                if(parts.length>70)break;
+                if(items.some(x=>x.id!==id && parts.some(k=>texts.get(k)===clean(x.body))))break;
+                const named=author && author!==message && parts.some(k=>k!==el && !k.contains(el) &&
+                    !el.contains(k) && clean(k.innerText)===author && k.getClientRects().length &&
+                    getComputedStyle(k).visibility==='visible' && !k.closest('[hidden],[aria-hidden=true]'));
+                const dated=parts.some(k=>k!==el && !k.contains(el) && !el.contains(k) && visible(k) &&
+                    clean(k.innerText).replace(/\//g,'-').replace(/(\d{2}:\d{2}):\d{2}$/, '$1')===minute);
+                if((refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id))) || named || dated){hits.add(el);break;}
+            }
+        }
+        if(hits.size!==1)return used.size;
+        const [hit]=hits;
+        if(used.has(hit))return used.size;
+        used.add(hit);
+    }
+    return used.size;
+}"""
+
+
+async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats):
+    """Validate a terminal page against the selected CP card and rendered rows.
+
+    No alias survives this response. The regular parser continues to reject
+    an unrelated numeric work ID even on a request carrying the public ID.
+    """
+    if (not isinstance(payload,dict) or not params.get("caption") or not params.get("when")
+            or set(params.get("ids",[]))!=aliases or len(aliases)!=1 or target!=aliases
+            or not re.fullmatch(r"3[xX][a-zA-Z0-9_-]{13}",next(iter(target)))
+            or type(expected) is not int or not 0<expected<=30 or not 0<published<=time.time()
+            or stats.get("picker") not in ("current","selected")):
+        return []
+    if stats.get("picker")=="selected" and (stats.get("listId"),stats.get("listTitle"))!=(1,1):
+        return []
+    data=payload.get("data",payload)
+    if not isinstance(data,dict) or (_ids(payload,response=True)|_ids(data,response=True))-aliases:
+        return []
+    lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
+    if len(lists)!=1 or not 0<len(lists[0])<=expected:
+        return []
+    numbers=set()
+    for entry in lists[0]:
+        if not isinstance(entry,dict):
+            return []
+        row=entry["comment"] if isinstance(entry.get("comment"),dict) else entry
+        refs=(_ids(entry,response=True)|_ids(row,response=True))-aliases
+        nodes=[entry,row]+[n[k] for n in (row,entry) for k in _PHOTO_NODES if isinstance(n.get(k),dict)]
+        explicit={str(n[k]) for n in nodes for k in ("photoId","photo_id","photoID","photoIdStr","photo_id_str")
+                  if type(n.get(k)) in (str,int) and re.fullmatch(r"[1-9][0-9]{8,19}",str(n[k]))}
+        if len(refs)!=1 or refs!=explicit or refs & reserved:
+            stats["proof"]="photo"
+            return []
+        numbers.update(refs)
+    if len(numbers)!=1:
+        stats["proof"]="mixed"
+        return []
+    rows,reason=parse_page(payload,target,aliases|numbers,expected,reserved=reserved)
+    if reason or len(rows)!=expected or any(v["create_time"]<published for v in rows):
+        stats["proof"]="incomplete"
+        stats["parsed"]=len(rows)
+        stats["beforePublish"]=int(any(v["create_time"]<published for v in rows))
+        return []
+    items=[dict(id=v["comment_id"],body=v["text"],name=v["user_nickname"],
+                minute=datetime.fromtimestamp(v["create_time"],timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"))
+           for v in rows]
+    for delay in (0,300,550):
+        if delay:
+            await page.wait_for_timeout(delay)
+        origin=_origin(page.url)
+        if not origin or origin.path.rstrip("/")!="/article/comment":
+            return []
+        seen=await page.evaluate(_VISIBLE_COMMENTS,dict(params=params,items=items,number=next(iter(numbers))))
+        if type(seen) is not int:
+            return []
+        stats["rendered"]=seen
+        if seen==expected:
+            stats["proof"]="visible"
+            return rows
+    stats["proof"]="card" if seen<0 else "rows"
+    return []
+
+
 async def _select_video(page,params,stats,check,chooser=None):
     async def find(mode):
         if not _origin(page.url) or _origin(page.url).path.rstrip("/")!="/article/comment":
@@ -582,6 +698,7 @@ async def _select_video(page,params,stats,check,chooser=None):
         # Pin the node and confirm it still belongs to the same row.
         if not await node.evaluate("(el,args)=>("+_PICK+")(args)===el",dict(params,mode="row")):
             return "ks_comments_scope"
+        stats["picker"]="selecting"
         await node.click(timeout=1400)
         stats["picker"]="selected"
         break
@@ -601,6 +718,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     stats={}
     queue=asyncio.Queue(maxsize=12)
     chooser=[]
+    selection_responses=set()
     received=0
     blocked=""
     when=(datetime.fromtimestamp(published,timezone(timedelta(hours=8))).strftime(
@@ -616,6 +734,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             blocked="ks_comments_login"
         if not queue.full():
             queue.put_nowait(response)
+            if stats.get("picker") in ("selecting","selected"):
+                selection_responses.add(id(response))
             if response.status==200 and stats.get("picker")=="open" and len(chooser)<3 and _origin(response.request.url):
                 chooser.append(response)
 
@@ -730,6 +850,18 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             stats["scoped"]=stats.get("scoped",0)+int(bool(target))
             page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined,
                                         reserved=reserved,stats=stats,verified_pair=verified_pair)
+            if (reason=="ks_comments_scope" and not combined and not gap and stats.get("rejected")=="row"
+                    and target and stats.get("scoped")==1 and stats.get("extraNumber")==1 and not stats.get("extraText")
+                    and (stats.get("picker")=="current" or id(response) in selection_responses)):
+                if error:=await check():
+                    return [],error
+                confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats)
+                if error:=await check():
+                    return [],error
+                if confirmed:
+                    stats.pop("rejected",None)
+                    return confirmed,""
+                return [],reason
             if reason and not page_rows:
                 if combined and reason=="ks_comments_scope":
                     return [],reason

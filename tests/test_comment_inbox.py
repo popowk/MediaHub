@@ -829,6 +829,33 @@ class CommentInboxTests(unittest.TestCase):
             db.execute("UPDATE comment_read_retry SET level=2")
         self.assertEqual(self.inbox.next_work(self.source,now+121)["work_id"],10)
 
+    def test_recent_retry_yields_to_history_without_changing_any_deadline(self):
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+            db.execute("INSERT INTO douyinaccount VALUES(5,'kuaishou','','快手','active')")
+        for platform,account,level in (("shipinhao",3,2),("kuaishou",5,1)):
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("DELETE FROM accountwork")
+                db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,1,?)",
+                    [(6,platform,account,"prior","",now-12*86400),(7,platform,account,"old","",now-10*86400),
+                     (8,platform,account,"recent","",now-86400)])
+            with closing(self.inbox.connect()) as db,db:
+                db.executemany("INSERT INTO comment_inbox_scan VALUES(?,?,?,?,NULL,'unverified')",
+                    [(platform,account,"prior",now+200),(platform,account,"old",now-5000),
+                     (platform,account,"recent",now+40)])
+                db.execute("INSERT INTO comment_read_retry VALUES(?,?,'work','recent','unverified_entry',?,?,'recent',1)",
+                           (platform,account,level,now-25000))
+                db.execute("INSERT INTO comment_read_retry VALUES(?,?,'account','','unverified_entry',4,?,'prior',1)",
+                           (platform,account,now-3600))
+                db.execute("INSERT INTO comment_account_pause VALUES(?,?,?)",(platform,account,now+20))
+            self.assertIsNone(self.inbox.next_work(self.source,now))
+            self.assertEqual(self.inbox.next_work(self.source,now+21)["work_id"],7)
+            self.assertEqual(self.inbox.next_work(self.source,now+41)["work_id"],8)
+            with closing(self.inbox.connect()) as db,db:
+                db.execute("UPDATE comment_read_retry SET last_item='recent' WHERE scope='account'")
+            self.assertEqual(self.inbox.next_work(self.source,now+41)["work_id"],7)
+
     def test_channels_scheduler_persists_repeated_scope_failures_between_works(self):
         from urllib.error import HTTPError
         now=2_000_000_000

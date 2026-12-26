@@ -104,30 +104,35 @@ class CreatorComments(unittest.TestCase):
         self.assertIsNone(reader._picker_stamp(dict(code=0,photos=[row],items=[row]),params))
 
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False,chooser=False):
+        async def run(held=False,chooser=False,visible=None):
+            selected="123" if visible is None else "3x0000000000001"
+            aliases=IDS if visible is None else {selected}
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
             page.wait_for_timeout=AsyncMock()
             page.route=AsyncMock()
             page.unroute=AsyncMock()
             page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
-            page.evaluate=AsyncMock(return_value=dict(work=0,menu=0,expand=0))
+            async def evaluate(script,*args):
+                return visible if script==reader._VISIBLE_COMMENTS else dict(work=0,menu=0,expand=0)
+            page.evaluate=AsyncMock(side_effect=evaluate)
             def emit(photo,status):
                 url="https://cp.kuaishou.com/rest/creator/comment/list"
                 request=SimpleNamespace(url=url,resource_type="xhr",method="POST",post_data="{}",
                                         post_data_json={"photoId":photo})
+                comment=ROOT if visible is None else dict(ROOT,photoId=123456789012,timestamp=1704153677)
                 page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=status,
-                    json=AsyncMock(return_value=dict(result=1,comments=[ROOT if photo=="123" else CHILD]))))
+                    json=AsyncMock(return_value=dict(result=1,comments=[comment if photo==selected else CHILD]))))
             async def navigate(url,**kwargs):
                 self.assertEqual(url,"https://cp.kuaishou.com/article/comment")
                 page.url=url
                 emit("other",429 if held else 200)
             page.goto=AsyncMock(side_effect=navigate)
-            row=Mock(evaluate=AsyncMock(return_value=True),click=AsyncMock(side_effect=lambda **kw:emit("123",200)))
+            row=Mock(evaluate=AsyncMock(return_value=True),click=AsyncMock(side_effect=lambda **kw:emit(selected,200)))
             async def choose(**kwargs):
                 if chooser:
                     url="https://cp.kuaishou.com/rest/creator/comment/photo/list"
                     request=SimpleNamespace(url=url,resource_type="xhr",method="GET")
-                    row=dict(photoId="123",caption="完整测试标题")
+                    row=dict(photoId=selected,caption="完整测试标题")
                     if chooser=="exact":
                         row["publishTime"]=1704153641
                     data=dict(result=1,photoList=[row])
@@ -145,7 +150,7 @@ class CreatorComments(unittest.TestCase):
                 return handle
             page.evaluate_handle=AsyncMock(side_effect=find)
             with patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
-                records,reason=await reader.read_manager_comments(page,"7",IDS,1,
+                records,reason=await reader.read_manager_comments(page,"7",aliases,1,
                     caption="完整测试标题",published=1704153600,minute=True)
             if held:
                 button.click.assert_not_awaited()
@@ -153,12 +158,51 @@ class CreatorComments(unittest.TestCase):
             else:
                 button.click.assert_awaited_once()
                 row.click.assert_awaited_once()
+                if visible==0:
+                    self.assertEqual((records,reason),([],"ks_comments_scope"))
+                    return
                 self.assertEqual([r["comment_id"] for r in records],["a"])
                 self.assertEqual(reason,"")
         asyncio.run(run())
         asyncio.run(run(True))
         asyncio.run(run(chooser="exact"))
         asyncio.run(run(chooser="minute"))
+        asyncio.run(run(chooser="minute",visible=1))
+        asyncio.run(run(chooser="minute",visible=0))
+
+    def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
+        key="3x0000000000001"
+        number=123456789012
+        ids={key}
+        params=dict(caption="测试作品完整标题",when="2023-11-1520:00",ids=[key])
+        first=dict(ROOT,photoId=number,createTime=1700000000)
+        second=dict(CHILD,photoId=number)
+        async def run():
+            page=Mock(url=reader._MANAGE)
+            page.wait_for_timeout=AsyncMock()
+            async def confirm(*,rows=None,reserved=frozenset(),state="selected",seen=2,expected=2,**other):
+                page.evaluate=AsyncMock(return_value=seen)
+                stats=dict(picker=state,listId=1,listTitle=1)
+                payload=dict(result=1,commentList=[first,second] if rows is None else rows,**other)
+                self.assertFalse(reader.parse_page(payload,ids,ids,expected)[0])
+                records=await reader._confirmed_visible(page,params,payload,ids,ids,expected,1699990000,reserved,stats)
+                self.assertNotIn(str(number),str(stats))
+                self.assertNotIn("正文",str(stats))
+                return records
+            self.assertEqual([r["comment_id"] for r in await confirm()],["a","b"])
+            self.assertEqual(await confirm(seen=1),[])
+            self.assertEqual(await confirm(seen=-1),[])
+            self.assertEqual(await confirm(state="open"),[])
+            self.assertEqual(await confirm(reserved={str(number)}),[])
+            self.assertEqual(await confirm(rows=[first,dict(second,photoId=number+1)]),[])
+            self.assertEqual(await confirm(rows=[first,dict(second,workId="other")]),[])
+            self.assertEqual(await confirm(rows=[first,dict(second,photoId=None)]),[])
+            self.assertEqual(await confirm(rows=[first,dict(second,createTime=1)]),[])
+            self.assertEqual(await confirm(hasMore=True),[])
+            self.assertEqual(await confirm(expected=3),[])
+            page.url="https://cp.kuaishou.com/article/manage"
+            self.assertEqual(await confirm(),[])
+        asyncio.run(run())
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):

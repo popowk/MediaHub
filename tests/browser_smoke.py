@@ -1481,7 +1481,7 @@ async def creator_report_smoke():
                             (published.replace("完整测试标题","非完整测试标题"),False)):
                 await page.set_content(html)
                 assert await page.evaluate(_RELEASE_ROWS,[target])==([["abc","2025-01-03 17:12"]] if ok else []),html
-            from mediahub.ks_creator_comments import _ENTRY,_PICK
+            from mediahub.ks_creator_comments import _ENTRY,_PICK,_VISIBLE_COMMENTS
             choice=dict(ids=["abc"],caption="完整测试标题#场景",when="2025-01-0317:12",mode="row")
             prompt='<button>选择视频</button>'
             card=('<div data-row-key="abc" style="cursor:pointer"><div>00:33</div><a href="https://example.invalid/">完整测试标题 #场景</a>'
@@ -1531,6 +1531,26 @@ async def creator_report_smoke():
             await page.set_content(prompt+card)
             assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))
+            selected=prompt+card
+            proof=dict(params=choice,items=[
+                dict(id="r1",body="第一条内容",name="作者甲",minute="2025-01-04 08:10"),
+                dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
+            rows=('<div><div><a href="/user">作者甲</a><p>第一条内容</p></div>'
+                  '<div><span>作者乙</span><p>第二条内容</p></div></div>')
+            for html,ok in ((selected+rows,True),
+                            (selected+rows.replace("作者甲","其他人"),False),
+                            (selected+rows.replace("作者甲","<time>2025/01/04 08:10:42</time>").replace("<a href=\"/user\">","<div>").replace("</a>","</div>"),True),
+                            (selected+rows.replace("第一条内容","第二条内容"),False),
+                            (selected+rows.replace("<p>","<p hidden>",1),False),
+                            (selected+rows.replace("作者乙","作者甲"),False),
+                            (selected+rows.replace("<p>",'<p data-comment-id="wrong">',1),False),
+                            (selected+rows.replace("<p>",'<p data-photo-id="wrong">',1),False),
+                            (selected+rows+rows,False),
+                            (selected.replace("17:12","17:13")+rows,False),
+                            (selected.replace('key="abc"','key="other"')+rows,False),
+                            (selected+rows+'<section>作品列表 共30个作品</section>',False)):
+                await page.set_content(html)
+                assert (await page.evaluate(_VISIBLE_COMMENTS,proof)==2)==ok,html
             control='<div data-photo-id="123"><button>查看评论</button></div>'
             sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
                      '<td><a href="#">查看评论</a></td></tr></table>')
