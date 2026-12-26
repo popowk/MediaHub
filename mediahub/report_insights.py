@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=8
+_READER=9
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -37,12 +37,26 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         const selected=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
             .filter(e=>visible(e) && tidy(e.innerText)==='流量分析');
         if(selected.length===1){
-            const t=selected[0], id=t.getAttribute('aria-controls');
+            const t=selected[0];
+            let id=t.getAttribute('aria-controls');
             if(t.getAttribute('aria-selected')==='false')return {inactive:true};
+            // Some views declare only the reverse tab-panel relationship.
+            // Require a unique visible panel, the exact active tab and a
+            // stable id so expansion remains scoped to the same view.
+            if(!id && t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active') &&
+               /^[A-Za-z0-9_:-]{1,100}$/.test(t.id)){
+                const linked=[...root.querySelectorAll('[role=tabpanel][aria-labelledby="'+t.id+'"]')].filter(visible);
+                if(linked.length){
+                    if(linked.length!==1 || !linked[0].id || document.querySelectorAll('[id="'+t.id+'"]').length!==1)
+                        return {inactive:true};
+                    id=linked[0].id;
+                }
+            }
             if(id){
                 if(!/^[A-Za-z0-9_:-]{1,100}$/.test(id))return {inactive:true};
                 const panes=root.querySelectorAll('[id="'+id+'"]');
-                if(panes.length!==1 || !visible(panes[0]))return {inactive:true};
+                if(panes.length!==1 || !visible(panes[0]) || (t.id && panes[0].hasAttribute("aria-labelledby") &&
+                   !panes[0].getAttribute("aria-labelledby").split(/\s+/).includes(t.id)))return {inactive:true};
                 root=panes[0];
                 if(t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active'))paneId=id;
                 panel=root.innerText.slice(0,60000);
@@ -277,6 +291,76 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     candidates.set(p,{period:marker,selected:false,grouped:true,comparisonGroup:true});
                     break;
                 }
+            }
+        }
+        // A desktop summary may have extra trend widgets and aliases.
+        // Use just the individually labelled cards. Neither chart text nor
+        // a sibling's date can supply the value of an account metric.
+        result.compact=0;
+        result.bound=0;
+        if(!candidates.size && result.summaryMask===63 && rolling.test(marker) &&
+                result.periods===1 && leafDates.length<=8){
+            const reject=/热门|排行|趋势|同类|同行|对标|行业|竞品|作品列表|单条作品|累计|全部时间|历史总计|今日|昨日|上周|本周/;
+            const regions='section,article,[role=region],[role=tabpanel]';
+            const chart='figure,[role=img],svg,table,[role=table],[role=tablist],[role=radiogroup]';
+            const compact=new Map(), datesUsed=new Set();
+            const localDates=leafDates.filter(([e])=>!e.closest(chart) && !option(e).closest(off) &&
+                !option(e).hasAttribute('aria-controls') && (!option(e).closest(groupSelector) ||
+                    !option(e).matches(optionSelector) || option(e).matches(on)));
+            let duplicates=false, changes=0;
+            for(const [e,index] of primary){
+                if(e.closest(chart))continue;
+                const label=hits.find(([el])=>el===e)[1];
+                let card=null,value='',compared=false;
+                for(let p=e,d=0;p && p!==root && d<8;p=p.parentElement,d++){
+                    if(primary.some(([other])=>e!==other && p.contains(other)))break;
+                    const line=tidy(p.innerText||'').replace(marker,'');
+                    if(line.length>140 || reject.test(line))break;
+                    const head=line.split(/较前7[天日]/)[0];
+                    const raw=head.startsWith(label)?head.slice(label.length).replace(/^:/,''):
+                        head.endsWith(label)?head.slice(0,-label.length):'';
+                    if(!/^[+−-]?\d[\d,]*(?:\.\d+)?(?:次|人|万)?$/.test(raw))continue;
+                    card=p;value=line;compared=head!==line;
+                    if(compared)break;
+                }
+                if(!card)continue;
+                result.compact++;
+                let binding;
+                for(let p=card,d=0;p && p!==root && d<12;p=p.parentElement,d++){
+                    const dated=localDates.filter(([el])=>p.contains(el));
+                    if(!dated.length){
+                        if(p.matches(regions) && (!p.matches('article') ||
+                            primary.filter(([n])=>p.contains(n)).length!==1))break;
+                        continue;
+                    }
+                    if(p.innerText.length>6500 || reject.test(tidy(p.innerText)) ||
+                       p.querySelector('table,[role=table],[role=tabpanel],figure'))break;
+                    // The marker's own section must contain the card. For
+                    // CSS-only groups require a header or a direct label
+                    // preceding the metrics, never a second metric section.
+                    binding=dated.find(([el])=>{
+                        const area=el.closest(regions);
+                        if(area && !area.contains(e))return false;
+                        if(card.contains(el))return true;
+                        let head=el;
+                        while(head.parentElement && head.parentElement!==p)head=head.parentElement;
+                        if(primary.some(([n])=>head.contains(n)))return false;
+                        return !!(head.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+                            (head.matches('header,[role=heading]') || markOf(tidy(head.innerText))===marker);
+                    });
+                    break;
+                }
+                if(!binding)continue;
+                result.bound++;
+                datesUsed.add(binding[0]);
+                if(compact.has(index)){duplicates=true;continue;}
+                compact.set(index,[label,value]);
+                if(compared)changes++;
+            }
+            result.compared=Math.max(result.compared,changes);
+            if(!duplicates && compact.size===6 && (changes>=3 || datesUsed.size>=2)){
+                return {...result,candidates:1,grouped:true,period:marker,text:marker,
+                        selected:false,cards:[...compact.values()]};
             }
         }
         result.candidates=candidates.size;
@@ -655,12 +739,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         text=""
             if path==HOME:
                 logging.getLogger(__name__).info(
-                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d nodes=%d kind=%s grouped=%s core=%d compared=%d",
+                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d nodes=%d kind=%s grouped=%s core=%d compared=%d compact=%d bound=%d",
                     account_id,len(evidence.get("labels",[])),evidence.get("markers",0),evidence.get("candidates",0),
                     len(evidence.get("cards",[])),bool(evidence.get("selected")),len(values["home"]),
                     len(values.get("rolling",{}).get("fields",{})),evidence.get("periods",0),
                     evidence.get("distinctNodes",0),evidence.get("periodKind","unknown"),bool(evidence.get("grouped")),
-                    evidence.get("summaryMask",0),evidence.get("compared",0))
+                    evidence.get("summaryMask",0),evidence.get("compared",0),
+                    evidence.get("compact",0),evidence.get("bound",0))
             return text,state or ("" if text else "no_panel")
 
         async def check_interruption(path,previous_url,stage,exc):
@@ -715,6 +800,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     return "","load_error"
                 observed.update(evidence.get("labels",[]))
                 if evidence.get("paneId") and isinstance(evidence.get("panel"),str):
+                    observed.add("active_pane")
                     if re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布)[ \t]*[:：]?[ \t]*$",traffic):
                         observed.add("source_panel")
                     if re.search(r"DOU\s*[+＋]",traffic,re.I):
@@ -788,11 +874,12 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
-                        "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts))
+                        "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
+                        "active_pane" in observed,"source_panel" in observed)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
@@ -933,7 +1020,7 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5,6,7) and (payload.get("state") in ("period","verified") or
+                             payload.get("reader") in (4,5,6,7,8) and (payload.get("state") in ("period","verified") or
                              (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
@@ -1013,7 +1100,7 @@ def request_insights(wb,report,*,resume=None):
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
                         summary_only=(previous.get("summary_only") is True or (
-                            previous.get("reader") in (4,7) and previous.get("state")=="period"
+                            previous.get("reader") in (4,7,8) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
                             items=[]

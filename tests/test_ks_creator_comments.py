@@ -49,7 +49,7 @@ class CreatorComments(unittest.TestCase):
         self.assertEqual(reader.parse_page(data,set(),IDS,1),([],"ks_comments_scope"))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
-        async def run(final,code=200,entry=True,multi=False):
+        async def run(final,code=200,entry=True,multi=False,lazy=False):
             page=Mock(url="https://cp.kuaishou.com/article/manage/video")
             page.frames=[]
             page.wait_for_timeout=AsyncMock()
@@ -70,13 +70,22 @@ class CreatorComments(unittest.TestCase):
                 page.on.call_args.args[1](response)
             node=Mock(click=AsyncMock(side_effect=click),is_visible=AsyncMock(return_value=True))
             empty=dict(work=0,menu=0,expand=0,observed=0,conflicts=0)
-            page.evaluate=AsyncMock(side_effect=[empty,dict(empty,work=int(entry)),empty])
+            page.evaluate=AsyncMock(side_effect=[empty,dict(empty,hover=1),dict(empty,work=1)] if lazy else
+                                        [empty,dict(empty,work=int(entry)),empty])
+            node.hover=AsyncMock()
             handle=Mock()
             handle.as_element.return_value=node if entry else None
             page.evaluate_handle=AsyncMock(return_value=handle)
-            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7","7","7",final,final])):
+            checks=["7"]*(4 if lazy else 3)+[final,final]
+            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=checks)):
                 result=await reader.read_manager_comments(page,"7",IDS,2 if multi else 1)
             page.wait_for_timeout.assert_any_await(550)
+            if lazy:
+                node.hover.assert_awaited_once()
+                self.assertEqual(page.evaluate.call_count,3)
+                page.wait_for_timeout.assert_any_await(1100)
+            else:
+                node.hover.assert_not_awaited()
             if not entry:
                 node.click.assert_not_awaited()
             else:
@@ -84,6 +93,7 @@ class CreatorComments(unittest.TestCase):
                 page.remove_listener.assert_called_once()
             return result
         self.assertEqual(asyncio.run(run("7"))[0][0]["comment_id"],"a")
+        self.assertEqual(asyncio.run(run("7",lazy=True))[0][0]["comment_id"],"a")
         all_rows,reason=asyncio.run(run("7",multi=True))
         self.assertFalse(reason)
         self.assertEqual([r["comment_id"] for r in all_rows],["a","b"])
