@@ -197,7 +197,8 @@ _INDEXED_COUNTERS+=', span[class*="comment" i], div[class*="comment" i], [data-a
 _INDEXED_COUNTERS+=(', :is(div,span,button,[role=button]):has(> :is(i,span,svg)[class*="comment" i]),'
                     ' :is(div,span,button,[role=button]):has(> svg > use),'
                     ' [data-tooltip*="评论"],[data-original-title*="评论"],[data-title*="评论"],'
-                    ' i[class*="comment" i],svg[class*="comment" i],svg:has(> use[href*="comment" i])')
+                    ' i[class*="comment" i],svg[class*="comment" i],svg:has(> use[href*="comment" i]),'
+                    ' [class*="comment" i]:not(span,div,button,i,svg)')
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
@@ -312,7 +313,45 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                     p.getAttribute('aria-label'),p.title,p.dataset.tooltip,p.dataset.originalTitle,p.dataset.title].join(' '));
                 if(p.matches(rowSelector))break;
             }
-            if(blocked)continue;
+            const tips='[role=tooltip],.weui-desktop-tooltip__bd,.weui-desktop-tooltip__inner';
+            if(blocked || node.closest(tips))continue;
+            // A hover can reveal the only action label. Require either an
+            // explicit accessible reference, a child, or a one-control WeUI
+            // tooltip wrapper. A page-wide tooltip is never evidence.
+            let described=false;
+            if(evidence.indexedRoute && /comment/i.test(classes) && enclosing(node) &&
+               node.matches(':hover') && !label && !node.closest('a,[data-action],[data-route],'+
+                   '[class*="caption" i],[class*="title" i],[class*="desc" i]') &&
+               !node.parentElement?.closest('button,[role=button],a') &&
+               (node.matches('button,[role=button]') || getComputedStyle(node).cursor==='pointer') &&
+               !node.querySelector('a,button,input,[role=button],[role=switch],[data-action],[aria-checked],[aria-pressed]')){
+                const refs=(node.getAttribute('aria-describedby')||'').trim();
+                const linked=new Set(node.querySelectorAll(tips));
+                if(refs){
+                    if(!/^[\w:-]{1,128}$/.test(refs))continue;
+                    const matches=node.getRootNode().querySelectorAll('#'+CSS.escape(refs));
+                    if(matches.length!==1 || !matches[0].matches(tips))continue;
+                    linked.add(matches[0]);
+                }
+                const wrap=node.parentElement;
+                if(wrap?.matches('.weui-desktop-tooltip,.weui-desktop-tooltip__wrp,[data-tooltip-wrapper]') &&
+                   wrap.children.length===2){
+                    for(const k of wrap.children)if(k!==node && k.matches(tips))linked.add(k);
+                }
+                const origin=enclosing(node);
+                const hints=[...labels,node.dataset.tooltip,node.dataset.title,node.dataset.originalTitle].filter(Boolean);
+                for(const tip of linked){
+                    if(!tip.getClientRects().length || getComputedStyle(tip).visibility!=='visible' ||
+                       getComputedStyle(tip).opacity==='0' || tip.closest('[hidden],[aria-hidden=true],[inert]') ||
+                       tip.querySelector('button,a,input,[role=button],[data-action]') ||
+                       (enclosing(tip) && enclosing(tip)!==origin))continue;
+                    hints.push(tip.innerText.trim());
+                }
+                if(hints.length){
+                    if(!hints.every(t=>/^(?:查看评论|查看全部评论|查看作品评论|评论管理|评论详情|评论列表)$/.test(t.trim())))continue;
+                    described=true;
+                }
+            }
             const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v)) ||
                 (indexed && labels.some(v=>/^\d{1,8}条评论$/.test(v)) && !!enclosing(node) &&
                  (node.matches('button,[role=button]') ||
@@ -372,7 +411,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                         e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
                         !e.matches('[hidden],[aria-hidden=true]') && !e.querySelector('i,svg,img'));
             }
-            if(!knownLabel && !counter && !iconOnly && !(knownClass && /^\d*$/.test(label)))continue;
+            if(!knownLabel && !counter && !iconOnly && !described && !(knownClass && /^\d*$/.test(label)))continue;
             if(counter && node.querySelector('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]'))continue;
             if(counter || (!node.matches('button,a,[role=button],li,[role=menuitem],[aria-label],[title]') && !knownClass)){
                 const ownButton=iconMetric && node.matches('button,[role=button]');
@@ -529,7 +568,8 @@ _PREVIEW_COUNTS=r"""(nodes,previews)=>{
 
 
 # Diagnostic totals only. Do not collect titles, identifiers or attribute values.
-_ROW_CONTROL_COUNTS=r"""row=>{
+_ROW_CONTROL_COUNTS=r"""(row,pick)=>{
+    const candidates=[];
     const counts={numbers:0,pointers:0,glyphs:0,hints:0,hiddenHints:0,more:0,innerRoots:0,
                   hintActions:0,hintLabels:0,hintNumbers:0,hintLinks:0};
     for(const n of [...row.querySelectorAll('*')].slice(0,240)){
@@ -544,7 +584,13 @@ _ROW_CONTROL_COUNTS=r"""row=>{
         }
         if(hint){
             counts.hints++;
-            if(n.matches('button,[role=button]') || getComputedStyle(n).cursor==='pointer')counts.hintActions++;
+            if(n.matches('button,[role=button]') || getComputedStyle(n).cursor==='pointer'){
+                counts.hintActions++;
+                if(!text && /comment/i.test(n.getAttribute('class')||'') &&
+                   !n.closest('a,form,[contenteditable],[role=switch],[aria-pressed],[aria-checked],[data-action],'+
+                       '[hidden],[aria-hidden=true],:disabled,[aria-disabled=true],[inert]') &&
+                   !n.querySelector('button,a,input,[role=button],[data-action]'))candidates.push(n);
+            }
             if(n.matches('[title],[aria-label],[data-tooltip],[data-title],[data-original-title]'))counts.hintLabels++;
             if(/^\d{1,8}$/.test(text))counts.hintNumbers++;
             if(n.closest('a'))counts.hintLinks++;
@@ -556,6 +602,7 @@ _ROW_CONTROL_COUNTS=r"""row=>{
             if(n.matches('button,[role=button]') || getComputedStyle(n).cursor==='pointer')counts.pointers++;
         }
     }
+    if(pick)return candidates.length===1 && counts.hintActions===1?candidates[0]:null;
     return counts;
 }"""
 
@@ -607,7 +654,24 @@ async def _reveal_post_controls(page,probe,evidence,stats):
             stats["hover"]="done"
             if not probe.verified and not probe.hard_error and on_post_list(page.url,probe.post_route,allow_query=True):
                 try:
-                    stats["rowControls"]=await handle.evaluate(_ROW_CONTROL_COUNTS)
+                    counts=await handle.evaluate(_ROW_CONTROL_COUNTS)
+                    stats["rowControls"]=counts
+                    # A single class-only interactive glyph on an already
+                    # matched work may expose a tooltip. Hover only, then
+                    # repeat the normal identity and action checks.
+                    if (counts.get("hintActions")==1 and not counts.get("hintLabels") and not counts.get("hintLinks")
+                            and not counts.get("pointers") and not probe.overflow and not probe.hard_error
+                            and await handle.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",args)==[0]):
+                        candidate=await handle.evaluate_handle(_ROW_CONTROL_COUNTS,True)
+                        try:
+                            icon=candidate.as_element()
+                            if icon and await _trusted_frame(page,frame) and not probe.verified and not probe.hard_error:
+                                stats["hintHover"]="attempted"
+                                await icon.hover(timeout=700)
+                                await asyncio.sleep(0.35)
+                                stats["hintHover"]="done"
+                        finally:
+                            await candidate.dispose()
                 except Exception:
                     pass  # Diagnostics must not suppress the second scan.
             return on_post_list(page.url,probe.post_route,allow_query=True) and not probe.overflow
