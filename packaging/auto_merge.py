@@ -152,6 +152,28 @@ def dispatch_if_missing(sha, *, parent=None):
     subprocess.run(cmd,check=True)
     return True
 
+def merge_current(root,number,head):
+    """A concurrent merger owns its own CI. Never submit a second PUT."""
+    path=f"{root}/pulls/{number}"
+    try:
+        result=api(path+"/merge","-X","PUT","-f","sha="+head,"-f","merge_method=squash")
+    except subprocess.CalledProcessError:
+        # The CLI does not expose a reliable HTTP status here. Re-read only,
+        # and preserve the original failure unless the very same head merged.
+        for delay in (0,1,2):
+            if delay:
+                time.sleep(delay)
+            current=api(path)
+            if (current.get("head",{}).get("sha")!=head or
+                    current.get("base",{}).get("ref")!="main"):
+                break
+            if current.get("merged") is True and current.get("merge_commit_sha"):
+                return None
+        raise
+    if not result.get("merged"):
+        raise RuntimeError("GitHub declined merge")
+    return result
+
 def main():
     if os.environ.get("GITHUB_REPOSITORY")!=REPO:
         raise RuntimeError("restricted repository")
@@ -208,10 +230,10 @@ def main():
         fresh=api(root+"/pulls/"+str(pr["number"]))
         if not eligible(fresh) or fresh["head"]["sha"]!=head or fresh.get("mergeable") is not True:
             continue
-        result=api(root+"/pulls/"+str(pr["number"])+"/merge","-X","PUT",
-                   "-f","sha="+head,"-f","merge_method=squash")
-        if not result.get("merged"):
-            raise RuntimeError("GitHub declined merge")
+        result=merge_current(root,pr["number"],head)
+        if result is None:
+            print("Concurrent merge confirmed; no duplicate merge or CI dispatch:",pr["number"])
+            return
         print("Merged PR",pr["number"],result.get("sha"))
         # GITHUB_TOKEN merges do not emit a new push-triggered CI run.
         dispatch_if_missing(result["sha"],parent=main_sha)

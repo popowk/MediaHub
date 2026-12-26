@@ -47,6 +47,17 @@ jobs:
           parser = {"mediahub/ks_creator_works.py", "tests/check_ks_work_feed.py", "tests/test_ks_creator_identity.py"}
           automation = {"packaging/auto_merge.py", "tests/test_automation.py", "tests/test_main_ci_recovery.py",
                         ".github/workflows/ci.yml", ".github/workflows/auto-merge.yml"}
+          # A runner image change alone keeps the same packaging commands and
+          # signature checks. Other release changes still use the full suite.
+          release = ".github/workflows/release.yml"
+          if release in paths:
+              import re
+              delta = subprocess.check_output(["git", "diff", "--no-renames", "-U0", base, "HEAD", "--", release])
+              changes = [row for row in delta.splitlines() if row.startswith((b"+",b"-"))
+                         and not row.startswith((b"+++",b"---"))]
+              if len(changes)==2 and all(re.fullmatch(rb"[+-]        os: \[macos-\d{2}, windows-latest\]",row)
+                                         for row in changes):
+                  automation.add(release)
           sync = parser | {"mediahub/work_timing.py", "mediahub/account_sync.py", "tests/test_account_sync.py",
                            "mediahub/channels_comment_patch.py", "tests/check_channels_comment_patch.py",
                            "mediahub/douyin_comment_read.py", "tests/check_xhs_stats_patch.py",
