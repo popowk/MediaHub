@@ -68,17 +68,48 @@ def post_list(url):
         r"(?:post|statistic)/post_list(?:_v[1-9][0-9]?)?",path))
 
 
+def _business_result(payload):
+    """201 is also used for unsuccessful responses. Require a clear success
+    code on the envelope, and reject contradictory nested status fields.
+    """
+    if not isinstance(payload,dict):
+        return "invalid"
+    codes=[]
+    for obj in (payload,payload.get("baseResponse"),payload.get("base_response")):
+        if not isinstance(obj,dict):
+            continue
+        if obj.get("success") is False:
+            return "rejected"
+        codes.extend(obj[k] for k in ("errCode","errcode","err_code","ret","retCode","code") if k in obj)
+    data=payload.get("data")
+    nested=[]
+    if isinstance(data,dict):
+        if data.get("success") is False:
+            return "rejected"
+        nested=[data[k] for k in ("errCode","errcode","err_code","ret","retCode","code") if k in data]
+    if any(str(c).strip().lower() not in ("0","ok","success") for c in codes+nested):
+        return "rejected"
+    return "ok" if codes else "unknown"
+
+
 def _auth_result(status,payload):
     if status in (401,403,429,461,471):
         return "denied"
     if status not in (200,201) or not isinstance(payload,dict):
         return "unknown"
-    base=payload.get("baseResponse") or payload.get("base_response")
-    codes=[o[k] for o in (payload,base) if isinstance(o,dict)
-           for k in ("errCode","err_code","ret","retCode","code") if k in o]
-    if not codes:
-        return "unknown"
-    return "ok" if all(str(c).lower() in ("0","ok","success") for c in codes) else "rejected"
+    return _business_result(payload)
+
+
+def _bump(counts,key):
+    counts[key]=counts.get(key,0)+1
+
+
+def _read_result(status,payload):
+    if status not in (200,201):
+        return "http_error"
+    result=_business_result(payload)
+    # Retain the native 200 response shape without an envelope code.
+    return "ok" if status==200 and result=="unknown" else result
 
 
 def post_identity(row):
@@ -431,6 +462,8 @@ class CommentCapture:
         self.other_list_api={}
         self.content_lists=0
         self.auth_results={}
+        self.response_status={}
+        self.post_results={}
         self.menu_elements=0
         self.route_indexed=False
         self.page_advances=0
@@ -490,15 +523,16 @@ class CommentCapture:
             self.post_request_failures+=1
             self._post_pending.pop(request)
 
-    def response_read(self,request):
+    def response_read(self,request,outcome=None):
         route=self._post_pending.pop(request,None)
-        if route and route==self.post_route:
+        if route and route==self.post_route and outcome!="no_index":
             self.route_receipts+=1
 
     def post_busy(self):
         if not self.post_route:
             return bool(self.post_responses)
-        return bool(self.route_receipts or self.post_route in self._post_pending.values())
+        return bool(self.route_receipts or self.post_route in self._post_pending.values()
+                    or self.auth_results.get("rejected"))
 
     async def wait_native(self,page,route,stage,until,wait,login):
         start=time.monotonic()
@@ -605,21 +639,31 @@ class CommentCapture:
         pairs=self.previews()
         return pairs[0] if pairs else None
 
-    def index_posts(self,status,payload):
+    def index_posts(self,status,payload,*,statistics=False):
         self.post_responses+=1
         if status in (401,403,429,461,471):
             self.hard_error="logged_out:视频号作品列表认证失败" if status==401 else "risk_http:视频号作品列表受限"
             return
-        if status!=200 or not isinstance(payload,dict):
+        result=_read_result(status,payload)
+        if result!="ok":
+            _bump(self.post_results,result)
             return
         data=payload.get("data")
         data=data if isinstance(data,dict) else payload
-        if any(obj.get("success") is False or any(obj.get(k) not in (None,0,"0","") for k in
-                ("errCode","errcode","err_code")) for obj in (payload,data)):
-            return
-        rows=next((data[k] for k in ("list","post_list","object_list","objectList","object","feeds","posts")
-                   if isinstance(data.get(k),list) and data[k]),[])
+        arrays=[data[k] for k in ("list","post_list","object_list","objectList","object","feeds","posts")
+                if isinstance(data.get(k),list)]
+        rows=next((v for v in arrays if v),[])
+        _bump(self.post_results,"rows" if rows else "empty" if arrays else "unknown_shape")
         self.post_row_peak=max(self.post_row_peak,len(rows))
+        if not rows:
+            totals=[data[k] for k in ("totalCount","total_count") if k in data]
+            # A successful stats-only response is not a mounted work list.
+            # Keep the original bounded wait and sidebar checks. A confirmed
+            # empty post list, failed request or unknown business result stops it.
+            if (_business_result(payload)=="ok" and (statistics or not arrays)
+                    and not any(str(v) in ("0","0.0") for v in totals)):
+                return "no_index"
+            return
         if len(rows)>500:
             self._index_invalid=True
             return
@@ -674,17 +718,22 @@ class CommentCapture:
     def ingest(self,url,status,body,payload):
         if self.hard_error or not self.matches(url):
             return
+        is_auth=_assistant_path(url)[1] in ("auth/get_auth_info","auth/auth_data")
+        family="auth" if is_auth else "comment"
         if post_list(url):
-            self.index_posts(status,payload)
-            return
-        if _assistant_path(url)[1] in ("auth/get_auth_info","auth/auth_data"):
+            family="statistics" if _assistant_path(url)[1].startswith("statistic/") else "post"
+        code=str(status) if type(status) is int and 100<=status<=599 else "other"
+        _bump(self.response_status,family+"_"+code)
+        if family in ("post","statistics"):
+            return self.index_posts(status,payload,statistics=family=="statistics")
+        if is_auth:
             result=_auth_result(status,payload)
-            self.auth_results[result]=self.auth_results.get(result,0)+1
+            _bump(self.auth_results,result)
             if result=="denied":
                 self.hard_error=("logged_out:视频号助手认证失败" if status==401 else "risk_http:视频号助手访问受限")
             return
         self.seen+=1
-        if status!=200:
+        if status not in (200,201):
             self.rejected+=1
             if status in (401,403,429,461,471):
                 self.hard_error="logged_out:视频号评论接口认证失败" if status==401 else "risk_http:视频号评论接口受限"
@@ -692,13 +741,11 @@ class CommentCapture:
         if not isinstance(payload,dict):
             self.invalid+=1
             return
+        if _read_result(status,payload)!="ok":
+            self.rejected+=1
+            return
         data=payload.get("data")
         envelope=data if isinstance(data,dict) else payload
-        for obj in (payload,envelope):
-            if obj.get("success") is False or any(
-                key in obj and obj[key] not in (0,"0",None,"") for key in ("errCode","err_code","errcode")):
-                self.rejected+=1
-                return
         raw=next((envelope[k] for k in ROW_KEYS if isinstance(envelope.get(k),list)),None)
         if raw is None or any(not isinstance(row,dict) for row in raw):
             self.invalid+=1
@@ -794,6 +841,7 @@ class CommentCapture:
                 "post_requests":self.post_requests,"post_request_failures":self.post_request_failures,
                 "other_list_api":dict(self.other_list_api),"post_menu_candidates":self.post_menu_candidates,
                 "content_lists":self.content_lists,"auth_results":dict(self.auth_results),
+                "response_status":dict(self.response_status),"post_results":dict(self.post_results),
                 "menu_elements":self.menu_elements,"page_advances":self.page_advances,
                 "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
@@ -1467,8 +1515,17 @@ INDEXED_PAGE_EDITS=(
 )
 
 
+# Keep older native installations reversible through their own exact stages.
+RESPONSE_STATUS_EDITS=(
+    ("payload = await resp.json() if resp.status == 200 else None",
+     "payload = await resp.json() if resp.status in (200, 201) else None"),
+    ("        capture.ingest(resp.url, resp.status, body, payload)\n        capture.response_read(getattr(resp,\"request\",None))",
+     "        outcome = capture.ingest(resp.url, resp.status, body, payload)\n        capture.response_read(getattr(resp,\"request\",None), outcome)"),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

@@ -48,7 +48,9 @@ released_sidebar,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDIT
 released_menu,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
 released_wait,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS),PATH)
 released783,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS),PATH)
-for source in (released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+from mediahub.channels_comment_patch import INDEXED_PAGE_EDITS
+released784,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS),PATH)
+for source in (released784,released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -174,7 +176,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             owner="older" if older else obj
             if late_post=="pager_micro" and req.request.url.endswith(("?page=1","?page=2")):
                 owner="old-"+req.request.url[-1]
-            await req.fulfill(json={"data":{"list":[{"objectId":owner}]}})
+            if late_index=="created":
+                await req.fulfill(status=201,json={"errCode":0,"data":{"list":[{"exportId":owner}]}})
+            else:
+                await req.fulfill(json={"data":{"list":[{"objectId":owner}]}})
+        elif '/cgi-bin/mmfinderassistant-bin/auth/auth_data' in req.request.url:
+            await req.fulfill(status=201,json={"baseResponse":{"ret":0}})
+        elif late_index=="created" and '/cgi-bin/mmfinderassistant-bin/comment/list' in req.request.url:
+            await req.fulfill(status=201,json={"errCode":0,"data":{"list":[{"commentId":"c1"}]}})
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
@@ -264,7 +273,9 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                 return
             if late_index=="conflict":
                 await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
-            prefix="/micro/content" if late_index in ("matched","wrong_receipt") else ""
+            if late_index=="created":
+                await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/auth/auth_data').then(r=>r.json())")
+            prefix="/micro/content" if late_index in ("matched","wrong_receipt","created") else ""
             await p.evaluate("prefix => fetch(prefix+'/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())",prefix)
         elif direct=="delayed" and p.url.split("?")[0]==direct_route and not clicks:
             await p.evaluate("loaded()")
@@ -335,6 +346,10 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             assert not rows and err,(rows,err)
         return
     if late_index:
+        if late_index=="created":
+            summary=logged.call_args.args[1]
+            assert summary["response_status"]=={"auth_201":1,"post_201":1,"comment_201":1},summary
+            assert summary["auth_results"]=={"ok":1} and summary["post_results"]=={"rows":1}
         assert sum("/post/post_list" in url for url in calls)==(0 if late_index=="dom" else 1)
         if expect_rows:
             assert rows==[{"commentId":"c1"}] and not err and clicks==["评论管理"],(rows,err,clicks)
@@ -627,8 +642,8 @@ async def check_entry():
         await page.set_content('<aside><button>动态管理</button><button id="article-list">图文</button></aside>')
         assert await mount_post_sidebar(page,article_route,click,CommentCapture("A"))=="opened"
         assert clicked[-1]=="article-list"
-        for outcome in ("matched","conflict","wrong_receipt"):
-            await exercise_patched_entry(browser,fixed,expect_rows=outcome=="matched",late_index=outcome)
+        for outcome in ("matched","conflict","wrong_receipt","created"):
+            await exercise_patched_entry(browser,fixed,expect_rows=outcome in ("matched","created"),late_index=outcome)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_index="dom")
         await exercise_nested_douyin_disclosure(browser)
         await page.set_content('<ul><li><a href="/#/platform/post/list?finderObjectId=A">作品</a>'
