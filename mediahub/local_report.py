@@ -446,7 +446,14 @@ def generate(report,wb):
             if key[0]=="douyin":
                 for field,name,unit in (("followers","涨粉"," 人"),("dou_plus","DOU+ 播放"," 次")):
                     if field in w or field=="dou_plus":
-                        parts.append(name+" "+num(w.get(field),unit))
+                        value=num(w.get(field),unit)
+                        if field=="dou_plus" and w.get(field) is None:
+                            reason={"no_label":"流量来源未显示 DOU+ 标签","unparsed":"未显示明确的投放播放次数",
+                                    "conflict":"页面数值不一致","unavailable":"流量分析未能加载",
+                                    "no_tab":"未找到可核实的流量分析入口"}.get(w.get("dou_plus_status"))
+                            if reason:
+                                value+="（"+reason+"）"
+                        parts.append(name+" "+value)
                 for field,name,unit in (("completion_pct","完播率","%"),("average_seconds","平均播放时长"," 秒"),("bounce_pct","2 秒跳出率","%")):
                     if field in w:
                         parts.append(name+" "+num(w[field],unit))

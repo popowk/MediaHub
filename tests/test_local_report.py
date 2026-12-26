@@ -34,11 +34,12 @@ class LocalReportTests(unittest.TestCase):
             db.close()
             report={"start":start,"end":end,"accounts":[{"platform":"douyin","account_id":"2","account_name":"测试"}]}
             values=({"plays":1980,"plays_change":399,"comments":0,"net_followers":-2},
-                    {"1":{"co_created":True,"dou_plus":2409},"2":{"co_created":True}})
+                    {"1":{"co_created":True,"dou_plus":2409},"2":{"co_created":True,"dou_plus_status":"no_label"},
+                     "3":{"dou_plus_status":"unavailable"}})
             with patch("mediahub.report_insights.snapshot",return_value=(*values,"")):
                 out=generate(report,SimpleNamespace(source=path))
             for phrase in ("测试抖音账号周报","12 月 20 日","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
-                           "DOU+ 播放 未核实","评论 0","评论 未核实"):
+                           "DOU+ 播放 未核实（流量来源未显示 DOU+ 标签）","流量分析未能加载","评论 0","评论 未核实"):
                 self.assertIn(phrase,out)
             for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
@@ -112,6 +113,27 @@ class LocalReportTests(unittest.TestCase):
                 self.assertNotIn(bad,out)
 
     def test_788_overview_only_upgrade_does_not_repeat_quality_or_paid_reads(self):
+        self._overview_only_upgrade(4)
+
+    def test_missing_paid_counts_require_traffic_panel_evidence(self):
+        from mediahub.report_insights import _paid_status
+        self.assertEqual(_paid_status("parsed",set(),set()),"unconfirmed")
+        self.assertEqual(_paid_status("expanded_parsed",{"source_panel"},set()),"no_label")
+        self.assertEqual(_paid_status("missing",{"paid_in_panel"},set()),"unparsed")
+        self.assertEqual(_paid_status("parsed",{"dou+投放"},set()),"unconfirmed")
+        self.assertEqual(_paid_status("load_error",{"source_panel"},set()),"unavailable")
+        self.assertEqual(_paid_status("parsed",{"dou+投放"},{"dou_plus"}),"conflict")
+        from mediahub.report_insights import _merge_detail
+        prior={"dou_plus":2409,"plays":2562}
+        self.assertEqual(_merge_detail(prior,{"dou_plus_status":"no_label"}),prior)
+        conflict=_merge_detail(prior,{"dou_plus_status":"conflict"})
+        self.assertEqual(conflict,{"previous_dou_plus":2409,"dou_plus_status":"conflict","plays":2562})
+        self.assertEqual(_merge_detail(conflict,{"dou_plus":2409}),prior)
+
+    def test_791_overview_retry_preserves_quality_and_pacing(self):
+        self._overview_only_upgrade(7)
+
+    def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock
         from mediahub import report_insights as ri
@@ -123,7 +145,7 @@ class LocalReportTests(unittest.TestCase):
             now=2_000_000_000
             item="12345678901234567"
             key=("douyin","2")
-            previous={"reader":4,"state":"period","home":{},"details":{item:dict.fromkeys(ri.QUALITY,1)}}
+            previous={"reader":reader,"state":"period","home":{},"details":{item:dict.fromkeys(ri.QUALITY,1)}}
             with closing(wb.history.connect()) as db, db:
                 db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
                 db.execute("INSERT INTO creator_reports VALUES ('2/0','2025-01-01','2025-01-07',?,?)",
@@ -234,7 +256,8 @@ class LocalReportTests(unittest.TestCase):
         page.get_by_text.return_value.count=AsyncMock(return_value=0)
         result=read()
         self.assertEqual(result["home"],{"plays":29})
-        self.assertEqual(result["details"][item],{"average_seconds":8})
+        self.assertEqual(result["details"][item],{"average_seconds":8,"dou_plus_status":"no_tab"})
+        self.assertNotIn("dou_plus",result["details"][item])
         app.count=AsyncMock(return_value=1)
         app.inner_text=AsyncMock(side_effect=["加载中","平均播放时长 9秒","平均播放时长 9秒"])
         shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 9秒","平均播放时长 9秒"])
@@ -255,6 +278,18 @@ class LocalReportTests(unittest.TestCase):
                                                  "bounce_pct":30,"dou_plus":10})
         more.click.assert_awaited_once()
         tab.click.assert_awaited_once()
+        for evidence,expected in (({"paneId":"active","panel":"流量来源\nDOU+投放\n占比20%"},"unparsed"),
+                                  ({"paneId":"active","panel":"流量来源\n自然流量"},"no_label"),
+                                  ({},"unconfirmed")):
+            shell.inner_text=AsyncMock(side_effect=[header,"播放量 200","播放量 200"]+["流量来源说明"]*3)
+            page.evaluate=AsyncMock(side_effect=[{}, {}, {}]+[evidence]*3)
+            more.count=AsyncMock(return_value=0)
+            prior_locator=page.locator
+            page.locator=lambda name:more if name.startswith("[id=") else prior_locator(name)
+            sample=read()["details"][item]
+            self.assertEqual(sample,{"plays":200,"dou_plus_status":expected})
+            page.locator=prior_locator
+        page.evaluate=AsyncMock(return_value={})
         tab.click.side_effect=TimeoutError()
         for overlay,expected in (("安全验证","verification"),("请先登录","login"),("访问频繁","limited"),
                                  ("抖音号：other","identity"),("播放量 70","interrupted")):

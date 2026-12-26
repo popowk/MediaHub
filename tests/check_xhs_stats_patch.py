@@ -266,7 +266,7 @@ def main(root):
                 return {} if reply_error else dict(status_code=0,has_more=0,
                     comments=[detail or dict(cid="reply",reply_id=parent,aweme_id=work)])
         browser=AsyncMock(return_value=([{"cid":"browser"}],""))
-        ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie",
+        ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie","repairable":set(),
             "fetch_comments":browser,"parse_comment":(parser_ns["parse_comment"] if detail else lambda c:{"comment_id":c["cid"]})}
         src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    partial = False\n    return fresh, source, partial, error")
         src.body[0].body[4:4]=douyin.body
@@ -307,9 +307,28 @@ def main(root):
     assert result==([{"comment_id":"one"},{"comment_id":"embedded"}],"api",True,
                     "douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
     verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
+    # Use the actual native parser on a partial read; the invalid root must
+    # not discard an independently verified child or hide the original reason.
+    for broken in ({"digg_count":"--"},{"user":"bad"},{"text":{}},{"create_time":10**24}):
+        bad=dict(cid="bad",aweme_id="work",**broken)
+        result,opened,replies=asyncio.run(exercise("hybrid","",[mixed,bad],detail=child,reply_error="empty_body"))
+        assert [c["comment_id"] for c in result[0]]==["one","embedded"],result
+        assert result[2:]==(True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
+    result,opened,replies=asyncio.run(exercise("api","",[complete,bad],detail=child))
+    assert [c["comment_id"] for c in result[0]]==["one","embedded"] and result[2] and not replies
     for mode in ("api","hybrid"):
         result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))
         assert result==(verified,"api",False,"") and not opened and not replies
+        # Some native previews contain a placeholder beyond the public count.
+        for other in ({},dict(child,cid="blank",text=""),dict(child,cid="bad",root_comment_id="other")):
+            preview=dict(complete,reply_comment=[child,other])
+            result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
+            assert result==(verified,"api",True,"douyin_api_comments:risk_empty_body"),result
+            assert replies==["one"] and not opened
+        for other in (dict(child,reply_id="other"),dict(child,text="conflict")):
+            preview=dict(complete,reply_comment=[child,other])
+            result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
+            assert result[0]==verified[:1] and result[2] and replies==["one"] and not opened
         nested=dict(child)
         del nested["aweme_id"]
         result,opened,replies=asyncio.run(exercise(mode,"",[dict(complete,reply_comment=[nested])],reply_error="empty_body"))
@@ -326,6 +345,12 @@ def main(root):
             conflict=dict(complete,**{key:[dict(child,reply_id="other")]})
             result,opened,replies=asyncio.run(exercise(mode,"",[conflict],reply_error="empty_body"))
             assert result[2:] == (True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
+        left=dict(complete,reply_comment=[child,{}])
+        right=dict(roots[1],reply_comment=[dict(child,reply_id="two")])
+        for pair in ([left,right],[right,left]):
+            result,opened,replies=asyncio.run(exercise(mode,"",pair,reply_error="empty_body"))
+            assert [r["comment_id"] for r in result[0]]==[p["cid"] for p in pair]
+            assert result[2] and not opened and replies==[pair[0]["cid"]]
         for count in (1,2):
             preview=dict(complete,reply_comment_total=count,reply_comment_has_more=1)
             result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
@@ -351,6 +376,114 @@ def main(root):
                                ("",[dict(cid="wrong",aweme_id="other")],0)):
         result,opened,replies=asyncio.run(exercise("hybrid",reason,rows,status=status))
         assert result["ok"] is False and not opened and not replies
+
+    # Traverse the installed handler and commit to real ephemeral SQLite
+    # twice, including a malformed root and a native empty reply page.
+    from sqlmodel import Field, SQLModel, Session, create_engine, select
+    from check_ks_work_feed import load_funcs, HttpError
+    from types import ModuleType
+    from mediahub.xhs_stats_patch import all_edits, DY_REPAIR_EDITS
+    from mediahub.douyin_comment_read import fill_missing_comment
+    path="app/engine/work_sync.py"
+    old=(root/path).read_bytes().replace(b"\r\n",b"\n")
+    for before,after in all_edits(path)[:-len(DY_REPAIR_EDITS[path])]:
+        assert old.count(before.encode())==1
+        old=old.replace(before.encode(),after.encode(),1)
+    assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
+    class FixtureAccount(SQLModel,table=True):
+        id:int=Field(primary_key=True)
+        platform:str="douyin"
+        sec_uid:str="owner"
+        status:str="active"
+        login_revision:int=2
+        storage_state:str="local-fixture"
+        proxy:str=""
+    class FixtureWork(SQLModel,table=True):
+        id:int=Field(primary_key=True)
+        account_id:int=2
+        platform:str="douyin"
+        item_id:str="work"
+        desc:str=""
+        xsec_token:str=""
+    class FixtureComment(SQLModel,table=True):
+        id:int | None=Field(default=None,primary_key=True)
+        platform:str="douyin"
+        watch_id:int=0
+        aweme_id:str="work"
+        comment_id:str
+        reply_to:str=""
+        text:str=""
+        user_sec_uid:str=""
+        create_time:int=0
+    engine=create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine,tables=[m.__table__ for m in (FixtureAccount,FixtureWork,FixtureComment)])
+    with Session(engine) as s:
+        s.add_all([FixtureAccount(id=2),FixtureWork(id=10),
+                   FixtureComment(id=19,comment_id="embedded",reply_to="one",user_sec_uid="peer"),
+                   FixtureComment(id=20,comment_id="embedded",reply_to="one",user_sec_uid="peer",watch_id=7)])
+        s.commit()
+    sample=dict(child,user=dict(nickname="fixture",sec_uid="peer"))
+    observed=parser_ns["parse_comment"](sample)
+    for changes in ({"reply_to":"other"},{"user_sec_uid":"other"},{"watch_id":1},{"create_time":42},{"text":"old"}):
+        existing=FixtureComment(**dict(dict(comment_id="embedded",reply_to="one",user_sec_uid="peer"),**changes))
+        assert not fill_missing_comment(existing,observed)
+    class LocalClient:
+        fetch_all_comments=native_ns["fetch_all_comments"]
+        def __init__(self,*args,**kwargs):
+            self.last_error=""
+        @asynccontextmanager
+        async def session_scope(self):
+            yield
+        async def fetch_comments_page(self,*args,**kwargs):
+            if transition:
+                with Session(engine) as s:
+                    if transition=="login":
+                        s.get(FixtureAccount,2).login_revision+=1
+                    else:
+                        s.get(FixtureWork,10).account_id=99
+                    s.commit()
+            return dict(status_code=0,total=2,has_more=0,comments=[
+                dict(cid="malformed",aweme_id="work",digg_count="--",reply_comment_total="--"),
+                dict(complete,text="root",reply_comment_total=3,reply_comment=[sample,dict(sample,cid="second")])])
+        async def fetch_replies_page(self,*args,**kwargs):
+            self.last_error="empty_body"
+            return {}
+    service=SimpleNamespace(browser=Mock(),_proxy_bad=lambda _:False,_direct_request_ua=lambda _:"ua",
+        cfg=SimpleNamespace(engine=SimpleNamespace(request_timeout_seconds=1)))
+    storage=ModuleType("app.models")
+    storage.AccountWork=FixtureWork
+    native=dict(get_session=lambda:Session(engine),select=select,DouyinAccount=FixtureAccount,AccountWork=FixtureWork,
+        CommentRecord=FixtureComment,app_runtime=SimpleNamespace(engine=service),HTTPException=HttpError,
+        resolve_transport=lambda *a:dict(configured_mode="hybrid",effective_mode="hybrid"),
+        dy_cookie_from_state=lambda _:"fixture",DouyinClient=LocalClient,douyin_client_environment=lambda _:{},
+        parse_comment=parser_ns["parse_comment"],fetch_comments=AsyncMock(side_effect=AssertionError("unexpected fallback")),
+        log=Mock(),XhsApiError=RuntimeError,RednoteApiError=RuntimeError)
+    load_funcs(native,works,{"sync_work_comments"})
+    load_funcs(native,ast.unparse(method),{"_sync_work_comments_locked"})
+    service.sync_work_comments=native["_sync_work_comments_locked"].__get__(service)
+    timing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=AsyncMock()),jittered_sleep=AsyncMock())
+    with patch.dict(sys.modules,{"app.models":storage,"app.pacing":timing}):
+        for transition in ("login","ownership"):
+            try:
+                asyncio.run(native["sync_work_comments"](10))
+            except HttpError as exc:
+                assert "douyin_comments_scope" in exc.detail
+            else:
+                raise AssertionError("account change during read was ignored")
+            with Session(engine) as s:
+                assert len(s.exec(select(FixtureComment)).all())==2 and not s.get(FixtureComment,19).text
+                s.get(FixtureWork,10).account_id=2
+                s.commit()
+        transition=None
+        for index in range(2):
+            receipt=asyncio.run(native["sync_work_comments"](10))
+            assert receipt["partial"] and receipt["error"]=="douyin_api_comments:risk_empty_body",receipt
+            assert receipt["added"]==(2 if not index else 0) and receipt.get("repaired",0)==1-index,receipt
+    native["fetch_comments"].assert_not_awaited()
+    with Session(engine) as s:
+        assert s.get(FixtureComment,19).text=="inline" and s.get(FixtureComment,20).text==""
+        assert sorted(v.comment_id for v in s.exec(select(FixtureComment)).all())==["embedded","embedded","one","second"]
+    engine.dispose()
 
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp)

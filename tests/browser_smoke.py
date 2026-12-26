@@ -1305,6 +1305,29 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            # 791: nine labels, four nested date hits, two visible
+            # markers. Neither subsection has a standalone heading.
+            def cluster(labels):
+                return ('<section><header><span>近7天</span></header>'+''.join(
+                    f'<article><div>{name}</div><b>12</b><div>较前7日 +3</div></article>'
+                    for name in labels)+'</section>')
+            split='<div>'+cluster(cards[0]+cards[1])+cluster(cards[2]+cards[3])+'</div>'
+            await page.set_content(split)
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert (len(probe["labels"]),probe["markers"],probe["periods"],probe["distinctNodes"])==(9,4,1,2),probe
+            assert probe.get("comparisonGroup") and probe["summaryMask"]==63 and probe["compared"]==6,probe
+            calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+            assert not calendar and all(rolling[k]==12 for k in ("plays","visits","likes","shares","comments","net_followers")),probe
+            marker='<header><span>近7天</span></header>'
+            shifted=split.replace(marker,'').replace('<section>','<section>'+marker*2,1)
+            cumulative=shifted.replace('</section><section>','</section><section><h3>全部时间</h3>').replace("作品点赞</div><b>12","作品点赞</div><b>999")
+            for html in (shifted,cumulative,split.replace("较前7日","昨日"),split.replace("近7天","近30天",1),split+split,
+                         split.replace("净增粉丝","总粉丝"),split.replace("<section>","<section>热门作品",1),
+                         split.replace("<header>",'<header aria-selected="false">',1),
+                         split.replace("<header><span>近7天</span></header>","<figure>近7天</figure>")):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),

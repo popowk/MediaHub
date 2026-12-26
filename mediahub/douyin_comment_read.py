@@ -30,6 +30,24 @@ def _rows(page, work_id, parent=None):
     return comments
 
 
+def _convertible(row):
+    # A malformed count, author or text in one raw row would otherwise
+    # make the upstream parser or the SQLite commit reject the whole page.
+    if row.get("text") is not None and not isinstance(row["text"],str):
+        return False
+    author=row.get("user")
+    if author is not None and (not isinstance(author,dict) or
+            (author.get("nickname") is not None and not isinstance(author["nickname"],str))):
+        return False
+    for key in ("digg_count","create_time"):
+        value=row.get(key)
+        if value is None or value=="":
+            continue
+        if type(value) not in (int,str) or not str(value).isascii() or not str(value).isdecimal() or len(str(value))>18:
+            return False
+    return True
+
+
 def _usable_preview(row,work_id):
     # A CID-only placeholder would be stored forever but hidden by the
     # inbox. Require the native parser's display fields before deduplication.
@@ -42,6 +60,22 @@ def _usable_preview(row,work_id):
     likes=str(row.get("digg_count") or 0)
     return (stamp.isascii() and stamp.isdecimal() and len(stamp)<=10 and int(stamp)>0 and
             likes.isascii() and likes.isdecimal() and len(likes)<=18)
+
+
+def fill_missing_comment(existing,observed):
+    """Repair only an empty field of a re-observed, identical native comment."""
+    if (existing.platform!="douyin" or existing.watch_id!=0 or existing.comment_id!=observed.get("comment_id") or
+            (existing.reply_to or "")!=(observed.get("reply_to") or "") or
+            not existing.user_sec_uid or existing.user_sec_uid!=observed.get("user_sec_uid") or
+            not (observed.get("text") or "").strip() or not 0<observed.get("create_time",0)<10**10 or
+            (existing.create_time and existing.create_time!=observed["create_time"]) or
+            ((existing.text or "").strip() and existing.text!=observed["text"])):
+        return False
+    if (existing.text or "").strip() and existing.create_time:
+        return False
+    existing.text=observed["text"]
+    existing.create_time=observed["create_time"]
+    return True
 
 
 class OwnWorkPages:
@@ -76,6 +110,19 @@ class OwnWorkPages:
         adjusted=[]
         previews=[]
         seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        # Index every candidate before accepting any of them. A CID
+        # claimed by two roots must never be attributed by list order.
+        parents={}
+        for root in rows:
+            for key in ("reply_comment","reply_comments","reply_comment_list"):
+                items=root.get(key)
+                if isinstance(items,list) and len(items)<=100:
+                    for c in items:
+                        if isinstance(c,dict) and c.get("cid"):
+                            cid=str(c["cid"])
+                            if parents.setdefault(cid,str(root["cid"]))!=str(root["cid"]):
+                                seen.add(cid)
+                                self._bad_fields=True
         for root in rows:
             adjusted.append(root)
             parent=str(root["cid"])
@@ -83,6 +130,11 @@ class OwnWorkPages:
             if (type(total) in (int,str) and str(total).isascii() and
                     str(total).isdecimal() and len(str(total))<=9):
                 self._expected[parent]=max(self._expected.get(parent,0),int(total))
+            elif total is not None and total!="":
+                # Native pagination calls int(total) on every root. Suppress
+                # only that conversion, never mark the thread verified empty.
+                self._bad_fields=True
+                adjusted[-1]={k:v for k,v in root.items() if k!="reply_comment_total"}
             # Different root-page variants expose embedded replies under
             # different names. Conflicting previews never suppress a read.
             variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")
@@ -90,8 +142,11 @@ class OwnWorkPages:
             if not variants or any(value!=variants[0] for value in variants[1:]):
                 continue
             inline=variants[0]
+            # The list may contain extra placeholders not counted as visible
+            # replies. Validate each row, and reserve the length equality
+            # check for deciding whether it is safe to skip the detail read.
             if (not isinstance(inline,list) or not inline or len(inline)>100
-                    or parent not in self._expected or self._expected[parent]<len(inline)):
+                    or not self._expected.get(parent)):
                 continue
             # Reject every occurrence of an ambiguous CID. An unrelated
             # placeholder must not discard a fully verified sibling.
@@ -108,12 +163,13 @@ class OwnWorkPages:
                 # Some nested previews omit the redundant work ID. Only
                 # inherit it from an explicitly scoped native parent when
                 # the child independently names this exact parent.
+                if str(child.get("root_comment_id",parent))!=parent:
+                    continue
                 if ("aweme_id" not in child and "item_id" not in child and
                         str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
-                        str(child.get("reply_id",""))==parent and all(
-                            str(child[k])==parent for k in ("root_comment_id","parent_comment_id") if k in child)):
+                        str(child.get("reply_id",""))==parent and str(child.get("parent_comment_id",parent))==parent):
                     child=dict(child,aweme_id=aweme_id)
-                if not _usable_preview(child,aweme_id):
+                if not _convertible(child) or not _usable_preview(child,aweme_id):
                     continue
                 try:
                     _rows({"status_code":0,"comments":[child]},aweme_id,parent)
@@ -125,6 +181,10 @@ class OwnWorkPages:
             if len(accepted)==len(inline)==self._expected[parent] and all(root.get(key,0) in (0,"0") for key in
                     ("has_more_reply","reply_comment_has_more","reply_has_more")):
                 adjusted[-1]=dict(root,reply_comment_total=0)
+            elif len(accepted)>self._expected[parent]:
+                # A stale low count cannot prove a complete thread. Only the
+                # detail stream can settle it, even when some rows are valid.
+                self._uncertain.add(parent)
         self._remember(rows)
         self._remember(previews)
         self._preview_ids.update(str(v["cid"]) for v in previews)
@@ -148,24 +208,31 @@ class OwnWorkPages:
             if cid in self._confirmed and str(self._confirmed[cid].get("reply_id"))!=str(comment_id):
                 raise _PageRejected("scope_mismatch")
             if cid in self._preview_ids:
-                if _usable_preview(row,aweme_id):
+                if _convertible(row) and _usable_preview(row,aweme_id):
                     self._confirmed[cid]=row
                     self._preview_ids.discard(cid)
         result=self._page(page,rows,cursor,comment_id)
         # Check distinct coverage at the end of this read. A short thread
         # must not prevent other parents from being read at native pacing.
+        if not result["has_more"] and rows:
+            self._uncertain.discard(str(comment_id))
         if not result["has_more"] and not cursor and not rows and page.get("total") in (0,"0"):
             self._expected.pop(str(comment_id),None)
         return result
 
     def _remember(self,rows):
         for row in rows:
+            if not _convertible(row):
+                self._bad_fields=True
+                continue
             self._confirmed.setdefault(str(row["cid"]),row)
 
     async def read_work(self,item_id):
         self._confirmed={}
         self._preview_ids=set()
+        self._bad_fields=False
         self._expected={}
+        self._uncertain=set()
         self._pages={}
         try:
             await super().fetch_all_comments(item_id)
@@ -186,5 +253,7 @@ class OwnWorkPages:
         for row in self._confirmed.values():
             key=str(row.get("reply_id") or "")
             counts[key]=counts.get(key,0)+1
-        incomplete=any(counts.get(parent,0)<n for parent,n in self._expected.items())
+        if self._bad_fields:
+            return list(self._confirmed.values()),"invalid_response"
+        incomplete=bool(self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
         return list(self._confirmed.values()),"reply_incomplete" if incomplete else ""
