@@ -11,7 +11,12 @@ from urllib.error import HTTPError
 from . import catalog
 from .diagnostics import task_detail, record
 
-PLATFORMS=("douyin","xhs","shipinhao")
+PLATFORMS=("douyin","xhs","shipinhao","kuaishou")
+CHANNELS_ENTRIES=frozenset((
+    "视频号评论按钮缺少明确作品标识","视频号管理页有作品候选，未确认目标入口",
+    "视频号管理页未识别到作品选项或评论按钮","视频号评论管理页滚动后仍未找到可见入口（不等于无评论）",
+    "视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）",
+))
 WORK_RETRY_SECONDS=(3600,7200,14400,21600)
 ENTRY_ACCOUNT_RETRY=(300,900,1800,3600)
 READ_ACCOUNT_RETRY=ENTRY_ACCOUNT_RETRY[1:]
@@ -20,7 +25,7 @@ WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     w.desc AS title,w.comment_count,w.create_time,
     COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未知账号') AS account_name
     FROM accountwork w JOIN douyinaccount a ON a.id=w.account_id AND a.platform=w.platform
-    WHERE w.platform IN ('douyin','xhs','shipinhao')
+    WHERE w.platform IN ('douyin','xhs','shipinhao','kuaishou')
     AND NOT EXISTS (SELECT 1 FROM accountwork other WHERE other.platform=w.platform
         AND other.item_id=w.item_id AND other.id<>w.id)
     AND (?='' OR w.platform=?)"""
@@ -179,7 +184,7 @@ class CommentInbox:
                 if not admitted:
                     return
                 outcome=self.sync(wb,candidate["work_id"])
-                if wb.stop_event.is_set() and outcome.get("state")=="unavailable":
+                if outcome.get("state") in ("busy","unavailable"):
                     # This scheduler did not dispatch. Never remove a newer pause.
                     with closing(self.connect()) as db,db:
                         db.execute("DELETE FROM comment_account_pause WHERE platform=? AND account_id=? AND due=?",
@@ -239,7 +244,14 @@ class CommentInbox:
                         AND e.outcome='risk' AND e.occurred_at>=datetime(?,'unixepoch')
                         AND e.occurred_at<datetime(?,'unixepoch')))"""
                 risk_params=(now-risk_window,now+1)
-            row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active') w
+            from .metrics import publication_state
+            columns={r[1] for r in db.execute("PRAGMA main.table_info(accountwork)")}
+            status="w.status" if "status" in columns else "NULL"
+            fetched="w.fetched_at" if "fetched_at" in columns else "NULL"
+            db.create_function("publication_state",3,lambda t,s,f:publication_state(t,s,f,now=now))
+            row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
+                AND (w.platform<>'kuaishou' OR publication_state(w.create_time,"""+status+","+fetched+""")
+                    IN ('published','undated'))) w
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
@@ -304,7 +316,7 @@ class CommentInbox:
                 "SELECT platform,account_id,item_id,due,seen_count,state FROM comment_inbox_scan")}
         # Positive work totals are only hints, not individual unread comments.
         works=catalog.rows(source,work_sql+" AND a.status='active' AND w.comment_count>0 ORDER BY w.create_time DESC,w.id DESC LIMIT 200",params)
-        accounts=catalog.rows(source,"SELECT id,platform,COALESCE(NULLIF(alias,''),NULLIF(nickname,''),'未知账号') AS name FROM douyinaccount WHERE platform IN ('douyin','xhs','shipinhao') AND (?='' OR platform=?) ORDER BY platform,id LIMIT 2000",scope)
+        accounts=catalog.rows(source,"SELECT id,platform,status,COALESCE(NULLIF(alias,''),NULLIF(nickname,''),'未知账号') AS name FROM douyinaccount WHERE platform IN ('douyin','xhs','shipinhao','kuaishou') AND (?='' OR platform=?) ORDER BY platform,id LIMIT 2000",scope)
         comments=[]
         if "commentrecord" in tables:
             with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
@@ -549,7 +561,7 @@ class CommentInbox:
                 # Manual and background reads use the same authenticated upstream.
                 # Preserve any known platform hold without changing verified scan data.
                 cooldowns=getattr(sync,"cooldowns",None)
-                if w["platform"] in ("douyin","shipinhao") and callable(cooldowns):
+                if w["platform"] in ("douyin","shipinhao","kuaishou") and callable(cooldowns):
                     hold=cooldowns(now).get(w["account_id"])
                     if isinstance(hold,dict) and hold.get("platform")==w["platform"]:
                         reason="manual_review_required" if hold.get("manual") else "cooldown"
@@ -568,21 +580,26 @@ class CommentInbox:
                     return {"state":"unavailable"}
             task_detail(wb.logger,"comment_collect","dispatch",**context)
             try:
-                result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/comments/sync",timeout=120)
+                # Only the creator-only endpoint exists on a compatible KS bridge.
+                # Never retry its 404 through the public-site reader.
+                route="creator-comments" if w["platform"]=="kuaishou" else "comments"
+                result=catalog.call(wb.upstream_port,f"/api/account-works/{work_id}/{route}/sync",timeout=120)
             except HTTPError as exc:
                 exc.mediahub_comment_platform=w["platform"]
                 if (w["platform"]=="douyin" and exc.code==400
                         and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
                         and getattr(exc,"creatorhub_reason","")=="读取评论时浏览器页面已关闭"):
                     result={"target_closed":True}
-                elif exc.code in (400,403,429,461,471) or (exc.code==401 and w["platform"] in ("shipinhao","douyin")):
-                    route=getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
+                elif exc.code in (400,403,429,461,471) or (exc.code==401 and w["platform"] in ("shipinhao","douyin","kuaishou")):
+                    route=getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/{route}/sync"
                     label=getattr(exc,"creatorhub_reason","") if route else ""
-                    entry={"shipinhao":"视频号评论按钮缺少明确作品标识",
-                           "douyin":"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"}
+                    entry={"shipinhao":CHANNELS_ENTRIES,
+                           "kuaishou":{"快手创作者平台未确认作品评论入口","快手创作者平台未确认评论响应",
+                                       "快手创作者平台未确认作品归属","快手创作者平台未确认评论正文"},
+                           "douyin":{"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"}}
                     reason=None
                     if w["platform"] in entry:
-                        if exc.code==400 and label==entry[w["platform"]]:
+                        if exc.code==400 and label in entry[w["platform"]]:
                             reason="unverified_entry"
                         elif exc.code==401 or label in ("账号登录态已失效","抖音评论接口缺少登录信息"):
                             reason="auth_required"
@@ -641,17 +658,36 @@ class CommentInbox:
             with closing(self.connect()) as db,db:
                 db.execute("BEGIN IMMEDIATE")
                 pause=300 if interrupted and not pending else 900
-                if (w["platform"]=="douyin" and state=="partial" and not interrupted
+                cause=""
+                signal=str(metrics.get("error") or "")
+                if state=="partial" and not interrupted:
+                    if w["platform"]=="douyin":
+                        if signal in ("douyin_api_comments:http_401","douyin_api_comments:api_missing_cookie",
+                                      "douyin_api_comments:logged_out"):
+                            cause="auth_required"
+                        elif signal=="douyin_api_comments:risk_empty_body":
+                            cause="empty_reply"
+                        elif signal.startswith(("douyin_api_comments:risk_","douyin_api_comments:verification")):
+                            cause="platform_hold"
+                        elif signal=="douyin_api_comments:reply_incomplete":
+                            cause="reply_incomplete"
+                    elif w["platform"]=="kuaishou":
+                        cause="creator_partial"
+                if cause in ("auth_required","platform_hold") or (cause and not added and cause!="empty_reply"):
+                    wait,pause=_retry_delays(db,key,cause,finished,w["comment_count"])
+                    defer_reason="cooldown"
+                elif (w["platform"]=="douyin" and state=="partial" and not interrupted
                         and type(added) is int and added==0):
-                    empty=metrics.get("error")=="douyin_api_comments:risk_empty_body"
+                    empty=cause=="empty_reply"
                     if empty or metrics.get("fetched") in (None,0):
                         reason="empty_reply" if empty else "partial_no_progress"
                         wait,pause=_retry_delays(db,key,reason,finished,w["comment_count"],
                                                 legacy_partial=empty and previous=="partial")
                         if wait>3600 or empty:
                             defer_reason="cooldown"
-                if w["platform"] in ("shipinhao","douyin") and (
-                        state=="collected" or state=="partial" and type(added) is int and added>0):
+                if w["platform"] in ("shipinhao","douyin","kuaishou") and (
+                        state=="collected" or state=="partial" and type(added) is int and added>0
+                        and cause not in ("auth_required","platform_hold")):
                     db.execute("""DELETE FROM comment_read_retry WHERE platform=? AND account_id=?
                         AND (scope='account' OR (scope='work' AND identity=?))""",key)
                     if state=="partial" and w["platform"]=="douyin":
@@ -659,23 +695,23 @@ class CommentInbox:
                         db.execute("""INSERT INTO comment_read_retry VALUES(?,?,'work',?,'progress',0,?,?,?)""",
                                    (*key,finished,key[2],w["comment_count"]))
                 # A native retry deadline can exceed our bounded scheduler delays.
-                if type(retry) is int and (state=="deferred" or state=="partial" and w["platform"]=="douyin"):
+                if type(retry) is int and (state=="deferred" or state=="partial" and w["platform"] in ("douyin","kuaishou")):
                     wait=max(wait,retry)
                     if state=="partial":
                         pause=max(pause,retry)
                 due=finished+wait
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,saved_state,*key))
-                if interrupted or state=="partial" and w["platform"]=="douyin":
+                if interrupted or state=="partial" and w["platform"] in ("douyin","kuaishou"):
                     db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                (w["platform"],w["account_id"],finished+pause))
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0:
                 wb.creator_report_version=str(time.time_ns())
-                if wake is not None:
+                if wake is not None and w["platform"]!="kuaishou":
                     wake.set()
-            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due))
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due),comment_reason=cause or None)
             return {"state":state,"next_due":due}
         finally:
             if reserved is not None:

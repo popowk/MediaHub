@@ -72,6 +72,10 @@ jobs:
                           "tests/test_work_labels.py","tests/test_report.py"}
               if {"mediahub/ks_creator_works.py","tests/check_ks_work_feed.py"} <= paths:
                   reports |= {"mediahub/xhs_stats_patch.py","mediahub/work_timing.py"}
+                  if {"tests/test_comment_inbox.py","tests/test_ks_creator_comments.py","tests/check_xhs_stats_patch.py"} <= paths:
+                      reports |= {"mediahub/ks_creator_comments.py","mediahub/comment_notifications.py",
+                                  "mediahub/diagnostics.py","mediahub/douyin_comment_read.py",
+                                  "tests/test_ks_creator_comments.py","tests/check_xhs_stats_patch.py"}
           mode = "full"
           if paths and paths <= parser:
               mode = "ks"
@@ -123,7 +127,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          for suite in metrics upstream work_labels catalog xhs_creator_traffic batch_limits interaction_probe account_sync local_report comment_inbox report report_analytics report_collection schedules exports history_settings xhs_auto_notifications web ks_creator_identity; do
+          for suite in metrics upstream work_labels catalog xhs_creator_traffic batch_limits interaction_probe account_sync local_report comment_inbox report report_analytics report_collection schedules exports history_settings xhs_auto_notifications web ks_creator_identity diagnostics ks_creator_comments; do
             python -m unittest discover -s tests -p "test_${suite}.py" -v
           done
       - name: Verify CI recovery

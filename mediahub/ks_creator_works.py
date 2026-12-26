@@ -847,7 +847,7 @@ async def _confirm_profile(mgr,identity,feed):
             feed.pending.difference_update(evidence.account_numbers)
 
 
-async def read_creator_works(mgr,identity,uid):
+async def read_creator_works(mgr,identity,uid,*,comment_item=None):
     """The manager is the first page, even if there is no public profile ID."""
     page=None
     saved=_creator_number(identity)
@@ -1023,6 +1023,11 @@ async def read_creator_works(mgr,identity,uid):
                 if not verified_page:
                     mark_first_verified_page()
                     verified_page=True
+            # For one comment read keep the verified target row in the
+            # current DOM. The full works job still traverses the catalog.
+            if (comment_item is not None and feed.session_bound and not waiting
+                    and any(w["item_id"]==comment_item for w in current_works)):
+                break
             seen_sparse.update(feed.sparse_ids)
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
             count=await buttons.count()
@@ -1066,6 +1071,24 @@ async def read_creator_works(mgr,identity,uid):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
+        if comment_item is not None:
+            # Keep the verified CP page open. Never hand a comment read off
+            # to the public short-video reader or mark a work sync complete.
+            target=next((w for w in works if w["item_id"]==comment_item),None)
+            links=feed._work_links()
+            if (not feed.session_bound or not binding or not target or links is None
+                    or comment_item not in feed.existing or target.get("create_time",0)>time.time()):
+                return [],"ks_comments_scope"
+            aliases={comment_item}
+            for number,public in links.items():
+                if comment_item in (number,public):
+                    aliases.update((number,public))
+            if aliases & feed.existing!={comment_item}:
+                return [],"ks_comments_scope"
+            from .ks_creator_comments import read_manager_comments
+            page.remove_listener("request",request_started)
+            page.remove_listener("response",capture)
+            return await read_manager_comments(page,binding,aliases,target.get("comment_count"))
         tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id,feed.publications)
         if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.

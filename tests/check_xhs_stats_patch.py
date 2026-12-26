@@ -301,6 +301,11 @@ def main(root):
     del detail["aweme_id"]
     result,opened,replies=asyncio.run(exercise("hybrid","",[dict(complete,reply_comment_total=2)],detail=detail))
     assert result[0][-1]["text"]=="full detail" and not opened and replies==["one"]
+    assert result[2:]==(True,"douyin_api_comments:reply_incomplete")
+    mixed=dict(complete,reply_comment_total=2,reply_comment=[child,dict(child,cid="blank",text="")])
+    result,opened,replies=asyncio.run(exercise("hybrid","",[mixed],reply_error="empty_body"))
+    assert result==([{"comment_id":"one"},{"comment_id":"embedded"}],"api",True,
+                    "douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
     verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
     for mode in ("api","hybrid"):
         result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))

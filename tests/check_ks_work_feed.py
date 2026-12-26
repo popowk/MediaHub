@@ -121,6 +121,61 @@ async def verify_timing_scope():
     assert restored=={"first_verified_page_ms":33} and not failed
 
 
+def verify_creator_read(installed_api,patched_engine):
+    """Start at the installed HTTP handler and prove the creator-only save path."""
+    import sys
+    from types import ModuleType
+    account=SimpleNamespace(status="active",platform="kuaishou",sec_uid="u",login_revision=7,
+        storage_state="",creator_storage_state="",proxy="")
+    work=SimpleNamespace(account_id=3,platform="kuaishou",item_id="mine",xsec_token="",desc="")
+    identity=SimpleNamespace(account_id=3)
+    current=Mock()
+    current.get.return_value=work
+    account_db=Mock()
+    account_db.get.return_value=account
+    account_db.exec.return_value.all.return_value=[]
+    saved=Mock()
+    saved.get.return_value=account
+    saved.exec.return_value.all.return_value=[3]
+    saved.exec.return_value.first.return_value=None
+    models=ModuleType("app.models")
+    models.AccountWork=Mock()
+    models.CommentRecord=Mock(side_effect=lambda **fields: fields)
+    service=Mock()
+    service._proxy_bad.return_value=False
+    service.browser.identity_for.return_value=identity
+    runtime=SimpleNamespace(engine=service)
+    ns=dict(app_runtime=runtime,select=Mock(),DouyinAccount=Mock(),AccountWork=models.AccountWork,
+            CommentRecord=models.CommentRecord,douyin_client_environment=Mock(),HTTPException=HttpError,
+            XhsApiError=RuntimeError,RednoteApiError=RuntimeError)
+    load_funcs(ns,installed_api,{"sync_creator_comments","sync_work_comments"})
+    method=next(n for n in ast.walk(ast.parse(patched_engine)) if isinstance(n,ast.AsyncFunctionDef)
+                and n.name=="_sync_work_comments_locked")
+    load_funcs(ns,ast.unparse(method),{"_sync_work_comments_locked"})
+    service._sync_work_comments_locked=ns["_sync_work_comments_locked"].__get__(service)
+    service.sync_work_comments=service._sync_work_comments_locked
+    read=AsyncMock(return_value=([dict(comment_id="cid",text="test",create_time=1700000000,
+                 reply_to="",user_nickname="test",like_count=0)],"ks_comments_partial"))
+    def run():
+        ns["get_session"]=Mock(side_effect=[nullcontext(current),nullcontext(current),
+                                             nullcontext(account_db),nullcontext(saved)])
+        return asyncio.run(ns["sync_creator_comments"](11))
+    with patch.dict(sys.modules,{"app.models":models}),patch("mediahub.ks_creator_works.read_creator_works",read):
+        result=run()
+        read.assert_awaited_once_with(service.browser,identity,"u",comment_item="mine")
+        assert result["partial"] and not result["ok"] and result["added"]==1
+        row=saved.add.call_args.args[0]
+        assert (row["platform"],row["aweme_id"],row["watch_id"])==("kuaishou","mine",0)
+        saved.get.return_value=SimpleNamespace(platform="kuaishou",status="active",login_revision=8,sec_uid="u")
+        try:
+            run()
+        except HttpError as exc:
+            assert "ks_comments_scope" in exc.detail
+        else:
+            raise AssertionError("stale session persisted comments")
+        saved.add.assert_called_once()
+
+
 def verify(root):
     verify_history_query()
     asyncio.run(verify_timing_scope())
@@ -139,8 +194,22 @@ def verify(root):
     load_funcs(ns, (root/"app/browser/hub_common.py").read_bytes(), {"_num","_first"})
     api = "app/api/account_works.py"
     api_raw = (root/api).read_bytes()
+    engine="app/engine/work_sync.py"
+    patched_engine,status=transform(engine,(root/engine).read_bytes())
+    assert status=="applied" and b"await fetch_ks_comments(" not in patched_engine
+    assert b"await read_creator_works(" in patched_engine and b"current.login_revision != ks_revision" in patched_engine
+    assert transform(engine,patched_engine)==(None,"already_fixed")
+    for name,old,stage in ((engine,(root/engine).read_bytes(),len(KS_COVERAGE_EDITS[engine])),(api,api_raw,2)):
+        previous=old.replace(b"\r\n",b"\n")
+        for before,after in all_edits(name)[:-stage]:
+            assert previous.count(before.encode())==1
+            previous=previous.replace(before.encode(),after.encode(),1)
+        result,status=transform(name,previous)
+        assert status=="applied" and result==transform(name,old)[0].replace(b"\r\n",b"\n")
     installed_api,status=transform(api,api_raw)
     assert status=="applied"
+    assert b"/creator-comments/sync" in installed_api and b'"read_creator_works" not in' in installed_api
+    verify_creator_read(installed_api,patched_engine)
     # 747 and #216 installed the same account-works file, before stage instrumentation.
     previous=api_raw.replace(b"\r\n",b"\n")
     for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])-len(COMMENT_PAGE_EDITS[api])-len(KS_COVERAGE_EDITS[api])]:

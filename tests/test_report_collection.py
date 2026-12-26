@@ -100,9 +100,24 @@ class ReportCollectionTest(unittest.TestCase):
             args = thread.call_args.kwargs
             args["target"](*args["args"])
             result = collect.request_missing(self.wb, data)
-            self.assertEqual(result, {"state": "cooldown", "queued": 0, "outcomes": {"submitted": 1}})
+            self.assertEqual(result, {"state": "cooldown", "queued": 0, "outcomes": {"submitted": 1, "no_due_comments": 1}})
         self.sync.submit.assert_called_once_with(self.wb, 4, "report",
             _accounts=[{"id": 4, "platform": "kuaishou", "status": "active"}])
+
+    def test_ks_report_checks_old_works_but_excludes_reservations(self):
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.executescript("""
+                ALTER TABLE accountwork ADD COLUMN status TEXT;
+                INSERT INTO accountwork VALUES(20,'kuaishou',4,'prior','',2,500,''),
+                                              (21,'kuaishou',4,'future','',2,600,'scheduled');
+            """)
+        task=("comments","kuaishou",4)
+        self.assertIn(task,collect._plan(report(row("kuaishou",4,1,comments={"end":0})),NOW))
+        with patch.object(collect.time,"time",return_value=NOW), patch.object(
+                self.inbox,"sync",return_value={"state":"partial"}) as sync:
+            self.assertEqual(collect._run_job(self.wb,task,(NOW-86400,NOW)),"partial")
+            sync.assert_called_once_with(self.wb,20)
+            self.assertEqual(collect._run_job(self.wb,task,(NOW-86400,NOW)),"no_due_comments")
 
     def test_comment_gap_is_exact_and_respects_completed_scans_and_account_pause(self):
         task = ("comments", "douyin", 1)

@@ -122,7 +122,83 @@ class CommentInboxTests(unittest.TestCase):
         self.assertEqual(self.inbox.list(self.source,"xhs")["comments"][0]["account_name"],"小红书号")
         self.assertFalse(data["enabled"])
         with self.assertRaises(ValueError):
-            self.inbox.list(self.source,"kuaishou")
+            self.inbox.list(self.source,"unsupported")
+
+    def test_creator_ks_uses_separate_endpoint_and_local_history_only(self):
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                INSERT INTO douyinaccount VALUES(5,'kuaishou','','快手号','active');
+                UPDATE accountwork SET comment_count=0;
+                INSERT INTO accountwork VALUES(6,'kuaishou',5,'same','作品',2,0),
+                                               (7,'kuaishou',5,'pending','预约',5,11000);
+                INSERT INTO commentrecord VALUES(8,'kuaishou',0,'same','m1','快手正文','客户',9998,'');
+            """)
+        self.assertEqual(self.inbox.next_work(self.source,10000)["work_id"],6)
+        self.assertEqual(self.inbox.list(self.source,"kuaishou")["comments"][0]["text"],"快手正文")
+        self.wb.notifications=Notifications()
+        self.wb.notifications.add("群","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh")
+        with patch("mediahub.notifications.time.time",return_value=9990):
+            self.wb.notifications.configure_comments("群",True)
+        self.wb.comment_notify_wake=Mock()
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":False,"added":1,"partial":True}) as call,patch(
+                "mediahub.comment_notifications.deliver") as send:
+            self.assertEqual(self.inbox.sync(self.wb,6)["state"],"partial")
+            call.assert_called_once_with(12345,"/api/account-works/6/creator-comments/sync",timeout=120)
+            self.wb.comment_notify_wake.set.assert_not_called()
+            CommentNotifications(self.path).tick(self.wb)
+            send.assert_not_called()
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO accountwork VALUES(8,'kuaishou',4,'same','冲突',1,300)")
+        self.assertFalse(self.inbox.list(self.source,"kuaishou")["comments"])
+
+    def test_no_dispatch_releases_only_this_reservation(self):
+        self.inbox.configure(True)
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch.object(
+                self.inbox,"sync",return_value={"state":"busy"}) as sync:
+            self.inbox.run(self.wb)
+            def later_pause(wb,work):
+                with closing(self.inbox.connect()) as db,db:
+                    db.execute("UPDATE comment_account_pause SET due=19000 WHERE account_id=3")
+                return {"state":"unavailable"}
+            sync.side_effect=later_pause
+            self.inbox.run(self.wb)
+            self.assertEqual([call.args[1] for call in sync.call_args_list],[3,3])
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone(),(19000,))
+
+    def test_partial_preserves_explicit_restriction_even_on_progress(self):
+        for index,(signal,expected) in enumerate((("risk_http_429","platform_hold"),("logged_out","auth_required"))):
+            now=10000+index*20000
+            with patch("mediahub.comment_inbox.time.time",return_value=now),patch(
+                    "mediahub.comment_inbox.catalog.call",return_value={"partial":True,"added":1,
+                    "error":"douyin_api_comments:"+signal,"retry_after_seconds":5000}):
+                self.assertEqual(self.inbox.sync(self.wb,1),{"state":"partial","next_due":now+5000})
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT reason FROM comment_read_retry WHERE scope='account'").fetchone(),(expected,))
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=1").fetchone(),(now+5000,))
+
+    def test_channels_management_messages_rotate_as_unverified(self):
+        from mediahub import catalog
+        from io import BytesIO
+        from urllib.error import HTTPError
+        for i,(detail,state) in enumerate((
+                ("视频号评论管理页复查：有带作品标识的候选，未确认目标入口","unverified"),
+                ("视频号评论管理页复查：未识别到带作品标识的选项或可见评论按钮","unverified"),
+                ("视频号评论管理页滚动后仍无可见评论入口","unverified"),
+                ("视频号评论入口作品标识不匹配","uncertain"))):
+            body=BytesIO(json.dumps({"detail":"抓评论失败:"+detail+"(详情见服务端控制台日志)"}).encode())
+            error=HTTPError("http://127.0.0.1",400,"failed",{},body)
+            error.creatorhub_route="POST /api/account-works/3/comments/sync"
+            error.creatorhub_reason=catalog.upstream_error_reason(error)
+            with patch("mediahub.comment_inbox.time.time",return_value=10000+i*50000),patch(
+                    "mediahub.comment_inbox.catalog.call",side_effect=error),self.assertRaises(HTTPError):
+                self.inbox.sync(self.wb,3)
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT state FROM comment_inbox_scan WHERE account_id=3").fetchone(),(state,))
+            error.close()
 
     def test_manual_sync_uses_exact_verified_native_work_and_persists_cooldown(self):
         with patch("mediahub.comment_inbox.time.time",return_value=10000),patch(
