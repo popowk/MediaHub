@@ -1267,6 +1267,9 @@ async def creator_report_smoke():
                 <button role="radio" aria-checked="false">近30天</button></div>"""+metrics+"</section>"
             for html,expect in (
                 (radio,True),
+                ('<section role="group"><h3>数据概览（近7天）</h3>'+metrics+'</section>',True),
+                ('<div role="group"><button aria-pressed="true" aria-controls="hot">上周</button></div>'
+                 '<div role="tabpanel" id="hot"><h3>热门作品</h3>'+metrics+'</div>',False),
                 (radio.replace('aria-checked="false"','aria-checked="true"',1),False),
                 (radio.replace('aria-checked="false"','',1),False),
                 (tabs+'<section id="summary" role="tabpanel">'+metrics+"</section>",True),
@@ -1280,10 +1283,11 @@ async def creator_report_smoke():
                 calendar,rolling=overview_panel(evidence,"2026-12-14","2026-12-20","上周")
                 assert not calendar and rolling==({"plays":1980,"visits":126} if expect else {}),evidence
             from mediahub.report_analytics import traffic_cards
-            for header,value,expected in (("播放量","2,409",2409),("占比","24",None),
-                                           ("金额","12",None),("播放量","24%",None),("播放量","0",0)):
+            for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
+                    ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
+                    ("同类作品平均流量来源","播放量","2,409",None)):
                 await page.set_content(f"""<div role="tab" aria-selected="true" aria-controls="traffic">流量分析</div>
-                    <div id="traffic" role="tabpanel"><table><tr><th>来源</th><th>{header}</th><th>占比</th></tr>
+                    <div id="traffic" role="tabpanel"><h3>{title}</h3><table><tr><th>来源</th><th>{header}</th><th>占比</th></tr>
                     <tr><td>DOU+投放</td><td>{value}</td><td>3.4%</td></tr></table></div>""")
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe

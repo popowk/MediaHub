@@ -41,6 +41,16 @@ _ENTRY=r"""ids=>{
 }"""
 
 
+_NEXT=r"""()=>{
+    const options=[...document.querySelectorAll('button[aria-label="下一页"],button[title="下一页"],button.btn-next,.ant-pagination-next button')]
+        .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible'
+            && !e.closest('a,form,[disabled],[aria-disabled=true],[aria-hidden=true],.disabled,.is-disabled,.ant-pagination-disabled')
+            && (e.closest('[data-comment-list],.comment-list,.comment-manage') ||
+                (/comment/i.test(location.pathname+location.hash) && document.body.innerText.includes('评论管理'))));
+    return options.length===1?options[0]:null;
+}"""
+
+
 def _origin(url):
     try:
         u=urlsplit(url)
@@ -97,7 +107,7 @@ def _record(row,root=""):
                 create_time=stamp,reply_to=parent or root)
 
 
-def parse_page(payload,requested,aliases,expected):
+def parse_page(payload,requested,aliases,expected,*,prior=None):
     """Never use a work counter as proof of a readable or empty comment list."""
     if not isinstance(payload,dict) or requested-aliases:
         return [],"ks_comments_scope"
@@ -116,7 +126,7 @@ def parse_page(payload,requested,aliases,expected):
     if len(lists)!=1 or len(lists[0])>500:
         return [],"ks_comments_shape"
     scoped=bool(requested or envelope)
-    rows={}
+    rows=dict(prior or {})
     incomplete=False
     for entry in lists[0]:
         if not isinstance(entry,dict):
@@ -156,16 +166,18 @@ def parse_page(payload,requested,aliases,expected):
         incomplete |= len(children)>len(seen) or any(
             int(row[k])>len(seen) for k in ("subCommentCount","replyCount","subCommentsCount")
             if re.fullmatch("[0-9]{1,12}",str(row.get(k))))
-    if not rows:
-        return [],"ks_comments_shape" if scoped else "ks_comments_scope"
     more=any(str(d.get(k,"")).lower() in ("1","true")
              for d in (data,payload) for k in ("hasMore","has_more","hasNext"))
     totals=[int(data[k]) for k in ("total","totalCount","commentCount")
             if scoped and re.fullmatch("[0-9]{1,12}",str(data.get(k)))]
-    complete=(scoped and not incomplete and not more and
-              len(rows)>=max([expected or 0,*totals]) and
-              (expected or totals or any(str(data.get(k,"")).lower() in ("0","false")
-                                        for k in ("hasMore","has_more","hasNext"))))
+    terminal=not more and any(str(data.get(k,"")).lower() in ("0","false")
+                              for k in ("hasMore","has_more","hasNext"))
+    if not rows:
+        if scoped and not lists[0] and expected==0 and totals and max(totals)==0 and terminal:
+            return [],""
+        return [],"ks_comments_shape" if scoped else "ks_comments_scope"
+    complete=(scoped and not incomplete and not more and len(rows)>=max([expected or 0,*totals])
+              and (expected or totals or terminal))
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
@@ -203,6 +215,9 @@ async def read_manager_comments(page,binding,aliases,expected):
         page.on("response",capture)
         await node.click(timeout=2400)
         reason="ks_comments_response"
+        combined={}
+        advanced=0
+        gap=False
         for _ in range(12):
             try:
                 response=await asyncio.wait_for(queue.get(),timeout=5 if not received else 1.2)
@@ -217,7 +232,7 @@ async def read_manager_comments(page,binding,aliases,expected):
                 continue
             request=response.request
             target=_ids(parse_qs(urlsplit(request.url).query,keep_blank_values=True))
-            if request.method=="POST" and request.post_data:
+            if request.method=="POST" and request.post_data is not None:
                 try:
                     body=request.post_data_json
                 except Exception:
@@ -225,6 +240,9 @@ async def read_manager_comments(page,binding,aliases,expected):
                 if not isinstance(body,dict):
                     continue
                 target.update(_ids(body))
+                for k in ("params","data","filter"):
+                    if isinstance(body.get(k),dict):
+                        target.update(_ids(body[k]))
             if target-aliases:
                 reason="ks_comments_scope"
                 continue
@@ -232,12 +250,37 @@ async def read_manager_comments(page,binding,aliases,expected):
                 payload=await response.json()
             except Exception:
                 continue
-            rows,reason=parse_page(payload,target,aliases,expected)
-            if rows:
-                if error:=await check():
-                    return [],error
-                return rows,reason
-        return [],(await check()) or reason
+            page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined)
+            if reason and not page_rows:
+                if combined and reason=="ks_comments_scope":
+                    return [],reason
+                continue
+            if error:=await check():
+                return [],error
+            previous=len(combined)
+            combined={r["comment_id"]:r for r in page_rows}
+            if not reason and not gap:
+                return page_rows,""
+            data=payload.get("data",payload)
+            more=any(str(d.get(k,"")).lower() in ("1","true")
+                     for d in (data,payload) for k in ("hasMore","has_more","hasNext"))
+            # Do not repeatedly load a global inbox to hunt for an old work.
+            # Only paginate an explicitly scoped native comment list.
+            if not (target or _ids(payload) or _ids(data)):
+                gap=True
+            if not queue.empty():
+                continue
+            if not more or gap or advanced>=2 or len(combined)<=previous:
+                break
+            handle=await page.evaluate_handle(_NEXT)
+            button=handle.as_element()
+            if button is None:
+                break
+            advanced+=1
+            await button.click(timeout=2000)
+        if error:=await check():
+            return [],error
+        return (list(combined.values()),"ks_comments_partial") if combined else ([],reason)
 
     reason="ks_comments_response"
     rows=[]

@@ -1023,6 +1023,11 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
                 if not verified_page:
                     mark_first_verified_page()
                     verified_page=True
+            # For one comment read keep the verified target row in the
+            # current DOM. The full works job still traverses the catalog.
+            if (comment_item is not None and feed.session_bound and not waiting
+                    and any(w["item_id"]==comment_item for w in current_works)):
+                break
             seen_sparse.update(feed.sparse_ids)
             buttons=page.locator('button[aria-label="下一页"],button[title="下一页"],.el-pagination button.btn-next,.ant-pagination-next button')
             count=await buttons.count()

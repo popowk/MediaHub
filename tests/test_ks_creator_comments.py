@@ -31,6 +31,15 @@ class CreatorComments(unittest.TestCase):
             small=dict(page,data=dict(page["data"],**change))
             self.assertEqual(reader.parse_page(small,{"123"},IDS,2)[1],"ks_comments_partial")
 
+    def test_empty_requires_confirmed_work_and_zero_terminal_page(self):
+        page=dict(result=1,data=dict(photoId="abc",comments=[],total=0,hasMore=False))
+        self.assertEqual(reader.parse_page(page,set(),IDS,0),([],""))
+        self.assertEqual(reader.parse_page(page,set(),IDS,3),([],"ks_comments_shape"))
+        for field in ("photoId","total","hasMore"):
+            data=dict(page["data"])
+            data.pop(field)
+            self.assertTrue(reader.parse_page(dict(result=1,data=data),set(),IDS,0)[1])
+
     def test_account_feed_requires_exact_photo_on_each_row(self):
         data=dict(success=True,commentList=[ROOT,dict(ROOT,photoId="abc"),dict(CHILD,photoId="xyz")])
         rows,reason=reader.parse_page(data,set(),IDS,1)
@@ -40,7 +49,7 @@ class CreatorComments(unittest.TestCase):
         self.assertEqual(reader.parse_page(data,set(),IDS,1),([],"ks_comments_scope"))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
-        async def run(final,code=200,entry=True):
+        async def run(final,code=200,entry=True,multi=False):
             page=Mock(url="https://cp.kuaishou.com/article/manage/video")
             page.route=AsyncMock()
             page.unroute=AsyncMock()
@@ -52,13 +61,17 @@ class CreatorComments(unittest.TestCase):
             for u in ("https://www.kuaishou.com/rest/comment/list","https://cp.kuaishou.com/rest/comment/delete"):
                 self.assertFalse(reader._response(SimpleNamespace(url=u,request=request)))
             async def click(timeout):
+                if multi:
+                    response.json=AsyncMock(side_effect=[dict(result=1,comments=[ROOT],hasMore=True),
+                                                         dict(result=1,comments=[CHILD],hasMore=False)])
+                    page.on.call_args.args[1](response)
                 page.on.call_args.args[1](response)
             node=Mock(click=AsyncMock(side_effect=click))
             handle=Mock()
             handle.as_element.return_value=node if entry else None
             page.evaluate_handle=AsyncMock(return_value=handle)
-            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7",final])):
-                result=await reader.read_manager_comments(page,"7",IDS,1)
+            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7",final,final])):
+                result=await reader.read_manager_comments(page,"7",IDS,2 if multi else 1)
             if not entry:
                 node.click.assert_not_awaited()
             else:
@@ -66,6 +79,9 @@ class CreatorComments(unittest.TestCase):
                 page.remove_listener.assert_called_once()
             return result
         self.assertEqual(asyncio.run(run("7"))[0][0]["comment_id"],"a")
+        all_rows,reason=asyncio.run(run("7",multi=True))
+        self.assertFalse(reason)
+        self.assertEqual([r["comment_id"] for r in all_rows],["a","b"])
         self.assertEqual(asyncio.run(run("8")),([],"ks_comments_login"))
         self.assertEqual(asyncio.run(run("7",429)),([],"ks_comments_hold"))
         self.assertEqual(asyncio.run(run("7",entry=False)),([],"ks_comments_entry"))

@@ -80,6 +80,9 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         // Counts without a unit are admissible only at the intersection
         // of one paid row and one explicit play-count column.
         for(const table of [...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8)){
+            const scope=table.closest('section,article,[role=region],[role=tabpanel]')||root;
+            if(!root.contains(scope) || !/(?:流量来源|额外流量)/.test(scope.innerText) ||
+                /同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|今日|昨日|近\s*\d+\s*[天日]/.test(scope.innerText))continue;
             const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
             if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
             const cells=row=>[...row.children].filter(visible);
@@ -119,17 +122,18 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             const control=option(el);
             if(control.closest(off))continue;
             const selected=control.matches(on);
-            const list=control.closest(groupSelector);
+            const list=control.matches(optionSelector)?control.closest(groupSelector):null;
             if(list && (!selected || [...list.querySelectorAll(on)].filter(visible).length!==1))continue;
             const sibling=e=>selected && list && option(e).closest(groupSelector)===list &&
                 option(e).matches(off) && !option(e).matches(on);
             if(mark==='上周' || mark==='昨日' || (rolling.test(mark) && control.hasAttribute('aria-controls'))){
                 const id=control.getAttribute('aria-controls');
-                if(!selected || !list ||
+                if(!selected || !list || (!rolling.test(mark) &&
+                        (!control.matches('[role=tab][aria-selected=true]') || !list.matches('[role=tablist]'))) ||
                     !id || !/^[A-Za-z0-9_:-]{1,100}$/.test(id))continue;
                 const panes=root.querySelectorAll('[id="'+id+'"]');
                 if(panes.length!==1 || !panes[0].matches('[role=tabpanel]') || !visible(panes[0]))continue;
-                if(rolling.test(mark) && !accountBox(panes[0]))continue;
+                if(!accountBox(panes[0]))continue;
                 if(panes[0].innerText.length<=6500)candidates.set(panes[0],{period:mark,selected:true});
                 continue;
             }
@@ -140,13 +144,19 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(!names.some(k=>/^(作品|视频)?播放(量|次数)$/.test(k)) ||
                    !names.some(k=>/^(主页访问|净增粉丝|作品点赞|作品分享|作品评论)/.test(k)))continue;
                 if(p===document.body || p.innerText.length>6500)break;
-                if(rolling.test(mark) && !accountBox(p))continue;
+                if(!accountBox(p))continue;
                 if(dates.some(([e,m])=>m!==mark && p.contains(e) &&
                         !sibling(e)))break;
                 const existing=candidates.get(p);
                 if(existing && existing.period!==mark)return result;
-                candidates.set(p,{period:mark,selected:selected||!!existing?.selected,excluded:
-                    dates.filter(([e])=>p.contains(e) && sibling(e)).map(([,m])=>m)});
+                const excluded=dates.filter(([e])=>p.contains(e) && sibling(e)).map(([,m])=>m);
+                // Inline buttons are often one innerText line. Only replace a
+                // run made entirely of options from this verified switch.
+                const groupText=selected && list && p.contains(list)?tidy(list.innerText):'';
+                const run=groupText && groupText.length<=100 && [...list.querySelectorAll(optionSelector)]
+                    .filter(e=>visible(e) && (e===control || sibling(e)) && period.test(tidy(e.innerText)))
+                    .map(e=>tidy(e.innerText)).join('')===groupText?groupText:'';
+                candidates.set(p,{period:mark,selected:selected||!!existing?.selected,excluded,run});
                 break;
             }
         }
@@ -154,7 +164,8 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         if(candidates.size!==1)return result;
         const [[el,choice]]=[...candidates];
         box=el;
-        const text=box.innerText.split('\n').filter(line=>{
+        const text=box.innerText.split('\n').map(line=>
+            choice.run && tidy(line)===choice.run?choice.period:line).filter(line=>{
             const v=tidy(line);
             return !choice.selected || !period.test(v) || v===choice.period ||
                    !(choice.excluded||[]).includes(v);

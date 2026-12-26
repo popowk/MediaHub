@@ -14,7 +14,7 @@ from .diagnostics import task_detail, record
 PLATFORMS=("douyin","xhs","shipinhao","kuaishou")
 CHANNELS_ENTRIES=frozenset((
     "视频号评论按钮缺少明确作品标识","视频号管理页有作品候选，未确认目标入口",
-    "视频号管理页未识别到作品选项或评论按钮","视频号管理页滚动后仍未找到可见入口（不等于无评论）",
+    "视频号管理页未识别到作品选项或评论按钮","视频号评论管理页滚动后仍未找到可见入口（不等于无评论）",
     "视频号网页未找到可见评论按钮，未能确认评论（不等于无评论）",
 ))
 WORK_RETRY_SECONDS=(3600,7200,14400,21600)
