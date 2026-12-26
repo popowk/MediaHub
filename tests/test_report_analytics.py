@@ -68,7 +68,11 @@ DOU+带来的播放次数：17
         self.assertEqual(detail("额外流量 DOU+投放 2,850次播放\n平均播放时长 10s\n2 s 跳出率 31.55%"),
                          {"dou_plus":2850,"average_seconds":10,"bounce_pct":31.55})
         self.assertEqual(detail("DOU+ 投放\n100\n次播放\n平均观看时长 01:02"),{"dou_plus":100,"average_seconds":62})
-        for text in ("DOU+投放\n100元", "DOU+投放 60%", "DOU+投放 300", "DOU+投放金额 60次播放",
+        from mediahub.report_analytics import traffic_cards
+        self.assertEqual(detail("DOU+ 投放 带来 2,409 次播放"),{"dou_plus":2409})
+        self.assertEqual(traffic_cards("",[("DOU+投放","DOU+投放播放量：2,409次")]),{"dou_plus":2409})
+        self.assertEqual(detail("DOU+投放 贡献0次播放"),{"dou_plus":0})
+        for text in ("DOU+投放 带来 5人","DOU+投放播放量 10%","DOU+投放播放量 2.3万","DOU+投放\n100元", "DOU+投放 60%", "DOU+投放 300", "DOU+投放金额 60次播放",
                      "标题中的DOU+投放 17次播放", "DOU+投放 70次播放\nDOU+播放量 71"):
             self.assertNotIn("dou_plus",detail(text))
         from mediahub.report_analytics import selected_home

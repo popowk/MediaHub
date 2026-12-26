@@ -125,6 +125,15 @@ def _labeled_value(key, label, raw):
     return _value(key,raw)
 
 
+def _paid_count(raw):
+    # The source may say either “带来 N 次播放” or “播放量 N 次”.
+    # Do not accept an unqualified count, spend, percentage or rounded value.
+    match=re.fullmatch(r"(?:(?:带来|贡献|获得|新增)\s*)?("+_COUNT+r")\s*次\s*播放(?:量)?",raw,re.ASCII)
+    if not match:
+        match=re.fullmatch(r"(?:播放量|播放次数)\s*:?\s*("+_COUNT+r")\s*次?",raw,re.ASCII)
+    return _value("dou_plus",match[1]) if match else None
+
+
 def _extract(lines, keys, cards=(), conflicts=None):
     labels = {label.casefold(): key for key in keys for label in _LABELS[key]}
     pattern = re.compile(r"(" + "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
@@ -143,9 +152,9 @@ def _extract(lines, keys, cards=(), conflicts=None):
                 following=i+(1 if paid[1] else 2)
                 if following<len(lines) and re.fullmatch(_COUNT,raw,re.ASCII) and lines[following] in ("次播放","次播放量"):
                     raw+=lines[following]
-                value=re.fullmatch("("+_COUNT+r")\s*次\s*播放(?:量)?",raw,re.ASCII)
-                if value:
-                    seen.setdefault("dou_plus",set()).add(_value("dou_plus",value[1]))
+                value=_paid_count(raw)
+                if value is not None:
+                    seen.setdefault("dou_plus",set()).add(value)
         match = pattern.fullmatch(line)
         if not match:
             continue
@@ -248,9 +257,7 @@ def _card_fields(cards, keys):
             raw=head[:-len(name)]
         else:
             continue
-        if paid and not re.fullmatch(_COUNT+r"次播放(?:量)?",raw,re.ASCII):
-            continue
-        value=_labeled_value(key,name,raw)
+        value=_paid_count(raw) if paid else _labeled_value(key,name,raw)
         if value is not None:
             seen.setdefault(key,set()).add(value)
             if key=="plays" and len(parts)==2 and "较前7日" in text:

@@ -14,31 +14,111 @@ from urllib.parse import parse_qs, urlsplit
 from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _live_number, _work_seconds
 
 
-_ENTRY=r"""ids=>{
+_ENTRY=r"""input=>{
+    const {ids,cover='',title='',mode='best',measure=false}=Array.isArray(input)?{ids:input}:input;
     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible'
         && !e.closest('form,dialog,[role=dialog],[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true]');
-    const attrs=['data-photo-id','data-work-id','data-video-id','data-row-key','data-photo-eid'];
-    const keys=['photoId','photo_id','encryptedPhotoId','photoEid','workId','work_id','videoId'];
-    const selected=new Set(), menus=new Set();
-    const controls='a,button,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,[data-action="comment"]';
-    for(const e of [...document.querySelectorAll(controls)].slice(0,2500)){
-        if(!visible(e) || e.parentElement?.closest('button,[role=button],a') || e.querySelector('a,button,input'))continue;
-        const label=(e.getAttribute('aria-label')||e.title||e.innerText||'').replace(/\s/g,'');
-        if(!/^(?:查看评论|评论管理|作品评论|全部评论|评论)(?:[（(]?\d+[）)]?)?$/.test(label))continue;
-        const a=e.closest('a');
-        if(a && (a.origin!=='https://cp.kuaishou.com' || !/comment/i.test(a.pathname+a.hash)
-            || /reply|send|create|delete|remove|publish/i.test(a.pathname+a.hash) ||
-            a.hasAttribute('download') || (a.target && a.target!=='_self')))continue;
+    const attrs=['data-photo-id','data-photoid','data-work-id','data-video-id','data-row-key',
+        'data-photo-eid','data-photo-id-str','data-encrypted-photo-id','data-photo-identifier'];
+    const idSelector=attrs.map(k=>'['+k+']').join(',');
+    const rowSelector='tr,[role=row],[role=listitem],.el-table__row,.ant-table-row,.photo-item,.work-item,.video-item,.article-item,.work-card,article';
+    const keys=['photoId','photoID','photo_id','encryptedPhotoId','encrypted_photo_id','photoEid',
+        'photo_eid','photoIdStr','photo_id_str','workId','work_id','videoId','video_id'];
+    const controls='a,button,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,'+
+        '[data-action="comment"],[aria-label*="评论"],[title*="评论"],[class*="comment"],[class*="Comment"],nav span,aside span,[role=menu] span';
+    const selected=new Set(), menus=new Set(), expand=new Set();
+    const text=v=>(v||'').trim().replace(/\s+/g,' ');
+    let observed=0, identified=0, conflicts=0;
+    const read=(node,out)=>{
+        for(const key of attrs)if(node.getAttribute(key))out.add(node.getAttribute(key));
+        if(!node.matches('a[href]'))return;
+        let u;
+        try {u=new URL(node.getAttribute('href'),document.baseURI);}catch(_){return;}
+        if(u.origin!=='https://cp.kuaishou.com'||u.username||u.password)return;
+        const parts=[u.searchParams];
+        if(u.hash.startsWith('#/') && u.hash.includes('?'))parts.push(new URLSearchParams(u.hash.slice(u.hash.indexOf('?')+1)));
+        for(const query of parts)for(const k of keys)for(const v of query.getAll(k))if(v)out.add(v);
+    };
+    for(const e of [...document.querySelectorAll(controls)].slice(0,3000)){
+        if(!visible(e)||e.parentElement?.closest('button,[role=button],a,[role=menuitem]')||e.querySelector('a,button,input'))continue;
+        const label=[e.getAttribute('aria-label'),e.title,e.innerText].map(s=>text(s).replace(/\s/g,'')).filter(Boolean);
+        if(label.some(s=>/删除|回复|发送|关闭|屏蔽|置顶|精选|发布|设置|举报|禁止/.test(s)))continue;
+        const menu=e.closest('nav,aside,[role=menu],.el-menu,.ant-menu,.ks-menu,[class*="sidebar"]');
+        if(menu && label.includes('互动管理') && e.matches('[aria-expanded=false][aria-controls]') && !e.closest('a')){
+            expand.add(e);
+            continue;
+        }
+        const named=label.some(s=>/^(?:查看评论|评论管理|作品评论|全部评论|评论详情|评论列表|评论)(?:[（(]?\d+[）)]?)?$/.test(s));
+        const numeric=label.length && label.every(s=>/^\d+$/.test(s)) &&
+            /comment[-_ ]?(?:num|count|btn|link)/i.test(e.className);
+        if(!named && !numeric)continue;
+        if(!e.matches('button,a,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,[data-action="comment"]')
+                && getComputedStyle(e).cursor!=='pointer')continue;
+        if(!e.matches('button,a,[role=button]') && e.querySelector('[class*="comment"],[class*="Comment"]'))continue;
+        const a=e.closest('a'), inert=a && ['','#'].includes((a.getAttribute('href')||'').trim());
+        if(a && (a.hasAttribute('download') || a.target && a.target!=='_self' || (!inert &&
+            (a.origin!=='https://cp.kuaishou.com' || a.username || a.password || !/comment/i.test(a.pathname+a.hash)
+             || /reply|send|create|delete|remove|publish|update|block|edit/i.test(a.pathname+a.search+a.hash)))))continue;
+        observed++;
+        const row=e.closest(rowSelector)||e.closest(idSelector)||(!menu && e.closest('li'));
         const evidence=new Set();
-        if(a)for(const key of keys)for(const v of new URL(a.href).searchParams.getAll(key))evidence.add(v);
-        const row=e.closest('tr,[role=row],li,.el-table__row,.ant-table-row,[data-photo-id],[data-work-id],[data-video-id],[data-row-key],[data-photo-eid]');
-        for(const node of [e,row])if(node)for(const k of attrs)if(node.hasAttribute(k))evidence.add(node.getAttribute(k));
-        if(evidence.size && [...evidence].every(x=>ids.includes(x)))selected.add(e);
-        else if(!evidence.size && /^(?:评论管理|作品评论)$/.test(label) &&
-             (a || e.closest('nav,aside,[role=menu]')))menus.add(e);
+        read(e,evidence);
+        if(row){
+            if(row.querySelector(rowSelector))continue;
+            const markers=row.querySelectorAll(idSelector+',a[href]');
+            if(markers.length>50)continue;
+            read(row,evidence);
+            for(const sibling of markers)read(sibling,evidence);
+        }
+        // A visible title alone never selects a work. The cover and title
+        // must be the unique pair supplied by the same verified CP manager.
+        const exact=row && cover && title && [...row.querySelectorAll('img')].some(img=>
+            [img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(cover)) &&
+            [...row.querySelectorAll('[title],[aria-label],span,p,td,[class*="title"],[class*="caption"]')].some(t=>
+                [t.title,t.getAttribute('aria-label'),t.innerText].some(v=>text(v)===text(title)));
+        if(evidence.size && ![...evidence].every(id=>ids.includes(id))){conflicts++;continue;}
+        if(evidence.size || exact){selected.add(e);identified++;}
+        else if(!row && !inert && label.some(s=>/^(评论管理|作品评论)$/.test(s)) && (a||menu))menus.add(e);
     }
-    return selected.size===1?[...selected][0]:!selected.size && menus.size===1?[...menus][0]:null;
+    const options={work:selected,menu:menus,expand};
+    const pool=mode==='best'?(selected.size?selected:menus):options[mode];
+    if(measure)return {work:selected.size,menu:menus.size,expand:expand.size,observed,identified,conflicts};
+    return pool.size===1?[...pool][0]:null;
 }"""
+
+
+async def _locate(page,evidence,stats,*,expand=False):
+    """Accept one visible CP frame and one exact control across all candidates."""
+    frames=[page]
+    for frame in page.frames:
+        if frame==page.main_frame or not _origin(frame.url) or frame.parent_frame!=page.main_frame:
+            continue
+        if len(frames)>=8:
+            return None
+        owner=await frame.frame_element()
+        if await owner.is_visible():
+            frames.append(frame)
+    stats["frames"]=len(frames)
+    counts=[]
+    for frame in frames:
+        counts.append(await frame.evaluate(_ENTRY,dict(evidence,measure=True)))
+    for key in ("work","menu","expand","observed","conflicts"):
+        stats[key]=sum(c[key] for c in counts)
+    for kind in ("work","menu","expand"):
+        if not stats[kind]:
+            continue
+        if stats[kind]!=1 or (kind=="expand" and not expand):
+            return None
+        frame=next(f for f,c in zip(frames,counts) if c[kind])
+        if not _origin(frame.url):
+            return None
+        # Repeat all identity checks in the live DOM, pin the exact element.
+        handle=await frame.evaluate_handle(_ENTRY,dict(evidence,mode=kind))
+        node=handle.as_element()
+        if node is not None:
+            return frame,node,kind
+        return None
+    return None
 
 
 _NEXT=r"""()=>{
@@ -181,7 +261,9 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
-async def read_manager_comments(page,binding,aliases,expected):
+async def read_manager_comments(page,binding,aliases,expected,*,cover="",title=""):
+    evidence=dict(ids=sorted(aliases),cover=cover,title=title)
+    stats={}
     queue=asyncio.Queue(maxsize=12)
     received=0
 
@@ -207,13 +289,31 @@ async def read_manager_comments(page,binding,aliases,expected):
         nonlocal received
         if error:=await check():
             return [],error
-        handle=await page.evaluate_handle(_ENTRY,sorted(aliases))
-        node=handle.as_element()
-        if node is None:
-            return [],"ks_comments_entry"
         await page.route("**/*",creator_only)
-        page.on("response",capture)
-        await node.click(timeout=2400)
+        # The network list frequently finishes before the table is mounted.
+        for delay in (0,550,1100):
+            if delay:
+                await page.wait_for_timeout(delay)
+            if error:=await check():
+                return [],error
+            found=await _locate(page,evidence,stats,expand=delay==550)
+            if not found:
+                if stats.get("work",0)>1 or stats.get("menu",0)>1:
+                    break
+                continue
+            frame,node,kind=found
+            if not _origin(frame.url) or not await node.is_visible():
+                return [],"ks_comments_entry"
+            if kind=="expand":
+                await node.click(timeout=1500)
+                continue
+            page.on("response",capture)
+            await node.click(timeout=2400)
+            break
+        else:
+            return [],"ks_comments_entry"
+        if not found:
+            return [],"ks_comments_entry"
         reason="ks_comments_response"
         combined={}
         advanced=0
@@ -272,7 +372,9 @@ async def read_manager_comments(page,binding,aliases,expected):
                 continue
             if not more or gap or advanced>=2 or len(combined)<=previous:
                 break
-            handle=await page.evaluate_handle(_NEXT)
+            if not _origin(frame.url):
+                return [],"ks_comments_scope"
+            handle=await frame.evaluate_handle(_NEXT)
             button=handle.as_element()
             if button is None:
                 break
@@ -294,6 +396,6 @@ async def read_manager_comments(page,binding,aliases,expected):
             await page.unroute("**/*",creator_only)
         except Exception:
             pass
-        logging.getLogger(__name__).info("KS creator comments responses=%d verified=%d state=%s",
-                                         received,len(rows),reason or "complete")
+        logging.getLogger(__name__).info("KS creator comments responses=%d verified=%d state=%s controls=%s",
+                                         received,len(rows),reason or "complete",stats)
     return rows,reason

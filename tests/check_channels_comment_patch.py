@@ -154,6 +154,23 @@ async def reject_unsafe_work_pagers(page):
         assert probe.route_indexed and not probe.indexed_target() and not probe.entry_aliases()
         assert await step_work_pager(page,route,probe,set()) is None,right
     await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
+    class ListRequest:
+        url="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+    probe=CommentCapture("A")
+    probe.enter_route(route)
+    req=ListRequest()
+    probe.post_requested(req)
+    outcome=probe.ingest(req.url,201,None,{"errCode":0,"data":{"list":[{"objectId":"A"}]}})
+    probe.response_read(req,outcome)
+    assert probe.route_target
+    late=ListRequest()
+    probe.post_requested(late)
+    probe.enter_route("https://channels.weixin.qq.com/platform/post/finderNewLifePostList")
+    probe.response_read(late,outcome)
+    assert not probe.route_target and probe.indexed_target()
+    probe.post_requested(req)
+    probe.response_read(req,probe.ingest(req.url,201,None,{"errCode":0,"data":{"list":[{"objectId":"B"}]}}))
+    assert probe.route_indexed and not probe.route_target
     for state in ("pending","seen","restricted","overflow","verified"):
         probe=CommentCapture("A")
         probe.enter_route(route)
@@ -714,6 +731,19 @@ async def check_entry():
                                f'<li id="work"><img src="{cover}"><span>完整   标题</span><button id="bound">评论</button></li></ul>')
         assert await open_scoped_entry(page,"A",click)=="unscoped"
         assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="bound"
+        original=await page.content()
+        for inner in ('<li id="menu-preview">评论管理</li>',
+                      '<li><button id="menu-preview">查看评论</button></li>'):
+            row=f'<div class="post-item"><img src="{cover}"><span>完整 标题</span><ul role="menu">{inner}</ul></div>'
+            await page.set_content(row)
+            assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="menu-preview"
+            await page.set_content(row+row)
+            assert await open_scoped_entry(page,"A",click,probe)!="opened"
+            await page.set_content(row.replace('<li','<li data-object-id="B"'))
+            assert await open_scoped_entry(page,"A",click,probe)!="opened"
+            await page.set_content(row.replace('role="menu"','role="list"'))
+            assert await open_scoped_entry(page,"A",click,probe)!="opened"
+        await page.set_content(original)
         count=len(clicked)
         await page.locator("#work").evaluate("e=>e.dataset.rowKey='B'")
         await page.locator("#bound").evaluate("e=>e.dataset.objectId='A'")
