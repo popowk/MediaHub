@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=7
+_READER=8
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -214,6 +214,60 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 }
             }
         }
+        // A compact homepage can group account cards below two period
+        // headers without a separate account heading. Require the account
+        // metrics themselves and several explicit seven-day comparisons.
+        const series=[/^(?:作品|视频)?播放(?:量|次数)$/, /^主页访问(?:量|次数)$/,
+            /^净增粉丝(?:量|数)?$/, /^(?:作品点赞|点赞量|点赞数|获赞数)$/,
+            /^(?:作品评论|评论数|评论量)$/, /^(?:作品分享|分享量|分享数|分享次数)$/];
+        const primary=hits.filter(([e,k])=>!hits.some(([child,key])=>key===k && child!==e && e.contains(child)))
+            .map(([e,k])=>[e,series.findIndex(rx=>rx.test(k))]).filter(([,index])=>index>=0);
+        result.summaryMask=primary.reduce((mask,[,i])=>mask|(1<<i),0);
+        result.compared=0;
+        if(!candidates.size && rolling.test(marker) && result.periods===1 &&
+                (result.summaryMask & 7)===7 && leafDates.length<=8){
+            const danger=/热门|排行榜?|趋势|同行|同类|对标|行业|竞品|作品列表|单条作品|作品累计|视频详情|累计数据|总累计|粉丝画像|内容分析/;
+            const unrelated='figure,[role=img],canvas,svg,table,[role=table],[role=tabpanel]';
+            const visited=new Set();
+            for(const [date] of leafDates){
+                for(let p=date.parentElement,depth=0;p && p!==root && depth<12;p=p.parentElement,depth++){
+                    if(visited.has(p))break;
+                    visited.add(p);
+                    const rows=primary.filter(([e])=>p.contains(e));
+                    if(rows.length<5)continue;
+                    if(rows.length>6 || new Set(rows.map(([,i])=>i)).size!==rows.length)break;
+                    if(![0,1,2].every(i=>rows.some(([,index])=>i===index)))continue;
+                    if(p.innerText.length>4000 || p.querySelectorAll('*').length>700)break;
+                    const body=tidy(p.innerText);
+                    if(danger.test(body) || /昨日|今日|昨天|上周|本周|近30[天日]|过去30[天日]/.test(body)
+                            || p.querySelector('canvas,figure,[role=tabpanel],table,[role=table]'))break;
+                    const local=leafDates.filter(([e])=>p.contains(e));
+                    if(local.some(([e])=>{
+                        const t=option(e), panel=e.closest('section,article,[role=region]');
+                        return e.closest(unrelated) || t.closest(off) ||
+                            (t.closest(groupSelector) && t.matches(optionSelector) && !t.matches(on)) ||
+                            (t.hasAttribute('aria-controls') && !t.matches(on)) ||
+                            (panel && panel!==p && p.contains(panel) && !panel.matches('header') &&
+                             !rows.some(([node])=>panel.contains(node)) && !panel.closest('header'));
+                    }))continue;
+                    let compared=0;
+                    for(const [label] of rows){
+                        for(let c=label,d=0;c && c!==p && d<7;c=c.parentElement,d++){
+                            if(rows.some(([e])=>e!==label && c.contains(e)))break;
+                            const v=tidy(c.innerText);
+                            if(v.length>140)break;
+                            if(/较前7[日天]/.test(v) && /\d/.test(v.split('较前7')[0])){
+                                compared++;break;
+                            }
+                        }
+                    }
+                    result.compared=Math.max(result.compared,compared);
+                    if(compared<3)continue;
+                    candidates.set(p,{period:marker,selected:false,grouped:true,comparisonGroup:true});
+                    break;
+                }
+            }
+        }
         result.candidates=candidates.size;
         if(candidates.size!==1)return result;
         const [[el,choice]]=[...candidates];
@@ -248,6 +302,16 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     }
     return result;
 }"""
+
+
+def _paid_status(phase,observed,conflicts):
+    if "dou_plus" in conflicts:
+        return "conflict"
+    if phase in ("load_error","tab_unverified","inactive","tab_missing","missing","expanded_missing"):
+        return "unavailable"
+    if any(str(k).lower().startswith("dou+") for k in observed):
+        return "unparsed"
+    return "no_label" if "source_panel" in observed else "unconfirmed"
 
 
 def _accumulate(data,sample,conflicts):
@@ -565,11 +629,12 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         text=""
             if path==HOME:
                 logging.getLogger(__name__).info(
-                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d nodes=%d kind=%s grouped=%s",
+                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d nodes=%d kind=%s grouped=%s core=%d compared=%d",
                     account_id,len(evidence.get("labels",[])),evidence.get("markers",0),evidence.get("candidates",0),
                     len(evidence.get("cards",[])),bool(evidence.get("selected")),len(values["home"]),
                     len(values.get("rolling",{}).get("fields",{})),evidence.get("periods",0),
-                    evidence.get("distinctNodes",0),evidence.get("periodKind","unknown"),bool(evidence.get("grouped")))
+                    evidence.get("distinctNodes",0),evidence.get("periodKind","unknown"),bool(evidence.get("grouped")),
+                    evidence.get("summaryMask",0),evidence.get("compared",0))
             return text,state or ("" if text else "no_panel")
 
         async def check_interruption(path,previous_url,stage,exc):
@@ -623,6 +688,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if re.search("加载失败|页面出错|请求失败",traffic):
                     return "","load_error"
                 observed.update(evidence.get("labels",[]))
+                if re.search(r"流量来源|额外流量|来源分布",traffic):
+                    observed.add("source_panel")
+                if re.search(r"DOU\s*[+＋]",traffic,re.I):
+                    observed.add("dou+mention")
                 sample=traffic_cards(traffic,evidence.get("cards",[]),conflicts)
                 _accumulate(data,sample,conflicts)
                 if any(k in data for k in TRAFFIC):
@@ -686,14 +755,17 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     if state:
                         return finish(state)
                     if data:
+                        if "dou_plus" not in data:
+                            data["dou_plus_status"]=_paid_status(phase,observed,conflicts)
                         values["details"][item]=data
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed),len(conflicts),
-                        any(str(k).lower().startswith("dou+") for k in observed))
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","dou+mention"}),len(conflicts),
+                        any(str(k).lower().startswith("dou+") for k in observed),
+                        "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
@@ -834,7 +906,7 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5,6) and (payload.get("state") in ("period","verified") or
+                             payload.get("reader") in (4,5,6,7) and (payload.get("state") in ("period","verified") or
                              (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
@@ -914,7 +986,7 @@ def request_insights(wb,report,*,resume=None):
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
                         summary_only=(previous.get("summary_only") is True or (
-                            previous.get("reader")==4 and previous.get("state")=="period"
+                            previous.get("reader") in (4,7) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
                             items=[]
@@ -945,6 +1017,8 @@ def request_insights(wb,report,*,resume=None):
                     for ident,fields in incoming.items():
                         if ident in items[:3] and fields:
                             known[ident]={**known.get(ident,{}),**fields}
+                            if "dou_plus" in known[ident]:
+                                known[ident].pop("dou_plus_status",None)
                     payload={"home":{**previous.get("home",{}),**(result.get("home") or {})},
                              "details":known,"state":state,"reader":_READER}
                     rolling=result.get("rolling") or previous.get("rolling")

@@ -34,11 +34,12 @@ class LocalReportTests(unittest.TestCase):
             db.close()
             report={"start":start,"end":end,"accounts":[{"platform":"douyin","account_id":"2","account_name":"测试"}]}
             values=({"plays":1980,"plays_change":399,"comments":0,"net_followers":-2},
-                    {"1":{"co_created":True,"dou_plus":2409},"2":{"co_created":True}})
+                    {"1":{"co_created":True,"dou_plus":2409},"2":{"co_created":True,"dou_plus_status":"no_label"},
+                     "3":{"dou_plus_status":"unavailable"}})
             with patch("mediahub.report_insights.snapshot",return_value=(*values,"")):
                 out=generate(report,SimpleNamespace(source=path))
             for phrase in ("测试抖音账号周报","12 月 20 日","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
-                           "DOU+ 播放 未核实","评论 0","评论 未核实"):
+                           "DOU+ 播放 未核实（流量来源未显示 DOU+ 标签）","流量分析未能加载","评论 0","评论 未核实"):
                 self.assertIn(phrase,out)
             for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
@@ -112,6 +113,20 @@ class LocalReportTests(unittest.TestCase):
                 self.assertNotIn(bad,out)
 
     def test_788_overview_only_upgrade_does_not_repeat_quality_or_paid_reads(self):
+        self._overview_only_upgrade(4)
+
+    def test_missing_paid_counts_require_traffic_panel_evidence(self):
+        from mediahub.report_insights import _paid_status
+        self.assertEqual(_paid_status("parsed",set(),set()),"unconfirmed")
+        self.assertEqual(_paid_status("expanded_parsed",{"source_panel"},set()),"no_label")
+        self.assertEqual(_paid_status("parsed",{"dou+mention"},set()),"unparsed")
+        self.assertEqual(_paid_status("load_error",{"source_panel"},set()),"unavailable")
+        self.assertEqual(_paid_status("parsed",{"dou+投放"},{"dou_plus"}),"conflict")
+
+    def test_791_overview_retry_preserves_quality_and_pacing(self):
+        self._overview_only_upgrade(7)
+
+    def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock
         from mediahub import report_insights as ri
@@ -123,7 +138,7 @@ class LocalReportTests(unittest.TestCase):
             now=2_000_000_000
             item="12345678901234567"
             key=("douyin","2")
-            previous={"reader":4,"state":"period","home":{},"details":{item:dict.fromkeys(ri.QUALITY,1)}}
+            previous={"reader":reader,"state":"period","home":{},"details":{item:dict.fromkeys(ri.QUALITY,1)}}
             with closing(wb.history.connect()) as db, db:
                 db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
                 db.execute("INSERT INTO creator_reports VALUES ('2/0','2025-01-01','2025-01-07',?,?)",

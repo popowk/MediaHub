@@ -135,8 +135,30 @@ _RESERVATION_TIMES = ("scheduledPublishTime","schedulePublishTime","scheduled_pu
                       "photoPublishTime","photo_publish_time","publishedAt","published_at")
 
 
+def _photo_refs(node):
+    return {str(node[k]) for k in _PHOTO_KEYS if k in node}
+
+
+def _paired_metadata(nodes):
+    """Only treat a stats container as work metadata if it repeats the work ID."""
+    ids=set().union(*(_photo_refs(n) for n in nodes))-{"","0","None"}
+    if not ids:
+        return []
+    paired=[]
+    for n in nodes:
+        for key in ("photoData","photo_data","dataInfo","data_info"):
+            meta=n.get(key)
+            if not isinstance(meta,dict):
+                continue
+            own=_photo_refs(meta)
+            if own and own<=ids:
+                paired.append(meta)
+    return paired
+
+
 def _reservation_evidence(source):
-    details=[node[key] for node in source for key in ("publishInfo","publish_info") if isinstance(node.get(key),dict)]
+    paired=_paired_metadata(source)
+    details=paired+[node[key] for node in source+paired for key in ("publishInfo","publish_info") if isinstance(node.get(key),dict)]
     reservation=[node[key] for node in source+details for key in _RESERVATION_NODES if isinstance(node.get(key),dict)]
     # Metadata can veto a conflicting author but cannot establish ownership of a new work.
     authors=set()
@@ -226,7 +248,7 @@ def _work_seconds(raw):
     stamp=str(raw).strip()
     if re.fullmatch(r"[1-9][0-9]{9}(?:[0-9]{3})?",stamp):
         return int(stamp)//(1000 if len(stamp)==13 else 1)
-    if not re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?",stamp):
+    if not re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?",stamp):
         return None
     try:
         text=re.sub(r"[/年月]","-",stamp.replace("日","")).replace("Z","+00:00")
@@ -256,25 +278,53 @@ def _work_id(row,existing):
     return next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
 
 
+def _cover_url(nodes):
+    for node in nodes:
+        candidates=[node.get(k) for k in ("coverUrl","photo_cover_url","photoCoverUrl","cover_url","webpCoverUrl","webp_cover_url")]
+        for key in ("coverUrls","cover_urls"):
+            values=node.get(key)
+            if isinstance(values,list):
+                candidates.extend(v.get("url") if isinstance(v,dict) else v for v in values[:12])
+        for value in candidates:
+            if (not isinstance(value,str) or not value.startswith("https://") or len(value)>2048
+                    or re.search(r"[\x00-\x20\\]",value)):
+                continue
+            try:
+                url=urlsplit(value)
+                if url.hostname and url.username is None and url.password is None:
+                    return value
+            except ValueError:
+                continue
+    return ""
+
+
 def _work(row,existing=()):
     ident=_work_id(row,existing)
     if not ident:
         return None
     nodes=(*(row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)),row)
     work={"item_id":ident}
-    for field,aliases in (("desc",("caption","photoCaption","photo_caption","title")),("cover_url",("coverUrl","photo_cover_url","photoCoverUrl","cover_url"))):
-        val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
-        if field=="desc" and val:
-            work[field]=val.strip()[:2000]
-        elif field=="cover_url" and val.startswith("https://") and len(val)<=2048:
-            work[field]=val
-    scopes=list(nodes)+[n[k] for n in nodes for k in ("stats","photoStats","statistics","photoData","dataInfo",
-                                                          "photoStatistics","videoStats","photo_stats","photo_statistics","video_stats","work_stats","data_info","photoStat","workStats")
-                        if isinstance(n.get(k),dict)]
+    title=next((n[k] for n in nodes for k in ("caption","photoCaption","photo_caption","title")
+                if isinstance(n.get(k),str) and n[k].strip()),"")
+    if title:
+        work["desc"]=title.strip()[:2000]
+    paired=_paired_metadata(nodes)
+    if cover:=_cover_url((*nodes,*paired)):
+        work["cover_url"]=cover
+    refs=set().union(*(_photo_refs(n) for n in nodes),{ident})-{"","0","None"}
+    scopes=list(nodes)+[n[k] for n in nodes for k in ("stats","photoStats","statistics","photoData","photo_data","dataInfo",
+                        "photoStatistics","videoStats","photo_stats","photo_statistics","video_stats","work_stats","data_info","photoStat","workStats")
+                        if isinstance(n.get(k),dict) and _photo_refs(n[k])<=refs]
     timing=[*nodes,*(n[k] for n in nodes for k in ("publishInfo","publish_info") if isinstance(n.get(k),dict))]
-    for aliases in (_PUBLISHED_TIMES,("createTime","photoCreateTime","photo_create_time","create_time","timestamp")):
-        stamps={s for n in timing for k in aliases if k in n and (s:=_work_seconds(n[k])) is not None}
+    publication=[*timing,*paired,*(n[k] for n in paired for k in ("publishInfo","publish_info") if isinstance(n.get(k),dict))]
+    # A stats timestamp dates the sample, not the publication. For an
+    # explicitly released work a future appointment cannot be its release.
+    for fields,aliases in ((publication,_PUBLISHED_TIMES),
+                           (timing,("createTime","photoCreateTime","photo_create_time","create_time","timestamp"))):
+        stamps={s for n in fields for k in aliases if k in n and (s:=_work_seconds(n[k])) is not None}
         if stamps:
+            if fields is publication and _reservation_state(publication,False)=="published":
+                stamps={s for s in stamps if s<=time.time()}
             if len(stamps)==1:
                 work["create_time"]=stamps.pop()
             break

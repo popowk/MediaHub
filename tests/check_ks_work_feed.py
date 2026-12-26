@@ -235,7 +235,7 @@ def verify(root):
 
     async def run(events, incoming="123", route=None, expected="", saved="", profile=None, live=(),
                   pages=(), expected_items=("work1",), delayed_from_first=None, expected_clicks=None,
-                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0, preserve=None, scheduled=0):
+                  background=False, fail_commit=False, guarded_result=None, platform="kuaishou", history=(), stored=(), late_anchor=False, late_profile=None, omitted=0, preserve=None, scheduled=0, metadata=None):
         timeline=[]
         landmarks={}
         def tick():
@@ -312,6 +312,12 @@ def verify(root):
         db=Mock(); db.get.side_effect=[acc,acc if omitted else None]
         prior={item:SimpleNamespace(item_id=item,account_id=3,platform="kuaishou",play_count=2)
                for item in stored}
+        if metadata:
+            for item in metadata:
+                prior[item].create_time=0
+                prior[item].cover_url=""
+            prior[stored[-1]].create_time=1600000000
+            prior[stored[-1]].cover_url="https://p2.a.yximgs.com/old.jpg"
         if preserve:
             prior[preserve].like_count=10
             prior[preserve].fetched_at="previous"
@@ -390,6 +396,11 @@ def verify(root):
                 else:
                     save_partial.assert_not_called()
                 assert ret["added"]==len(expected_items)-len(prior),ret
+                if metadata:
+                    for item,values in metadata.items():
+                        assert (prior[item].create_time,prior[item].cover_url)==values,prior[item]
+                    assert prior[stored[-1]].create_time==1600000000
+                    assert prior[stored[-1]].cover_url=="https://p2.a.yximgs.com/old.jpg"
                 for row,item in zip(seen,expected_items,strict=True):
                     if item in prior:
                         assert row is prior[item] and row.item_id==item
@@ -502,8 +513,28 @@ def verify(root):
     import time
     from datetime import timezone
     future=datetime.fromtimestamp(time.time()+3600,timezone.utc).isoformat()
-    from mediahub.ks_creator_works import _reservation_state
+    from mediahub.ks_creator_works import _reservation_state, _work, _work_seconds
     from datetime import timedelta
+    cover="https://p2.a.yximgs.com/upic/fixture.jpg"
+    stamp=1704153600
+    assert _work_seconds("2024-01-02T08:00:00+0800")==stamp
+    meta=dict(photoId=direct[0],publishedAt=stamp*1000,coverUrls=[{"url":cover}],playCount=73)
+    recovered_row=dict(anchors[0],dataInfo=meta)
+    replay([recovered_row]+anchors[1:],history=direct,stored=direct,live=["123"]*3,
+           expected_items=direct,metadata={direct[0]:(stamp,cover)})
+    replay([dict(anchors[0],dataInfo=dict(meta,authorId=456))]+anchors[1:],
+           history=direct,live=["123"]*2,expected="ks_manager_owner_row")
+    replay([dict(anchors[0],dataInfo=dict(meta,publishedAt=future))]+anchors[1:],
+           history=direct,stored=direct[1:],live=["123"]*3,expected_items=direct[1:],scheduled=1)
+    assert _work(dict(photoId="A",title="own",dataInfo=meta))=={"item_id":"A","desc":"own"}
+    nodate=_work(dict(photoId="A",title="own",photoData=dict(photoId="A",timestamp=stamp,playCount=73)))
+    assert nodate["play_count"]==73 and "create_time" not in nodate
+    assert _work(dict(newest,coverUrl="--",photoCoverUrl=cover))["cover_url"]==cover
+    assert _work(dict(newest,webpCoverUrl=cover))["cover_url"]==cover
+    assert "cover_url" not in _work(dict(newest,coverUrls=[{"url":"https://u:p@invalid/"}]))
+    early_row=dict(newest,publishStatus="已发布",publishedAt=stamp,publishTime=future)
+    assert _work(early_row)["create_time"]==stamp
+    assert "create_time" not in _work(dict(early_row,publishTime=stamp-1))
     cst=timezone(timedelta(hours=8))
     when=datetime.fromtimestamp(time.time()+3600,cst).strftime("%Y年%m月%d日 %H:%M")
     label=f"将于 {when} 发布"
