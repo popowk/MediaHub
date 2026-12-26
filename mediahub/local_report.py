@@ -216,7 +216,8 @@ def _local_feedback(db,libraries,start,end,path):
                            FROM commentrecord WHERE watch_id=0 AND create_time>=? AND create_time<?""")
     if {"platform","account_id","note_id","comment_id","title","category","event_time","body"}<=events:
         sources.append(f"""SELECT platform,note_id,comment_id,event_time,body,NULL,account_id
-                           FROM mh.interaction_event WHERE {COMMENT_EVENTS} AND event_time>=? AND event_time<?""")
+                           FROM mh.interaction_event WHERE {COMMENT_EVENTS} AND account_id IS NOT NULL
+                           AND event_time>=? AND event_time<?""")
     for sql in sources:
         for platform,item,comment,stamp,text,reply,owner in db.execute(sql,bounds):
             item=str(item)

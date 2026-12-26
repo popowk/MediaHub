@@ -388,11 +388,6 @@ class Workbench:
                     log_error(self.logger,exc,"私信通知","读取通知到期时间",stage="后台任务")
                 self.notify_wake.wait(delay)
 
-    def report_version(self):
-        # Reuse the revision already read by interaction processing. Status
-        # polling must not re-scan the inbox or trigger another remote read.
-        return str(getattr(self,"creator_report_version",""))+"/"+str(self.interaction_probe.logged_revision)
-
     def report(self, query):
         def get(name, default=""):
             return query.get(name, [default])[0]
@@ -672,7 +667,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats(),"transport":self.server.transport_summary()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
-                                   "creator_report_version":workbench.report_version(),
+                                   "creator_report_version":getattr(workbench,"creator_report_version",""),
+                                   "local_feedback_version":workbench.interaction_probe.logged_revision,
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
@@ -1391,9 +1387,11 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if query.get("collect")==["1"]:
                         collection=request_missing(workbench,report)
                         request_insights(workbench,report)
-                    version=workbench.report_version()
+                    version=getattr(workbench,"creator_report_version","")
+                    feedback_version=workbench.interaction_probe.logged_revision
                     markdown=local_generate(report,workbench)
-                    result={"markdown":markdown,"collection":collection,"creator_report_version":version}
+                    result={"markdown":markdown,"collection":collection,"creator_report_version":version,
+                            "local_feedback_version":feedback_version}
                     if query.get("save")==["1"]:
                         result["id"]=workbench.history.save(report,MODEL,markdown)["id"]
                     self.response(result)
