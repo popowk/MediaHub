@@ -794,6 +794,19 @@ async def check_entry():
         thumb=cover+"?thumb=small"
         probe.ingest(post,200,None,{"data":{"list":[{"objectId":"A","desc":{
             "description":"完整标题","shortTitle":"短标题","media":[{"coverUrl":cover,"thumbUrl":thumb}]}}]}})
+        card=(f'<div class="weui-desktop-list__item"><video poster="{thumb}"></video>'
+              '<div>完整标题</div><button id="poster">查看评论</button></div>')
+        await page.set_content(card)
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="poster"
+        alt=card.replace(f'<video poster="{thumb}"></video>',f'<div class="cover" style="background-image:url({thumb})"></div>')
+        await page.set_content(alt)
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="poster"
+        before=len(clicked)
+        for markup in (card+card,card.replace(thumb,thumb+"2"),card.replace("完整标题","其他标题"),
+                       card.replace("<div>完整标题","<div hidden>完整标题"),
+                       alt.replace('class="weui-desktop-list__item"','class="weui-desktop-list__item" data-object-id="B"')):
+            await page.set_content(markup)
+            assert await open_scoped_entry(page,"A",click,probe)!="opened" and len(clicked)==before
         await page.set_content(f'<div class="video-item"><img src="{thumb}"><span>短标题</span>'
                                '<button id="short">查看评论</button></div>')
         assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="short"

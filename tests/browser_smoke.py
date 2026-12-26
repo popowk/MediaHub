@@ -1365,6 +1365,27 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            # Six metrics in a date-free section, plus four unrelated
+            # metrics under a second period selector. Use only the six.
+            core=''.join(map(cells,cards))
+            other=('<section>'+picker+'热门作品'+
+                   cells(["播放量","作品点赞","作品分享","作品评论"]).replace(">12<",">900<")+'</section>')
+            owner='<div>'+picker+'<section>'+core+'</section></div>'
+            await page.set_content(owner+other)
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert (probe["compact"],probe["layout"]["region"],probe["layout"]["scope"])==(10,6,4),probe
+            assert probe["layout"]["section"]==3 and probe["bound"]==6,probe
+            calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+            assert not calendar and rolling==dict.fromkeys(("plays","visits","likes","comments","shares","net_followers"),12),probe
+            for html in (owner.replace(picker,""),owner.replace("查看详情","历史累计"),owner.replace("查看详情","视频详情"),
+                         owner.replace("查看详情","未知区域"),owner.replace("</a></div>","</a></div><hr>"),
+                         owner.replace(picker,'<figure>'+picker+'</figure>'),owner.replace(picker,picker*2),
+                         owner.replace("净增粉丝","作品评论"),owner.replace("作品点赞","累计作品点赞"),
+                         owner.replace("<section>",'<section aria-label="同行对比">'),
+                         owner.replace("<section>",'<section><h3>其他账号</h3>'),owner+owner):
+                await page.set_content(html+other)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
@@ -1434,6 +1455,25 @@ async def creator_report_smoke():
             handle=await page.evaluate_handle(_ENTRY,dict(ids=["123"],mode="hover"))
             assert handle.as_element() is None
             await handle.dispose()
+            pair=dict(ids=["abc"],cover="https://example.invalid/cover?v=1",title="完整标题 #测试",measure=True)
+            row=('<li style="width:200px;height:80px"><div class="cover" '
+                 'style="background-image:url(https://example.invalid/cover?v=1)"></div>'
+                 '<div>完整标题 <span>#测试</span></div><button>查看评论</button></li>')
+            await page.set_content('<style>li:not(:hover) button{display:none}</style><ul>'+row+'</ul>')
+            await page.mouse.move(600,500)
+            got=await page.evaluate(_ENTRY,pair)
+            assert (got["rows"],got["hover"],got["covered"],got["titled"],got["paired"])==(1,1,1,1,1),got
+            await page.locator("li").hover()
+            assert (await page.evaluate(_ENTRY,pair))["work"]==1
+            for html in (row.replace("?v=1","?v=2"),row.replace("完整标题","同名标题"),
+                         row.replace("<li ",'<li data-photo-id="other" '),row.replace("<button>","<button data-action='delete'>")):
+                await page.set_content('<ul>'+html+'</ul>')
+                assert not (await page.evaluate(_ENTRY,pair))["work"]
+            for html,count in (('<div class="leftMenu"><span role="menuitem">评论</span></div>',1),
+                               ('<span role="menuitem">评论</span>',0),
+                               ('<aside><span role="menuitem" data-action="send">评论</span></aside>',0)):
+                await page.set_content(html)
+                assert (await page.evaluate(_ENTRY,pair))["menu"]==count
             await page.set_content('<article><img src="https://example.invalid/cover"><p>作品标题</p><button>评论</button></article>')
             for title,expected in (("作品标题",True),("不同标题",False)):
                 handle=await page.evaluate_handle(_ENTRY,dict(ids=["abc"],cover="https://example.invalid/cover",title=title))

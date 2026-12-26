@@ -69,7 +69,7 @@ class CreatorComments(unittest.TestCase):
                     page.on.call_args.args[1](response)
                 page.on.call_args.args[1](response)
             node=Mock(click=AsyncMock(side_effect=click),is_visible=AsyncMock(return_value=True))
-            empty=dict(work=0,menu=0,expand=0,observed=0,conflicts=0)
+            empty=dict(work=0,menu=0,expand=0,observed=0,conflicts=0,rows=10,linked=0,mentions=0)
             page.evaluate=AsyncMock(side_effect=[empty,dict(empty,hover=1),dict(empty,work=1)] if lazy else
                                         [empty,dict(empty,work=int(entry)),empty])
             node.hover=AsyncMock()
@@ -78,7 +78,11 @@ class CreatorComments(unittest.TestCase):
             page.evaluate_handle=AsyncMock(return_value=handle)
             checks=["7"]*(4 if lazy else 3)+[final,final]
             with patch.object(reader,"_live_number",new=AsyncMock(side_effect=checks)):
-                result=await reader.read_manager_comments(page,"7",IDS,2 if multi else 1)
+                result=await reader.read_manager_comments(page,"7",IDS,2 if multi else 1,
+                                                          cover="https://example.invalid/cover?v=1",title="完整标题")
+            self.assertTrue(all(c.args[1].get("cover")=="https://example.invalid/cover?v=1" and
+                                c.args[1].get("title")=="完整标题" for c in page.evaluate.await_args_list
+                                if c.args[0]==reader._ENTRY))
             page.wait_for_timeout.assert_any_await(550)
             if lazy:
                 node.hover.assert_awaited_once()

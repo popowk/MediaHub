@@ -21,12 +21,12 @@ _ENTRY=r"""input=>{
     const attrs=['data-photo-id','data-photoid','data-work-id','data-video-id','data-row-key',
         'data-photo-eid','data-photo-id-str','data-encrypted-photo-id','data-photo-identifier'];
     const idSelector=attrs.map(k=>'['+k+']').join(',');
-    const rowSelector='tr,[role=row],[role=listitem],.el-table__row,.ant-table-row,.photo-item,.work-item,.video-item,.article-item,.work-card,article';
+    const rowSelector='tr,[role=row],[role=listitem],.el-table__row,.ant-table-row,.photo-item,.work-item,.video-item,.article-item,.work-card,.photo-card,.article-card,.video-card,.ant-list-item,.ks-list-item,.workItem,.videoItem,.articleItem,.photoItem,article';
     const keys=['photoId','photoID','photo_id','encryptedPhotoId','encrypted_photo_id','photoEid',
         'photo_eid','photoIdStr','photo_id_str','workId','work_id','videoId','video_id'];
     const controls='a,button,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,'+
         '[data-action="comment"],[aria-label*="评论"],[title*="评论"],[class*="comment"],[class*="Comment"],nav span,aside span,[role=menu] span';
-    const navSelector='nav,aside,[role=navigation],[role=menu],.el-menu,.ant-menu,.ks-menu,[class*="sidebar" i],[class*="side-bar" i],[class*="sider" i],[class*="side-menu" i]';
+    const navSelector='nav,aside,[role=navigation],[role=menu],.el-menu,.ant-menu,.ks-menu,[class*="sidebar" i],[class*="side-bar" i],[class*="sider" i],[class*="side-menu" i],[class*="left-menu" i],[class*="leftMenu" i],[class*="sideMenu" i]';
     const selected=new Set(), menus=new Set(), expand=new Set(), hover=new Set();
     const clickable='button,a,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,[data-action="comment"]';
     const text=v=>(v||'').trim().replace(/\s+/g,' ');
@@ -43,18 +43,37 @@ _ENTRY=r"""input=>{
         for(const query of parts)for(const k of keys)for(const v of query.getAll(k))if(v)out.add(v);
     };
     const knownRow=row=>row && !row.querySelector(rowSelector) && !row.closest(navSelector);
-    const exactPair=row=>row && cover && title && [...row.querySelectorAll('img')].some(img=>
-        [img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(cover)) &&
-        [...row.querySelectorAll('[title],[aria-label],span,p,td,[class*="title"],[class*="caption"]')].some(t=>
-            [t.title,t.getAttribute('aria-label'),t.innerText].some(v=>text(v)===text(title)));
+    // CSS cards can use a background or video poster and split the
+    // caption into tags. Keep the full URL (including its query) and
+    // exact normalized title from the same verified manager response.
+    const probed=new Map();
+    let covered=0,titled=0,paired=0;
+    const exactPair=row=>{
+        if(!row||!cover||!title)return false;
+        if(probed.has(row))return probed.get(row);
+        const sources=row.querySelectorAll('img,video[poster],[data-src],[data-original],[data-cover],[class*="cover" i],[class*="thumb" i],[style*="background"]');
+        const labels=row.querySelectorAll('[title],[aria-label],span,p,td,div,[class*="title"],[class*="caption"]');
+        if(sources.length>16 || labels.length>150)return false;
+        const art=[...sources].some(img=>
+            [img.src,img.currentSrc,img.poster,img.dataset.src,img.dataset.original,img.dataset.cover].includes(cover) ||
+            getComputedStyle(img).backgroundImage==='url("'+cover+'")');
+        const caption=[...labels].some(t=>visible(t) &&
+            [t.getAttribute('title'),t.getAttribute('aria-label'),t.innerText].some(v=>text(v)===text(title)));
+        if(art)covered++;
+        if(caption)titled++;
+        if(art && caption)paired++;
+        probed.set(row,art && caption);
+        return art && caption;
+    };
     const inspectRow=(row,evidence)=>{
         const markers=row.querySelectorAll(idSelector+',a[href]');
-        if(markers.length>50 || row.querySelector(rowSelector))return false;
+        if(markers.length>50 || row.querySelector(rowSelector) || (row.matches('li') && row.querySelector('li')))return false;
         read(row,evidence);
         for(const sibling of markers)read(sibling,evidence);
         return true;
     };
     const candidates=new Set([...document.querySelectorAll(controls)].slice(0,3000));
+    let mentions=0,rows=0,linked=0;
     // A CSS menu can have no button role. Inspect short, exact labels,
     // never arbitrary substrings in descriptions or comments.
     const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
@@ -62,9 +81,10 @@ _ENTRY=r"""input=>{
         const el=n.parentElement;
         if(!el || n.length>36 || !/评论|互动管理|粉丝互动/.test(n.nodeValue) ||
                 !el.matches('span,div,li,p,strong,em,b,i'))continue;
+        if(visible(el))mentions++;
         const owner=el.closest(clickable);
         if(owner)candidates.add(owner);
-        else if(el.closest(navSelector) || el.closest(rowSelector+','+idSelector))candidates.add(el);
+        else if(el.closest(navSelector) || el.closest(rowSelector+','+idSelector+',li'))candidates.add(el);
     }
     for(const icon of [...document.querySelectorAll('i[class*="comment" i],svg[class*="comment" i],use[href*="comment" i]')].slice(0,120)){
         const owner=icon.closest(clickable)||icon.closest('svg')?.parentElement||icon.parentElement;
@@ -118,21 +138,27 @@ _ENTRY=r"""input=>{
         const exact=exactPair(scope);
         if(evidence.size && ![...evidence].every(id=>ids.includes(id))){conflicts++;continue;}
         if(evidence.size || exact){selected.add(e);identified++;}
-        else if(!scope && !inert && label.some(s=>/^(评论管理|作品评论|收到的评论|评论列表)$/.test(s)) && (a||menu))menus.add(e);
+        else if(!scope && !inert && (a||menu) &&
+                (label.some(s=>/^(评论管理|作品评论|收到的评论|评论列表)$/.test(s)) ||
+                 (menu && label.every(s=>s==='评论') && (a || e.matches('[role=menuitem]')))))menus.add(e);
     }
     // Hover only a unique, verified work, never a link. Some managers
     // mount row actions lazily, so check identity again after the hover.
     if(!selected.size && !menus.size && !expand.size){
-        for(const row of [...document.querySelectorAll(rowSelector+','+idSelector)].slice(0,300)){
+        for(const row of [...document.querySelectorAll(rowSelector+','+idSelector+',li')].slice(0,300)){
             if(!knownRow(row)||!visible(row)||row.closest('a,button')||row.parentElement?.closest(rowSelector+','+idSelector))continue;
+            if(row.matches('li') && (row.closest('[role=menuitem]') || row.querySelector('li')))continue;
+            rows++;
             const idsInRow=new Set();
             if(!inspectRow(row,idsInRow))continue;
+            if(idsInRow.size)linked++;
             if(idsInRow.size?[...idsInRow].every(id=>ids.includes(id)):exactPair(row))hover.add(row);
         }
     }
     const options={work:selected,menu:menus,expand,hover};
     const pool=mode==='best'?(selected.size?selected:menus):options[mode];
-    if(measure)return {work:selected.size,menu:menus.size,expand:expand.size,hover:hover.size,observed,identified,conflicts,labels,counters,blocked};
+    if(measure)return {work:selected.size,menu:menus.size,expand:expand.size,hover:hover.size,observed,identified,conflicts,labels,counters,blocked,
+        rows,linked,mentions,covered,titled,paired,pairInput:Number(!!(cover && title))};
     return pool.size===1?[...pool][0]:null;
 }"""
 
@@ -152,7 +178,8 @@ async def _locate(page,evidence,stats,*,expand=False):
     counts=[]
     for frame in frames:
         counts.append(await frame.evaluate(_ENTRY,dict(evidence,measure=True)))
-    for key in ("work","menu","expand","hover","observed","conflicts","labels","counters","blocked"):
+    for key in ("work","menu","expand","hover","observed","conflicts","labels","counters","blocked",
+                "rows","linked","mentions","covered","titled","paired","pairInput"):
         stats[key]=sum(c.get(key,0) for c in counts)
     for kind in ("work","menu","expand","hover"):
         if not stats[kind]:
