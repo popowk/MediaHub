@@ -35,14 +35,14 @@ class LocalReportTests(unittest.TestCase):
             report={"start":start,"end":end,"accounts":[{"platform":"douyin","account_id":"2","account_name":"测试"}]}
             values=({"plays":1980,"plays_change":399,"comments":0,"net_followers":-2},
                     {"1":{"co_created":True,"dou_plus":2409},"2":{"co_created":True}})
-            with patch("mediahub.report_insights.cached",return_value=values):
+            with patch("mediahub.report_insights.snapshot",return_value=(*values,"")):
                 out=generate(report,SimpleNamespace(source=path))
             for phrase in ("测试抖音账号周报","12 月 20 日","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
                            "DOU+ 播放 未核实","评论 0","评论 未核实"):
                 self.assertIn(phrase,out)
             for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
-            with patch("mediahub.report_insights.cached",return_value=({},{"1":{"comments":0}})):
+            with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"comments":0}},"")):
                 limited=generate(report,SimpleNamespace(source=path))
             self.assertIn("本期新发作品累计小计  播放 4,977，点赞 15，评论 0（覆盖 1/3 条）",limited)
             self.assertIn("所选周期的账号首页数据未核实",limited)
@@ -117,6 +117,20 @@ class LocalReportTests(unittest.TestCase):
         shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 9秒"])
         self.assertEqual(read()["home"],{"plays":29})
         app.count=AsyncMock(return_value=0)
+        tab=Mock()
+        more=Mock()
+        for control in (tab,more):
+            control.count=AsyncMock(return_value=1)
+            control.is_visible=AsyncMock(return_value=True)
+            control.evaluate=AsyncMock(return_value=True)
+            control.click=AsyncMock()
+        page.get_by_text=lambda label,**kw:tab if label=="流量分析" else more
+        shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","平均播放时长 8秒",
+            "平均播放时长 8秒\n完播率 12%\n2s跳出率 30%\n额外流量 DOU+投放 10次播放"])
+        self.assertEqual(read()["details"][item],{"plays":70,"average_seconds":8,"completion_pct":12,
+                                                 "bounce_pct":30,"dou_plus":10})
+        more.click.assert_awaited_once()
+        tab.click.assert_awaited_once()
         shell.inner_text=AsyncMock(return_value="创作者中心")
         self.assertEqual(read(),{"state":"account_missing"})
         shell.inner_text=AsyncMock(return_value="请先登录")
@@ -145,7 +159,7 @@ class LocalReportTests(unittest.TestCase):
                 profile.url=url
                 self.assertEqual(read(),{"state":"account_missing"})
 
-    def test_pacing_rechecks_once_and_caches_only_verified_fields(self):
+    def test_pacing_survives_restart_and_caches_only_verified_fields(self):
         from unittest.mock import Mock
         from mediahub import report_insights as ri
         first=datetime.fromisoformat("2026-12-14T00:00:00+08:00")
@@ -161,14 +175,27 @@ class LocalReportTests(unittest.TestCase):
                  patch.object(ri,"scope",return_value={key:{}}), \
                  patch.object(ri,"published",return_value=[{"key":key,"item_id":item}]), \
                  patch.object(ri,"_key",return_value=("2/0","2026-12-14","2026-12-20")), \
-                 patch.object(ri.catalog,"call",side_effect=[{"state":"pacing","after":20},
+                 patch.object(ri.time,"time",return_value=2_000_000_000) as clock, \
+                 patch.object(ri.catalog,"call",side_effect=[{"state":"pacing","after":20,"signal":"kind_gap"},
+                        {"state":"pacing","after":70,"signal":"operation_pacing"},
+                        {"state":"guarded","retry_at":2_000_001_000,"signal":"cooldown"},
                         {"home":{},"details":{item:{"plays":321},"other":{"plays":777}}}]) as call:
+                wb.upstream_status.status.return_value={"ready":True}
                 ri.request_insights(wb,{}).join(5)
-                self.assertEqual(call.call_count,2)
+                wb.stop_event.wait.assert_not_called()
+                self.assertEqual(call.call_count,1)
+                self.assertIn("后自动复查",ri.collection_note(wb,key,first,last))
+                for deadline in (60,180,1000):
+                    clock.return_value=2_000_000_000+deadline-1
+                    self.assertIsNone(ri.resume_recent(wb))
+                    ri.request_insights(wb,{}).join(5)
+                    clock.return_value+=1
+                    ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_count,4)
                 self.assertEqual(ri.cached(wb,key,first,last),({},{item:{"plays":321}}))
                 self.assertIn("未核实所选周期",ri.collection_note(wb,key,first,last))
                 ri.request_insights(wb,{}).join(5)
-                self.assertEqual(call.call_count,2)
+                self.assertEqual(call.call_count,4)
 
     def test_resume_recent_empty_report_once_and_only_same_login(self):
         from contextlib import closing
@@ -232,6 +259,55 @@ class LocalReportTests(unittest.TestCase):
                 with patch.object(ri.time,"time",return_value=now+4000):
                     self.assertIsNone(ri.resume_recent(wb))
                 self.assertEqual(call.call_count,2)
+
+    def test_783_stranded_and_partial_reports_finish_in_bounded_batches(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            ids=[str(10**17+i) for i in range(7)]
+            rows=[{"key":("douyin","6"),"item_id":v} for v in ids]
+            with closing(wb.history.connect()) as db, db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.executemany("INSERT INTO creator_reports VALUES (?,'2025-01-01','2025-01-07',?,?)",[
+                    ("2/0",now-700,'{"reader":2,"state":"pacing","home":{},"details":{}}'),
+                    ("6/0",now-600,ri.json.dumps({"reader":2,"state":"period","home":{},
+                                                "details":{v:{"likes":5} for v in ids[:3]}})),
+                    ("4/0",now-500,'{"reader":2,"state":"guarded","retry_at":2000050000}'),
+                    ("9/1",now-600,'{"reader":2,"state":"pacing"}')])
+            def result(port,path,body,**kw):
+                return {"home":{},"details":{v:{"completion_pct":23} for v in body["items"]}}
+            with patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]), \
+                 patch.object(ri.time,"time",return_value=now) as clock, \
+                 patch.object(ri,"published",return_value=rows), \
+                 patch.object(ri.catalog,"call",side_effect=result) as call:
+                for _ in range(3):
+                    ri.resume_recent(wb).join(5)
+                    self.assertIsNone(ri.resume_recent(wb))
+                    clock.return_value+=300
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,4)
+                batches=[c.args[2]["items"] for c in call.call_args_list if c.args[1].endswith("=6")]
+                self.assertEqual(list(map(len,batches)),[3,3,1])
+                self.assertEqual(sorted(sum(batches,[])),ids)
+                _,details,note=ri.snapshot(wb,("douyin","6"),datetime(2025,1,1),datetime(2025,1,7))
+                self.assertIn("有观看质量指标 7 条",note)
+                self.assertEqual(details[ids[0]],{"likes":5,"completion_pct":23})
+
+    def test_deferral_budget_does_not_overrule_platform(self):
+        from mediahub import report_insights as ri
+        decision=SimpleNamespace(signal="manual_review_required")
+        self.assertEqual(ri._deferred(decision),{"state":"verification"})
+        payload={}
+        ri._next_attempt(payload,{"state":"pacing","after":70,"signal":"kind_gap"},
+                         {"deferrals":ri._MAX_DEFERRALS},1000)
+        self.assertEqual(payload["state"],"paused")
+        self.assertNotIn("retry_at",payload)
 
     def test_reading_snapshot_shows_timestamp_and_coverage(self):
         from mediahub.local_report import reading_note

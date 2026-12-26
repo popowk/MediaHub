@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from . import catalog
 from .local_report import ZONE, period, published, scope
-from .report_analytics import home, detail
+from .report_analytics import home, detail, selected_home
 
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
@@ -79,6 +79,62 @@ def _preset(first,last,today):
     return ""
 
 
+_MAX_DEFERRALS=8
+_GUARDS={"cooldown","probe_gap","network_backoff"}
+_PACING={"kind_gap","operation_pacing"}
+
+
+def _deferred(decision):
+    from .xhs_auto_notifications import pacing_delay
+    signal=getattr(decision,"signal",None)
+    if signal=="manual_review_required":
+        return {"state":"verification"}
+    until=getattr(decision,"next_allowed_at",None)
+    if signal in _GUARDS and isinstance(until,datetime):
+        if until.tzinfo is None:
+            until=until.replace(tzinfo=timezone.utc)
+        due=int(until.timestamp())+1
+        if time.time()<due<time.time()+86400:
+            return {"state":"guarded","signal":signal,"retry_at":due}
+    delay=pacing_delay(decision)
+    if signal in _PACING and delay:
+        return {"state":"pacing","signal":signal,"after":delay}
+    return {"state":"guarded"}
+
+
+def _next_attempt(payload,result,previous,now):
+    """Persist the native deadline without sleeping in the single report worker."""
+    state=result.get("state")
+    signal=result.get("signal")
+    delay=result.get("after")
+    due=result.get("retry_at")
+    if state=="pacing" and type(delay) is int and 0<delay<86400:
+        due=now+delay
+    elif state!="guarded" or type(due) is not int or not now<due<now+86400:
+        return
+    if signal in _GUARDS|_PACING:
+        payload["signal"]=signal
+    elif "retry_at" in previous:
+        # An old bridge can suggest one deadline without a typed reason.
+        return
+    attempts=previous.get("deferrals",0)
+    until=previous.get("expires",now+86400)
+    if type(attempts) is not int or type(until) is not int or until<=now:
+        attempts,until=0,now+86400
+    if attempts>=_MAX_DEFERRALS or due>=until:
+        payload["state"]="paused"
+        return
+    # Keep a first ordinary interval short. Spread only repeated local pacing
+    # checks. Never shorten a platform recovery or network deadline.
+    if state=="pacing":
+        due=max(due,now+min(900,60*(2**attempts)))
+        payload["state"]="waiting"
+    if due>=until:
+        payload["state"]="paused"
+        return
+    payload.update(retry_at=due,deferrals=attempts+1,expires=until)
+
+
 async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
     if not isinstance(body,dict) or not runtime.browser or not runtime.engine:
         return {}
@@ -110,18 +166,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
     def allowed():
         return not leases._lease_is_alive(runtime.open_browsers.get(account_id))
 
-    from .xhs_auto_notifications import pacing_delay
     decision=runtime.engine.risk.preflight(account_id,kind)
     if not decision.allowed:
-        until=getattr(decision,"next_allowed_at",None)
-        if getattr(decision,"signal",None) in ("cooldown","probe_gap") and isinstance(until,datetime):
-            if until.tzinfo is None:
-                until=until.replace(tzinfo=timezone.utc)
-            due=int(until.timestamp())+1
-            if time.time()<due<time.time()+86400:
-                return {"state":"guarded","retry_at":due}
-        delay=pacing_delay(decision)
-        return {"state":"pacing","after":delay} if delay else {"state":"guarded"}
+        return _deferred(decision)
     async def collect():
         if not allowed():
             return {},"risk_deferred:manual"
@@ -232,6 +279,77 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         text=""
             return text,state or ("" if text else "no_panel")
 
+        async def extra_traffic(path,data):
+            """Open only the exact statistics tab and its optional in-panel expander."""
+            tab=page.get_by_text("流量分析",exact=True)
+            if not allowed() or await tab.count()!=1 or not await tab.is_visible():
+                return "","tab_missing"
+            if not await tab.evaluate("""e=>{
+                const t=e.closest('[role=tab],.semi-tabs-tab,.ant-tabs-tab');
+                return !!t && !e.closest('a,form,dialog,[disabled],[aria-disabled=true],[contenteditable=true]')
+                    && !!t.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav,div[id^="garfish_app_for_creator_mono_pc"]');
+            }"""):
+                return "","tab_unverified"
+            if not allowed() or _page_state(page.url,path,""):
+                return "changed","stopped"
+            await tab.click(timeout=1800)
+            expanded=False
+            fields={}
+            phase="missing"
+            for delay in (750,1000,1500):
+                await page.wait_for_timeout(delay)
+                traffic,state=await panel(path)
+                if state:
+                    return state,"stopped"
+                if re.search("加载失败|页面出错|请求失败",traffic):
+                    return "","load_error"
+                fields=detail(traffic)
+                if not expanded and "dou_plus" not in fields:
+                    more=page.get_by_text("展开更多",exact=True)
+                    if (await more.count()==1 and await more.is_visible()
+                            and await more.evaluate("""e=>{
+                                const box=e.closest('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane');
+                                return !!box && /流量来源|额外流量|流量分析|完播率|平均播放时长/.test(box.innerText)
+                                    && !e.closest('a,form,dialog,[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true]')
+                                    && !e.querySelector('a,button,input,form');
+                            }""") and allowed() and not _page_state(page.url,path,"") and delay!=1500):
+                        await more.click(timeout=1500)
+                        expanded=True
+                        continue
+                if all(k in fields for k in ("average_seconds","completion_pct","bounce_pct")) and (
+                        expanded or "dou_plus" in fields or delay!=750):
+                    break
+            for field in ("dou_plus","average_seconds","completion_pct","bounce_pct"):
+                if field in fields:
+                    data.setdefault(field,fields[field])
+                    phase="parsed"
+            return "",("expanded_"+phase if expanded else phase)
+
+        async def selected_metrics(overview):
+            preset=_preset(first,last,datetime.now(ZONE).date())
+            if not preset or preset not in overview or _page_state(page.url,HOME,"") or not allowed():
+                return {}
+            active=page.get_by_role("tab",name=preset,exact=True)
+            if await active.count()!=1 or not await active.is_visible():
+                return {}
+            # Only the associated visible panel of a unique selected calendar
+            # tab is evidence. A rolling seven-day selector is never last week.
+            text=await active.evaluate("""e=>{
+                const list=e.closest('[role=tablist]'), root=e.getRootNode();
+                if(!list || list.querySelectorAll('[role=tab][aria-selected=true]').length!==1
+                        || e.getAttribute('aria-selected')!=='true')return '';
+                const id=e.getAttribute('aria-controls');
+                if(!id || !/^[A-Za-z0-9_:-]{1,100}$/.test(id) || root.querySelectorAll('[id="'+id+'"]').length!==1)return '';
+                const p=root.getElementById(id);
+                if(!p.matches('[role=tabpanel]') || !p.getClientRects().length || p.closest('[aria-hidden=true],form,dialog')
+                        || getComputedStyle(p).visibility!=='visible')return '';
+                return p.innerText.slice(0,60000);
+            }""")
+            if (not isinstance(text,str) or not allowed() or _page_state(page.url,HOME,text)
+                    or ("抖音号" in text and not matches(text,number))):
+                return {}
+            return selected_home(text)
+
         values={"home":{},"details":{}}
         def finish(state):
             with get_session() as db:
@@ -239,7 +357,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     return {},"risk_deferred:changed"
             if not state:
                 return values,""
-            if state in ("identity","account_missing","manual","login","redirect"):
+            if state in ("identity","account_missing","manual","login","redirect","changed"):
                 return {},"risk_deferred:"+state
             error={"limited":"访问频繁","verification":"安全验证"}.get(state,"risk_deferred:"+state)
             result=values if values["home"] or values["details"] else {}
@@ -250,7 +368,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
             overview,state=await visible(HOME)
             if state:
                 return finish(state)
-            values["home"]=home(overview,first,last)
+            values["home"]=home(overview,first,last) or await selected_metrics(overview)
             for item in items:
                 try:
                     path="/creator-micro/work-management/work-detail/"+item+"?enter_from=content"
@@ -258,23 +376,17 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     if state:
                         return finish(state)
                     data=detail(text)
-                    if not data:
-                        continue
-                    values["details"][item]=data
-                    tab=page.get_by_text("流量分析",exact=True)
-                    if allowed() and await tab.count()==1 and await tab.is_visible():
-                        if (await tab.evaluate("e=>!!e.closest('[role=tab],.semi-tabs-tab')&&!e.closest('a,form')")
-                                and allowed() and not _page_state(page.url,path,"")):
-                            await tab.click(timeout=1800)
-                            await page.wait_for_timeout(950)
-                            traffic,state=await panel(path)
-                            if state:
-                                return finish(state)
-                            if not re.search("加载失败|页面出错|请求失败",traffic):
-                                fields=detail(traffic)
-                                for field in ("dou_plus","average_seconds","completion_pct","bounce_pct"):
-                                    if field in fields:
-                                        data.setdefault(field,fields[field])
+                    if data:
+                        values["details"][item]=data
+                    state,phase=await extra_traffic(path,data)
+                    if state:
+                        return finish(state)
+                    if data:
+                        values["details"][item]=data
+                    logging.getLogger(__name__).info(
+                        "creator traffic account=%s phase=%s duration=%s completion=%s bounce=%s paid=%s",
+                        account_id,phase,"average_seconds" in data,"completion_pct" in data,
+                        "bounce_pct" in data,"dou_plus" in data)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s error=%s",account_id,type(exc).__name__)
                     return finish(await check_profile() or "interrupted")
@@ -287,7 +399,11 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
         reason=str(err).removeprefix("risk_deferred:")
         if reason in ("manual","identity","account_missing","changed","login","redirect"):
             return {"state":reason}
-        return {"state":"guarded" if str(err).startswith("risk_deferred:") else "unavailable"}
+        if str(err).startswith("risk_deferred:"):
+            # Admission may have changed while the account lock was queued.
+            latest=runtime.engine.risk.preflight(account_id,kind)
+            return {"state":"guarded"} if latest.allowed else _deferred(latest)
+        return {"state":"unavailable"}
     return data
 
 
@@ -302,51 +418,56 @@ def _key(wb,key,start,last):
 
 
 def cached(wb,key,start,last):
-    if key[0]!="douyin" or not hasattr(wb,"history"):
-        return {},{}
-    try:
-        args=_key(wb,key,start,last)
-        if not args:
-            return {},{}
-        with closing(wb.history.connect()) as db:
-            row=db.execute("SELECT payload FROM creator_reports WHERE account=? AND first=? AND last=?",
-                           args).fetchone()
-        data=json.loads(row[0]) if row else {}
-        return data.get("home",{}),data.get("details",{})
-    except (sqlite3.OperationalError,ValueError):
-        return {},{}
+    return snapshot(wb,key,start,last)[:2]
 
 
-STATES={"interrupted":"作品页读取中断，保留已核实数据","reading":"正在读取创作者中心","waiting":"等待平台操作间隔后自动重试","pacing":"仍在平台操作间隔内",
-        "guarded":"平台暂缓读取","manual":"账号页面正在使用","identity":"创作者账号标识不一致或不完整",
+STATES={"batch":"后续作品明细已排队","interrupted":"作品页读取中断，保留已核实数据","reading":"正在读取创作者中心","waiting":"等待平台操作间隔后自动重试","pacing":"仍在平台操作间隔内",
+        "guarded":"平台暂缓读取","paused":"连续暂缓，自动复查已暂停，可稍后手动刷新","manual":"账号页面正在使用","identity":"创作者账号标识不一致或不完整",
         "account_missing":"未检测到可核实的创作者账号标识","login":"创作者中心提示登录",
         "redirect":"未打开目标统计页","no_panel":"统计区域尚未加载",
-        "verification":"平台要求安全验证，已暂停读取","limited":"平台限制访问，已暂停读取",
+        "verification":"平台要求安全验证，已暂停读取，请到账号页面完成验证","limited":"平台限制访问，已暂停读取",
         "changed":"登录状态已变化","unavailable":"未取得有效响应","period":"未核实所选周期的首页数据",
         "verified":"已核实首页数据"}
 
 
-def collection_note(wb,key,start,last):
+def snapshot(wb,key,start,last):
+    """Return statistics and their status from one committed row."""
+    empty=({},{},"")
     if key[0]!="douyin" or not hasattr(wb,"history"):
-        return ""
+        return empty
     args=_key(wb,key,start,last)
     if not args:
-        return ""
+        return empty
     try:
         with closing(wb.history.connect()) as db:
             row=db.execute("SELECT payload,checked FROM creator_reports WHERE account=? AND first=? AND last=?",args).fetchone()
         if not row:
-            return ""
+            return empty
         payload=json.loads(row[0])
         status=payload.get("state","unavailable")
-        if status in ("reading","waiting") and time.time()-row[1]>300:
+        due=payload.get("retry_at")
+        if status in ("reading","waiting","batch") and time.time()-max(row[1],due or 0)>300:
             status="unavailable"
         note=STATES.get(status,STATES["unavailable"])
-        if status=="guarded" and type(payload.get("retry_at")) is int:
-            note+=datetime.fromtimestamp(payload["retry_at"],ZONE).strftime("，%m-%d %H:%M 后复查（北京时间）")
-        return "创作者中心补采 · "+note+f" · 已核实作品明细 {len(payload.get('details',{}))} 条"
-    except (sqlite3.Error,ValueError):
-        return ""
+        if payload.get("signal")=="network_backoff":
+            note="网络异常，等待恢复"
+        if status in ("guarded","waiting","batch") and type(due) is int:
+            note+=datetime.fromtimestamp(due,ZONE).strftime("，%m-%d %H:%M:%S 后自动复查（北京时间）")
+        elif status in ("guarded","pacing"):
+            note+="，尚无确定复查时间"
+        data=payload.get("details",{})
+        quality=sum(any(k in fields for k in ("average_seconds","completion_pct","bounce_pct")) for fields in data.values())
+        paid=sum("dou_plus" in fields for fields in data.values())
+        note="创作者中心补采 · "+note+f" · 已核实作品明细 {len(data)} 条"
+        if data:
+            note+=f" · 有观看质量指标 {quality} 条 · 有 DOU+ 播放数据 {paid} 条"
+        return payload.get("home",{}),data,note
+    except (sqlite3.Error,ValueError,TypeError,OverflowError):
+        return empty
+
+
+def collection_note(wb,key,start,last):
+    return snapshot(wb,key,start,last)[2]
 
 
 def resume_recent(wb):
@@ -374,12 +495,25 @@ def resume_recent(wb):
                     set(payload)=={"home","details","state"} and
                     payload["home"]=={} and payload["details"]=={} and
                     payload["state"] in ("identity","guarded"))
+            # 783 could lose the next ordinary interval after the second
+            # preflight. Recheck only the latest empty report for this login.
+            stranded=(account not in recent and 300<=now-checked<=86400 and
+                      payload.get("reader")==2 and payload.get("state")=="pacing"
+                      and not payload.get("home") and not payload.get("details") and
+                      "retry_at" not in payload)
+            basic_only=(account not in recent and 300<=now-checked<=86400 and
+                        payload.get("reader")==2 and payload.get("state")=="period" and
+                        bool(payload.get("details")) and not any(
+                            k in fields for fields in payload["details"].values()
+                            for k in ("average_seconds","completion_pct","bounce_pct","dou_plus")))
             recent.add(account)
-            if not legacy:
+            if not (legacy or stranded or basic_only):
                 if now-checked>86400:
                     continue
-                if payload.get("state")=="guarded":
+                if payload.get("state") in ("guarded","batch") or (payload.get("state")=="waiting" and "retry_at" in payload):
                     if type(payload.get("retry_at")) is not int or not checked<payload["retry_at"]<=now:
+                        continue
+                    if payload.get("expires",now+1)<=now or payload.get("deferrals",0)>_MAX_DEFERRALS:
                         continue
                 elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
                     continue
@@ -420,9 +554,7 @@ def request_insights(wb,report,*,resume=None):
             with closing(wb.history.connect()) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS creator_reports(account TEXT,first TEXT,last TEXT,
                            checked INTEGER,payload TEXT,PRIMARY KEY(account,first,last))""")
-                retry={}
-                queue=list(accounts)
-                for key in queue:
+                for key in accounts:
                     args=_key(wb,key,start,last)
                     if not args:
                         continue
@@ -431,22 +563,25 @@ def request_insights(wb,report,*,resume=None):
                     found=db.execute("SELECT checked,payload FROM creator_reports WHERE account=? AND first=? AND last=?",args).fetchone()
                     now=int(time.time())
                     previous=json.loads(found[1]) if found else {}
-                    if resume is not None and key not in retry and (
+                    if resume is not None and (
                             not found or (*args,found[0],found[1])!=resume.get(key)):
                         continue
-                    if key in retry:
-                        if wb.stop_event.wait(max(0,retry[key]-time.monotonic())):
-                            return
-                    elif resume is None and found and now-found[0] < (300 if not previous or previous.get("state") in ("reading","waiting","unavailable") else 1800):
-                        continue
+                    if resume is None and found:
+                        due=previous.get("retry_at")
+                        if type(due) is int and due>now:
+                            continue
+                        if not isinstance(due,int) and now-found[0] < (300 if not previous or previous.get("state") in ("reading","waiting","unavailable","paused") else 1800):
+                            continue
                     items=[str(w["item_id"]) for w in rows if w["key"]==key and re.fullmatch("[0-9]{12,24}",str(w["item_id"]))]
                     known=previous.get("details",{})
                     items.sort(key=lambda item:item in known)
+                    attempted=previous.get("attempted",[]) if resume is not None else []
+                    items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]
                     if resume is not None and args!=resume[key][:3]:
                         continue
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
-                                   (*args,int(time.time()),json.dumps({**previous,"reader":2,"state":"reading"})))
+                                   (*args,int(time.time()),json.dumps({**previous,"reader":3,"state":"reading"})))
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
                                     {"start":args[1],"last":args[2],"items":items[:3],"revision":int(args[0].split("/")[1])},timeout=75,xhs_auto_token=token)
@@ -455,11 +590,6 @@ def request_insights(wb,report,*,resume=None):
                     if not isinstance(result,dict):
                         result={}
                     state=result.get("state")
-                    delay=result.get("after")
-                    if state=="pacing" and type(delay) is int and 0<delay<=90 and key not in retry:
-                        retry[key]=time.monotonic()+delay
-                        queue.append(key)
-                        state="waiting"
                     if state not in STATES:
                         state=("verified" if result.get("home") else "period" if "home" in result else "unavailable")
                     incoming=result.get("details",{})
@@ -467,16 +597,24 @@ def request_insights(wb,report,*,resume=None):
                         if ident in items[:3] and fields:
                             known[ident]={**known.get(ident,{}),**fields}
                     payload={"home":{**previous.get("home",{}),**(result.get("home") or {})},
-                             "details":known,"state":state,"reader":2}
-                    if (state=="guarded" and type(result.get("retry_at")) is int
-                            and "retry_at" not in previous and now<result["retry_at"]<now+86400):
-                        payload["retry_at"]=result["retry_at"]
-                    getattr(wb,"logger",logging.getLogger(__name__)).info(
-                        "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d",
-                        key[1],state,len(result.get("home",{})),len(incoming),len(items[:3]))
+                             "details":known,"state":state,"reader":3}
+                    finished=int(time.time())
+                    _next_attempt(payload,result,previous,finished)
+                    # Keep the three-work limit per visit. Only continue after
+                    # verified progress, once per work and at most 30 per cycle.
+                    if state in ("verified","period") and any(incoming.get(i) for i in items[:3]):
+                        if len(items)>3:
+                            payload.update(state="batch",retry_at=finished+300,attempted=attempted+items[:3])
+                    elif "retry_at" in payload and attempted:
+                        payload["attempted"]=attempted
                     with db:
-                        db.execute("UPDATE creator_reports SET payload=? WHERE account=? AND first=? AND last=?",
-                                   (json.dumps(payload),*args))
+                        db.execute("UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?",
+                                   (finished,json.dumps(payload),*args))
+                    wb.creator_report_version=str(time.time_ns())
+                    getattr(wb,"logger",logging.getLogger(__name__)).info(
+                        "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d signal=%s retry_at=%s deferrals=%d",
+                        key[1],payload["state"],len(result.get("home",{})),len(incoming),len(items[:3]),
+                        payload.get("signal","-"),payload.get("retry_at","-"),payload.get("deferrals",0))
         finally:
             _LOCK.release()
     thread=threading.Thread(target=worker,name="creator-report",daemon=True)

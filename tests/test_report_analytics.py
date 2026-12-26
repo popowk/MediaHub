@@ -64,6 +64,18 @@ DOU+带来的播放次数：17
         self.assertEqual(detail("平均播放时长（秒）：2.75"), {"average_seconds": 2.75})
         self.assertEqual(detail("平均播放时长：0秒\n完播率：0%"), {"average_seconds": 0.0, "completion_pct": 0.0})
 
+    def test_visible_traffic_card_and_units(self):
+        self.assertEqual(detail("额外流量 DOU+投放 2,850次播放\n平均播放时长 10s\n2 s 跳出率 31.55%"),
+                         {"dou_plus":2850,"average_seconds":10,"bounce_pct":31.55})
+        self.assertEqual(detail("DOU+ 投放\n100\n次播放\n平均观看时长 01:02"),{"dou_plus":100,"average_seconds":62})
+        for text in ("DOU+投放\n100元", "DOU+投放 60%", "DOU+投放 300", "DOU+投放金额 60次播放",
+                     "标题中的DOU+投放 17次播放", "DOU+投放 70次播放\nDOU+播放量 71"):
+            self.assertNotIn("dou_plus",detail(text))
+        from mediahub.report_analytics import selected_home
+        self.assertEqual(selected_home("播放量 20\n主页访问量 5"),{"plays":20,"visits":5})
+        for marker in ("12.14-12.20","近7天","过去 7 日","2026年12月13日"):
+            self.assertEqual(selected_home(marker+"\n播放量 1"),{})
+
     def test_missing_rounded_ambiguous_labels_or_conflicts_are_not_evidence(self):
         text = """播放量：1.2万
 点赞量：12

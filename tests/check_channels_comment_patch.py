@@ -41,13 +41,14 @@ from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 from mediahub.channels_comment_patch import POST_RENDER_EDITS
 released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
-from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, POST_MENU_EDITS, POST_WAIT_EDITS, mount_post_sidebar, on_post_list, step_work_pager
+from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, POST_MENU_EDITS, POST_WAIT_EDITS, PAGER_EDITS, mount_post_sidebar, on_post_list, step_work_pager
 released764,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
 released_previous,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
 released_sidebar,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
 released_menu,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
 released_wait,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS),PATH)
-for source in (released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+released783,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS),PATH)
+for source in (released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -62,7 +63,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return")
+PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return","pager_micro")
 
 
 def native_pager_fixture(case):
@@ -89,7 +90,12 @@ def native_pager_fixture(case):
       async function move(n){
         pager.querySelector('span').textContent=n+' / 3';
         previous.disabled=n===1;
-        await w.fetch('/cgi-bin/mmfinderassistant-bin/post/post_list?page='+n).then(r=>r.json());
+        const prefix=pagerCase==='pager_micro'?'/micro/content':'';
+        await w.fetch(prefix+'/cgi-bin/mmfinderassistant-bin/post/post_list?page='+n).then(r=>r.json());
+        if(pagerCase==='pager_micro' && n<3){
+          cards.innerHTML='<div class="post-item" data-object-id="old-'+n+'">其他作品</div>';
+          return;
+        }
         if((pagerCase==='pager_return' || pagerCase==='pager_no_return') && n===2){
           cards.innerHTML='<div class="post-item" data-object-id="other-work">其他作品</div>';
         }else if(pagerCase==='pager_virtual' && n===2){
@@ -97,7 +103,8 @@ def native_pager_fixture(case):
           w.addEventListener('scroll',targetCard,{once:true});
         }else targetCard();
       }
-      next.onclick=()=>move(2);
+      next.onclick=()=>move(pagerCase==='pager_micro'?Number(pager.querySelector('span').textContent[0])+1:2);
+      if(pagerCase==='pager_micro')move(1);
       previous.onclick=()=>move(1);
     };
     f.srcdoc='<wujie-app></wujie-app>';
@@ -164,7 +171,10 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             if late_post=="wait_pending":
                 await release_response.wait()
             older=("?first" in req.request.url or (late_post in ("pager_return","pager_no_return") and "?page=2" in req.request.url))
-            await req.fulfill(json={"data":{"list":[{"objectId":"older" if older else obj}]}})
+            owner="older" if older else obj
+            if late_post=="pager_micro" and req.request.url.endswith(("?page=1","?page=2")):
+                owner="old-"+req.request.url[-1]
+            await req.fulfill(json={"data":{"list":[{"objectId":owner}]}})
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
@@ -254,7 +264,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                 return
             if late_index=="conflict":
                 await p.locator(".post-item").evaluate("row=>row.dataset.objectId='other-work'")
-            await p.evaluate("() => fetch('/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())")
+            prefix="/micro/content" if late_index in ("matched","wrong_receipt") else ""
+            await p.evaluate("prefix => fetch(prefix+'/cgi-bin/mmfinderassistant-bin/post/post_list').then(r=>r.json())",prefix)
         elif direct=="delayed" and p.url.split("?")[0]==direct_route and not clicks:
             await p.evaluate("loaded()")
         elif late_post:
@@ -287,7 +298,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
     if late_post in PAGER_CASES:
         pages=[url.split("?page=")[-1] for url in calls if "/post/post_list?" in url]
-        assert pages==(["2","1"] if late_post=="pager_return" else ["2"]),(late_post,pages,err)
+        expected_pages={"pager_micro":["1","2","3"],"pager_return":["2","1"]}.get(late_post,["2"])
+        assert pages==expected_pages,(late_post,pages,err,logged.call_args.args[1])
         assert clicks==([] if late_post=="pager_no_return" else ["评论管理"]),(late_post,clicks)
         assert sum("/comment/list?" in url for url in calls)==len(clicks)
         assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)
@@ -587,6 +599,21 @@ async def check_entry():
         api="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
         assert post_list(api+"_v2?cursor=1") and not post_list(api+"_different")
         assert not post_list(api.replace("channels.weixin.qq.com","example.invalid"))
+        micro=api.replace("/cgi-bin/","/micro/content/cgi-bin/")
+        assert post_list(micro) and post_list(micro.replace("/post/","/statistic/"))
+        for invalid in (micro.replace("content","interaction"),micro.replace("content","unknown"),
+                        micro.replace("https:","http:"),micro.replace(".com/",".com.invalid/"),
+                        micro+"_extra",micro+"/data","https://channels.weixin.qq.com/?next="+micro):
+            assert not post_list(invalid),invalid
+        auth=api.replace("post/post_list","auth/auth_data")
+        evidence=CommentCapture("A")
+        evidence.ingest(auth,200,None,{"baseResponse":{"ret":0}})
+        evidence.ingest(auth,200,None,{"code":1})
+        evidence.ingest(auth,200,None,{})
+        assert evidence.summary()["auth_results"]=={"ok":1,"rejected":1,"unknown":1}
+        assert not evidence.verified and not evidence.seen
+        evidence.ingest(auth,429,None,None)
+        assert evidence.hard_error and not evidence.verified
         probe.enter_route(side_route)
         probe.post_requested(type("Request",(),{"url":api+"_preview?private=secret","resource_type":"xhr"})())
         assert probe.summary()["other_list_api"]=={"post":1} and "secret" not in str(probe.summary())

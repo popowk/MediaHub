@@ -130,7 +130,7 @@ def reading_note(readings):
 
 
 def generate(report,wb):
-    from .report_insights import cached, collection_note
+    from .report_insights import snapshot
     start,end,last,kind=period(report)
     accounts=scope(report)
     works=published(wb.source,start,end,accounts)
@@ -152,7 +152,7 @@ def generate(report,wb):
         rows=[w for w in works if w["key"]==key]
         if len(accounts)>1:
             lines.append("## "+label(key))
-        home,details=cached(wb,key,start,last)
+        home,details,note=snapshot(wb,key,start,last)
         if not aligned:
             home={}
         if key[0]=="xhs":
@@ -176,10 +176,10 @@ def generate(report,wb):
         lines+=["### 汇报结论",conclusion+"。","### 账号表现"]
         if key[0]=="xhs":
             lines.append(reading_note(readings))
-        if aligned:
-            note=collection_note(wb,key,start,last)
-            if note:
-                lines.append(note)
+        if note:
+            if not aligned:
+                lines.append("所选时段未覆盖完整自然日，仅使用作品明细。")
+            lines.append(note)
         data=[]
         if key[0]=="douyin" and not home:
             data.append("所选周期的账号首页数据未核实")
