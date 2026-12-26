@@ -136,6 +136,9 @@ class LocalReportTests(unittest.TestCase):
     def test_792_home_only_upgrade_keeps_existing_work_details(self):
         self._overview_only_upgrade(8)
 
+    def test_793_summary_retry_keeps_quality_and_does_not_refetch_details(self):
+        self._overview_only_upgrade(9)
+
     def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock
