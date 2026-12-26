@@ -65,7 +65,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return","pager_micro")
+PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return","pager_micro","pager_weui")
 
 
 def native_pager_fixture(case):
@@ -82,6 +82,14 @@ def native_pager_fixture(case):
       pager.innerHTML='<div class="weui-desktop-pagination"><button type="button" id="prev">上一页</button><span>1 / 3</span><button type="button" id="next">下一页</button></div>';
       const previous=pager.querySelector('#prev'),next=pager.querySelector('#next');
       previous.disabled=true;
+      const weui=pagerCase==='pager_weui';
+      if(weui){
+        for(const btn of [previous,next]){
+          btn.textContent='';
+          btn.className='weui-desktop-icon-btn';
+          btn.style='width:25px;height:25px';
+        }
+      }
       const work='local-test-work';
       function targetCard(){
         cards.innerHTML='<div class="post-item" data-object-id="'+work+'"><button>评论管理</button></div>';
@@ -90,11 +98,11 @@ def native_pager_fixture(case):
       }
       if(pagerCase==='pager_return')cards.innerHTML='<div class="post-item" data-object-id="'+work+'">缓存里的目标作品</div>';
       async function move(n){
-        pager.querySelector('span').textContent=n+' / 3';
+        pager.querySelector('span').textContent=n+(weui?' / 11':' / 3');
         previous.disabled=n===1;
-        const prefix=pagerCase==='pager_micro'?'/micro/content':'';
+        const prefix=pagerCase==='pager_micro'||weui?'/micro/content':'';
         await w.fetch(prefix+'/cgi-bin/mmfinderassistant-bin/post/post_list?page='+n).then(r=>r.json());
-        if(pagerCase==='pager_micro' && n<3){
+        if((pagerCase==='pager_micro' && n<3) || (weui && n<4)){
           cards.innerHTML='<div class="post-item" data-object-id="old-'+n+'">其他作品</div>';
           return;
         }
@@ -105,8 +113,8 @@ def native_pager_fixture(case):
           w.addEventListener('scroll',targetCard,{once:true});
         }else targetCard();
       }
-      next.onclick=()=>move(pagerCase==='pager_micro'?Number(pager.querySelector('span').textContent[0])+1:2);
-      if(pagerCase==='pager_micro')move(1);
+      next.onclick=()=>move(pagerCase==='pager_micro'||weui?Number(pager.querySelector('span').textContent[0])+1:2);
+      if(pagerCase==='pager_micro'||weui)move(1);
       previous.onclick=()=>move(1);
     };
     f.srcdoc='<wujie-app></wujie-app>';
@@ -133,6 +141,18 @@ async def reject_unsafe_work_pagers(page):
         probe.enter_route(route)
         probe.record_entry("unscoped")
         assert await step_work_pager(page,route,probe,set()) is None,markup
+    for right in ('<button class="weui-desktop-icon-btn" title="删除"></button>',
+                  '<button class="weui-desktop-icon-btn" data-action="delete"></button>',
+                  '<button class="weui-desktop-icon-btn" disabled></button>'):
+        await page.set_content('<main class="post-list">'+wrap(
+            '<button disabled class="weui-desktop-icon-btn"></button>'+head+right)+'</main>')
+        probe=CommentCapture("A")
+        probe.enter_route(route)
+        probe.record_entry("unscoped")
+        probe.index_posts(201,{"errCode":0,"data":{"list":[{"exportId":"other"}]}})
+        probe.route_receipts=1
+        assert probe.route_indexed and not probe.indexed_target() and not probe.entry_aliases()
+        assert await step_work_pager(page,route,probe,set()) is None,right
     await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
     for state in ("pending","seen","restricted","overflow","verified"):
         probe=CommentCapture("A")
@@ -176,7 +196,13 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             owner="older" if older else obj
             if late_post=="pager_micro" and req.request.url.endswith(("?page=1","?page=2")):
                 owner="old-"+req.request.url[-1]
-            if late_index=="created":
+            if late_post=="pager_weui":
+                number=int(req.request.url.split("?page=")[1])
+                works=[{"exportId":f"p-{number}-{i}"} for i in range(20)]
+                if number==4:
+                    works[4]={"exportId":obj}
+                await req.fulfill(status=201,json={"errCode":0,"data":{"list":works}})
+            elif late_index=="created":
                 await req.fulfill(status=201,json={"errCode":0,"data":{"list":[{"exportId":owner}]}})
             else:
                 await req.fulfill(json={"data":{"list":[{"objectId":owner}]}})
@@ -309,8 +335,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
     if late_post in PAGER_CASES:
         pages=[url.split("?page=")[-1] for url in calls if "/post/post_list?" in url]
-        expected_pages={"pager_micro":["1","2","3"],"pager_return":["2","1"]}.get(late_post,["2"])
+        expected_pages={"pager_weui":["1","2","3","4"],"pager_micro":["1","2","3"],"pager_return":["2","1"]}.get(late_post,["2"])
         assert pages==expected_pages,(late_post,pages,err,logged.call_args.args[1])
+        if late_post=="pager_weui":
+            summary=logged.call_args.args[1]
+            assert summary["page_advances"]==3 and summary["post_peak"]==20,summary
         assert clicks==([] if late_post=="pager_no_return" else ["评论管理"]),(late_post,clicks)
         assert sum("/comment/list?" in url for url in calls)==len(clicks)
         assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)

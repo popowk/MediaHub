@@ -467,6 +467,7 @@ class CommentCapture:
         self.menu_elements=0
         self.route_indexed=False
         self.page_advances=0
+        self.pager_results={}
         self.post_menu_candidates=0
         self.post_request_failures=0
         self._post_pending={}
@@ -685,7 +686,9 @@ class CommentCapture:
                 # This permits only the exact stored ID, never a new alias.
                 export_only=not object_ids and work==self.object_id and work in export_ids
                 owner=work if work in object_ids or export_only else None
-                if owner and self.post_route:
+                # A page of other works can contain export IDs only. It
+                # proves list progress, never a match to the requested work.
+                if self.post_route and (owner or (not object_ids and work in export_ids)):
                     self.route_indexed=True
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
@@ -843,6 +846,7 @@ class CommentCapture:
                 "content_lists":self.content_lists,"auth_results":dict(self.auth_results),
                 "response_status":dict(self.response_status),"post_results":dict(self.post_results),
                 "menu_elements":self.menu_elements,"page_advances":self.page_advances,
+                "pager_results":dict(self.pager_results),
                 "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
@@ -999,7 +1003,7 @@ async def advance_post_rows(page,route):
 
 # The native work reader recognizes these pager components and their "1 / 24"
 # indicators. Require an explicit direction and work-list scope for this read.
-_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
+_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
     if(!nodes.length || nodes.length>160)return null;
     const parent=n=>n.assignedSlot || n.parentElement || n.parentNode?.host;
     const chain=n=>{
@@ -1011,9 +1015,10 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
     const excluded='form,dialog,[role=dialog],[aria-modal=true],header,aside,[hidden],[inert],[aria-hidden=true],[contenteditable]:not([contenteditable=false])';
     const pager=chain(nodes[0]).find(n=>n.matches(pagers));
     if(!pager || chain(pager).some(n=>n.matches(excluded)))return null;
-    const area=chain(pager).find(n=>n.matches('main,[role=main],section,article,.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]'));
+    const area=chain(pager).find(n=>n.matches('main,[role=main],section,article,.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]'))
+        || (indexed && chain(pager).find(n=>n.matches('div') && n.querySelector('.weui-desktop-table__tr,.weui-desktop-table__row,.post-item,.finder-post-item')));
     if(!area)return null;
-    const rows=area.querySelectorAll('tr[data-object-id],tr[data-export-id],[role=row][data-object-id],li[data-object-id],.post-item,.post-list-item,.finder-post-item,.post-card,.video-item');
+    const rows=area.querySelectorAll('tr[data-object-id],tr[data-export-id],[role=row][data-object-id],li[data-object-id],.post-item,.post-list-item,.finder-post-item,.post-card,.video-item,.weui-desktop-table__tr,.weui-desktop-table__row');
     if(rows.length>500)return null;
     const workRows=[...rows].filter(n=>visible(n) && !chain(n).some(p=>p.matches(excluded)));
     const nativeArea=area.matches('.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]');
@@ -1027,13 +1032,16 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
         const ids=[n,...nested].flatMap(el=>explicit.map(k=>el.getAttribute(k))).filter(Boolean);
         return ids.length>0 && ids.every(id=>id===target);
     });
-    const pairs=new Set();
+    const pairs=new Set(), indicators=[];
     const current=new Set();
     for(const n of nodes){
         if(!visible(n) || chain(n).some(x=>x.matches('[hidden],[inert],[aria-hidden=true]')))continue;
         const t=(n.innerText || '').trim();
         const ratio=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(t);
-        if(ratio)pairs.add(ratio[1]+'/'+ratio[2]);
+        if(ratio){
+            pairs.add(ratio[1]+'/'+ratio[2]);
+            if(!n.querySelector('button,[role=button],a,input'))indicators.push(n);
+        }
         if(n.matches('[aria-current=page]')){
             if(!/^[1-9]\d{0,4}$/.test(t))return null;
             current.add(Number(t));
@@ -1047,10 +1055,34 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
     const english=next?'next page':'previous page';
     const token=next?'.ant-pagination-next,.rc-pagination-next':'.ant-pagination-prev,.rc-pagination-prev';
     const opposite=next?'.ant-pagination-prev,.rc-pagination-prev':'.ant-pagination-next,.rc-pagination-next';
+    // Native WeUI can render two icon buttons without direction text.
+    // Only accept the pair on a confirmed, indexed work list. Require a
+    // unique indicator between the two controls in both DOM and geometry.
+    const action='button,[role=button],a:not([href]),.weui-desktop-icon-btn';
+    const controlNodes=nodes.filter(n=>n.matches(action) && visible(n) &&
+        !chain(n).slice(1).some(x=>x!==pager && x.matches(action)));
+    const markers=indicators.filter(n=>!indicators.some(other=>other!==n && n.contains(other)));
+    let paired=null;
+    if(indexed && (nativeArea || workRows.length) &&
+       pager.matches('mp-pagination,.weui-desktop-pagination') &&
+       controlNodes.length===2 && markers.length===1){
+        const [left,right]=controlNodes, center=markers[0];
+        const icon=n=>n.matches('.weui-desktop-icon-btn,.weui-desktop-pagination__nav') ||
+            !!n.querySelector('.weui-desktop-icon-btn,.weui-desktop-pagination__nav');
+        const clean=n=>!n.querySelector('a[href],input,select,textarea,button,[role=button],[title],[aria-label],[data-url],[data-action]') &&
+            !n.matches('[data-action],[data-url],[href],[formaction]') && !n.title && !n.getAttribute('aria-label') &&
+            !n.innerText.trim() && icon(n);
+        const a=left.getBoundingClientRect(), b=center.getBoundingClientRect(), c=right.getBoundingClientRect();
+        if(clean(left) && clean(right) && nodes.indexOf(left)<nodes.indexOf(center) && nodes.indexOf(center)<nodes.indexOf(right) &&
+           a.right<=b.left+1 && c.left>=b.right-1 && Math.max(a.top,b.top,c.top)<Math.min(a.bottom,b.bottom,c.bottom) &&
+           (page!==1 || left.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled'))){
+            paired=next?right:left;
+        }
+    }
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
-        if(!n.matches('button,[role=button],a:not([href])') || !visible(n))continue;
+        if(!(n.matches('button,[role=button],a:not([href])') || n===paired) || !visible(n))continue;
         const path=chain(n);
         if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target]') ||
                 /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(p.className))))continue;
@@ -1063,7 +1095,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
             .filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
         const known=v=>v===label || v===english;
         const glyphs=next?['›','»','>','→']:['‹','«','<','←'];
-        if((!wrapper && !labels.some(known)) || labels.some(v=>!known(v) && !glyphs.includes(v)))continue;
+        if((n!==paired && !wrapper && !labels.some(known)) || labels.some(v=>!known(v) && !glyphs.includes(v)))continue;
         if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
         hits.push(i);
     }
@@ -1071,7 +1103,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
 }"""
 
 
-async def _work_pager(page,route,target,direction):
+async def _work_pager(page,route,target,direction,probe):
     match=None
     for frame in page.frames:
         if not await _trusted_frame(page,frame):
@@ -1092,17 +1124,21 @@ async def _work_pager(page,route,target,direction):
             return nodes.map((n,i)=>nested.has(n)?-1:i).filter(i=>i>=0);
         }""")
         if leaves is None or len(leaves)>1 or (leaves and match is not None):
+            _bump(probe.pager_results,"ambiguous")
             return None
         if leaves:
             match=frame,roots.nth(leaves[0])
     if match is None:
+        _bump(probe.pager_results,"not_visible")
         return None
     frame,pager=match
     children=pager.locator("*")
     evidence=await children.evaluate_all(_PAGER_STEP,{"direction":direction,"target":target,
+                                         "indexed":bool(probe.route_indexed and probe.route_receipts),
                                          "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route]})
     if evidence:
         return frame,children.nth(evidence["index"]),evidence
+    _bump(probe.pager_results,"no_confirmed_direction")
     return None
 
 
@@ -1124,11 +1160,13 @@ async def step_work_pager(page,route,probe,pending,origin=None):
             return origin[1]==1
         return origin[5] and probe.route_indexed
     if not permitted():
+        _bump(probe.pager_results,"target_found" if probe.indexed_target() else
+              "pending" if pending or probe._post_pending else "no_progress" if origin else "not_eligible")
         return None
     direction="prev" if origin is not None and origin[3] else "next"
     pinned=None
     try:
-        found=await _work_pager(page,route,probe.object_id,direction)
+        found=await _work_pager(page,route,probe.object_id,direction,probe)
         if not found:
             return None
         frame,candidate,facts=found
@@ -1140,7 +1178,7 @@ async def step_work_pager(page,route,probe,pending,origin=None):
         pinned=await candidate.element_handle(timeout=1000)
         if pinned is None:
             return None
-        again=await _work_pager(page,route,probe.object_id,direction)
+        again=await _work_pager(page,route,probe.object_id,direction,probe)
         if (not again or again[0]!=frame or again[2]!=facts or
                 not await again[1].evaluate("(node,pin)=>node===pin",pinned) or not permitted()):
             return None
@@ -1153,9 +1191,11 @@ async def step_work_pager(page,route,probe,pending,origin=None):
             await pinned.click(timeout=1500)
         except Exception:
             return False
+        _bump(probe.pager_results,"advanced")
         probe.page_advances+=1
         return frame,facts["page"],facts["total"],facts["hasTarget"],before,started_indexed,receipts
     except Exception:
+        _bump(probe.pager_results,"changed")
         return None
     finally:
         if pinned is not None:

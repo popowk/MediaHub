@@ -180,6 +180,9 @@ class AccountSync:
             CREATE TABLE IF NOT EXISTS account_sync_plan(
                 account_id INTEGER PRIMARY KEY, platform TEXT NOT NULL,
                 hours INTEGER NOT NULL, enabled INTEGER NOT NULL, due REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS ks_creator_exclusions(
+                account_id INTEGER PRIMARY KEY, pending INTEGER NOT NULL,
+                unverified INTEGER NOT NULL, checked REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS account_sync_run(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
                 platform TEXT NOT NULL, trigger TEXT NOT NULL, started REAL NOT NULL,
@@ -298,10 +301,16 @@ class AccountSync:
         if missing:
             db.executemany("INSERT OR IGNORE INTO account_sync_plan VALUES (?,?,?,?,?)",missing)
 
-    def finish(self,ident,status,detail,now):
+    def creator_exclusions(self):
+        with closing(self.connect()) as db:
+            return {str(row["account_id"]):dict(row) for row in db.execute("SELECT * FROM ks_creator_exclusions")}
+
+    def finish(self,ident,status,detail,now,*,exclusions=None):
         with closing(self.connect()) as db,db:
             db.execute("UPDATE account_sync_run SET status=?,detail=?,finished=? WHERE id=?",
                        (status,detail[:1000],now,ident))
+            if exclusions is not None:
+                db.execute("INSERT OR REPLACE INTO ks_creator_exclusions VALUES(?,?,?,?)",(*exclusions,now))
         if self._following and self._following[0]==ident:
             self._following=None
 
@@ -374,6 +383,7 @@ class AccountSync:
             if fresh and task.get("status") in TERMINAL:
                 observed_ms=time.time_ns()//1_000_000
                 status=task["status"]
+                exclusions=None
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
                 if status=="failed":
@@ -386,6 +396,10 @@ class AccountSync:
                         if all(type(v) is int and v>=0 for v in counts):
                             detail+=f"：读取 {counts[0]} 条，新增 {counts[1]} 条"
                         omitted=result.get("ks_omitted_rows")
+                        if row["platform"]=="kuaishou":
+                            values=[result.get("ks_scheduled_rows",0),result.get("ks_omitted_rows",0)]
+                            if all(type(v) is int and 0<=v<2**31 for v in counts+values):
+                                exclusions=(row["account_id"],*values)
                         if row["platform"]=="kuaishou" and type(omitted) is int and omitted>0:
                             status="partial"
                             detail=detail.replace("上游作品同步完成","已保存核实的作品")
@@ -401,7 +415,7 @@ class AccountSync:
                         if row["platform"]=="xhs":
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed.append(row)
-                self.finish(row["id"],status,detail,now)
+                self.finish(row["id"],status,detail,now,exclusions=exclusions)
                 committed_ms=time.time_ns()//1_000_000
                 if logger is not None:
                     extra=task.get("extra")

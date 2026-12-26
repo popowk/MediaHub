@@ -417,6 +417,11 @@ class Workbench:
                             weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" or get("calendar")=="1" else None,
                             include_calendar=get("calendar")=="1")
         result["followers"]=follower_report(self.source,start,end,directory,get("platform"),get("account"),keys)
+        if get("platform") in ("","kuaishou"):
+            allowed={str(a["account_id"]) for a in result["followers"]["accounts"]+result["accounts"]
+                     if a["platform"]=="kuaishou"}
+            if allowed:
+                result["ks_exclusions"]={k:v for k,v in self.account_sync.creator_exclusions().items() if k in allowed}
         return result
 
 
@@ -663,6 +668,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
                                    "creator_report_version":getattr(workbench,"creator_report_version",""),
+                                   "local_feedback_version":workbench.interaction_probe.logged_revision,
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
@@ -1382,8 +1388,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         collection=request_missing(workbench,report)
                         request_insights(workbench,report)
                     version=getattr(workbench,"creator_report_version","")
+                    feedback_version=workbench.interaction_probe.logged_revision
                     markdown=local_generate(report,workbench)
-                    result={"markdown":markdown,"collection":collection,"creator_report_version":version}
+                    result={"markdown":markdown,"collection":collection,"creator_report_version":version,
+                            "local_feedback_version":feedback_version}
                     if query.get("save")==["1"]:
                         result["id"]=workbench.history.save(report,MODEL,markdown)["id"]
                     self.response(result)

@@ -124,6 +124,25 @@ class ReportCollectionTest(unittest.TestCase):
             self.assertEqual(collect._run_job(self.wb, task, NOW), "no_due_comments")
             sync.assert_called_once()
 
+    def test_local_exact_notice_closes_gap_without_network(self):
+        with closing(self.inbox.connect()) as db,db:
+            db.executescript("""
+                CREATE TABLE interaction_event(platform,account_id,note_id,comment_id,event_time,
+                    event_id,handled_at,category,title,body);
+                INSERT INTO interaction_event VALUES
+                  ('douyin',1,'mine','b',104,1,NULL,'mentions','评论','local'),
+                  ('douyin',1,'mine','a',101,2,NULL,'mentions','评论','local');
+            """)
+        with patch.object(collect.time,"time",return_value=NOW),patch.object(
+                self.inbox,"sync",return_value={"state":"collected"}) as sync:
+            task=("comments","douyin",1)
+            self.assertEqual(collect._run_job(self.wb,task,NOW),"no_due_comments")
+            sync.assert_not_called()
+            with closing(self.inbox.connect()) as db,db:
+                db.execute("UPDATE interaction_event SET account_id=2 WHERE comment_id='b'")
+            self.assertEqual(collect._run_job(self.wb,task,NOW),"collected")
+            sync.assert_called_once_with(self.wb,10)
+
     def test_risk_identity_and_recent_native_dispatch_prevent_new_reads(self):
         with patch.object(collect.time, "time", return_value=NOW), patch.object(self.inbox, "sync") as comments:
             self.sync.cooldowns.return_value = {1: {"platform": "douyin", "manual": True}}

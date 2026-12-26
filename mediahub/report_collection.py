@@ -10,8 +10,8 @@ import threading
 import time
 
 from . import catalog
-from .comment_inbox import PLATFORMS as COMMENT_PLATFORMS, WORK_SQL
-from .metrics import PLATFORMS
+from .comment_inbox import PLATFORMS as COMMENT_PLATFORMS, WORK_SQL, _comment_rows
+from .metrics import PLATFORMS, publication_state
 
 
 COOLDOWN = 900
@@ -115,20 +115,25 @@ def _comment_job(wb, platform, account, end, now):
         if _direct_hold(db, account, now, window):
             return "deferred"
         db.execute("ATTACH DATABASE ? AS mh", (inbox.path.resolve().as_uri()+"?mode=ro",))
+        fields={r[1] for r in db.execute("PRAGMA table_info(accountwork)")}
+        status="w.status" if "status" in fields else "NULL"
+        fetched="w.fetched_at" if "fetched_at" in fields else "NULL"
+        db.create_function("publication_state",3,lambda stamp,state,at: publication_state(stamp,state,at,now=now))
         # Positive work totals only indicate candidates. Use distinct, owned
-        # commentrecord IDs, and leave an already completed scan at the same
+        # local comment IDs (including verified notifications), and leave an already completed scan at the same
         # native count alone even if comments were removed on the platform.
         target = db.execute("""SELECT w.work_id FROM (""" + WORK_SQL + """
             AND a.status='active' AND w.account_id=? AND w.comment_count>0
-            AND w.create_time>0 AND w.create_time>=? AND w.create_time<?) w
+            AND w.create_time>0 AND w.create_time>=? AND w.create_time<?
+            AND publication_state(w.create_time,""" + status + "," + fetched + """)='published') w
             LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform AND s.account_id=w.account_id
                 AND s.item_id=w.item_id
             WHERE coalesce(s.due,0)<=? AND (s.state IS NULL OR s.state<>'collected'
                 OR s.seen_count IS NULL OR s.seen_count<>w.comment_count)
             AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                 WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
-            AND (SELECT count(DISTINCT c.comment_id) FROM commentrecord c
-                WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
+            AND (SELECT count(DISTINCT c.comment_id) FROM (""" + _comment_rows(db,summary=True) + """) c
+                WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                 AND c.comment_id<>'' AND c.create_time>0) < w.comment_count
             ORDER BY w.create_time DESC,w.work_id DESC LIMIT 1""",
             (platform, platform, account, start, end, now, now)).fetchone()
@@ -197,7 +202,7 @@ def _drain(wb, state):
             outcome = "failed"
             wb.logger.warning("报告补采失败 %s %s", task[0], type(exc).__name__)
         with _lock:
-            state["recent"][task] = (time.monotonic() + COOLDOWN, outcome)
+            state["recent"][task] = (time.monotonic() + COOLDOWN, outcome, end)
             state["active"] = None
 
 
@@ -214,6 +219,10 @@ def request_missing(wb, report):
         if state is None:
             state = wb._report_collection = {"running": False, "active": None, "pending": {}, "recent": {}}
         recent = state["recent"] = {key: row for key, row in state["recent"].items() if row[0] > now}
+        # A completed local lookup for last week says nothing about this
+        # week. Preserve account-wide pacing for actual network attempts.
+        recent = {key: row for key,row in recent.items()
+                  if row[1]!="no_due_comments" or plan.get(key)==row[2]}
         fresh = {key: end for key, end in plan.items()
                  if key not in recent and key not in state["pending"] and key != state["active"]}
         state["pending"].update(fresh)

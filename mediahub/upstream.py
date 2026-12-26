@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .metrics import PLATFORMS, Store
+from .metrics import PLATFORMS, Store, instant, publication_state
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = ROOT / ".upstream" / "creatorhub" / "data" / "creatorhub.db"
@@ -58,17 +58,27 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
     current={}
     processed = skipped = reused = 0
     pending = []
+    publications=[]
+    now=datetime.now(timezone.utc).timestamp()
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
+        columns={c[1] for c in db.execute("PRAGMA table_info(accountwork)")}
+        extra=", ".join(name if name in columns else "NULL AS "+name for name in ("create_time","status"))
         rows = db.execute(
-            f"SELECT platform, account_id, item_id, fetched_at, {fields} FROM accountwork "
-            "WHERE fetched_at IS NOT NULL"
+            f"SELECT platform, account_id, item_id, fetched_at, {extra}, {fields} FROM accountwork"
         )
         for row in rows:
             if row["platform"] not in PLATFORMS or not row["item_id"] or row["account_id"] is None:
                 skipped += 1
                 continue
             identity=(row["platform"],str(row["account_id"]),row["item_id"],row["fetched_at"])
+            state=publication_state(row["create_time"],row["status"],row["fetched_at"],now=now)
+            published=instant(datetime.fromtimestamp(row["create_time"],timezone.utc)) if state=="published" else ""
+            if "create_time" in columns or "status" in columns:
+                publications.append((*identity[:3],state,published))
+            if state in ("scheduled","cancelled","unconfirmed") or not row["fetched_at"]:
+                skipped+=1
+                continue
             if cache is not None:
                 signature=tuple((type(row[field]),row[field]) for field in FIELD_MAP)
                 if previous.get(identity)==signature:
@@ -102,6 +112,13 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
         if pending:
             store.observe_batch(pending)
             processed+=len(pending)
+    if publications:
+        with closing(store.connect()) as local,local:
+            local.executemany("""INSERT INTO work_publication VALUES(?,?,?,?,?)
+                ON CONFLICT(platform,account_id,item_id) DO UPDATE SET
+                state=excluded.state,published_at=excluded.published_at
+                WHERE state NOT IN ('creator_scheduled','creator_cancelled')
+                  AND (state<>excluded.state OR published_at<>excluded.published_at)""",publications)
     result={"processed": processed, "skipped": skipped, "zero_policy": "unknown"}
     if cache is not None:
         cache.update(generation=_generation(destination),rows=current)

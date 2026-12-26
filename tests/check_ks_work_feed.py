@@ -153,6 +153,10 @@ def verify(root):
         previous=previous.replace(before.encode(),after.encode(),1)
     assert blob_sha(previous)=="d0573fd77b4b1bd485269426d3511e6fdbd6ca96"
     assert transform(api,previous)==(installed_api.replace(b"\r\n",b"\n"),"applied")
+    for before,after in KS_COVERAGE_EDITS[api][:4]:
+        assert previous.count(before.encode())==1
+        previous=previous.replace(before.encode(),after.encode(),1)
+    assert transform(api,previous)==(installed_api.replace(b"\r\n",b"\n"),"applied")
     assert transform(api,installed_api)==(None,"already_fixed")
     assert transform(api,previous+b"# local edit\n")[1]=="skipped_unrecognized_source"
     load_funcs(ns, installed_api, {"sync_account_works"})
@@ -270,7 +274,9 @@ def verify(root):
             with patch.dict("sys.modules",{"app.browser.ks_fetcher":reader}), patch(
                     "mediahub.ks_creator_works._previous_works",return_value=set(history)), patch(
                     "mediahub.ks_creator_works.asyncio.Queue",ReplayQueue), patch(
-                    "mediahub.work_timing.time_ns",side_effect=lambda:tick()*1_000_000):
+                    "mediahub.work_timing.time_ns",side_effect=lambda:tick()*1_000_000), patch(
+                    "mediahub.xhs_stats_patch.save_ks_partial",return_value=1) as save_partial, patch(
+                    "mediahub.work_timing.save_creator_publications") as states:
                 ret=await ns["sync_account_works"](3,async_mode=background)
                 if background:
                     assert ret["queued"] and ret["async"] and not any(k.endswith("_ms") for k in ret)
@@ -303,6 +309,17 @@ def verify(root):
                 assert ret["ok"] and ret["fetched"]==len(expected_items),ret
                 assert ret.get("ks_omitted_rows",0)==omitted,ret
                 assert ret.get("ks_scheduled_rows",0)==scheduled,ret
+                if scheduled and any("reserved" in str(e) for e in events):
+                    states.assert_called_once_with(3,{"reserved":"scheduled"})
+                    assert "reserved" not in json.dumps(ret)
+                if preserve:
+                    save_partial.assert_called_once()
+                    owner,when,updates=save_partial.call_args.args
+                    assert owner==3 and len(updates)==1 and updates[0]["item_id"]==preserve
+                    assert updates[0]["play_count"]==73 and "like_count" not in updates[0]
+                    assert ret["ks_metric_rows"]==1
+                else:
+                    save_partial.assert_not_called()
                 assert ret["added"]==len(expected_items)-len(prior),ret
                 for row,item in zip(seen,expected_items,strict=True):
                     if item in prior:
@@ -427,6 +444,9 @@ def verify(root):
     assert _reservation_state([{"statusText":"取消预约 "+label}],False)=="unconfirmed_status"
     assert _reservation_state([{"statusText":"定时发布：2001-01-02 15:30"}],False)=="unconfirmed_status"
     assert _reservation_state([{"status":7,"caption":label}],False)=="unconfirmed_status_code"
+    assert _reservation_state([{"status":"已取消预约","scheduledAt":future}],True)=="cancelled"
+    asyncio.run(run([cp_profile,(cp_list,200,{"list":[scheduled_named,scheduled_named]})],uid,
+                    expected_items=(),scheduled=1))
     nested=dict(gaps[0],photoId="",publish_info={"schedule_info":{"scheduled_at":future}})
     timed_text=dict(gaps[1],photoId="",photo_info={"publishStatusText":"预约待发布"})
     replay(anchors+[nested,timed_text],history=direct,stored=direct,live=["123"]*3,

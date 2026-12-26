@@ -247,6 +247,7 @@ def main():
                 with page.expect_response(lambda r:"/api/local-report?" in r.url and "save=" not in r.url and "collect=" not in r.url,timeout=16000) as late:
                     service.creator_report_version="late-commit"
                 assert late.value.json()["creator_report_version"]=="late-commit"
+                assert late.value.json()["local_feedback_version"]==service.interaction_probe.logged_revision
                 printable=page.request.get(page.evaluate("location.origin")+"/api/history/"+local_id+"/print")
                 assert printable.ok and printable.body().count(b"<button")==1
                 page.locator("#optional-analysis summary").first.click()
@@ -1254,6 +1255,22 @@ async def creator_report_smoke():
                 <section>作品累计<div>播放量</div>900<div>主页访问量</div>12</section></div>""")
             evidence=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
             assert not evidence.get("period") and not evidence.get("cards"),evidence
+            from mediahub.report_analytics import overview_panel
+            tabs="""<div role="tablist"><button role="tab" aria-selected="true" aria-controls="summary">近7天</button>
+                <button role="tab" aria-selected="false">近30天</button></div>"""
+            metrics="""<a href="/detail"><span>播放量</span><b>1,980</b></a>
+                <div><span>主页访问量</span><b>126</b></div>"""
+            for html,expect in (
+                (tabs+'<section id="summary" role="tabpanel">'+metrics+"</section>",True),
+                ("<section><h3>数据概览（过去 7 天）</h3>"+metrics+"</section>",True),
+                ("<section><h3>近7天数据概览</h3>"+metrics+"</section>",True),
+                (tabs.replace('aria-selected="false"','aria-selected="true"')+
+                    '<section id="summary" role="tabpanel">'+metrics+"</section>",False),
+                (tabs+'<section id="summary" role="tabpanel"><h2>热门作品</h2>'+metrics+"</section>",False)):
+                await page.set_content(html)
+                evidence=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                calendar,rolling=overview_panel(evidence,"2026-12-14","2026-12-20","上周")
+                assert not calendar and rolling==({"plays":1980,"visits":126} if expect else {}),evidence
         finally:
             await browser.close()
 

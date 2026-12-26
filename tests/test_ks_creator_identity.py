@@ -12,6 +12,25 @@ ROW={"photoId":"video1","caption":"test","viewCount":73}
 
 
 class ManagerIdentityTest(unittest.IsolatedAsyncioTestCase):
+    def test_publish_metadata_and_duplicate_manager_rows(self):
+        for stamp in (1704153600,1704153600000,"2024-01-02T00:00:00Z","2024年01月02日 08:00","2024年1月2日 08:00"):
+            work=_work(dict(ROW,publishTime=0,publishInfo={"publishTime":stamp},timestamp=1700000000))
+            self.assertEqual(work["create_time"],1704153600)
+        self.assertNotIn("create_time",_work(dict(ROW,publishTime=0)))
+        nested={"photo":{"id":"video1"},"publishStatus":"预约中"}
+        feed=ManagerFeed(UID)
+        feed.consume("list",{"userId":UID,"photoList":[nested,nested,ROW]})
+        self.assertEqual(feed.works(),[])
+        self.assertEqual(feed.scheduled,1)
+        self.assertEqual(feed.publications,{"video1":"scheduled"})
+        pending=dict(ROW,publishStatus="预约中")
+        for status,expected,pending_count in [("",0,1),("已发布",1,0),("已取消预约",0,0)]:
+            feed=ManagerFeed(UID)
+            feed.consume("list",{"userId":UID,"photoList":[pending,pending,dict(ROW,publishStatus=status)]})
+            self.assertEqual(len(feed.works()),expected)
+            self.assertEqual(feed.scheduled,pending_count)
+            self.assertFalse(feed.row_mismatch or feed.unlinked)
+
     def test_delayed_nested_manager_list_and_rejections(self):
         feed=ManagerFeed(UID)
         self.assertEqual(feed.missing_list_reason(),"ks_manager_absent")

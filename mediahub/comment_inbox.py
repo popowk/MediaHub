@@ -68,6 +68,10 @@ def _has_events(db):
     return bool(db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='interaction_event'").fetchone())
 
 
+COMMENT_EVENTS="""category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
+            AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))"""
+
+
 def _comment_rows(db, *, summary=False):
     # Keep read-only platform events out of CreatorHub's reply/notification tables.
     # A persisted comment supersedes a notice with the exact same owned identity.
@@ -79,8 +83,7 @@ def _comment_rows(db, *, summary=False):
         fields="" if summary else ",body,actor,NULL,rowid"
         sql+=f""" UNION ALL SELECT platform,note_id,comment_id,event_time,account_id,
             event_id,handled_at{fields} FROM mh.interaction_event e
-            WHERE category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
-            AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
+            WHERE {COMMENT_EVENTS}
             AND NOT EXISTS (SELECT 1 FROM commentrecord r WHERE r.platform=e.platform
                 AND r.aweme_id=e.note_id AND r.comment_id=e.comment_id AND r.watch_id=0
                 AND r.comment_id<>'' AND r.create_time>0)"""
@@ -254,13 +257,23 @@ class CommentInbox:
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
                     WHEN s.state='interrupted' THEN -1
+                    -- After one unverified Channels entry, try recent first-page
+                    -- works once before repeatedly searching deep history. Both
+                    -- durable work and account deadlines above still apply.
+                    WHEN w.platform='shipinhao' AND f.level=1 AND f.reason='unverified_entry'
+                         AND w.create_time BETWEEN ? AND ? AND NOT EXISTS(
+                            SELECT 1 FROM accountwork newer WHERE newer.platform=w.platform
+                            AND newer.account_id=w.account_id AND newer.create_time>w.create_time
+                            LIMIT 1 OFFSET 19) THEN 2
                     WHEN f.level>0 AND f.work_count IS w.comment_count AND f.attempted_at>? THEN 4
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
+                    WHEN w.platform='shipinhao' AND s.state='unverified' THEN 3
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
+                    CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-86400,now-7*86400)).fetchone()
+                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -658,8 +671,10 @@ class CommentInbox:
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                (w["platform"],w["account_id"],finished+pause))
             wake=getattr(wb,"comment_notify_wake",None)
-            if type(added) is int and added>0 and wake is not None:
-                wake.set()
+            if type(added) is int and added>0:
+                wb.creator_report_version=str(time.time_ns())
+                if wake is not None:
+                    wake.set()
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due))
             return {"state":state,"next_due":due}
         finally:

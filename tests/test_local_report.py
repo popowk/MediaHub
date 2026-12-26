@@ -54,6 +54,96 @@ class LocalReportTests(unittest.TestCase):
             self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
+    def test_old_comments_local_notices_and_ks_inventory_not_period_growth(self):
+        from contextlib import closing
+        from mediahub.comment_inbox import CommentInbox
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"source.sqlite"
+            inbox=CommentInbox(Path(tmp)/"notices.sqlite")
+            with closing(sqlite3.connect(path)) as db,db:
+                db.executescript("""
+                    CREATE TABLE accountwork(id INTEGER,platform,account_id,item_id,desc,create_time,fetched_at,
+                                              play_count,like_count,comment_count,collect_count,share_count,status);
+                    CREATE TABLE commentrecord(id INTEGER,platform,watch_id,aweme_id,create_time,text,
+                                               comment_id,reply_to,user_nickname);
+                    INSERT INTO accountwork VALUES
+                      (1,'douyin',1,'old','往期夜视',1600000000,NULL,10,2,2,1,1,''),
+                      (2,'douyin',1,'later','保密标题',1704153700,NULL,1111,5,1,1,1,'预约中'),
+                      (3,'douyin',1,'shared','重复编号',1600000000,NULL,1,1,1,1,1,''),
+                      (4,'douyin',3,'shared','另一账号',1600000000,NULL,1,1,1,1,1,''),
+                      (5,'kuaishou',2,'none','无日期',0,NULL,699,4,2,0,0,''),
+                      (6,'kuaishou',2,'ks','往期快手',1500000000,NULL,1301,1,1,0,0,''),
+                      (7,'kuaishou',2,'abort','已取消',1704153700,NULL,45678,1,1,0,0,'取消预约');
+                    INSERT INTO commentrecord VALUES
+                      (1,'douyin',0,'old',1704153700,'什么价','a','parent',''),
+                      (2,'douyin',0,'old',1704153700,'什么价','a','parent',''),
+                      (3,'douyin',1,'old',1704153700,'质保','b',NULL,''),
+                      (4,'douyin',0,'later',1704153700,'质保','c',NULL,''),
+                      (5,'douyin',0,'old',1704153700,'质保','d',NULL,''),
+                      (6,'douyin',0,'shared',1704153700,'质保','e',NULL,''),
+                      (8,'douyin',0,'old',1704153710,'','blank',NULL,''),
+                      (7,'douyin',0,'old',1704240000,'质保','f',NULL,'');
+                """)
+            with closing(inbox.connect()) as db,db:
+                db.executescript("""
+                    CREATE TABLE interaction_event(platform,account_id,note_id,comment_id,event_time,
+                        event_id,handled_at,category,title,body,actor);
+                    INSERT INTO interaction_event VALUES
+                      ('douyin',1,'old','a',1704153700,1,NULL,'mentions','评论','质保',''),
+                      ('douyin',1,'old','new',1704153700,2,NULL,'mentions','评论','安装',''),
+                      ('douyin',2,'old','other',1704153700,3,NULL,'mentions','评论','质保',''),
+                      ('douyin',1,'old','blank',1704153711,5,NULL,'mentions','评论','拖影',''),
+                      ('douyin',1,'old','x',1704153700,4,NULL,'mentions','提及','质保','');
+                    INSERT INTO comment_deleted VALUES ('douyin',1,'old','d','local');
+                """)
+            report={"start":"2024-01-02T00:00:00+00:00","end":"2024-01-03T00:00:00+00:00",
+                    "accounts":[{"platform":"douyin","account_id":1},
+                                {"platform":"kuaishou","account_id":2,"metrics":{
+                                    "plays":{"end":1000,"end_covered":1,"total":2}}}],
+                    "ks_exclusions":{"2":{"pending":1,"unverified":1,"checked":1704240100}}}
+            with patch("mediahub.report_insights.snapshot",return_value=({},{},"")):
+                out=generate(report,SimpleNamespace(source=path,comment_inbox=inbox))
+            for phrase in ("预约待发布 1 条","本地已核实 3 条评论","楼中楼 1 条","往期作品收到 3 条","夜视拖影",
+                           "通知补充 1 条","询价","安装条件","截至期末的快手累计播放 1,000 次",
+                           "快手本地作品库共 2 条，播放 2,000","1 条发布时间待核实","已记录播放 699 次",
+                           "编号或作品数据待核实 1 行","快手作品的评论数来自平台计数"):
+                self.assertIn(phrase,out)
+            for bad in ("保密标题","1,111","45,678","耐用性","其他账号"):
+                self.assertNotIn(bad,out)
+
+    def test_788_overview_only_upgrade_does_not_repeat_quality_or_paid_reads(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            item="12345678901234567"
+            key=("douyin","2")
+            previous={"reader":4,"state":"period","home":{},"details":{item:dict.fromkeys(ri.QUALITY,1)}}
+            with closing(wb.history.connect()) as db, db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.execute("INSERT INTO creator_reports VALUES ('2/0','2025-01-01','2025-01-07',?,?)",
+                           (now-900,ri.json.dumps(previous)))
+            with patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]), \
+                 patch.object(ri.time,"time",return_value=now) as clock, \
+                 patch.object(ri,"published",return_value=[{"key":key,"item_id":item}]), \
+                 patch.object(ri.catalog,"call",side_effect=[
+                     {"state":"guarded","signal":"probe_gap","retry_at":now+300},
+                     {"home":{},"details":{}}]) as call:
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],[])
+                self.assertIsNone(ri.resume_recent(wb))
+                clock.return_value+=300
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],[])
+                clock.return_value+=900
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(ri.snapshot(wb,key,datetime(2025,1,1),datetime(2025,1,7))[1],previous["details"])
+
     def test_revision_separates_reports_after_login_change(self):
         from mediahub.report_insights import _key
         when=datetime.fromisoformat("2026-12-14T00:00:00+08:00")
