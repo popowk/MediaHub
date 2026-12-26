@@ -1531,6 +1531,19 @@ async def creator_report_smoke():
             await page.set_content(prompt+card)
             assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))
+            panel='<section><h2>作品列表 共30个作品</h2><div id="videos" style="overflow-y:auto;height:100px">'
+            older=''.join(f'<div style="height:60px"><span>2025-01-{d:02} 17:12:08</span></div>' for d in range(4,14))
+            chooser=panel+older+'</div></section>'
+            await page.set_content(prompt+chooser)
+            assert await page.evaluate(_PICK,dict(choice,mode="advance"))=="moved"
+            assert await page.locator("#videos").evaluate("n=>n.scrollTop>0")
+            assert await page.evaluate(_PICK,dict(choice,mode="advance"))=="end"
+            assert await page.evaluate("()=>window.scrollY===0")
+            for html in (chooser+chooser,chooser.replace("作品列表","评论列表"),chooser.replace("01-04","01-03"),
+                         chooser.replace("overflow-y:auto","overflow-y:visible")):
+                await page.set_content(prompt+html)
+                assert await page.evaluate(_PICK,dict(choice,mode="advance"))!="moved"
+                assert await page.locator("#videos").first.evaluate("n=>n.scrollTop===0")
             selected=prompt+card
             proof=dict(params=choice,items=[
                 dict(id="r1",body="第一条内容",name="作者甲",minute="2025-01-04 08:10"),
