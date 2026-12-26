@@ -696,13 +696,15 @@ async def check_entry():
         def preview_probe():
             p=CommentCapture("A")
             p.enter_route(side_route)
-            p.ingest(post_url,201,None,{"data":{"list":[{"objectId":"A","title":"完整标题","coverUrl":thumbnail}]}})
+            p.ingest(post_url,201,None,{"errCode":0,"data":{"list":[{"objectId":"A","title":"完整标题","coverUrl":thumbnail}]}})
+            assert p.indexed_target() and len(p.previews())==1
             p.route_target=True
             return p
         await page.mouse.move(800,620)
         await page.set_content(item)
         probe=preview_probe()
-        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="nested-count"
+        result=await open_scoped_entry(page,"A",click,probe)
+        assert result=="opened" and clicked[-1]=="nested-count",(result,probe.entry_scans)
         count=len(clicked)
         for markup in (item+item,item.replace("完整标题","其他标题"),item.replace(thumbnail,thumbnail+"2"),
                        item.replace('class="metrics"','class="caption"'),
