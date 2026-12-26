@@ -1188,5 +1188,71 @@ def main():
                 handler.close()
 
 
+async def creator_report_smoke():
+    """Exercise the guarded reader end-to-end with all browser traffic served locally."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock,AsyncMock
+    from playwright.async_api import async_playwright
+    from mediahub.report_insights import ORIGIN, HOME, read_creator
+    item="1234567890123456789"
+    work=ORIGIN+"/creator-micro/work-management/work-detail/"+item+"?enter_from=content"
+    home="""<meta charset=utf-8><div>抖音号：owner</div>
+    <section><div>数据概览</div><button aria-selected=true>近7天</button>
+    <div><div>播放量</div><div>1,980</div><div>较前7日 +399</div></div>
+    <div><div>主页访问量</div><div>126</div></div>
+    <div><div>作品评论</div><div>0</div></div><div><div>净增粉丝</div><div>-2</div></div></section>
+    <section hidden><button>上周</button><div>播放量 777</div></section>"""
+    detail="""<meta charset=utf-8><div id="garfish_app_for_creator_mono_pc_test">
+    <div hidden><button>流量分析</button><button>展开更多</button></div>
+    <div role="tablist"><button role="tab" aria-selected="false" aria-controls="stats"
+      onclick="this.setAttribute('aria-selected','true');stats.hidden=false;overview.hidden=true">流量分析</button></div>
+    <div id="overview">播放量 3521</div>
+    <div role="tabpanel" id="stats" hidden>
+    <div><div><span>4.26</span><span>％</span></div><div>完播率</div></div>
+    <div><div>平均播放时长</div><div>10</div><div>秒</div></div>
+    <div><div>31.55%</div><div>2 s 跳出率</div></div>
+    <button onclick="stats.innerHTML='<div>额外流量</div><div>DOU+投放</div><div>2,409</div><div>次播放</div>'">展开更多</button>
+    </div></div>"""
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch()
+        try:
+            page=await browser.new_page(service_workers="block")
+            seen=[]
+            async def intercept(route):
+                url=route.request.url
+                seen.append(url)
+                if url not in (ORIGIN+HOME,work):
+                    await route.abort()
+                    return
+                await route.fulfill(status=200,content_type="text/html; charset=utf-8",
+                                    body=home if url==ORIGIN+HOME else detail)
+            await page.route("**/*",intercept)
+            account=SimpleNamespace(platform="douyin",status="active",storage_state=True,
+                                    douyin_id="owner",login_revision=1)
+            db=Mock()
+            db.get.return_value=account
+            async def guard(a,k,f,fn,**kwargs):
+                return await fn()
+            runtime=Mock(open_browsers={})
+            runtime.engine.risk.preflight.return_value=SimpleNamespace(allowed=True)
+            runtime.engine.guarded_read_pair=guard
+            runtime.browser.new_page=AsyncMock(return_value=page)
+            runtime.browser.finish_page=AsyncMock()
+            leases=Mock()
+            leases._lease_is_alive.return_value=False
+            result=await read_creator(1,dict(revision=1,start="2026-12-14",last="2026-12-20",items=[item]),
+                                      runtime,lambda:nullcontext(db),None,leases,"light")
+            assert seen==[ORIGIN+HOME,work],seen
+            assert result.get("home")=={} and result.get("rolling",{}).get("fields")==dict(
+                plays=1980,plays_change=399,visits=126,comments=0,net_followers=-2),result
+            assert result.get("details",{}).get(item)==dict(plays=3521,average_seconds=10,completion_pct=4.26,
+                    bounce_pct=31.55,dou_plus=2409),result
+        finally:
+            await browser.close()
+
+
 if __name__=="__main__":
+    import asyncio
+    asyncio.run(creator_report_smoke())
     main()

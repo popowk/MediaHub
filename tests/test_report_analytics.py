@@ -76,6 +76,33 @@ DOU+带来的播放次数：17
         for marker in ("12.14-12.20","近7天","过去 7 日","2026年12月13日"):
             self.assertEqual(selected_home(marker+"\n播放量 1"),{})
 
+    def test_units_in_separate_elements_and_reversed_cards(self):
+        from mediahub.report_analytics import traffic_cards
+        values={"completion_pct":4.26,"average_seconds":10,"bounce_pct":31.55,"dou_plus":2409}
+        self.assertEqual(detail("完播率\n4.26\n%\n平均播放时长10\n秒\n2 s 跳出率\n31.55\n％\nDOU+投放 2409次播放"),values)
+        self.assertEqual(traffic_cards("",[["完播率","4.26%完播率"],["2s跳出率","31.55%2s跳出率"],
+            ["平均播放时长","10s平均播放时长"],["dou+投放","dou+投放2409次播放"]]),values)
+        self.assertEqual(detail("平均播放时长（s） 14\n完播率(%) 3.56\n2秒跳出率(%) 50.64"),
+                         {"average_seconds":14,"completion_pct":3.56,"bounce_pct":50.64})
+        for label,card in (("完播率","5s完播率60%"),("完播率","完播率3%4%"),("平均播放时长","12平均播放时长"),
+                           ("DOU+投放","DOU+投放13元"),("DOU+投放","DOU+投放13"),("DOU+投放","DOU+投放13%")):
+            self.assertEqual(traffic_cards("",[(label,card)]),{})
+        self.assertEqual(traffic_cards("完播率 4%",[["完播率","7%完播率"]]),{})
+
+    def test_calendar_and_rolling_home_are_never_combined(self):
+        from mediahub.report_analytics import overview_panel,selected_home
+        self.assertEqual(selected_home("播放量 100\n较前7日 +12.5%\n作品点赞 0"),{"plays":100,"likes":0})
+        probe=dict(text="近 7 天\n播放量\n1.2万\n主页访问量 126\n净增粉丝 -2",
+                   period="近7天",cards=[("播放量","播放量1.2万")])
+        def parse(p):
+            return overview_panel(p,"2026-12-14","2026-12-20","上周")
+        self.assertEqual(parse(probe),({},{"plays":"1.2万","visits":126,"net_followers":-2}))
+        for bad in ("上周","2026-12-10 至 2026-12-16","近30天","12.10-12.16"):
+            self.assertEqual(parse(dict(probe,text=probe["text"]+"\n"+bad)),({},{}))
+        selected=dict(text="上周\n播放量 100\n较前7日 +12.5%\n主页访问量 126",period="上周")
+        self.assertEqual(parse(selected),({},{}))
+        self.assertEqual(parse(dict(selected,selected=True)),({"plays":100,"visits":126},{}))
+
     def test_missing_rounded_ambiguous_labels_or_conflicts_are_not_evidence(self):
         text = """播放量：1.2万
 点赞量：12
