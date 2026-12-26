@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=10
+_READER=11
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -303,7 +303,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             const reject=/热门|排行|趋势|同类|同行|对标|行业|竞品|作品列表|单条作品|累计|全部时间|历史总计|今日|昨日|上周|本周/;
             const regions='section,article,[role=region],[role=tabpanel]';
             const chart='figure,[role=img],svg,table,[role=table],[role=tablist],[role=radiogroup]';
-            const compact=new Map(), groups=new Map();
+            const compact=new Map(), groups=new Map(), undated=[];
             // A date picker beside an ordinary "more" link is still a
             // heading only when the complete line has a known meaning.
             const headerLine=/^(?:账号数据(?:概览)?|账号概览|数据概览|数据总览|核心数据|数据中心|数据分析)?[:(]?(?:近|最近|过去)7[天日]\)?(?:查看更多|查看详情|数据详情|更多数据|更多|详情|查看全部|进入数据中心)?$/;
@@ -365,7 +365,11 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     });
                     break;
                 }
-                if(!binding){stops[stop]++;continue;}
+                if(!binding){
+                    stops[stop]++;
+                    if(stop==='region')undated.push({e,index,label,value});
+                    continue;
+                }
                 result.bound++;
                 const date=binding[0];
                 if(!groups.has(date))groups.set(date,{panel,fields:new Set()});
@@ -384,6 +388,46 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(compared)changes++;
             }
             result.compared=Math.max(result.compared,changes);
+            // A standalone six-card account section may have a date
+            // header immediately above it. Only its own adjacent heading
+            // can date the whole section. Do not combine different sections
+            // just because their dates or values happen to agree.
+            stops.sectionMask=undated.reduce((n,c)=>n|(1<<c.index),0);
+            if(!result.bound && undated.length===6 && stops.sectionMask===63 &&
+               localDates.length && localDates.length===leafDates.length){
+                const first=undated[0].e;
+                const outside='figure,table,[role=table],[role=tabpanel],[role=tablist],aside,nav,[role=img]';
+                const unrelated=/昨日|昨天|今日|当日|本月|上月|近30[天日]|过去30[天日]|视频详情|其他作品|单篇|单个作品|作品详情/;
+                const safe=e=>{
+                    const text=tidy(e.innerText||'')+tidy(e.getAttribute('aria-label')||'');
+                    return text.length<=2500 && !reject.test(text) && !unrelated.test(text) &&
+                        !e.closest(outside) && !e.querySelector(outside);
+                };
+                stops.section=0;
+                for(let box=first.parentElement,depth=0;box && box!==root && depth<15;box=box.parentElement,depth++){
+                    if(!undated.every(c=>box.contains(c.e)))continue;
+                    if(primary.filter(([e])=>box.contains(e)).length!==6 ||
+                       localDates.some(([e])=>box.contains(e)) || !safe(box))break;
+                    stops.section=1;
+                    const owner=box.parentElement;
+                    const head=box.previousElementSibling;
+                    if(!owner || owner===root || !head || !visible(head) || !safe(head) ||
+                       head.querySelector('input,form,canvas') || hits.some(([e])=>head.contains(e)))continue;
+                    if(localDates.filter(([e])=>head.contains(e)).length!==1 ||
+                       localDates.filter(([e])=>owner.contains(e)).length!==1 ||
+                       primary.some(([e])=>owner.contains(e) && !box.contains(e)))continue;
+                    stops.section=2;
+                    const caption=tidy(head.innerText||'');
+                    if(!headerLine.test(caption) && markOf(caption)!==marker)continue;
+                    if(!safe(owner) || owner.querySelectorAll('*').length>800)break;
+                    const titles=[...owner.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(visible);
+                    if(titles.some(h=>!heading.test(tidy(h.innerText)) && !names.has(tidy(h.innerText)) &&
+                            !headerLine.test(tidy(h.innerText))))break;
+                    stops.section=3;
+                    return {...result,bound:6,candidates:1,grouped:true,period:marker,text:marker,
+                            selected:false,cards:undated.map(c=>[c.label,c.value])};
+                }
+            }
             // Never join independent dashboards. Duplicate series are
             // admissible only in two neighbouring subsets of one summary,
             // with explicit local dates and a unique combined set of values.
@@ -1057,7 +1101,7 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5,6,7,8,9) and (payload.get("state") in ("period","verified") or
+                             payload.get("reader") in (4,5,6,7,8,9,10) and (payload.get("state") in ("period","verified") or
                              (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
@@ -1137,7 +1181,7 @@ def request_insights(wb,report,*,resume=None):
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
                         summary_only=(previous.get("summary_only") is True or (
-                            previous.get("reader") in (4,7,8,9) and previous.get("state")=="period"
+                            previous.get("reader") in (4,7,8,9,10) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
                             items=[]

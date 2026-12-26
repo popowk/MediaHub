@@ -128,7 +128,7 @@ def post_identity(row):
     return work,{(cover,title) for cover in covers for title in titles}
 
 
-ENTRY_ROWS='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]'
+ENTRY_ROWS='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey],article,.weui-desktop-list__item,.finder-post-list__item,.post-list__item,.post-row,.video-card,.feed-card,.postItem,.feedItem,.videoItem,.postCard,div[data-object-id],div[data-export-id]'
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [role="menuitem"]:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','div')
                               for label in ('评论管理','查看评论','查看全部评论','评论'))
@@ -148,19 +148,24 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         if(row && menuItem(row))row=row.parentElement.closest(rowSelector);
         return row;
     };
+    const visibleRows=new Set(),linkedRows=new Set(),coveredRows=new Set(),titledRows=new Set();
     const isTargetRow = row => {
         if(!previews.length || !row.matches(rowSelector) ||
                 [...row.querySelectorAll(rowSelector)].some(e=>!menuItem(e)))return false;
-        const images=row.querySelectorAll('img');
-        const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
-        const labels=row.querySelectorAll('[title],[aria-label],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
+        const images=row.querySelectorAll('img,video[poster],[data-cover],[data-src],[data-original],[data-lazy-src]');
+        const covers=row.querySelectorAll('[class*="cover" i],[class*="thumb" i],[style*="background"]');
+        const labels=row.querySelectorAll('[title],[aria-label],td,span,p,div,[role=cell],[class*="title"],[class*="desc"]');
         if(images.length>12 || covers.length>12 || labels.length>100)return false;
-        const urls=new Set([...images].flatMap(img=>[img.src,img.currentSrc,img.dataset.src,img.dataset.original,img.dataset.lazySrc]));
+        const urls=new Set([...images].flatMap(img=>[img.src,img.currentSrc,img.poster,img.dataset.cover,
+            img.dataset.src,img.dataset.original,img.dataset.lazySrc]));
         const backgrounds=new Set([...covers].map(el=>getComputedStyle(el).backgroundImage));
-        const texts=new Set([...labels].flatMap(el=>[el.title,el.innerText,el.getAttribute("aria-label")])
+        const texts=new Set([...labels].filter(el=>el.getClientRects().length && getComputedStyle(el).visibility==='visible')
+            .flatMap(el=>[el.title,el.innerText,el.getAttribute("aria-label")])
             .filter(v=>typeof v==='string').map(v=>v.trim().replace(/\s+/g,' ')));
-        return previews.some(([cover,title])=>texts.has(title) &&
-            (urls.has(cover) || backgrounds.has('url("'+cover+'")')));
+        const hasCover=cover=>urls.has(cover) || backgrounds.has('url("'+cover+'")');
+        if(previews.some(([cover])=>hasCover(cover)))coveredRows.add(row);
+        if(previews.some(([,title])=>texts.has(title)))titledRows.add(row);
+        return previews.some(([cover,title])=>texts.has(title) && hasCover(cover));
     };
     const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id','finderExportId','finder_export_id'];
     const attrs = ['data-finder-objectid','data-finder-object_id','data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid','data-finder-export-id','data-finder-exportid','data-finderexportid'];
@@ -201,6 +206,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         if(evidence.scanRows){
             if(!node.matches(rowSelector) || enclosing(node.parentElement) || menuItem(node) ||
                [...node.querySelectorAll(rowSelector)].some(n=>!menuItem(n)))continue;
+            visibleRows.add(node);
         }else{
             // The pinned native view also uses a plain li for its 评论管理
             // entry. Never click a container holding other controls.
@@ -253,6 +259,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             // A nested link must not override conflicting row evidence.
             const row=enclosing(scope);
             if(row && (row!==scope || enclosing(row.parentElement)))continue;
+            if(evidence.scanRows && ids.size)linkedRows.add(scope);
             if(!ids.size && isTargetRow(scope)){
                 // A duplicate rendering must not choose a row by position.
                 const peers=[...scope.ownerDocument.querySelectorAll(rowSelector)];
@@ -270,7 +277,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         if(!scoped)unscoped++;
     }
     return {indexes:indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
-        nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false};
+        nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false,
+        visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size};
 }"""
 
 async def open_scoped_entry(page, target, click, probe=None):
@@ -344,6 +352,7 @@ async def _reveal_post_controls(page,probe,evidence,stats):
     """Hover once inside the unique indexed row. Never click the row itself."""
     rows=[]
     args={**evidence,"scanRows":True}
+    shape=dict(visible=0,linked=0,covers=0,titles=0)
     try:
         for frame in page.frames[:12]:
             if not await _trusted_frame(page,frame):
@@ -352,8 +361,10 @@ async def _reveal_post_controls(page,probe,evidence,stats):
             found=await loc.evaluate_all(ENTRY_MATCH,args)
             if found["overflow"]:
                 return False
+            for key in shape:
+                shape[key]+=found.get(key,0)
             rows.extend((frame,loc.nth(i)) for i in found["indexes"])
-        stats["rows"]=len(rows)
+        stats.update(shape,rows=len(rows))
         if len(rows)!=1 or len(page.frames)>12:
             return False
         frame,row=rows[0]
