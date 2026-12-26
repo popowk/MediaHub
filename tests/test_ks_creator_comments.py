@@ -86,8 +86,15 @@ class CreatorComments(unittest.TestCase):
             body=dict(result=1,data=dict(photoList=list(rows)))
             return reader._picker_stamp(body,params)
         self.assertEqual(stamp(row),"2024-01-0208:00:41")
-        self.assertEqual(stamp(dict(row,photoId="other")),"")
-        self.assertEqual(stamp(dict(row,publishTime=1704153600)),"")
+        self.assertEqual(stamp(dict(row,photoId="other",caption="另一作品")),"")
+        self.assertIs(stamp(dict(row,photoId="other")),False)
+        self.assertEqual(stamp(dict(row,photoId="123456789")),"")
+        self.assertEqual(stamp(dict(row,publishTime=1704153600)),params["when"])
+        sparse=dict(photoId="abc",caption="唯一作品 标题")
+        self.assertEqual(stamp(sparse),params["when"])
+        self.assertIs(stamp(sparse,sparse),False)
+        self.assertIs(stamp(sparse,dict(sparse,photoId="123456789")),False)
+        self.assertEqual(stamp(dict(sparse,publishTimestamp=1704153641000)),"2024-01-0208:00:41")
         self.assertIs(stamp(row,row),False)
         for case in (dict(row,publishTime=1704153660),dict(row,workId="other"),
                      dict(row,photoPublishTime=1704153630),dict(row,caption="唯一作品")):
@@ -120,14 +127,18 @@ class CreatorComments(unittest.TestCase):
                 if chooser:
                     url="https://cp.kuaishou.com/rest/creator/comment/photo/list"
                     request=SimpleNamespace(url=url,resource_type="xhr",method="GET")
-                    row=dict(photoId="123",caption="完整测试标题",publishTime=1704153641)
+                    row=dict(photoId="123",caption="完整测试标题")
+                    if chooser=="exact":
+                        row["publishTime"]=1704153641
                     data=dict(result=1,photoList=[row])
                     page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=200,
                         json=AsyncMock(return_value=data)))
             button=Mock(click=AsyncMock(side_effect=choose))
             async def find(script,args):
                 self.assertEqual(script,reader._PICK)
-                seconds=":41" if chooser and args["mode"]=="row" else ""
+                if args["mode"]=="row":
+                    self.assertEqual(bool(args.get("listBound")),bool(chooser))
+                seconds=":41" if chooser=="exact" and args["mode"]=="row" else ""
                 self.assertEqual(args["when"],"2024-01-0208:00"+seconds)
                 handle=Mock()
                 handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
@@ -146,7 +157,8 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual(reason,"")
         asyncio.run(run())
         asyncio.run(run(True))
-        asyncio.run(run(chooser=True))
+        asyncio.run(run(chooser="exact"))
+        asyncio.run(run(chooser="minute"))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):

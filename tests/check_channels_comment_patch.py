@@ -164,16 +164,43 @@ async def reject_unsafe_work_pagers(page):
         probe.route_receipts=1
         return await step_work_pager(page,route,probe,set()),probe.pager_results
     nav='<span class="weui-desktop-pagination__nav" title="下一页" style="display:inline-block;width:25px;height:25px"></span>'
-    for body in (head+nav,'1 / 8'+nav,head.replace("1 / 3","第 1 页 / 共 3 页")+nav):
+    parts='<span>1</span><span>／</span><span>3</span>'
+    for body in (head+nav,'1 / 8'+nav,head.replace("1 / 3","第 1 页 / 共 3 页")+nav,parts+nav):
         step,states=await indexed_step(body)
         assert step and step[1]==1 and states["advanced"]==1,states
-    for body in (head+nav.replace('下一页','删除'),head+nav.replace('<span','<span data-action="send"'),
+    arrows='<button disabled class="weui-desktop-icon-btn"></button>'+parts+'<button class="weui-desktop-icon-btn"></button>'
+    step,states=await indexed_step(arrows)
+    assert step and step[1]==1 and states.get("split")==1,states
+    for body in (arrows.replace(" disabled",""),parts+parts+nav,
+                 head+nav.replace('下一页','删除'),head+nav.replace('<span','<span data-action="send"'),
                  head+nav+nav,nav,head+nav.replace('下一页','上一页')):
         step,states=await indexed_step(body)
         assert step is None and not states.get("advanced"),states
     await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
     class ListRequest:
         url="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+    # Numeric pagers need independently verified native pagination.
+    # Retain no request or response, reject partial/contradictory pages.
+    async def numbered(indicator,request_body='{"currentPage":1,"pageSize":2}',total=5):
+        await page.set_content('<main class="post-list">'+wrap(indicator+btn)+'</main>')
+        p=CommentCapture("A")
+        p.enter_route(route)
+        p.record_entry("unscoped")
+        request=ListRequest()
+        p.post_requested(request)
+        result=p.ingest(request.url,201,request_body,{"errCode":0,"data":{"totalCount":total,
+                         "list":[{"objectId":"B"},{"objectId":"C"}]}})
+        p.response_read(request,result)
+        return await step_work_pager(page,route,p,set()),p
+    active='<span aria-current="page">1</span>'
+    step,p=await numbered(active)
+    assert step and step[1:3]==(1,3) and p.pager_results.get("indexed")==1,p.pager_results
+    p.enter_route(route)
+    assert p.route_page is None
+    for args in (("",),(active.replace(">1",">2"),),(active,None),(active,'{"currentPage":1,"pageSize":20}'),
+                 (active,'{"currentPage":1,"pageSize":2}',2),(active+head.replace("3","5"),)):
+        step,p=await numbered(*args)
+        assert step is None and not p.pager_results.get("advanced"),args
     probe=CommentCapture("A")
     probe.enter_route(route)
     req=ListRequest()

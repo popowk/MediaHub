@@ -1516,6 +1516,18 @@ async def creator_report_smoke():
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",choice)
             evidence=await page.evaluate(_PICK,dict(choice,mode="diagnose"))
             assert evidence==dict(dates=1,atTime=1,fullTitle=1,metrics=0,safe=0),evidence
+            # The video chooser can omit all three counts. A unique ID +
+            # complete caption in the CP response is independent evidence.
+            keyed=dict(choice,listBound=True)
+            bare=split.replace("<b>23</b>","")
+            for html,ok in ((bare,True),(bare+bare,False),(bare.replace("17:12","17:13"),False),
+                            (bare.replace("完整测试","其他测试"),False),
+                            (bare.replace("cursor:pointer","cursor:default"),False),
+                            (bare.replace("<div ",'<div data-row-key="other" ',1),False),
+                            (bare+bare.replace("完整测试","其他测试"),False)):
+                await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+html+"</section>")
+                assert await page.evaluate("a=>!!("+_PICK+")(a)",keyed)==ok,html
+                assert not await page.evaluate("a=>!!("+_PICK+")(a)",choice),html
             await page.set_content(prompt+card)
             assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))
