@@ -131,7 +131,8 @@ _PUBLISH_STATES = ("publishStatus","publish_status","publishState","publish_stat
                    "scheduleStatusText","schedule_status_text","timingStatusText","timing_status_text")
 _RESERVATION_TIMES = ("scheduledPublishTime","schedulePublishTime","scheduled_publish_time","schedule_publish_time",
                       "scheduledTime","scheduled_time","timingPublishTime","timing_publish_time",
-                      "reservePublishTime","reserve_publish_time","scheduledAt","scheduled_at","publishTime","publish_time")
+                      "reservePublishTime","reserve_publish_time","scheduledAt","scheduled_at","publishTime","publish_time",
+                      "photoPublishTime","photo_publish_time","publishedAt","published_at")
 
 
 def _reservation_evidence(source):
@@ -159,6 +160,8 @@ def _reservation_state(nodes,has_reservation):
     # An early release may retain its original reservation timestamp.
     if states & {"published","publish_success","已发布","发布成功"}:
         return "published"
+    if states & {"已取消预约","预约已取消","取消预约","已取消定时发布","schedule_canceled","schedule_cancelled"}:
+        return "cancelled"
     # Accept creator status text only, never a caption or a bare numeric enum.
     # A past appointment or a cancellation is not evidence of a pending work.
     now=time.time()
@@ -188,7 +191,11 @@ def _reservation_state(nodes,has_reservation):
             stamp=str(value)
             if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",stamp):
                 seconds=int(stamp)//(1000 if len(stamp)==13 else 1)
-            elif key not in ("publishTime","publish_time") and 19<=len(stamp)<=40:
+            elif key in _PUBLISHED_TIMES:
+                seconds=_work_seconds(stamp)
+                if seconds is None:
+                    continue
+            elif 19<=len(stamp)<=40:
                 try:
                     parsed=datetime.fromisoformat(stamp.replace("Z","+00:00"))
                     if parsed.tzinfo is None:
@@ -209,6 +216,27 @@ def _reservation_state(nodes,has_reservation):
     if any(key in node for node in nodes for key in ("isScheduled","is_scheduled","isScheduledPublish","is_scheduled_publish")):
         return "unconfirmed_flag"
     return "unconfirmed_schedule_info" if has_reservation else "no_marker"
+
+
+_PUBLISHED_TIMES=("publishTime","publish_time","photoPublishTime","photo_publish_time","publishedAt","published_at")
+
+
+def _work_seconds(raw):
+    """A manager publication field only. Never substitute the request or import time."""
+    stamp=str(raw).strip()
+    if re.fullmatch(r"[1-9][0-9]{9}(?:[0-9]{3})?",stamp):
+        return int(stamp)//(1000 if len(stamp)==13 else 1)
+    if not re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?",stamp):
+        return None
+    try:
+        text=re.sub(r"[/年月]","-",stamp.replace("日","")).replace("Z","+00:00")
+        parsed=datetime.fromisoformat(text)
+        if not parsed.tzinfo:
+            parsed=parsed.replace(tzinfo=timezone(timedelta(hours=8)))
+        seconds=int(parsed.timestamp())
+        return seconds if 0<seconds<10**10 else None
+    except (ValueError,OverflowError,OSError):
+        return None
 
 
 def _work(row,existing=()):
@@ -234,19 +262,20 @@ def _work(row,existing=()):
     scopes=list(nodes)+[n[k] for n in nodes for k in ("stats","photoStats","statistics","photoData","dataInfo",
                                                           "photoStatistics","videoStats","photo_stats","photo_statistics","video_stats","work_stats","data_info","photoStat","workStats")
                         if isinstance(n.get(k),dict)]
-    for field,aliases in (("create_time",("publishTime","timestamp","createTime","photoCreateTime","publish_time","photo_create_time","create_time")),
-                          ("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt","play_count","view_count","photo_play_count","photo_view_count","video_play_count")),
+    timing=[*nodes,*(n[k] for n in nodes for k in ("publishInfo","publish_info") if isinstance(n.get(k),dict))]
+    for aliases in (_PUBLISHED_TIMES,("createTime","photoCreateTime","photo_create_time","create_time","timestamp")):
+        stamps={s for n in timing for k in aliases if k in n and (s:=_work_seconds(n[k])) is not None}
+        if stamps:
+            if len(stamps)==1:
+                work["create_time"]=stamps.pop()
+            break
+    for field,aliases in (("play_count",("viewCount","playCount","videoPlayCount","photoViewCount","photoPlayCount","playCnt","play_count","view_count","photo_play_count","photo_view_count","video_play_count")),
                           ("like_count",("realLikeCount","likeCount","photoLikeCount","likeCnt","like_count")),
                           ("comment_count",("commentCount","photoCommentCount","commentCnt","comment_count")),
                           ("share_count",("shareCount","photoShareCount","shareCnt","share_count")),
                           ("collect_count",("collectCount","favoriteCount","collect_count"))):
         count=next((int(n[k]) for n in scopes for k in aliases if _NUM.fullmatch(str(n.get(k,"")))),None)
         if count is not None:
-            if field=="create_time":
-                if count>10**12:
-                    count//=1000
-                if not 0<count<10**10:
-                    continue
             work[field]=count
     return work if len(work)>1 else None
 
@@ -632,7 +661,8 @@ class ManagerFeed:
     def works(self,start=0,*,page_only=False):
         self.sparse_ids=set()
         self.id_only=0
-        self.scheduled=0
+        self.scheduled=self.cancelled=0
+        scheduled,cancelled,published=set(),set(),set()
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
         self.missing_id=0
@@ -665,10 +695,18 @@ class ManagerFeed:
                 if meta_authors and not self.match(meta_authors):
                     self.unlinked=True
                     continue
-                if reservation=="scheduled":
+                if reservation in ("scheduled","cancelled"):
                     if not self.match(owners) and (role=="author" or not (self.session_bound or self.verified)):
                         self.unlinked=True
-                    self.scheduled+=1
+                    ids={links.get(str(node[k]),str(node[k])) for node in nodes for k in _PHOTO_KEYS
+                         if type(node.get(k)) in (str,int) and str(node[k])!="0"
+                         and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(node[k]))}
+                    if len(ids)==1:
+                        (scheduled if reservation=="scheduled" else cancelled).update(ids)
+                    elif reservation=="scheduled":
+                        self.scheduled+=1
+                    else:
+                        self.cancelled+=1
                     continue
                 work=_work(row,self.existing)
                 if not work:
@@ -711,10 +749,21 @@ class ManagerFeed:
                     continue
                 if self._direct_history(row,original):
                     direct.add(original)
+                if reservation=="published":
+                    published.add(work["item_id"])
                 saved=out.setdefault(work["item_id"],work)
                 for key,value in work.items():
                     saved.setdefault(key,value)
+        # Merge repeated manager responses by stable ID. An explicit release
+        # wins over a stale appointment. A cancellation vetoes pending status.
+        excluded=(scheduled|cancelled)-published
+        self.scheduled+=len(scheduled-cancelled-published)
+        self.cancelled+=len(cancelled-published)
+        for item in excluded:
+            out.pop(item,None)
+            direct.discard(item)
         if sparse:
+            sparse=[entry for entry in sparse if entry[0].isdisjoint(excluded)]
             self.sparse_ids=set().union(*(ids for ids,_,_ in sparse))
             omitted=[entry for entry in sparse if entry[0].isdisjoint(out)]
             self.incomplete=len(omitted)
@@ -928,7 +977,7 @@ async def read_creator_works(mgr,identity,uid):
                 if not provisional-seen_ids:
                     return [],"ks_manager_page_repeat"
                 seen_ids.update(provisional)
-            elif not current_works and feed.scheduled and not feed.incomplete and not feed.unlinked:
+            elif not current_works and (feed.scheduled or feed.cancelled) and not feed.incomplete and not feed.unlinked:
                 # A scheduled-only page can precede published works.
                 pass
             elif not current_works and feed.sparse_ids and feed.session_bound and not feed.unlinked:
@@ -998,7 +1047,7 @@ async def read_creator_works(mgr,identity,uid):
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
         tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id)
-        if feed.scheduled and not works:
+        if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.
             return [],"empty_confirmed" if tracked and not feed.incomplete else "ks_manager_rows"
         if feed.scheduled:

@@ -10,6 +10,13 @@ from typing import Mapping
 PLATFORMS = frozenset({"douyin", "shipinhao", "xhs", "kuaishou", "tiktok"})
 METRICS = ("plays", "impressions", "reads", "likes", "comments", "shares", "favorites")
 DDL = """
+-- Keep old observations intact. A reservation may already have rows from
+-- earlier versions, but none are eligible until a post-publication sync.
+CREATE TABLE IF NOT EXISTS work_publication (
+  platform TEXT NOT NULL, account_id TEXT NOT NULL, item_id TEXT NOT NULL,
+  state TEXT NOT NULL, published_at TEXT NOT NULL,
+  PRIMARY KEY(platform, account_id, item_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS observation (
   platform TEXT NOT NULL,
   account_id TEXT NOT NULL,
@@ -28,6 +35,35 @@ def instant(value: datetime) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must include a timezone")
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def publication_state(created, status="", fetched=None, *, now=None):
+    """Classify only explicit platform states and publication timestamps.
+
+    Upstream stores naive UTC fetch dates. Crossing an appointment on the
+    wall clock alone cannot turn a previously observed reservation into a post.
+    """
+    state=str(status or "").strip().lower()
+    if state in {"scheduled","pending_publish","scheduled_publish","预约中","已预约","定时发布",
+                 "预约发布","预约待发布","已预约发布","待定时发布","已定时","定时待发布","等待定时发布"}:
+        return "scheduled"
+    if state in {"已取消预约","预约已取消","取消预约","已取消定时发布","schedule_canceled","schedule_cancelled"}:
+        return "cancelled"
+    if type(created) is not int or not 0<created<10**10:
+        return "undated"
+    now=datetime.now(timezone.utc).timestamp() if now is None else now
+    if created>now:
+        return "scheduled"
+    if fetched:
+        try:
+            stamp=datetime.fromisoformat(str(fetched).replace("Z","+00:00"))
+            if not stamp.tzinfo:
+                stamp=stamp.replace(tzinfo=timezone.utc)
+            if created>stamp.timestamp():
+                return "scheduled"
+        except (ValueError,OverflowError,OSError):
+            pass
+    return "published"
 
 
 class Store:

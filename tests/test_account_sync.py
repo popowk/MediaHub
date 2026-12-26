@@ -412,6 +412,12 @@ class AccountSyncTest(unittest.TestCase):
             self.assertEqual(row["status"],"completed")
             self.assertIn("26 条",row["detail"])
             self.assertIn("预约待发布 1 条",row["detail"])
+            self.assertEqual(service.creator_exclusions()["1"]["pending"],1)
+            with patch("mediahub.account_sync.catalog.accounts",return_value=[account]),patch("mediahub.account_sync.catalog.sync_account"):
+                self.assertTrue(service.submit(wb,1,now=20000,progress={})["accepted"])
+            service.reconcile({"works_sync:1":{"started_at":"later","status":"completed",
+                              "extra":{"result":{"fetched":27,"added":1}}}},20010)
+            self.assertEqual(service.creator_exclusions()["1"]["pending"],0)
 
     def test_mismatched_work_progress_cannot_finish_another_account(self):
         with tempfile.TemporaryDirectory() as tmp:

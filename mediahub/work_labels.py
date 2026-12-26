@@ -4,7 +4,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 from . import catalog
-from .metrics import PLATFORMS
+from .metrics import PLATFORMS, publication_state
 
 DDL="""
 CREATE TABLE IF NOT EXISTS work_meta(
@@ -27,6 +27,12 @@ TRAFFIC_COLUMNS="""CASE WHEN w.platform='xhs' THEN
     (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
      AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
      AND o.metric='plays' AND o.source<>'creatorhub_accountwork' ORDER BY o.observed_at DESC LIMIT 1)
+    WHEN w.platform='kuaishou' THEN coalesce(
+        (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
+         AND o.account_id=CAST(w.account_id AS TEXT) AND o.item_id=w.item_id
+         AND o.metric='plays' AND o.source='ks_creator_partial'
+         AND julianday(o.observed_at)>coalesce(julianday(w.fetched_at),0)
+         ORDER BY o.observed_at DESC LIMIT 1),CASE WHEN w.play_count>0 THEN w.play_count END)
     WHEN w.play_count>0 THEN w.play_count ELSE NULL END AS observed_plays,
     CASE WHEN w.platform='xhs' THEN
     (SELECT o.value FROM mh.observation o WHERE o.platform=w.platform
@@ -121,7 +127,9 @@ class WorkLabels:
                 ORDER BY {WORK_ORDERS[sort]} LIMIT 101 OFFSET ?""",
                 (platform,platform,account,account,search,search,search,group,group,tag,tag,max(0,int(offset)))).fetchall()
             import json
-            return [{**dict(r),"tags":sorted(json.loads(r["tags"] or "[]"))} for r in found]
+            return [{**dict(r),"tags":sorted(json.loads(r["tags"] or "[]")),
+                     "publication_state":publication_state(r["create_time"],r["status"],r["fetched_at"])}
+                    for r in found]
 
     def group(self,source,name,offset=0):
         name=label(name)

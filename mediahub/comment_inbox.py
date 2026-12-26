@@ -658,8 +658,10 @@ class CommentInbox:
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                (w["platform"],w["account_id"],finished+pause))
             wake=getattr(wb,"comment_notify_wake",None)
-            if type(added) is int and added>0 and wake is not None:
-                wake.set()
+            if type(added) is int and added>0:
+                wb.creator_report_version=str(time.time_ns())
+                if wake is not None:
+                    wake.set()
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due))
             return {"state":state,"next_due":due}
         finally:

@@ -417,6 +417,11 @@ class Workbench:
                             weekly_now=datetime.now(timezone.utc) if get("weeks")=="1" or get("calendar")=="1" else None,
                             include_calendar=get("calendar")=="1")
         result["followers"]=follower_report(self.source,start,end,directory,get("platform"),get("account"),keys)
+        if get("platform") in ("","kuaishou"):
+            allowed={str(a["account_id"]) for a in result["followers"]["accounts"]+result["accounts"]
+                     if a["platform"]=="kuaishou"}
+            if allowed:
+                result["ks_exclusions"]={k:v for k,v in self.account_sync.creator_exclusions().items() if k in allowed}
         return result
 
 

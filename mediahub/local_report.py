@@ -1,8 +1,12 @@
-"""Local reporting. No model, credentials, inbox contents or remote prompts."""
+"""Local reporting. Only aggregate comment topics leave the local database."""
+from contextlib import closing
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import re
 import sqlite3
 from . import catalog
+from .comment_inbox import _comment_rows
+from .metrics import publication_state
 
 MODEL="本地自动报告"
 ZONE=timezone(timedelta(hours=8))
@@ -43,13 +47,18 @@ def scope(report):
     return result
 
 
+def _work_status(source):
+    columns={row["name"] for row in catalog.rows(source,"PRAGMA table_info(accountwork)")}
+    return "status" if "status" in columns else "'' AS status"
+
+
 def published(source,start,end,accounts):
     if not accounts:
         return []
     try:
-        rows=catalog.rows(source,"""SELECT platform,account_id,item_id,"desc" title,create_time,fetched_at,
+        rows=catalog.rows(source,f"""SELECT platform,account_id,item_id,"desc" title,create_time,fetched_at,{_work_status(source)},
              play_count plays,like_count likes,comment_count comments,collect_count favorites,share_count shares
-             FROM accountwork WHERE create_time>=? AND create_time<? ORDER BY create_time DESC,id DESC""",
+             FROM accountwork WHERE create_time>0 AND create_time>=? AND create_time<? ORDER BY create_time DESC,id DESC""",
              (start.timestamp(),end.timestamp()))
     except sqlite3.OperationalError as exc:
         if "no such" not in str(exc):
@@ -62,6 +71,8 @@ def published(source,start,end,accounts):
         identity=(*key,str(w["item_id"]))
         if key not in accounts or identity in seen:
             continue
+        if not str(w["item_id"] or "").strip() or publication_state(w["create_time"],w["status"],w["fetched_at"])!="published":
+            continue
         seen.add(identity)
         w["key"]=key
         for field,_ in FIELDS:
@@ -71,28 +82,159 @@ def published(source,start,end,accounts):
     return out
 
 
-def feedback(source,key,rows,start,end):
-    if not rows:
-        return "暂无可核实的当期作品评论。"
-    totals={}
-    # Comments carry no account key. Exclude shared IDs and watchlist rows.
+def _inventory(source,accounts):
+    # Latest library values are independent of a historical reporting period.
+    # Keep the full identity when matching older works to new comments.
+    result={k:{} for k in accounts}
     try:
-        comments=catalog.rows(source,"""SELECT c.aweme_id,c.text FROM commentrecord c
-          WHERE c.platform=? AND c.watch_id=0 AND c.create_time>=? AND c.create_time<?
-          AND EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND CAST(w.account_id AS TEXT)=?)
-          AND NOT EXISTS(SELECT 1 FROM accountwork w WHERE w.platform=c.platform AND w.item_id=c.aweme_id AND CAST(w.account_id AS TEXT)<>?)
-          ORDER BY c.create_time DESC LIMIT 2000""",(key[0],start.timestamp(),end.timestamp(),key[1],key[1]))
+        works=catalog.rows(source,f"""SELECT platform,account_id,item_id,"desc" title,create_time,
+            fetched_at,{_work_status(source)},play_count,like_count,comment_count
+            FROM accountwork ORDER BY fetched_at DESC,id DESC""")
+    except sqlite3.OperationalError as exc:
+        if "no such" not in str(exc):
+            raise
+        return result
+    owners={}
+    for work in works:
+        key=work["platform"],str(work["account_id"])
+        item=str(work["item_id"] or "").strip()
+        if not item:
+            continue
+        owners.setdefault((key[0],item),set()).add(key[1])
+        if key in result and item not in result[key]:
+            work["state"]=publication_state(work["create_time"],work["status"],work["fetched_at"])
+            result[key][item]=work
+    for key,library in result.items():
+        for item,work in library.items():
+            work["unique"]=len(owners[key[0],item])==1
+    return result
+
+
+def _ks_supplement(store,libraries,works):
+    """Overlay newer, explicitly observed fields, never the unreturned metrics."""
+    if not store or not any(k[0]=="kuaishou" for k in libraries):
+        return
+    columns={"plays":"play_count","likes":"like_count","comments":"comment_count",
+             "shares":"share_count","favorites":"collect_count"}
+    published_rows={(w["key"],str(w["item_id"])):w for w in works}
+    with closing(store.connect()) as db:
+        for key,library in libraries.items():
+            if key[0]!="kuaishou" or not library:
+                continue
+            for item,metric,stamp,value in db.execute("""SELECT item_id,metric,max(observed_at),value
+                    FROM observation WHERE platform='kuaishou' AND account_id=? AND source='ks_creator_partial'
+                    AND value IS NOT NULL GROUP BY item_id,metric""",(key[1],)):
+                row=library.get(item)
+                if not row or metric not in columns or row["state"] not in ("published","undated"):
+                    continue
+                if row["fetched_at"]:
+                    try:
+                        fetched=datetime.fromisoformat(str(row["fetched_at"]))
+                        if not fetched.tzinfo:
+                            fetched=fetched.replace(tzinfo=timezone.utc)
+                        if datetime.fromisoformat(stamp)<=fetched:
+                            continue
+                    except (TypeError,ValueError):
+                        continue
+                row[columns[metric]]=value
+                if (key,item) in published_rows:
+                    published_rows[key,item][metric]=value
+
+
+def _library_notes(key,library,acc,excluded):
+    lines=[]
+    pending=sum(w["state"]=="scheduled" for w in library.values())
+    if pending:
+        lines.append(f"当前预约待发布 {pending} 条，单独列示，不计入作品数和各项指标。")
+    if key[0]!="kuaishou":
+        return lines
+    if excluded:
+        extra=[]
+        if excluded["pending"]:
+            extra.append(f"预约待发布 {excluded['pending']} 条")
+        if excluded["unverified"]:
+            extra.append(f"编号或作品数据待核实 {excluded['unverified']} 行")
+        if extra:
+            when=datetime.fromtimestamp(excluded["checked"],ZONE)
+            lines.append(f"快手创作者平台最近同步（{when:%m 月 %d 日 %H:%M}）另有"+"，".join(extra)+"，均未计入本次同步的作品指标。")
+    endpoint=acc.get("metrics",{}).get("plays",{})
+    if type(endpoint.get("end")) is int:
+        lines.append("截至期末的快手累计播放 "+num(endpoint["end"]," 次")+
+                     f"（快照覆盖 {endpoint.get('end_covered',0)}/{endpoint.get('total',0)} 条）。")
+    visible=[w for w in library.values() if w["state"] in ("published","undated")]
+    if not visible:
+        return lines
+    parts=[]
+    for field,name in (("play_count","播放"),("like_count","点赞"),("comment_count","平台评论数")):
+        values=[w[field] for w in visible if type(w[field]) is int and w[field]>0]
+        if values:
+            parts.append(name+" "+num(sum(values)))
+    line=f"快手本地作品库共 {len(visible)} 条"
+    if parts:
+        line+="，"+"，".join(parts)
+    lines.append(line+"。按各作品最近一次采集的累计值展示，仅汇总有记录的数值，不计作本期增量。")
+    undated=[w for w in visible if w["state"]=="undated"]
+    if undated:
+        plays=[w["play_count"] for w in undated if type(w["play_count"]) is int and w["play_count"]>0]
+        note="，已记录播放 "+num(sum(plays)," 次") if plays else ""
+        lines.append(f"其中 {len(undated)} 条发布时间待核实"+note+"，仅列入作品库累计，不计入本期新发。")
+    return lines
+
+
+def feedback(source,key,rows,start,end,library,inbox=None):
+    # Use the comment's own timestamp, including feedback on older works.
+    current={str(w["item_id"]) for w in rows}
+    totals={}
+    seen=set()
+    replies=older=notices=0
+    path=getattr(inbox,"path",None)
+    try:
+        with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+            db.row_factory=sqlite3.Row
+            cols={r[1] for r in db.execute("PRAGMA table_info(commentrecord)")}
+            deleted=set()
+            if path and Path(path).is_file() and {"comment_id","reply_to","id","user_nickname"}<=cols:
+                db.execute("ATTACH DATABASE ? AS mh",(Path(path).resolve().as_uri()+"?mode=ro",))
+                sql=_comment_rows(db)
+                if db.execute("SELECT 1 FROM mh.sqlite_master WHERE name='comment_deleted'").fetchone():
+                    deleted={(str(r[0]),str(r[1])) for r in db.execute(
+                        "SELECT item_id,comment_id FROM mh.comment_deleted WHERE platform=? AND account_id=?",key)}
+            else:
+                ident="comment_id" if "comment_id" in cols else "rowid"
+                reply="reply_to" if "reply_to" in cols else "NULL"
+                sql=f"""SELECT platform,aweme_id,{ident} comment_id,create_time,text,{reply} reply_to,
+                        NULL owner,NULL event_id FROM commentrecord WHERE watch_id=0"""
+            for c in db.execute("SELECT * FROM ("+sql+") WHERE platform=? AND create_time>=? AND create_time<? ORDER BY create_time DESC",
+                                (key[0],start.timestamp(),end.timestamp())):
+                item=str(c["aweme_id"])
+                work=library.get(item)
+                if not work or not work["unique"] or work["state"] in ("scheduled","cancelled"):
+                    continue
+                if c["owner"] is not None and str(c["owner"])!=key[1]:
+                    continue
+                identity=item,str(c["comment_id"] or "").strip()
+                if not identity[1] or identity in deleted or identity in seen:
+                    continue
+                seen.add(identity)
+                replies+=str(c["reply_to"] or "") not in ("","0")
+                older+=item not in current and work["state"]=="published" and work["create_time"]<start.timestamp()
+                notices+=c["event_id"] is not None
+                for topic,pattern,action in TOPICS:
+                    if re.search(pattern,c["text"] or ""):
+                        totals.setdefault(topic,(plain(work["title"],18) or "未命名作品",action))
     except sqlite3.OperationalError:
         return "评论明细待补采。"
-    works={str(w["item_id"]):plain(w["title"],18) for w in rows}
-    for comment in comments:
-        title=works.get(str(comment["aweme_id"]))
-        if not title:
-            continue
-        for topic,pattern,action in TOPICS:
-            if re.search(pattern,comment["text"] or ""):
-                totals.setdefault(topic,(title,action))
-    return "。".join(f"《{title}》有用户关注{topic}，{action}" for topic,(title,action) in list(totals.items())[:5])+"。" if totals else "当期评论样本不足，暂不归纳用户诉求。"
+    if not seen:
+        if key[0]=="kuaishou" and library:
+            return "快手作品的评论数来自平台计数，本期暂无可核实的本地评论正文。"
+        return "本期暂无可核实的本地评论明细。"
+    result=f"本期本地已核实 {len(seen)} 条评论，含楼中楼 {replies} 条，往期作品收到 {older} 条"
+    if notices:
+        result+=f"，其中本地互动通知补充 {notices} 条"
+    result+="。"
+    for topic,(title,action) in list(totals.items())[:5]:
+        result+=f"《{title}》有用户关注{topic}，{action}。"
+    return result
 
 
 def advice(w):
@@ -158,6 +300,8 @@ def generate(report,wb):
     start,end,last,kind=period(report)
     accounts=scope(report)
     works=published(wb.source,start,end,accounts)
+    libraries=_inventory(wb.source,accounts)
+    _ks_supplement(getattr(wb,"store",None),libraries,works)
     title="多账号" if len(accounts)>1 else "账号"
     def label(key):
         return plain(accounts[key].get("account_name") or "账号 "+key[1])+NAMES.get(key[0],key[0])+"账号"
@@ -198,6 +342,7 @@ def generate(report,wb):
             if "plays" in home:
                 conclusion+="，按相加口径参考 "+num(home["plays"]+total," 次")+"（时间范围不同且可能重叠，不能作为去重总播放）"
         lines+=["### 汇报结论",conclusion+"。","### 账号表现"]
+        lines.extend(_library_notes(key,libraries[key],acc,report.get("ks_exclusions",{}).get(key[1])))
         if key[0]=="xhs":
             lines.append(reading_note(readings))
         if note:
@@ -225,7 +370,7 @@ def generate(report,wb):
             lines.append("作品快照区间变化  "+"，".join(changes)+"。")
         if rows:
             lines+=["### 作品表现","以下为截至采集时的累计值，可能包含周期结束后的增长。账号首页数据与单条作品口径不同。"]
-        if key[0]=="douyin" and rows:
+        if key[0] in ("douyin","kuaishou") and rows:
             totals=[]
             for field,name in FIELDS:
                 known=[w[field] for w in rows if type(w.get(field)) is int]
@@ -252,6 +397,6 @@ def generate(report,wb):
             lines+=["#### 《"+heading+"》"+(" · 共创" if w.get("co_created") else ""),"，".join(parts)+"。"+advice(w)]
         if len(rows)>30:
             lines.append(f"本节展示最近 30 条，另有 {len(rows)-30} 条可在作品明细查看。")
-        lines+=["### 评论反馈",feedback(wb.source,key,rows,start,end)]
+        lines+=["### 评论反馈",feedback(wb.source,key,rows,start,end,libraries[key],getattr(wb,"comment_inbox",None))]
     lines.append("数据说明  未核实项不按零计算。补采只能更新当前可见数据，不能倒推历史首页数据。")
     return "\n\n".join(lines)

@@ -905,6 +905,28 @@ KS_COVERAGE_EDITS = {
                 if res.get("ks_omitted_rows"):
                     label = f"部分快手作品已同步 · 读取 {res['fetched']} 条，另有 {res['ks_omitted_rows']} 行未写入"
             progress_hub.upsert('''),
+        # Keep the reversible 788 replacements above intact. A sparse
+        # response can refresh one metric without re-dating unrelated ones.
+        ('''        added = 0
+        with get_session() as s:
+            for w in items:''',
+         '''        added = 0
+        ks_partial_samples = []
+        with get_session() as s:
+            for w in items:'''),
+        ('''                    if not preserve_sample:
+                        existing.fetched_at = now''',
+         '''                    if not preserve_sample:
+                        existing.fetched_at = now
+                    elif platform == "kuaishou":
+                        ks_partial_samples.append(w)'''),
+        ('''            work_stages["source_db_committed_ms"] = epoch_ms()
+        if platform == "xhs" and xhs_metric_observations:''',
+         '''            work_stages["source_db_committed_ms"] = epoch_ms()
+        if ks_partial_samples:
+            from mediahub.xhs_stats_patch import save_ks_partial
+            work_stages["ks_metric_rows"] = save_ks_partial(account_id, now, ks_partial_samples)
+        if platform == "xhs" and xhs_metric_observations:'''),
     ),
 }
 
@@ -1472,6 +1494,34 @@ async def read_xhs_own_works(public_fetch,creator_fetch,browser,identity,*,creat
     else:
         diagnostics["reason"]="creator_not_authorized"
     return public,err,False
+
+
+def save_ks_partial(account_id, when, works, destination=None):
+    """Only write fields the creator actually returned, after source commit."""
+    from datetime import timezone
+    from .metrics import Store
+    from .upstream import DEFAULT_STORE, FIELD_MAP
+    if when.tzinfo is None:
+        when=when.replace(tzinfo=timezone.utc)
+    saved=0
+    try:
+        store=Store(destination or DEFAULT_STORE)
+        batch=[]
+        for work in works:
+            fields={key:work[col] for col,key in FIELD_MAP.items()
+                    if type(work.get(col)) is int and 0<=work[col]<2**63}
+            if fields:
+                batch.append(("kuaishou",str(account_id),work["item_id"],when,fields,"ks_creator_partial"))
+            if len(batch)>=200:
+                store.observe_batch(batch)
+                saved+=len(batch)
+                batch.clear()
+        if batch:
+            store.observe_batch(batch)
+            saved+=len(batch)
+    except Exception as exc:
+        log.warning("KS partial metric observation save failed: %s",type(exc).__name__)
+    return saved
 
 
 def save_xhs_observations(account_id, observations, destination=None):
