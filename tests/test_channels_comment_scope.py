@@ -4,6 +4,51 @@ from mediahub.channels_comment_patch import CommentCapture
 URL="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list"
 
 class ChannelsCommentScopeTest(unittest.TestCase):
+    def test_201_requires_success_and_independent_work_identity(self):
+        post=URL.replace("comment/list","post/post_list")
+        for code in ({},{"errCode":-1},{"errCode":0,"success":False},{"ret":False},
+                     {"errCode":0,"baseResponse":{"ret":1}},{"code":"unknown"}):
+            cap=CommentCapture("target")
+            cap.ingest(post,201,None,dict(code,data={"list":[{"objectId":"target"}]}))
+            cap.ingest(URL,201,'{"objectId":"target"}',dict(code,data={"list":[{"commentId":"1"}]}))
+            self.assertFalse(cap.indexed_target() or cap.verified or cap.rows,code)
+        cap=CommentCapture("target")
+        cap.ingest(post,201,None,{"errCode":0,"data":{"list":[{"objectId":"target"}]}})
+        self.assertTrue(cap.indexed_target())
+        self.assertFalse(cap.verified)
+        cap.ingest(URL,201,'{"objectId":"other"}',{"errCode":0,"data":{"list":[{"commentId":"1"}]}})
+        cap.ingest(URL,201,'{"objectId":"target"}',{"errCode":0,"data":{"errCode":-1,"list":[]}})
+        cap.ingest(URL,201,'{"objectId":"target"}',{"errCode":0,"data":{"list":[{"objectId":"other","commentId":"2"}]}})
+        self.assertFalse(cap.verified or cap.rows)
+        cap.ingest(URL,201,'{"exportId":"target"}',{"baseResponse":{"ret":0},"data":{"list":[]}})
+        self.assertEqual(cap.verified,1)
+        self.assertNotIn("target",str(cap.summary()))
+
+    def test_post_result_diagnostics_and_native_wait(self):
+        post=URL.replace("comment/list","post/post_list")
+        stats=post.replace("/post/","/statistic/")
+        for endpoint,status,payload,kind,busy in (
+                (post,200,{"errCode":0,"data":{"list":[]}},"empty",True),
+                (post,201,{"errCode":0,"data":{"totalCount":0}},"unknown_shape",True),
+                (post,201,None,"invalid",True),(post,204,None,"http_error",True),
+                (post,201,{"data":{"list":[]}},"unknown",True),
+                (post,201,{"errCode":1,"data":{}},"rejected",True),
+                (post,201,{"errCode":0,"data":{"totalCount":5}},"unknown_shape",False),
+                (stats,201,{"errCode":0,"data":{"list":[]}},"empty",False)):
+            cap=CommentCapture("secret")
+            cap.enter_route("https://channels.weixin.qq.com/platform/post/list")
+            req=type("Request",(),{"url":endpoint+"?private=secret"})()
+            cap.post_requested(req)
+            self.assertTrue(cap.post_busy())
+            result=cap.ingest(req.url,status,None,payload)
+            cap.response_read(req,result)
+            self.assertEqual(cap.post_busy(),busy)
+            self.assertEqual(cap.summary()["post_results"],{kind:1})
+            self.assertNotIn("secret",str(cap.summary()))
+            self.assertFalse(cap.verified or cap.rows)
+        cap.ingest(post.replace("post/post_list","auth/auth_data"),201,None,{"errCode":-1})
+        self.assertTrue(cap.post_busy())
+
     def test_export_only_index_matches_exact_stored_id_until_conflict(self):
         probe=CommentCapture("E")
         probe.index_posts(200,{"list":[{"exportId":"E"}]})
