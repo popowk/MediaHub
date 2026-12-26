@@ -147,6 +147,7 @@ ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','d
                               for label in ('评论管理','查看评论','查看全部评论','评论'))
 ENTRY_SELECTOR+=', [class*="comment-action" i], [class*="commentAction"], [class*="comment-icon" i], [class*="commentIcon"]'
 _INDEXED_COUNTERS=r', span:text-matches("^[0-9]{1,8}条评论$"), div:text-matches("^[0-9]{1,8}条评论$")'
+_INDEXED_COUNTERS+=', span[class*="comment" i], div[class*="comment" i], [data-action="view-comments"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
@@ -163,6 +164,30 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         return row;
     };
     const visibleRows=new Set(),linkedRows=new Set(),coveredRows=new Set(),titledRows=new Set();
+    const paired=new Set(),shadow=new Set();
+    let peerOverflow=0,duplicates=0,peers;
+    // Locators see open shadow trees. Document.querySelectorAll alone can
+    // count zero copies of a real work, or miss a duplicate in a sibling
+    // component. Apply the same uniqueness check when pinning the node.
+    const uniquePreview = row => {
+        if(!peers){
+            peers=[];
+            const roots=[row.ownerDocument];
+            let budget=16000;
+            for(const root of roots){
+                const elements=root.querySelectorAll('*');
+                budget-=elements.length;
+                if(budget<0){peerOverflow=1;return false;}
+                for(const n of elements)if(n.shadowRoot)roots.push(n.shadowRoot);
+                const candidates=root.querySelectorAll(rowSelector);
+                if(roots.length>80 || peers.length+candidates.length>400){peerOverflow=1;return false;}
+                peers.push(...candidates);
+            }
+            peers=peers.filter(p=>p.getClientRects().length && isTargetRow(p));
+        }
+        if(peers.length>1)duplicates=1;
+        return !peerOverflow && peers.length===1 && peers[0]===row;
+    };
     const isTargetRow = row => {
         if(!previews.length || !row.matches(rowSelector) ||
                 [...row.querySelectorAll(rowSelector)].some(e=>!menuItem(e)))return false;
@@ -179,7 +204,10 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         const hasCover=cover=>urls.has(cover) || backgrounds.has('url("'+cover+'")');
         if(previews.some(([cover])=>hasCover(cover)))coveredRows.add(row);
         if(previews.some(([,title])=>texts.has(title)))titledRows.add(row);
-        return previews.some(([cover,title])=>texts.has(title) && hasCover(cover));
+        if(!previews.some(([cover,title])=>texts.has(title) && hasCover(cover)))return false;
+        paired.add(row);
+        if(row.getRootNode().host)shadow.add(row);
+        return true;
     };
     const keys = ['objectId','exportId','object_id','export_id','finderObjectId','finder_object_id','finderExportId','finder_export_id'];
     const attrs = ['data-finder-objectid','data-finder-object_id','data-object-id','data-export-id','data-objectid','data-exportid','data-object_id','data-export_id','data-finder-object-id','data-finderobjectid','data-finder-export-id','data-finder-exportid','data-finderexportid'];
@@ -242,7 +270,11 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                  !node.closest('[class*="title" i],[class*="desc" i],[class*="caption" i],a'));
             const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
                 node.getAttribute('data-e2e')==='comment';
-            const counter=/(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes) &&
+            const metric=indexed && (node.getAttribute('data-action')==='view-comments' ||
+                /(?:^|\s)(?:(?:post|feed|video|stat)[_-]+)?comment(?:s|[-_]?(?:number|total|metric))?(?:\s|$)/i.test(classes)) &&
+                !node.closest('[class*="title" i],[class*="desc" i],[class*="caption" i]') &&
+                !node.querySelector('[data-action],input,textarea,[aria-pressed],[aria-checked],[role=switch]');
+            const counter=(metric || /(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes)) &&
                 /^\d{1,8}$/.test(label);
             if(!knownLabel && !counter && !(knownClass && /^\d*$/.test(label)))continue;
             if(counter || (!node.matches('button,a,[role=button],li,[role=menuitem],[aria-label],[title]') && !knownClass)){
@@ -279,8 +311,16 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             if(evidence.scanRows && ids.size)linkedRows.add(scope);
             if(!ids.size && isTargetRow(scope)){
                 // A duplicate rendering must not choose a row by position.
-                const peers=[...scope.ownerDocument.querySelectorAll(rowSelector)];
-                if(peers.length>400 || peers.filter(p=>p.getClientRects().length && isTargetRow(p)).length!==1)break;
+                if(!uniquePreview(scope))break;
+                // A host with a conflicting identity, action or a second
+                // enclosing work is not an independent list component.
+                let safe=true;
+                for(let host=scope.getRootNode().host;host;host=host.getRootNode().host){
+                    if(host.closest(rowSelector) || host.closest('a,button,form,nav,[hidden],[aria-hidden=true],'+
+                        '[data-action],[role=button],[contenteditable=true]') ||
+                        [...objectIds(host)].some(v=>!accepted.has(v))){safe=false;break;}
+                }
+                if(!safe)break;
                 ids.add(target);
             }
             if(!ids.size && row)break;
@@ -295,7 +335,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
     }
     return {indexes:indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
         nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false,
-        visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size};
+        visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size,
+        paired:paired.size,shadow:shadow.size,duplicates,peerOverflow};
 }"""
 
 async def open_scoped_entry(page, target, click, probe=None):
@@ -325,7 +366,7 @@ async def open_scoped_entry(page, target, click, probe=None):
             controls+=found["controls"]
             unscoped+=found["unscoped"]
             conflicts+=found["conflicts"]
-            incomplete=incomplete or found["overflow"]
+            incomplete=incomplete or found["overflow"] or found.get("peerOverflow") or found.get("duplicates")
             for index in found["indexes"]:
                 matches.append((frame,loc.nth(index)))
                 if len(matches)>1:
@@ -392,7 +433,7 @@ async def _reveal_post_controls(page,probe,evidence,stats):
     """Hover once inside the unique indexed row. Never click the row itself."""
     rows=[]
     args={**evidence,"scanRows":True}
-    shape=dict(visible=0,linked=0,covers=0,titles=0)
+    shape=dict(visible=0,linked=0,covers=0,titles=0,paired=0,shadow=0,duplicates=0,peerOverflow=0)
     try:
         for frame in page.frames[:12]:
             if not await _trusted_frame(page,frame):
@@ -416,7 +457,7 @@ async def _reveal_post_controls(page,probe,evidence,stats):
                                       '[class*="title" i],[class*="desc" i],span,p,td,[title],[aria-label]')
                 for k,v in (await sources.evaluate_all(_PREVIEW_COUNTS,evidence["previews"])).items():
                     stats[k]=stats.get(k,0)+v
-        if len(rows)!=1 or len(page.frames)>12:
+        if len(rows)!=1 or len(page.frames)>12 or shape["peerOverflow"] or shape["duplicates"] or shape["paired"]>1:
             return False
         frame,row=rows[0]
         if not await _trusted_frame(page,frame):

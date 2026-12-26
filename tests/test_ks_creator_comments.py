@@ -79,8 +79,25 @@ class CreatorComments(unittest.TestCase):
         data["commentList"].append(dict(ROOT,photoId=123,content="conflict"))
         self.assertEqual(reader.parse_page(data,set(),IDS,1),([],"ks_comments_scope"))
 
+    def test_chooser_timestamp_is_bound_to_one_work_and_minute(self):
+        params=dict(caption="唯一作品标题",ids=["abc"],when="2024-01-0208:00")
+        row=dict(photoId="abc",caption="唯一作品 标题",publishTime=1704153641000)
+        def stamp(*rows):
+            body=dict(result=1,data=dict(photoList=list(rows)))
+            return reader._picker_stamp(body,params)
+        self.assertEqual(stamp(row),"2024-01-0208:00:41")
+        self.assertEqual(stamp(dict(row,photoId="other")),"")
+        self.assertEqual(stamp(dict(row,publishTime=1704153600)),"")
+        self.assertIs(stamp(row,row),False)
+        for case in (dict(row,publishTime=1704153660),dict(row,workId="other"),
+                     dict(row,photoPublishTime=1704153630),dict(row,caption="唯一作品")):
+            self.assertIs(stamp(case),False)
+        self.assertIsNone(stamp(dict(row,commentId=123,content="另一条评论")))
+        self.assertIsNone(reader._picker_stamp(dict(code=5,photos=[row]),params))
+        self.assertIsNone(reader._picker_stamp(dict(code=0,photos=[row],items=[row]),params))
+
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False):
+        async def run(held=False,chooser=False):
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
             page.wait_for_timeout=AsyncMock()
             page.route=AsyncMock()
@@ -99,10 +116,19 @@ class CreatorComments(unittest.TestCase):
                 emit("other",429 if held else 200)
             page.goto=AsyncMock(side_effect=navigate)
             row=Mock(evaluate=AsyncMock(return_value=True),click=AsyncMock(side_effect=lambda **kw:emit("123",200)))
-            button=Mock(click=AsyncMock())
+            async def choose(**kwargs):
+                if chooser:
+                    url="https://cp.kuaishou.com/rest/creator/comment/photo/list"
+                    request=SimpleNamespace(url=url,resource_type="xhr",method="GET")
+                    row=dict(photoId="123",caption="完整测试标题",publishTime=1704153641)
+                    data=dict(result=1,photoList=[row])
+                    page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=200,
+                        json=AsyncMock(return_value=data)))
+            button=Mock(click=AsyncMock(side_effect=choose))
             async def find(script,args):
                 self.assertEqual(script,reader._PICK)
-                self.assertEqual(args["when"],"2024-01-0208:00")
+                seconds=":41" if chooser and args["mode"]=="row" else ""
+                self.assertEqual(args["when"],"2024-01-0208:00"+seconds)
                 handle=Mock()
                 handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
                 return handle
@@ -120,6 +146,7 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual(reason,"")
         asyncio.run(run())
         asyncio.run(run(True))
+        asyncio.run(run(chooser=True))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):
