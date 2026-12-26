@@ -196,7 +196,8 @@ _INDEXED_COUNTERS+=', span[class*="comment" i], div[class*="comment" i], [data-a
 # numeric label and the same per-work identity checks as text controls.
 _INDEXED_COUNTERS+=(', :is(div,span,button,[role=button]):has(> :is(i,span,svg)[class*="comment" i]),'
                     ' :is(div,span,button,[role=button]):has(> svg > use),'
-                    ' [data-tooltip*="评论"],[data-original-title*="评论"],[data-title*="评论"]')
+                    ' [data-tooltip*="评论"],[data-original-title*="评论"],[data-title*="评论"],'
+                    ' i[class*="comment" i],svg[class*="comment" i],svg:has(> use[href*="comment" i])')
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
@@ -347,7 +348,31 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             }
             const counter=number && (iconMetric || metric ||
                 /(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes));
-            if(!knownLabel && !counter && !(knownClass && /^\d*$/.test(label)))continue;
+            // The number itself can be a static sibling of an interactive
+            // comment glyph. A static icon and number are not an action.
+            let iconOnly=false;
+            const group=node.parentElement;
+            if(evidence.indexedRoute && !label && enclosing(node) && group?.matches('div,span') &&
+               node.matches('i,svg,span,div') && getComputedStyle(node).cursor==='pointer' &&
+               getComputedStyle(group).cursor!=='pointer' && /^\d{1,8}$/.test(group.innerText.trim()) &&
+               group.childElementCount<=2 && !group.closest('button,a,[role=button],[role=menuitem],'+
+                    '[class*="title" i],[class*="desc" i],[class*="caption" i],[data-action]') &&
+               !group.querySelector('a,button,input,form,select,textarea,[role=button],[role=switch],'+
+                    '[aria-pressed],[aria-checked],[data-action],[data-route],[data-url],[contenteditable]')){
+                const hints=[node.title,node.getAttribute('aria-label'),node.dataset.tooltip,node.dataset.originalTitle,
+                    node.dataset.title,group.title,group.getAttribute('aria-label')].filter(v=>typeof v==='string' && v.trim());
+                const ref=node.querySelector(':scope > use')?.getAttribute('href')||'';
+                const commentIcon=/(?:^|\s)(?:[\w-]+[-_])?icon[-_]?comments?(?:\s|$)/i;
+                const marked=commentIcon.test(classes) || (/^#[\w-]+$/.test(ref) && commentIcon.test(ref.slice(1)));
+                const count=[...group.children].filter(e=>e!==node);
+                iconOnly=(marked || hints.some(v=>/^(?:查看评论|评论管理|查看全部评论)$/.test(v.trim()))) &&
+                    hints.every(v=>/^(?:评论|查看评论|评论管理|查看全部评论)$/.test(v.trim())) &&
+                    !unsafe.test(ref) && !node.querySelector('[title],[aria-label],[data-tooltip]') &&
+                    count.every(e=>e.matches('span,div,small,b') && e.innerText.trim()===group.innerText.trim() &&
+                        e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
+                        !e.matches('[hidden],[aria-hidden=true]') && !e.querySelector('i,svg,img'));
+            }
+            if(!knownLabel && !counter && !iconOnly && !(knownClass && /^\d*$/.test(label)))continue;
             if(counter && node.querySelector('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]'))continue;
             if(counter || (!node.matches('button,a,[role=button],li,[role=menuitem],[aria-label],[title]') && !knownClass)){
                 const ownButton=iconMetric && node.matches('button,[role=button]');
@@ -505,7 +530,8 @@ _PREVIEW_COUNTS=r"""(nodes,previews)=>{
 
 # Diagnostic totals only. Do not collect titles, identifiers or attribute values.
 _ROW_CONTROL_COUNTS=r"""row=>{
-    const counts={numbers:0,pointers:0,glyphs:0,hints:0,hiddenHints:0,more:0,innerRoots:0};
+    const counts={numbers:0,pointers:0,glyphs:0,hints:0,hiddenHints:0,more:0,innerRoots:0,
+                  hintActions:0,hintLabels:0,hintNumbers:0,hintLinks:0};
     for(const n of [...row.querySelectorAll('*')].slice(0,240)){
         if(n.shadowRoot)counts.innerRoots++;
         const text=(n.innerText||'').trim();
@@ -516,7 +542,13 @@ _ROW_CONTROL_COUNTS=r"""row=>{
             if(hint)counts.hiddenHints++;
             continue;
         }
-        if(hint)counts.hints++;
+        if(hint){
+            counts.hints++;
+            if(n.matches('button,[role=button]') || getComputedStyle(n).cursor==='pointer')counts.hintActions++;
+            if(n.matches('[title],[aria-label],[data-tooltip],[data-title],[data-original-title]'))counts.hintLabels++;
+            if(/^\d{1,8}$/.test(text))counts.hintNumbers++;
+            if(n.closest('a'))counts.hintLinks++;
+        }
         if(n.matches('i,svg,[class*="icon" i]'))counts.glyphs++;
         if(/^更多(?:操作)?$/.test(text))counts.more++;
         if(/^\d{1,8}$/.test(text)){

@@ -1572,6 +1572,11 @@ async def creator_report_smoke():
                 await page.set_content(selected+contents+'<footer>共 3 条评论</footer>')
                 feedback=await page.evaluate(_VISIBLE_COMMENTS,partial)
                 assert (feedback["matched"],feedback["issue"])==(confirmed,issue),feedback
+            missing=dict(partial,items=[dict(id="r0",body="未显示的内容",name="作者丙",minute="2025-01-04 08:09"),
+                                        *proof["items"]])
+            await page.set_content(selected+rows)
+            result=await page.evaluate(_VISIBLE_COMMENTS,missing)
+            assert (result["matched"],result["positions"],result["issue"])==(2,[1,2],"body"),result
             twin=dict(proof,measure=True,items=[dict(row,body="同一条内容") for row in proof["items"]])
             both=rows.replace("第一条内容","同一条内容").replace("第二条内容","同一条内容")
             # Equal text in two separate rows is common. A timestamp shared

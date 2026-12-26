@@ -229,6 +229,15 @@ class CreatorComments(unittest.TestCase):
                            dict(rows=[first,first]),dict(rows=[first,dict(second,photoId=number+1)]),
                            dict(rows=[first,dict(second,replyList=[{}])]),dict(reserved={str(number)})):
                 self.assertEqual(await confirm(**{**short,**change}),[],change)
+            third=dict(first,commentId="c",content="第三行")
+            visible={"matched":2,"issue":"body","positions":[1,2],"repeated":0}
+            async def subset(**edits):
+                return await confirm(listed=True,expected=3,rows=[first,second,third],seen={**visible,**edits})
+            self.assertEqual([r["comment_id"] for r in await subset()],["b","c"])
+            for extra in (dict(positions=[1,1]),dict(positions=[2,1]),dict(positions=[1,3]),
+                          dict(positions=[True,2]),dict(positions=[1],matched=1),dict(repeated=1),
+                          dict(issue="reuse"),dict(issue="metadata"),dict(issue="ambiguous")):
+                self.assertEqual(await subset(**extra),[],extra)
             page.url="https://cp.kuaishou.com/article/manage"
             self.assertEqual(await confirm(),[])
         asyncio.run(run())
