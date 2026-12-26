@@ -310,6 +310,15 @@ def main(root):
     for mode in ("api","hybrid"):
         result,opened,replies=asyncio.run(exercise(mode,"",[complete],reply_error="empty_body"))
         assert result==(verified,"api",False,"") and not opened and not replies
+        nested=dict(child)
+        del nested["aweme_id"]
+        result,opened,replies=asyncio.run(exercise(mode,"",[dict(complete,reply_comment=[nested])],reply_error="empty_body"))
+        assert result==(verified,"api",False,"") and not opened and not replies
+        for owner,variant in (({"cid":"one","reply_comment_total":1},nested),
+                              (complete,dict(nested,reply_id="other")),
+                              (complete,dict(nested,root_comment_id="other"))):
+            result,opened,replies=asyncio.run(exercise(mode,"",[dict(owner,reply_comment=[variant])],reply_error="empty_body"))
+            assert result[0]==verified[:1] and result[2] and not opened and replies==["one"]
         for key in ("reply_comments","reply_comment_list"):
             alternate=dict(roots[0],**{key:[child]})
             result,opened,replies=asyncio.run(exercise(mode,"",[alternate],reply_error="empty_body"))

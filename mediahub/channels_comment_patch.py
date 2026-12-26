@@ -128,13 +128,25 @@ def post_identity(row):
     return work,{(cover,title) for cover in covers for title in titles}
 
 
-ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
+ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [role="menuitem"]:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
     const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]';
+    // A menu is a list of operations, not a nested list of works. A
+    // genuine inner work (or any conflicting identity) still vetoes a click.
+    const actionList='ul[role=menu],ol[role=menu],ul.action-menu,ul.operation-list,ul.weui-desktop-dropdown__list';
+    const menuItem=e=>e.matches('li,[role=listitem]') && e.parentElement?.matches(actionList) &&
+        !e.matches('.post-item,.post-list-item,.video-item,.post-card,.feed-item,[data-row-key],[data-rowkey]') &&
+        !e.querySelector('img,video');
+    const enclosing=e=>{
+        let row=e?.closest(rowSelector);
+        if(row && menuItem(row))row=row.parentElement.closest(rowSelector);
+        return row;
+    };
     const isTargetRow = row => {
-        if(!previews.length || !row.matches(rowSelector) || row.querySelector(rowSelector))return false;
+        if(!previews.length || !row.matches(rowSelector) ||
+                [...row.querySelectorAll(rowSelector)].some(e=>!menuItem(e)))return false;
         const images=row.querySelectorAll('img');
         const covers=row.querySelectorAll('[class*="cover"],[class*="thumb"],[style*="background"]');
         const labels=row.querySelectorAll('[title],[aria-label],td,span,p,[role=cell],[class*="title"],[class*="desc"]');
@@ -201,7 +213,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         let scope=node, scoped=false;
         // A row's action menu may itself be a list. Only cross a menu
         // boundary inside a single work row, never a list of works.
-        const workRow=node.closest('tr,[role=row],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]');
+        const workRow=enclosing(node);
         for(let depth=0;scope&&depth<10;depth++,scope=scope.parentElement){
             if(scope.matches('body,html,main,table,tbody,header,nav'))break;
             if(scope.matches('ul,ol') && (!workRow || !workRow.contains(scope) ||
@@ -212,9 +224,14 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             for(const child of descendants)for(const v of objectIds(child))ids.add(v);
             // Include the enclosing row even for a button with its own ID.
             // A nested link must not override conflicting row evidence.
-            const row=scope.closest(rowSelector);
-            if(row && (row!==scope || row.parentElement?.closest(rowSelector)))continue;
-            if(!ids.size && isTargetRow(scope))ids.add(target);
+            const row=enclosing(scope);
+            if(row && (row!==scope || enclosing(row.parentElement)))continue;
+            if(!ids.size && isTargetRow(scope)){
+                // A duplicate rendering must not choose a row by position.
+                const peers=[...scope.ownerDocument.querySelectorAll(rowSelector)];
+                if(peers.length>400 || peers.filter(p=>p.getClientRects().length && isTargetRow(p)).length!==1)break;
+                ids.add(target);
+            }
             if(!ids.size && row)break;
             if(ids.size){
                 scoped=true;
@@ -259,6 +276,10 @@ async def open_scoped_entry(page, target, click, probe=None):
                     return "ambiguous"
         except Exception:
             incomplete=True
+    if probe and probe.post_route:
+        phase="video" if probe.post_route.endswith("/list") else "article"
+        probe.entry_scans[phase]={"indexed":probe.route_target,"controls":controls,
+                                  "unscoped":unscoped,"conflicts":conflicts,"matches":len(matches)}
     if incomplete:
         return "scan_incomplete"
     if not matches:
@@ -457,6 +478,8 @@ class CommentCapture:
         self.started=time.monotonic()
         self.route_started=self.started
         self.post_route=""
+        self.entry_scans={}
+        self.route_target=False
         self.route_receipts=0
         self.post_requests=0
         self.other_list_api={}
@@ -497,6 +520,7 @@ class CommentCapture:
     def enter_route(self,route):
         self.route_started=time.monotonic()
         self.post_route=route if route in _NATIVE_POST_LISTS else ""
+        self.route_target=False
         self.route_indexed=False
         self.route_receipts=0
 
@@ -528,6 +552,10 @@ class CommentCapture:
         route=self._post_pending.pop(request,None)
         if route and route==self.post_route and outcome!="no_index":
             self.route_receipts+=1
+            # The account-wide alias map can outlive the video list when
+            # switching to articles. Only this route can stop its pager.
+            if outcome=="target_indexed":
+                self.route_target=True
 
     def post_busy(self):
         if not self.post_route:
@@ -668,6 +696,7 @@ class CommentCapture:
         if len(rows)>500:
             self._index_invalid=True
             return
+        target_here=False
         for row in rows:
             if not isinstance(row,dict):
                 continue
@@ -690,6 +719,7 @@ class CommentCapture:
                 # proves list progress, never a match to the requested work.
                 if self.post_route and (owner or (not object_ids and work in export_ids)):
                     self.route_indexed=True
+                target_here |= owner==self.object_id and identifier==owner
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
                 if identifier==self.object_id and self._entry_owners[identifier]!=self.object_id:
@@ -705,6 +735,8 @@ class CommentCapture:
                     self._target_keys.add(key)
                 if self._post_keys.setdefault(key,work)!=work:
                     self._post_keys[key]=None
+        if target_here and self.indexed_target():
+            return "target_indexed"
 
     @staticmethod
     def matches(url):
@@ -846,7 +878,7 @@ class CommentCapture:
                 "content_lists":self.content_lists,"auth_results":dict(self.auth_results),
                 "response_status":dict(self.response_status),"post_results":dict(self.post_results),
                 "menu_elements":self.menu_elements,"page_advances":self.page_advances,
-                "pager_results":dict(self.pager_results),
+                "pager_results":dict(self.pager_results),"entry_scans":dict(self.entry_scans),
                 "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
@@ -1149,7 +1181,7 @@ async def step_work_pager(page,route,probe,pending,origin=None):
                 or probe.verified or probe.overflow or probe.hard_error or probe._index_invalid
                 or probe.post_route!=route or probe.entry_status not in ("missing","no_control","unscoped","identity_mismatch")):
             return False
-        if probe.indexed_target():
+        if probe.route_target:
             return False
         if origin is None:
             return ((not probe.route_receipts and not probe.post_responses)
@@ -1160,7 +1192,7 @@ async def step_work_pager(page,route,probe,pending,origin=None):
             return origin[1]==1
         return origin[5] and probe.route_indexed
     if not permitted():
-        _bump(probe.pager_results,"target_found" if probe.indexed_target() else
+        _bump(probe.pager_results,"target_found" if probe.route_target else
               "pending" if pending or probe._post_pending else "no_progress" if origin else "not_eligible")
         return None
     direction="prev" if origin is not None and origin[3] else "next"

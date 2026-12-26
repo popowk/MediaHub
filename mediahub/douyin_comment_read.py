@@ -103,7 +103,17 @@ class OwnWorkPages:
                 unique[cid]=None if cid in unique else child
             accepted=[]
             for cid,child in unique.items():
-                if not child or cid in seen or not _usable_preview(child,aweme_id):
+                if not child or cid in seen:
+                    continue
+                # Some nested previews omit the redundant work ID. Only
+                # inherit it from an explicitly scoped native parent when
+                # the child independently names this exact parent.
+                if ("aweme_id" not in child and "item_id" not in child and
+                        str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
+                        str(child.get("reply_id",""))==parent and all(
+                            str(child[k])==parent for k in ("root_comment_id","parent_comment_id") if k in child)):
+                    child=dict(child,aweme_id=aweme_id)
+                if not _usable_preview(child,aweme_id):
                     continue
                 try:
                     _rows({"status_code":0,"comments":[child]},aweme_id,parent)
@@ -123,6 +133,14 @@ class OwnWorkPages:
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
         page=await super().fetch_replies_page(aweme_id,comment_id,cursor,count)
         if self.last_error:
+            # Counts only: distinguish an unsupported preview from a
+            # partially covered thread without logging comments or IDs.
+            if self.last_error=="empty_body":
+                import logging
+                logging.getLogger(__name__).info(
+                    "Douyin reply page empty expected=%d previews=%d first_page=%s",
+                    self._expected.get(str(comment_id),0),sum(
+                        str(c.get("reply_id"))==str(comment_id) for c in self._confirmed.values()),not cursor)
             raise _PageRejected(self.last_error)
         rows=_rows(page,aweme_id,comment_id)
         for row in rows:

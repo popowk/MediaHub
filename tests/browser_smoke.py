@@ -1282,6 +1282,29 @@ async def creator_report_smoke():
                 evidence=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 calendar,rolling=overview_panel(evidence,"2026-12-14","2026-12-20","上周")
                 assert not calendar and rolling==({"plays":1980,"visits":126} if expect else {}),evidence
+            # Same structural counters as the 790 diagnostic. Never combine
+            # one chart's date with another panel's statistics.
+            cards=[["播放量","播放量较前7日"],["主页访问量","新增粉丝","净增粉丝"],
+                   ["作品点赞","作品分享"],["作品评论","作品收藏"]]
+            def cells(labels):
+                return "".join(f"<div><span>{label}</span><b>12</b></div>" for label in labels)
+            grouped='<section><h2>账号数据概览</h2>'+''.join(
+                '<article><span>过去7天</span>'+cells(labels)+'</article>' for labels in cards)+'</section>'
+            nested=('<section><h2 id="acct">账号数据概览</h2>'
+                    '<header><div><span><em>过去7天</em></span></div></header>'
+                    '<section aria-labelledby="acct">'+''.join(map(cells,cards))+'</section></section>')
+            for html,nodes in ((grouped,4),(nested,1)):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert (len(probe["labels"]),probe["markers"],probe["periods"],probe["distinctNodes"])==(9,4,1,nodes),probe
+                cal,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+                assert not cal and rolling.get("plays")==rolling.get("visits")==12 and probe["grouped"],probe
+            for html in (nested.replace('账号数据概览','同行对比'),grouped.replace('过去7天','近30天',1),
+                         grouped.replace('<span>过去7天</span>','',1),nested+nested,
+                         nested.replace('<header>','<header><div>趋势图</div>')):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
@@ -1293,12 +1316,26 @@ async def creator_report_smoke():
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
             from mediahub.ks_creator_comments import _ENTRY
             control='<div data-photo-id="123"><button>查看评论</button></div>'
+            sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
+                     '<td><a href="#">查看评论</a></td></tr></table>')
             for html,expected in ((control,True),(control+control,False),
+                                  (sibling,True),(sibling.replace("=abc","=other"),False),
+                                  (sibling.replace("<tr>",'<tr data-photo-id="wrong">'),False),
+                                  (sibling.replace('href="#"','href="javascript:void(0)"'),False),
+                                  (sibling.replace("查看评论","删除评论"),False),
+                                  ('<tr></tr><div data-photo-id="123"><a href="#">查看评论</a></div>',True),
+                                  ('<div data-photo-id="123"><span class="comment-count" style="cursor:pointer">2</span></div>',True),
+                                  ('<aside><span style="cursor:pointer">评论管理</span></aside>',True),
                                   (control.replace('123','456'),False),
                                   ('<a href="https://www.kuaishou.com/comment?photoId=123">评论管理</a>',False),
                                   ('<a href="https://cp.kuaishou.com/article/comment">评论管理</a>',True)):
                 await page.set_content(html)
                 handle=await page.evaluate_handle(_ENTRY,["123","abc"])
+                assert (handle.as_element() is not None)==expected
+                await handle.dispose()
+            await page.set_content('<article><img src="https://example.invalid/cover"><p>作品标题</p><button>评论</button></article>')
+            for title,expected in (("作品标题",True),("不同标题",False)):
+                handle=await page.evaluate_handle(_ENTRY,dict(ids=["abc"],cover="https://example.invalid/cover",title=title))
                 assert (handle.as_element() is not None)==expected
                 await handle.dispose()
         finally:

@@ -1088,7 +1088,11 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             from .ks_creator_comments import read_manager_comments
             page.remove_listener("request",request_started)
             page.remove_listener("response",capture)
-            return await read_manager_comments(page,binding,aliases,target.get("comment_count"))
+            cover,title=target.get("cover_url",""),target.get("desc","")
+            if not cover or not title or sum((w.get("cover_url"),w.get("desc"))==(cover,title) for w in works)!=1:
+                cover=title=""
+            return await read_manager_comments(page,binding,aliases,target.get("comment_count"),
+                                               cover=cover,title=title)
         tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id,feed.publications)
         if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.

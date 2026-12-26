@@ -13,12 +13,15 @@ from urllib.parse import urlsplit
 from . import catalog
 from .local_report import ZONE, period, published, rolling_note, scope
 from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_labels,
-                               selected_home, traffic_cards)
+                               traffic_cards)
 
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=6
+_READER=7
+# Includes the native queue wait behind other creator reads. This is a
+# local socket deadline, not a longer page wait or extra platform attempt.
+_REPORT_READ_TIMEOUT=130
 
 # Read a bounded set of small, visible metric cards in the verified document.
 # No storage, network calls, page changes, titles or page contents in diagnostics.
@@ -107,6 +110,11 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         result.scoped=dates.length>0;
         result.markers=dates.length;
         result.periods=new Set(dates.map(([,m])=>m)).size;
+        const leafDates=dates.filter(([e,m])=>!dates.some(([v,n])=>m===n && e!==v && e.contains(v)));
+        result.distinctNodes=leafDates.length;
+        const marker=dates[0]?.[1]||'';
+        result.periodKind=result.periods>1?'mixed':rolling.test(marker)?'rolling':range.test(marker)?'range':
+            ['昨日','昨天','今日','本周','上周','近30天','过去30天'].includes(marker)?marker:'other';
         const groupSelector='[role=tablist],[role=radiogroup],[role=group]';
         const optionSelector='[role=tab],[role=radio],button,[aria-selected],[aria-checked],[aria-pressed],[data-state]';
         const on='[aria-selected=true],[aria-checked=true],[aria-pressed=true],[data-state=active],[data-state=checked]';
@@ -114,7 +122,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         const option=e=>e.closest(optionSelector)||e;
         const accountBox=p=>{
             const lines=p.innerText.split('\n').map(tidy);
-            if(lines.some(s=>/^(?:热门作品|作品排行|作品趋势|视频趋势|热门视频|单条作品数据)$/.test(s)))return false;
+            if(lines.some(s=>/热门作品|作品排行|热门视频|单条作品数据|趋势图|作品趋势|视频趋势|数据趋势|同类作品|同行对比|账号对比|行业均值/.test(s)))return false;
             return hits.some(([e,k])=>p.contains(e) && /^(?:主页访问|净增粉丝)/.test(k)) ||
                 lines.some(s=>heading.test(s) || (markOf(s) && !period.test(s) && !range.test(s)));
         };
@@ -160,6 +168,52 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 break;
             }
         }
+        // Some versions render the period in an outer header and every
+        // number in its own article. Others repeat the same period per
+        // group. Require one explicit account summary, never the full page.
+        if(!candidates.size && result.periods===1 && (rolling.test(marker)||range.test(marker))){
+            const panelSelector='section,article,[role=region],[role=tabpanel]';
+            const labelSelector='h1,h2,h3,h4,h5,h6,[role=heading]';
+            const uniqueTitle=p=>{
+                const names=[...p.querySelectorAll(labelSelector+',div,span,p,strong')].filter(e=>
+                    e.textContent.length<=30 && heading.test(tidy(e.textContent)) && visible(e));
+                const leaves=names.filter(e=>!names.some(n=>e!==n && e.contains(n)));
+                const explicit=tidy(p.getAttribute('aria-label')||'');
+                return leaves.length===1 || (!leaves.length && heading.test(explicit));
+            };
+            const checked=new Set();
+            for(const [date] of leafDates){
+                for(let p=date.parentElement,n=0;p && p!==root && n<12;p=p.parentElement,n++){
+                    if(checked.has(p))break;
+                    checked.add(p);
+                    if(p.innerText.length>6500 || p.querySelectorAll('*').length>1100)break;
+                    const fields=hits.filter(([e])=>p.contains(e));
+                    if(!fields.some(([,k])=>/^(作品|视频)?播放(量|次数)$/.test(k)) ||
+                       !fields.some(([,k])=>/^(主页访问|净增粉丝)/.test(k)))continue;
+                    const markers=leafDates.filter(([e])=>p.contains(e));
+                    if(!accountBox(p) || !uniqueTitle(p) || markers.some(([e])=>
+                        option(e).closest(off) || (option(e).matches(optionSelector) &&
+                        option(e).closest(groupSelector) && !option(e).matches(on))))continue;
+                    const boundary=e=>{
+                        const box=e.closest(panelSelector);
+                        return box && p.contains(box)?box:p;
+                    };
+                    const scopes=new Set(fields.map(([e])=>boundary(e)));
+                    // A marker inside one unrelated panel cannot date a
+                    // sibling. Either the header dates the whole group or
+                    // each metric panel carries exactly that same period.
+                    const shared=markers.some(([e])=>boundary(e)===p && !e.closest('figure,[role=img]'));
+                    if(!shared && [...scopes].some(area=>area===p || !markers.some(([e])=>boundary(e)===area)))continue;
+                    if([...scopes].some(area=>area!==p && (area.matches('[role=tabpanel]') ||
+                            [...area.querySelectorAll(labelSelector)].some(h=>{
+                                const title=tidy(h.innerText);
+                                return !names.has(title) && !heading.test(title) && markOf(title)!==marker;
+                            }))))continue;
+                    candidates.set(p,{period:marker,selected:false,grouped:true});
+                    break;
+                }
+            }
+        }
         result.candidates=candidates.size;
         if(candidates.size!==1)return result;
         const [[el,choice]]=[...candidates];
@@ -177,7 +231,10 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     for(const [el,label] of hits){
         if(!box.contains(el))continue;
         for(let p=el,n=0;p && box.contains(p) && n<6;p=p.parentElement,n++){
-            const txt=tidy(p.innerText||'');
+            let txt=tidy(p.innerText||'');
+            if(home && result.period && rolling.test(result.period)){
+                txt=txt.replace(result.period,'');
+            }
             if(txt.length>120)break;
             if(!txt || txt===label || !/\d/.test(txt.replace(label,'')))continue;
             if(hits.some(([other,k])=>other!==el && label!==k && !el.contains(other) &&
@@ -300,6 +357,10 @@ def _next_attempt(payload,result,previous,now):
     count=previous.get("timeouts",0)
     if type(count) is not int or count<0:
         count=0
+    if state=="interrupted" and signal=="bridge_timeout":
+        if count==0:
+            payload.update(signal=signal,timeouts=1,retry_at=now+600)
+        return
     if state=="interrupted" and signal=="detail_timeout":
         if count<2:
             payload.update(signal=signal,timeouts=count+1,retry_at=now+(300,900)[count])
@@ -504,10 +565,11 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         text=""
             if path==HOME:
                 logging.getLogger(__name__).info(
-                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d",
+                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d nodes=%d kind=%s grouped=%s",
                     account_id,len(evidence.get("labels",[])),evidence.get("markers",0),evidence.get("candidates",0),
                     len(evidence.get("cards",[])),bool(evidence.get("selected")),len(values["home"]),
-                    len(values.get("rolling",{}).get("fields",{})),evidence.get("periods",0))
+                    len(values.get("rolling",{}).get("fields",{})),evidence.get("periods",0),
+                    evidence.get("distinctNodes",0),evidence.get("periodKind","unknown"),bool(evidence.get("grouped")))
             return text,state or ("" if text else "no_panel")
 
         async def check_interruption(path,previous_url,stage,exc):
@@ -586,31 +648,6 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         expanded=True
             return "",("expanded_"+phase if expanded else phase)
 
-        async def selected_metrics(overview):
-            preset=_preset(first,last,datetime.now(ZONE).date())
-            if not preset or preset not in overview or _page_state(page.url,HOME,"") or not allowed():
-                return {}
-            active=page.get_by_role("tab",name=preset,exact=True)
-            if await active.count()!=1 or not await active.is_visible():
-                return {}
-            # Only the associated visible panel of a unique selected calendar
-            # tab is evidence. A rolling seven-day selector is never last week.
-            text=await active.evaluate("""e=>{
-                const list=e.closest('[role=tablist]'), root=e.getRootNode();
-                if(!list || list.querySelectorAll('[role=tab][aria-selected=true]').length!==1
-                        || e.getAttribute('aria-selected')!=='true')return '';
-                const id=e.getAttribute('aria-controls');
-                if(!id || !/^[A-Za-z0-9_:-]{1,100}$/.test(id) || root.querySelectorAll('[id="'+id+'"]').length!==1)return '';
-                const p=root.getElementById(id);
-                if(!p.matches('[role=tabpanel]') || !p.getClientRects().length || p.closest('[aria-hidden=true],form,dialog')
-                        || getComputedStyle(p).visibility!=='visible')return '';
-                return p.innerText.slice(0,60000);
-            }""")
-            if (not isinstance(text,str) or not allowed() or _page_state(page.url,HOME,text)
-                    or ("抖音号" in text and not matches(text,number))):
-                return {}
-            return selected_home(text)
-
         values={"home":{},"details":{}}
         def finish(state):
             with get_session() as db:
@@ -626,11 +663,11 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
 
         try:
             page.on("response",observe)
-            overview,state=await visible(HOME)
+            # A calendar tab rejected by the account probe must not be
+            # re-read through a weaker text-only selected-tab fallback.
+            _,state=await visible(HOME)
             if state:
                 return finish(state)
-            if not values["home"]:
-                values["home"]=await selected_metrics(overview)
             if values["home"]:
                 values.pop("rolling",None)
             for slot,item in enumerate(items):
@@ -653,9 +690,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed),len(conflicts))
+                        "bounce_pct" in data,"dou_plus" in data,len(observed),len(conflicts),
+                        any(str(k).lower().startswith("dou+") for k in observed))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
@@ -723,6 +761,8 @@ def snapshot(wb,key,start,last):
         if status in ("reading","waiting","batch") and time.time()-max(row[1],due or 0)>300:
             status="unavailable"
         note=STATES.get(status,STATES["unavailable"])
+        if payload.get("signal")=="bridge_timeout":
+            note="等待创作者中心返回数据超时，已保留上次核实的指标"
         if payload.get("signal")=="network_backoff":
             note="网络异常，等待恢复"
         if status in ("guarded","waiting","batch","interrupted") and type(due) is int:
@@ -794,9 +834,10 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5) and payload.get("state") in ("period","verified") and
+                             payload.get("reader") in (4,5,6) and (payload.get("state") in ("period","verified") or
+                             (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
-                             (payload.get("reader")==5 and isinstance(payload.get("details"),dict) and any(
+                             (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
                                  isinstance(v,dict) and "dou_plus" not in v for v in payload["details"].values()))))
             recent.add(account)
             if not (legacy or stranded or basic_only or incomplete or missing_summary):
@@ -879,7 +920,7 @@ def request_insights(wb,report,*,resume=None):
                             items=[]
                         # Keep the platform deadline but start an upgraded pass
                         # with the work that still lacks one of the four fields.
-                        if previous.get("reader") in (3,5) and previous.get("state") not in ("batch","guarded","waiting"):
+                        if previous.get("reader") in (3,5,6) and previous.get("state") not in ("batch","guarded","waiting"):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
                     items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]
@@ -888,11 +929,13 @@ def request_insights(wb,report,*,resume=None):
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
                                    (*args,int(time.time()),json.dumps({**previous,"reader":_READER,"state":"reading","summary_only":summary_only})))
+                    dispatched=time.monotonic()
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
-                                    {"start":args[1],"last":args[2],"items":items[:3],"revision":int(args[0].split("/")[1])},timeout=75,xhs_auto_token=token)
-                    except (OSError,ValueError):
-                        result={}
+                                    {"start":args[1],"last":args[2],"items":items[:3],"revision":int(args[0].split("/")[1])},timeout=_REPORT_READ_TIMEOUT,xhs_auto_token=token)
+                    except (OSError,ValueError) as exc:
+                        timed_out=isinstance(getattr(exc,"reason",exc),TimeoutError)
+                        result={"state":"interrupted","signal":"bridge_timeout"} if timed_out else {}
                     if not isinstance(result,dict):
                         result={}
                     state=result.get("state")
@@ -927,11 +970,11 @@ def request_insights(wb,report,*,resume=None):
                                    (finished,json.dumps(payload),*args))
                     wb.creator_report_version=str(time.time_ns())
                     getattr(wb,"logger",logging.getLogger(__name__)).info(
-                        "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d signal=%s retry_at=%s deferrals=%d rolling_fields=%d traffic=%s",
+                        "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d signal=%s retry_at=%s deferrals=%d rolling_fields=%d traffic=%s elapsed_ms=%d",
                         key[1],payload["state"],len(result.get("home",{})),len(incoming),len(items[:3]),
                         payload.get("signal","-"),payload.get("retry_at","-"),payload.get("deferrals",0),
                         len(result.get("rolling",{}).get("fields",{})),
-                        {k:sum(k in v for v in incoming.values()) for k in TRAFFIC})
+                        {k:sum(k in v for v in incoming.values()) for k in TRAFFIC},round((time.monotonic()-dispatched)*1000))
         finally:
             _LOCK.release()
     thread=threading.Thread(target=worker,name="creator-report",daemon=True)

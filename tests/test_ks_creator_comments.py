@@ -51,6 +51,8 @@ class CreatorComments(unittest.TestCase):
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False):
             page=Mock(url="https://cp.kuaishou.com/article/manage/video")
+            page.frames=[]
+            page.wait_for_timeout=AsyncMock()
             page.route=AsyncMock()
             page.unroute=AsyncMock()
             page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
@@ -66,12 +68,15 @@ class CreatorComments(unittest.TestCase):
                                                          dict(result=1,comments=[CHILD],hasMore=False)])
                     page.on.call_args.args[1](response)
                 page.on.call_args.args[1](response)
-            node=Mock(click=AsyncMock(side_effect=click))
+            node=Mock(click=AsyncMock(side_effect=click),is_visible=AsyncMock(return_value=True))
+            empty=dict(work=0,menu=0,expand=0,observed=0,conflicts=0)
+            page.evaluate=AsyncMock(side_effect=[empty,dict(empty,work=int(entry)),empty])
             handle=Mock()
             handle.as_element.return_value=node if entry else None
             page.evaluate_handle=AsyncMock(return_value=handle)
-            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7",final,final])):
+            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7","7","7",final,final])):
                 result=await reader.read_manager_comments(page,"7",IDS,2 if multi else 1)
+            page.wait_for_timeout.assert_any_await(550)
             if not entry:
                 node.click.assert_not_awaited()
             else:

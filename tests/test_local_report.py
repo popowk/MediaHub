@@ -479,6 +479,41 @@ class LocalReportTests(unittest.TestCase):
                 self.assertIn("评论 0",note)
                 self.assertIn("不计入本期合计",note)
 
+    def test_790_report_bridge_keeps_prior_data_and_resumes_once(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        from urllib.error import URLError
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            key=("douyin","2")
+            done="12345678901234567"
+            missing="22345678901234567"
+            prior={done:dict.fromkeys(ri.TRAFFIC,1),missing:dict.fromkeys(ri.QUALITY,1)}
+            with closing(wb.history.connect()) as db,db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.execute("INSERT INTO creator_reports VALUES ('2/0','2025-01-01','2025-01-07',?,?)",
+                    (now-900,ri.json.dumps(dict(reader=6,state="unavailable",home={},details=prior))))
+            with (patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]),
+                  patch.object(ri.time,"time",return_value=now) as clock,
+                  patch.object(ri,"published",return_value=[{"key":key,"item_id":i} for i in prior]),
+                  patch.object(ri.catalog,"call",side_effect=[URLError(TimeoutError()),TimeoutError()]) as call):
+                ri.resume_recent(wb).join(5)
+                self.assertGreater(call.call_args.kwargs["timeout"],80)
+                self.assertEqual(call.call_args.args[2]["items"],[missing])
+                clock.return_value+=599
+                self.assertIsNone(ri.resume_recent(wb))
+                clock.return_value+=1
+                ri.resume_recent(wb).join(5)
+                clock.return_value+=3600
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,2)
+                self.assertEqual(ri.snapshot(wb,key,datetime(2025,1,1),datetime(2025,1,7))[1],prior)
+
     def test_timeout_retry_budget_and_conflicts(self):
         from mediahub import report_insights as ri
         previous={}
