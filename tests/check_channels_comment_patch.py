@@ -687,6 +687,35 @@ async def check_entry():
             await page.set_content(f'<div data-objectid="A"><button {attr}><span title="查看评论">评论管理</span></button></div>')
             assert await open_scoped_entry(page,"A",click,indexed_probe())!="opened"
         assert len(clicked)==before+2
+        # An indexed card without a semantic row or a visible action.
+        # Never select by its list offset or the text of the title alone.
+        thumbnail="https://channels.weixin.qq.com/post-cover.jpg"
+        item=(f'<div class="mediaList"><div class="listItem" style="width:240px;height:100px" '
+              f'onmouseenter="this.lastElementChild.hidden=false"><img src="{thumbnail}">'
+              '<span>完整标题</span><span class="metrics" id="nested-count" style="cursor:pointer" hidden>5条评论</span></div></div>')
+        def preview_probe():
+            p=CommentCapture("A")
+            p.enter_route(side_route)
+            p.ingest(post_url,201,None,{"data":{"list":[{"objectId":"A","title":"完整标题","coverUrl":thumbnail}]}})
+            p.route_target=True
+            return p
+        await page.mouse.move(800,620)
+        await page.set_content(item)
+        probe=preview_probe()
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="nested-count"
+        count=len(clicked)
+        for markup in (item+item,item.replace("完整标题","其他标题"),item.replace(thumbnail,thumbnail+"2"),
+                       item.replace('class="metrics"','class="caption"'),
+                       item.replace('class="listItem"','class="listItem" data-id="B"')):
+            await page.mouse.move(800,620)
+            await page.set_content(markup)
+            assert await open_scoped_entry(page,"A",click,preview_probe())!="opened"
+        assert len(clicked)==count
+        await page.set_content(item.replace('class="mediaList"','class="plain"'))
+        probe=preview_probe()
+        assert await open_scoped_entry(page,"A",click,probe)!="opened"
+        assert probe.entry_scans["video"]["artSeen"]==1 and probe.entry_scans["video"]["titleSeen"]==1
+        assert len(clicked)==count
         await page.goto(side_route)
         for markup,status in (
                 ('<main><button>动态管理</button></main>',"no_link"),
