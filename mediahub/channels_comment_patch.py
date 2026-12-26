@@ -133,10 +133,20 @@ ENTRY_ROWS='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-it
 ENTRY_ROWS+=',.weui-desktop-table__body-row,.weui-desktop-card__item,.finder-post-card,.finder-feed-item,div[data-objectid],div[data-exportid],div[data-finder-object-id],div[data-finder-export-id]'
 ENTRY_ROWS+=', '+', '.join('div[class*="'+token+'"]' for token in
                          ('post-item_','postItem_','feed-item_','feedItem_','videoItem_','post-card_','postCard_','post-list-item_'))
+# Do not treat arbitrary divs as works. Some indexed lists use generic
+# rows rather than listitem roles. They still need a confirmed ID or a
+# unique title + cover from the very same official post-list response.
+_INDEXED_ROWS=(',[role=list] > div:not([role]),.weui-desktop-table__tbody > div,'
+               'div[class*="list" i] > div:is([class*="item" i],[class*="row" i],[class*="card" i]),'
+               'div[class*="table" i] > div[class*="row" i],'
+               'div[class*="post" i] > div[data-id],div[class*="feed" i] > div[data-id],'
+               'mp-table-row,mp-list-item,.weui-desktop-table__body > div[data-key],'
+               'div:is([class*="item" i],[class*="card" i]):has(> [class*="cover" i]):has(> [class*="info" i])')
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [role="menuitem"]:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
 ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','div')
                               for label in ('评论管理','查看评论','查看全部评论','评论'))
 ENTRY_SELECTOR+=', [class*="comment-action" i], [class*="commentAction"], [class*="comment-icon" i], [class*="commentIcon"]'
+_INDEXED_COUNTERS=r', span:text-matches("^[0-9]{1,8}条评论$"), div:text-matches("^[0-9]{1,8}条评论$")'
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
@@ -225,7 +235,11 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                 if(p.matches(rowSelector))break;
             }
             if(blocked)continue;
-            const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
+            const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v)) ||
+                (indexed && labels.some(v=>/^\d{1,8}条评论$/.test(v)) && !!enclosing(node) &&
+                 (node.matches('button,[role=button]') ||
+                  !!node.closest('[class*="comment" i],[class*="metric" i],[class*="stat" i]')) &&
+                 !node.closest('[class*="title" i],[class*="desc" i],[class*="caption" i],a'));
             const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
                 node.getAttribute('data-e2e')==='comment';
             const counter=/(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes) &&
@@ -295,6 +309,10 @@ async def open_scoped_entry(page, target, click, probe=None):
     evidence={"target":target,"rowSelector":ENTRY_ROWS,"previews":probe.previews() if probe else [],
               "indexed":bool(probe and probe.indexed_target()),
               "aliases":probe.entry_aliases() if probe else []}
+    selector=ENTRY_SELECTOR
+    if evidence["indexed"] and probe.route_target and probe.post_route:
+        evidence["rowSelector"]+=_INDEXED_ROWS
+        selector+=_INDEXED_COUNTERS
     matches=[]
     controls=unscoped=conflicts=0
     incomplete=len(page.frames)>12
@@ -302,7 +320,7 @@ async def open_scoped_entry(page, target, click, probe=None):
         if not await _trusted_frame(page,frame):
             continue
         try:
-            loc=frame.locator(ENTRY_SELECTOR)
+            loc=frame.locator(selector)
             found=await loc.evaluate_all(ENTRY_MATCH,evidence)
             controls+=found["controls"]
             unscoped+=found["unscoped"]
@@ -353,6 +371,23 @@ async def open_scoped_entry(page, target, click, probe=None):
     except Exception:
         return "click_failed"
 
+_PREVIEW_COUNTS=r"""(nodes,previews)=>{
+    const counts={artSeen:0,titleSeen:0,overLimit:0};
+    if(nodes.length>1800){counts.overLimit=1;return counts;}
+    for(const n of nodes){
+        if(!n.getClientRects().length || getComputedStyle(n).visibility!=='visible' ||
+            n.closest('nav,aside,form,dialog,[aria-hidden=true]'))continue;
+        const src=[n.src,n.currentSrc,n.poster,n.dataset.src,n.dataset.original,n.dataset.lazySrc,n.dataset.cover];
+        const art=getComputedStyle(n).backgroundImage;
+        if(previews.some(([u])=>src.includes(u) || art==='url("'+u+'")'))counts.artSeen++;
+        const text=[n.title,n.getAttribute('aria-label'),n.innerText].filter(v=>v && v.length<=640)
+            .map(v=>v.trim().replace(/\s+/g,' '));
+        if(previews.some(([,t])=>text.includes(t)))counts.titleSeen++;
+    }
+    return counts;
+}"""
+
+
 async def _reveal_post_controls(page,probe,evidence,stats):
     """Hover once inside the unique indexed row. Never click the row itself."""
     rows=[]
@@ -362,7 +397,7 @@ async def _reveal_post_controls(page,probe,evidence,stats):
         for frame in page.frames[:12]:
             if not await _trusted_frame(page,frame):
                 continue
-            loc=frame.locator(ENTRY_ROWS)
+            loc=frame.locator(evidence["rowSelector"])
             found=await loc.evaluate_all(ENTRY_MATCH,args)
             if found["overflow"]:
                 return False
@@ -370,6 +405,17 @@ async def _reveal_post_controls(page,probe,evidence,stats):
                 shape[key]+=found.get(key,0)
             rows.extend((frame,loc.nth(i)) for i in found["indexes"])
         stats.update(shape,rows=len(rows))
+        if not rows and evidence["previews"] and "artSeen" not in stats:
+            # Counts only, no URLs or captions. Distinguish a missing row
+            # selector from an absent preview on a virtualized page.
+            for frame in page.frames[:12]:
+                if not await _trusted_frame(page,frame):
+                    continue
+                sources=frame.locator('img,video[poster],[data-cover],[data-src],[data-original],[data-lazy-src],'
+                                      '[style*="background"],[class*="cover" i],[class*="thumb" i],'
+                                      '[class*="title" i],[class*="desc" i],span,p,td,[title],[aria-label]')
+                for k,v in (await sources.evaluate_all(_PREVIEW_COUNTS,evidence["previews"])).items():
+                    stats[k]=stats.get(k,0)+v
         if len(rows)!=1 or len(page.frames)>12:
             return False
         frame,row=rows[0]
