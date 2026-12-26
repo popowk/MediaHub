@@ -1343,6 +1343,28 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            # Two sibling displays of the same account summary can
+            # overlap. The six values must agree, never add the copies.
+            picker='<div><strong><span>近7天</span></strong><a>查看详情</a></div>'
+            mirrors=('<div>'+cluster(cards[0]+cards[1]+cards[2])+
+                     cluster(["播放量","净增粉丝"]+cards[2]+cards[3])+'</div>')
+            mirrors=mirrors.replace(marker,picker).replace("<div>较前7日 +3</div>","")
+            await page.set_content(mirrors)
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert (len(probe["labels"]),probe["markers"],probe["distinctNodes"],probe["summaryMask"])==(9,4,2,63),probe
+            assert (probe["compact"],probe["bound"],probe["layout"]["repeat"],len(probe["cards"]))==(10,10,4,6),probe
+            calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+            assert not calendar and rolling==dict.fromkeys(("plays","visits","likes","comments","shares","net_followers"),12),probe
+            for html in (mirrors.replace("播放量</div><b>12","播放量</div><b>120",1),
+                         mirrors.replace("近7天","近30天",1),mirrors.replace(picker,"",1),
+                         mirrors.replace("查看详情","同行对比",1),mirrors.replace("查看详情","作品详情",1),
+                         mirrors.replace("<section>",'<section aria-label="热门作品">',1),
+                         mirrors.replace("</section><section>","</section><hr><section>"),
+                         mirrors.replace("<strong>",'<strong aria-hidden="true">',1),
+                         mirrors.replace("近7天","昨日",1),mirrors+mirrors):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
