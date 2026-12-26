@@ -387,11 +387,12 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
-def _picker_stamp(payload,params):
+def _picker_stamp(payload,params,stats=None):
     """Recognise a CP video chooser response. It is never a comment page.
 
-    A previously confirmed publication minute can be refined for this
-    selection only, using the exact CP work ID, full caption and minute.
+    None means a different payload. False is a conflict, "" an unrelated
+    list. A nonempty stamp certifies the exact work ID and unique title in
+    this list. Keep minute precision unless CP actually supplies seconds.
     """
     if not isinstance(payload,dict):
         return None
@@ -408,6 +409,7 @@ def _picker_stamp(payload,params):
     if (_ids(payload,response=True)|_ids(data,response=True))-ids:
         return None
     matches=[]
+    ids_seen=titles_seen=0
     for row in lists[0]:
         if not isinstance(row,dict) or any(k in row for k in (
                 "commentId","comment_id","comment","commentContent","content","text","comments")):
@@ -418,17 +420,26 @@ def _picker_stamp(payload,params):
                 for k in ("caption","photoCaption","photo_caption","title") if isinstance(n.get(k),str) and n[k].strip()}
         if not refs or not titles:
             return None
+        same_title=params["caption"] in titles
+        titles_seen+=int(same_title)
         if not refs & ids:
+            if same_title and any(i.isdecimal()==j.isdecimal() for i in ids for j in refs):
+                return False
             continue
+        ids_seen+=1
         if refs-ids or titles!={params["caption"]}:
             return False
-        for keys in (("publishTime","publish_time","photoPublishTime","photo_publish_time","publishedAt","published_at"),
-                     ("createTime","photoCreateTime","photo_create_time","create_time","timestamp")):
+        for keys in (("publishTime","publish_time","photoPublishTime","photo_publish_time","publishedAt","published_at",
+                      "publishTimestamp","photoPublishTimestamp","publishTimeMs"),
+                     ("createTime","photoCreateTime","photo_create_time","create_time","timestamp","photoTimestamp")):
             values={_work_seconds(n[k]) for n in nodes for k in keys if k in n}
             if values:
                 break
         if not values:
-            return ""
+            # A picker row may contain the photo ID and caption but no
+            # timestamp. The visible card must still match the stored minute.
+            matches.append(params["when"])
+            continue
         if len(values)!=1 or None in values:
             return False
         stamp=values.pop()
@@ -437,15 +448,16 @@ def _picker_stamp(payload,params):
         label=datetime.fromtimestamp(stamp,timezone(timedelta(hours=8))).strftime("%Y-%m-%d%H:%M:%S")
         if not label.startswith(params["when"]):
             return False
-        matches.append(label)
-    if len(matches)>1:
+        matches.append(params["when"] if label.endswith(":00") else label)
+    if stats is not None:
+        stats.update(listId=ids_seen,listTitle=titles_seen)
+    if len(matches)>1 or titles_seen>1:
         return False
-    # Do not interpret padded :00 as proof of seconds.
-    return matches[0] if matches and not matches[0].endswith(":00") else ""
+    return matches[0] if matches else ""
 
 
 _MANAGE="https://cp.kuaishou.com/article/comment"
-_PICK=r"""({caption,when,ids,mode,counters=[]})=>{
+_PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
     const clean=s=>(s||'').replace(/[\s\u200b-\u200d\ufeff]/g,'');
     const blocked='a,[href],form,[role=link],[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true],input,textarea,[download],[target]';
     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
@@ -471,6 +483,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
         diag.dates++;
         if(!shown.startsWith(when))continue;
         diag.atTime++;
+        let counted=false;
         // Only the isolated timestamp may select a video. Captions and
         // thumbnails are public navigation, never a selection control.
         for(let row=stamp.parentElement,d=0;row && row!==document.body && d<9;row=row.parentElement,d++){
@@ -479,13 +492,13 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
                /预约发布|待发布|未通过|作品列表共|已取消/.test(raw))break;
             const before=raw.split(clean(stamp.innerText))[0].replace(/^(?:\d{1,2}:)?\d\d:\d\d/,'');
             if(before!==caption)continue;
-            diag.fullTitle++;
+            if(!counted){diag.fullTitle++;counted=true;}
             const refs=refsFor(row);
             if(refs.some(id=>!ids.includes(id)))return null;
             if(mode!=='active'){
-                if(when.length===15 && !refs.length){
-                    // Only minute precision is available for some works.
-                    // Require another independent signal on the same card.
+                if(when.length===15 && !refs.length && !listBound){
+                    // Without an exact picker ID + caption, still require
+                    // three independent counters on the same visible card.
                     if(counters.length!==3 || !counters[0])continue;
                     const seen=[], walk=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
                     for(let n;(n=walk.nextNode());){
@@ -515,6 +528,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
         }
     }
     if(mode==='diagnose')return diag;
+    if(listBound && mode==='row' && diag.atTime!==1)return null;
     return matches.size===1?[...matches][0]:null;
 }"""
 
@@ -552,7 +566,7 @@ async def _select_video(page,params,stats,check,chooser=None):
             except Exception:
                 # Optional metadata. Keep the normal verified card path.
                 continue
-            more=_picker_stamp(payload,params)
+            more=_picker_stamp(payload,params,stats)
             if more is None:
                 continue
             stats["videoList"]=1
@@ -560,8 +574,8 @@ async def _select_video(page,params,stats,check,chooser=None):
                 stats["picker"]="conflict"
                 return "ks_comments_scope"
             if more:
-                params=dict(params,when=more)
-                stats["exactTime"]=1
+                stats["exactTime"]=int(len(more)==18)
+                params=dict(params,when=more,listBound=True)
         node=await find("row")
         if node is None:
             continue

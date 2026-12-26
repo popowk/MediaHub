@@ -112,6 +112,49 @@ def _read_result(status,payload):
     return "ok" if status==200 and result=="unknown" else result
 
 
+def _native_page(body,payload):
+    """Confirm a native post page without retaining a URL or a request body."""
+    if not isinstance(body,str) or len(body)>256*1024 or _business_result(payload)!="ok":
+        return None
+    try:
+        request=json.loads(body)
+    except (ValueError,RecursionError):
+        return None
+    data=payload.get("data")
+    if not isinstance(request,dict) or not isinstance(data,dict):
+        return None
+    def number(source,*keys):
+        values={str(source[k]) for k in keys if k in source}
+        if len(values)==1:
+            raw=values.pop()
+            if re.fullmatch("[1-9][0-9]{0,6}",raw):
+                return int(raw)
+        return 0
+    page=number(request,"currentPage","current_page")
+    size=number(request,"pageSize","page_size")
+    total=number(data,"totalCount","total_count")
+    if not (page and 0<size<=500 and total and (page-1)*size<total):
+        return None
+    for fields,expected in ((("currentPage","current_page"),page),(("pageSize","page_size"),size)):
+        if any(k in data for k in fields) and number(data,*fields)!=expected:
+            return None
+    arrays=[data[k] for k in ("list","post_list","object_list","objectList","object","feeds","posts")
+            if isinstance(data.get(k),list) and data[k]]
+    if len(arrays)!=1 or len(arrays[0])!=min(size,total-(page-1)*size):
+        return None
+    owners=set()
+    for row in arrays[0]:
+        if not isinstance(row,dict):
+            return None
+        keys={scalar(row.get(k)) for k in ("objectId","object_id")}-{"","0"}
+        if not keys:
+            keys={scalar(row.get(k)) for k in ("exportId","export_id")}-{"","0"}
+        if len(keys)!=1 or keys & owners:
+            return None
+        owners.update(keys)
+    return page,(total+size-1)//size
+
+
 def post_identity(row):
     work=next((v for k in ("objectId","object_id","exportId","export_id","id") if (v:=scalar(row.get(k))) and v!="0"),"")
     desc=row.get("objectDesc") or row.get("object_desc") or row.get("desc")
@@ -654,6 +697,7 @@ class CommentCapture:
         self.entry_scans={}
         self.route_target=False
         self.route_receipts=0
+        self.route_page=None
         self.post_requests=0
         self.other_list_api={}
         self.content_lists=0
@@ -696,6 +740,7 @@ class CommentCapture:
         self.route_target=False
         self.route_indexed=False
         self.route_receipts=0
+        self.route_page=None
 
     def post_requested(self,request):
         if post_list(request.url):
@@ -725,6 +770,7 @@ class CommentCapture:
         route=self._post_pending.pop(request,None)
         if route and route==self.post_route and outcome!="no_index":
             self.route_receipts+=1
+            self.route_page=outcome if isinstance(outcome,tuple) else None
             # The account-wide alias map can outlive the video list when
             # switching to articles. Only this route can stop its pager.
             if outcome=="target_indexed":
@@ -933,7 +979,11 @@ class CommentCapture:
         code=str(status) if type(status) is int and 100<=status<=599 else "other"
         _bump(self.response_status,family+"_"+code)
         if family in ("post","statistics"):
-            return self.index_posts(status,payload,statistics=family=="statistics")
+            outcome=self.index_posts(status,payload,statistics=family=="statistics")
+            if (family=="post" and outcome is None and self.post_route and status in (200,201)
+                    and not self.hard_error and not self._index_invalid):
+                return _native_page(body,payload)
+            return outcome
         if is_auth:
             result=_auth_result(status,payload)
             _bump(self.auth_results,result)
@@ -1208,7 +1258,7 @@ async def advance_post_rows(page,route):
 
 # The native work reader recognizes these pager components and their "1 / 24"
 # indicators. Require an explicit direction and work-list scope for this read.
-_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
+_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nativePage})=>{
     if(!nodes.length || nodes.length>160)return {stop:'pager_size'};
     const parent=n=>n.assignedSlot || n.parentElement || n.parentNode?.host;
     const chain=n=>{
@@ -1246,26 +1296,45 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
     const current=new Set();
     for(const n of nodes){
         if(!visible(n) || chain(n).some(x=>x.matches('[hidden],[inert],[aria-hidden=true]')))continue;
-        const t=(n.innerText || '').trim();
+        const t=(n.innerText || '').trim().replace(/[\u200b-\u200d\ufeff]/g,'').replace(/／/g,'/');
         const ratio=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(t) ||
             (indexed && /^第\s*([1-9]\d{0,4})\s*页\s*[/，,]\s*共\s*([1-9]\d{0,4})\s*页$/.exec(t));
         if(ratio){
             pairs.add(ratio[1]+'/'+ratio[2]);
             if(!n.querySelector('button,[role=button],a,input'))indicators.push(n);
         }
-        if(n.matches('[aria-current=page]')){
-            if(!/^[1-9]\d{0,4}$/.test(t))return null;
+        if(n.matches('[aria-current=page],.ant-pagination-item-active,.rc-pagination-item-active')){
+            if(!/^[1-9]\d{0,4}$/.test(t))return {stop:'pager_current'};
             current.add(Number(t));
         }
     }
-    // When the ratio is direct text of the pager, it has no separate
-    // marker geometry. Only explicitly labelled buttons may be used.
+    // Some pagers expose the ratio as direct text. A directionless
+    // icon still requires separately verified indicator geometry below.
     if(!pairs.size && indexed && pager.matches('mp-pagination,.weui-desktop-pagination')){
         const direct=[...pager.childNodes].filter(n=>n.nodeType===Node.TEXT_NODE).map(n=>n.textContent).join('').trim();
         const pair=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(direct);
         if(pair)pairs.add(pair[1]+'/'+pair[2]);
     }
-    if(pairs.size!==1)return {stop:pairs.size?'pager_conflict':'pager_ratio'};
+    // A component can split the indicator into siblings or use numeric
+    // page buttons. Never infer the page count from a truncated button strip.
+    let basis='ratio';
+    if(!pairs.size && indexed && pager.matches('mp-pagination,.weui-desktop-pagination')){
+        const raw=(pager.innerText||'').trim().replace(/[\u200b-\u200d\ufeff]/g,'');
+        const split=/^(?:上一页\s*)?(?:第\s*)?([1-9]\d{0,4})\s*页?\s*[/／]\s*(?:共\s*)?([1-9]\d{0,4})\s*页?(?:\s*下一页)?$/.exec(raw);
+        if(split){
+            pairs.add(split[1]+'/'+split[2]);
+            basis='split';
+        }
+    }
+    if(indexed && nativePage && (nativeArea || workRows.length)){
+        const [observed,maximum]=nativePage;
+        if(pairs.size && !pairs.has(observed+'/'+maximum))return {stop:'pager_conflict'};
+        if(!pairs.size && current.size===1 && current.has(observed)){
+            pairs.add(observed+'/'+maximum);
+            basis='indexed';
+        }
+    }
+    if(pairs.size!==1)return {stop:pairs.size?'pager_conflict':current.size?'pager_current':'pager_ratio'};
     const [page,total]=[...pairs][0].split('/').map(Number);
     if(page>total || [...current].some(n=>n!==page) || (direction==='next'?page>=total:page<=1))return {stop:'pager_boundary'};
     const next=direction==='next';
@@ -1280,6 +1349,18 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
     const controlNodes=nodes.filter(n=>n.matches(action) && visible(n) &&
         !chain(n).slice(1).some(x=>x!==pager && x.matches(action)));
     const markers=indicators.filter(n=>!indicators.some(other=>other!==n && n.contains(other)));
+    if(indexed && !markers.length && basis==='split' && controlNodes.length===2){
+        const [left,right]=controlNodes;
+        if(left.parentElement===right.parentElement && left.getRootNode()===right.getRootNode() &&
+                nodes.indexOf(left)<nodes.indexOf(right)){
+            const between=left.ownerDocument.createRange();
+            between.setStartAfter(left);
+            between.setEndBefore(right);
+            if(between.toString().replace(/\s/g,'').replace('／','/')===page+'/'+total &&
+                    !between.cloneContents().querySelector('button,input,select,a,[role=button],[aria-hidden=true],[hidden]'))
+                markers.push(between);
+        }
+    }
     let paired=null;
     if(indexed && (nativeArea || workRows.length) &&
        pager.matches('mp-pagination,.weui-desktop-pagination') &&
@@ -1291,7 +1372,8 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
             !n.matches('[data-action],[data-url],[href],[formaction]') && !n.title && !n.getAttribute('aria-label') &&
             !n.innerText.trim() && icon(n);
         const a=left.getBoundingClientRect(), b=center.getBoundingClientRect(), c=right.getBoundingClientRect();
-        if(clean(left) && clean(right) && nodes.indexOf(left)<nodes.indexOf(center) && nodes.indexOf(center)<nodes.indexOf(right) &&
+        const ordered=center.nodeType && nodes.indexOf(left)<nodes.indexOf(center) && nodes.indexOf(center)<nodes.indexOf(right);
+        if(clean(left) && clean(right) && (ordered || (!center.nodeType && basis==='split')) && b.width>0 &&
            a.right<=b.left+1 && c.left>=b.right-1 && Math.max(a.top,b.top,c.top)<Math.min(a.bottom,b.bottom,c.bottom) &&
            (page!==1 || left.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled') ||
              /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(left.className)))){
@@ -1319,7 +1401,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
         if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
         hits.push(i);
     }
-    return hits.length===1?{index:hits[0],page,total,hasTarget}:{stop:hits.length?'pager_duplicate':'pager_buttons'};
+    return hits.length===1?{index:hits[0],page,total,hasTarget,basis}:{stop:hits.length?'pager_duplicate':'pager_buttons'};
 }"""
 
 
@@ -1356,7 +1438,7 @@ async def _work_pager(page,route,target,direction,probe):
     evidence=await children.evaluate_all(_PAGER_STEP,{"direction":direction,"target":target,
                                          "indexed":bool(probe.route_indexed and probe.route_receipts),
                                          "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route],
-                                         "rowSelector":ENTRY_ROWS})
+                                         "rowSelector":ENTRY_ROWS,"nativePage":probe.route_page})
     if evidence and evidence.get("stop"):
         _bump(probe.pager_results,evidence["stop"])
         return None
@@ -1416,6 +1498,8 @@ async def step_work_pager(page,route,probe,pending,origin=None):
         except Exception:
             return False
         _bump(probe.pager_results,"advanced")
+        if facts.get("basis") in ("split","indexed"):
+            _bump(probe.pager_results,facts["basis"])
         probe.page_advances+=1
         return frame,facts["page"],facts["total"],facts["hasTarget"],before,started_indexed,receipts
     except Exception:
