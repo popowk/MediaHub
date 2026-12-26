@@ -49,14 +49,36 @@ def request_ids(url, body):
 
 # Never rely on a title, list position or substring alone. Fallback evidence
 # comes only from the current tab's official post list and expires with it.
-def post_list(url):
+def _assistant_path(url):
+    """Only the native root and known same-origin micro apps, never URL substrings."""
     try:
         u=urlsplit(url)
-        return (u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and
-                bool(re.fullmatch(r"/(?:cgi-bin/)?mmfinderassistant-bin/(?:post|statistic)/"
-                                  r"post_list(?:_v[1-9][0-9]?)?/?",u.path)))
+        if u.scheme!="https" or u.netloc!="channels.weixin.qq.com" or u.fragment:
+            return "",""
+        match=re.fullmatch(r"/(?:(?:micro/(content|interaction)/)?cgi-bin/)?"
+                           r"mmfinderassistant-bin/([A-Za-z0-9_-]+/[A-Za-z0-9_-]+)/?",u.path)
+        return ((match[1] or "root"),match[2]) if match else ("","")
     except (ValueError,TypeError):
-        return False
+        return "",""
+
+
+def post_list(url):
+    app,path=_assistant_path(url)
+    return app in ("root","content") and bool(re.fullmatch(
+        r"(?:post|statistic)/post_list(?:_v[1-9][0-9]?)?",path))
+
+
+def _auth_result(status,payload):
+    if status in (401,403,429,461,471):
+        return "denied"
+    if status not in (200,201) or not isinstance(payload,dict):
+        return "unknown"
+    base=payload.get("baseResponse") or payload.get("base_response")
+    codes=[o[k] for o in (payload,base) if isinstance(o,dict)
+           for k in ("errCode","err_code","ret","retCode","code") if k in o]
+    if not codes:
+        return "unknown"
+    return "ok" if all(str(c).lower() in ("0","ok","success") for c in codes) else "rejected"
 
 
 def post_identity(row):
@@ -407,6 +429,11 @@ class CommentCapture:
         self.route_receipts=0
         self.post_requests=0
         self.other_list_api={}
+        self.content_lists=0
+        self.auth_results={}
+        self.menu_elements=0
+        self.route_indexed=False
+        self.page_advances=0
         self.post_menu_candidates=0
         self.post_request_failures=0
         self._post_pending={}
@@ -436,25 +463,27 @@ class CommentCapture:
     def enter_route(self,route):
         self.route_started=time.monotonic()
         self.post_route=route if route in _NATIVE_POST_LISTS else ""
+        self.route_indexed=False
         self.route_receipts=0
 
     def post_requested(self,request):
         if post_list(request.url):
             self.post_requests+=1
+            if _assistant_path(request.url)[0]=="content":
+                self.content_lists+=1
             if len(self._post_pending)>=32:
                 self.overflow=True
             else:
                 self._post_pending[request]=self.post_route
         elif self.post_route and getattr(request,"resource_type","") in ("xhr","fetch"):
             # Keep only category counts. No query strings, raw routes or identifiers.
-            try:
-                u=urlsplit(request.url)
-                m=re.fullmatch(r"/(?:cgi-bin/)?mmfinderassistant-bin/([^/]+)/.+",u.path)
-                if u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and m:
-                    kind=m[1] if m[1] in ("post","statistic","comment","auth") else "other"
-                    self.other_list_api[kind]=self.other_list_api.get(kind,0)+1
-            except (ValueError,TypeError):
-                pass
+            app,path=_assistant_path(request.url)
+            if path:
+                family=path.partition("/")[0]
+                kind=family if family in ("post","statistic","comment","auth") else "other"
+                if app!="root":
+                    kind=app+"_"+kind
+                self.other_list_api[kind]=self.other_list_api.get(kind,0)+1
 
     def post_failed(self,request):
         if request in self._post_pending:
@@ -612,6 +641,8 @@ class CommentCapture:
                 # This permits only the exact stored ID, never a new alias.
                 export_only=not object_ids and work==self.object_id and work in export_ids
                 owner=work if work in object_ids or export_only else None
+                if owner and self.post_route:
+                    self.route_indexed=True
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
                 if identifier==self.object_id and self._entry_owners[identifier]!=self.object_id:
@@ -630,11 +661,11 @@ class CommentCapture:
 
     @staticmethod
     def matches(url):
-        if post_list(url):
+        if post_list(url) or _assistant_path(url)[1] in ("auth/get_auth_info","auth/auth_data"):
             return True
         try:
             parsed=urlsplit(url)
-            return (parsed.scheme=="https" and parsed.hostname=="channels.weixin.qq.com"
+            return (parsed.scheme=="https" and parsed.netloc=="channels.weixin.qq.com"
                     and ("mmfinderassistant-bin/comment/" in parsed.path
                          or parsed.path.endswith("/pc_findergetcommentlist")))
         except (ValueError,TypeError):
@@ -645,6 +676,12 @@ class CommentCapture:
             return
         if post_list(url):
             self.index_posts(status,payload)
+            return
+        if _assistant_path(url)[1] in ("auth/get_auth_info","auth/auth_data"):
+            result=_auth_result(status,payload)
+            self.auth_results[result]=self.auth_results.get(result,0)+1
+            if result=="denied":
+                self.hard_error=("logged_out:视频号助手认证失败" if status==401 else "risk_http:视频号助手访问受限")
             return
         self.seen+=1
         if status!=200:
@@ -756,6 +793,8 @@ class CommentCapture:
                 "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
                 "post_requests":self.post_requests,"post_request_failures":self.post_request_failures,
                 "other_list_api":dict(self.other_list_api),"post_menu_candidates":self.post_menu_candidates,
+                "content_lists":self.content_lists,"auth_results":dict(self.auth_results),
+                "menu_elements":self.menu_elements,"page_advances":self.page_advances,
                 "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
@@ -1020,26 +1059,34 @@ async def _work_pager(page,route,target,direction):
 
 
 async def step_work_pager(page,route,probe,pending,origin=None):
-    """One native next-page read; restore page one only for a positively seen target."""
+    """Only continue through verified work pages while the native index advances."""
     def permitted():
         if (not on_post_list(page.url,route) or len(page.frames)>12 or pending or probe._post_pending
                 or probe.verified or probe.overflow or probe.hard_error or probe._index_invalid
                 or probe.post_route!=route or probe.entry_status not in ("missing","no_control","unscoped","identity_mismatch")):
             return False
+        if probe.indexed_target():
+            return False
         if origin is None:
-            return not probe.route_receipts and not probe.post_responses
-        return (origin[1]==1 and origin[3] and probe.route_receipts>0
-                and len(probe._entry_owners)>origin[4] and not probe.indexed_target())
+            return ((not probe.route_receipts and not probe.post_responses)
+                    or (probe.route_indexed and probe.route_receipts>0))
+        if probe.route_receipts<=origin[6] or len(probe._entry_owners)<=origin[4]:
+            return False
+        if origin[3]:
+            return origin[1]==1
+        return origin[5] and probe.route_indexed
     if not permitted():
         return None
-    direction="next" if origin is None else "prev"
+    direction="prev" if origin is not None and origin[3] else "next"
     pinned=None
     try:
         found=await _work_pager(page,route,probe.object_id,direction)
         if not found:
             return None
         frame,candidate,facts=found
-        if origin is not None and (frame!=origin[0] or facts["page"]!=2
+        if probe.route_indexed and facts["hasTarget"]:
+            return None
+        if origin is not None and (frame!=origin[0] or facts["page"]!=origin[1]+1
                 or facts["total"]!=origin[2] or facts["hasTarget"]):
             return None
         pinned=await candidate.element_handle(timeout=1000)
@@ -1050,13 +1097,16 @@ async def step_work_pager(page,route,probe,pending,origin=None):
                 not await again[1].evaluate("(node,pin)=>node===pin",pinned) or not permitted()):
             return None
         before=len(probe._entry_owners)
+        receipts=probe.route_receipts
+        started_indexed=probe.route_indexed
         try:
             # An element handle preserves the checked receiver across rerenders.
             # Playwright verifies hit-target and enabled state immediately before dispatch.
             await pinned.click(timeout=1500)
         except Exception:
             return False
-        return frame,facts["page"],facts["total"],facts["hasTarget"],before
+        probe.page_advances+=1
+        return frame,facts["page"],facts["total"],facts["hasTarget"],before,started_indexed,receipts
     except Exception:
         return None
     finally:
@@ -1253,10 +1303,12 @@ async def mount_post_sidebar(page,route,click,probe):
                 hits=await items.evaluate_all("""(nodes,args)=>{
                     if(nodes.length>100)return null;
                     const kind="""+_MENU_KIND+""";
-                    return nodes.map((n,i)=>[i,kind(n,args)]).filter(x=>x[1]);
+                    return [nodes.length,nodes.map((n,i)=>[i,kind(n,args)]).filter(x=>x[1])];
                 }""",args)
                 if hits is None:
                     return "ambiguous"
+                count,hits=hits
+                probe.menu_elements=max(probe.menu_elements,count)
                 probe.post_menu_candidates=max(probe.post_menu_candidates,len(hits))
                 for index,kind in hits:
                     (parents if kind=="expand" else leaves).append((frame,items.nth(index),kind))
@@ -1408,8 +1460,15 @@ PAGER_EDITS=(
 )
 
 
+# Upgrade from 783 without altering the fingerprints of earlier installations.
+INDEXED_PAGE_EDITS=(
+    ("pager_finished=pager_origin is not None or page_step is None",
+     "pager_finished=page_step is None or (pager_origin is not None and pager_origin[3])"),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

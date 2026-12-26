@@ -657,6 +657,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"pid":os.getpid(),"version":current_version(),"upstream_port":workbench.upstream_port,**self.server.listener_stats(),"transport":self.server.transport_summary()})
                 elif parts.path == "/api/status":
                     self.response({**workbench.state, "upstream_port": workbench.upstream_port, "upstream_state": workbench.upstream_status.status(max_age=2),
+                                   "creator_report_version":getattr(workbench,"creator_report_version",""),
                                    "ai_enabled": workbench.settings.get().enabled,
                                    "secure_storage": workbench.vault.available, "lan": access.lan,
                                    "native_available":not access.lan or access.native_lan,
@@ -1375,8 +1376,9 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     if query.get("collect")==["1"]:
                         collection=request_missing(workbench,report)
                         request_insights(workbench,report)
+                    version=getattr(workbench,"creator_report_version","")
                     markdown=local_generate(report,workbench)
-                    result={"markdown":markdown,"collection":collection}
+                    result={"markdown":markdown,"collection":collection,"creator_report_version":version}
                     if query.get("save")==["1"]:
                         result["id"]=workbench.history.save(report,MODEL,markdown)["id"]
                     self.response(result)

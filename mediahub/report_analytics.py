@@ -39,7 +39,12 @@ _DATE_PREFIX = re.compile(r"^(?:(?:日期范围|时间范围|统计周期|数据
 def _lines(text):
     if not isinstance(text, str):
         return []
-    return [line.strip() for line in unicodedata.normalize("NFKC", text).splitlines() if line.strip()]
+    result=[]
+    for raw in unicodedata.normalize("NFKC", text).splitlines():
+        line=" ".join(raw.replace("\u200b","").split())
+        if line:
+            result.append(re.sub(r"^2\s*([sS秒])\s*跳出率",r"2\1跳出率",line))
+    return result
 
 
 def _date_matches(lines, start_date, end_date):
@@ -78,6 +83,10 @@ def _value(key, raw):
         return {"是": True, "否": False, "已共创": True, "共创作品": True,
                 "非共创作品": False}.get(value)
     if key == "average_seconds":
+        clock=re.fullmatch(r"(\d{1,3}):([0-5]\d)",value)
+        if clock:
+            return int(clock[1])*60+int(clock[2])
+        value=re.sub(r"\s*[sS]$","秒",value)
         match = re.fullmatch(r"(?:(\d{1,5})\s*分(?:钟)?\s*)?(\d{1,7}(?:\.\d{1,4})?)\s*秒", value)
         if not match:
             return None
@@ -104,6 +113,18 @@ def _extract(lines, keys):
                          + r")(?:(?:\s*:\s*|\s+)(.*))?", re.IGNORECASE)
     seen = {}
     for i, line in enumerate(lines):
+        if "dou_plus" in keys:
+            # The extra-traffic card may split the source, value and unit
+            # into several visible lines. A spend or a percentage is not a play count.
+            paid=re.fullmatch(r"(?:额外流量\s*[:：]?\s*)?DOU\s*\+\s*投放\s*:?\s*(.*)",line,re.I)
+            if paid:
+                raw=paid[1] or (lines[i+1] if i+1<len(lines) else "")
+                following=i+(1 if paid[1] else 2)
+                if following<len(lines) and re.fullmatch(_COUNT,raw,re.ASCII) and lines[following] in ("次播放","次播放量"):
+                    raw+=lines[following]
+                value=re.fullmatch("("+_COUNT+r")\s*次\s*播放(?:量)?",raw,re.ASCII)
+                if value:
+                    seen.setdefault("dou_plus",set()).add(_value("dou_plus",value[1]))
         match = pattern.fullmatch(line)
         if not match:
             continue
@@ -131,6 +152,16 @@ def home(text, start_date, end_date):
     """Read an account overview only when its explicit displayed period matches both ISO dates."""
     lines = _lines(text)
     return _extract(lines, _HOME) if _date_matches(lines, start_date, end_date) else {}
+
+
+def selected_home(text):
+    """Caller has verified the current calendar preset on this statistics panel."""
+    lines=_lines(text)
+    # Any competing dates need verification via home(), not an inferred year.
+    if any(re.search(r"\d{1,2}[./月-]\d{1,2}|近\s*\d+\s*[天日]|过去\s*\d+\s*[天日]",line)
+           for line in lines):
+        return {}
+    return _extract(lines,_HOME)
 
 
 def detail(text):

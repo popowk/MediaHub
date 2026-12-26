@@ -242,6 +242,11 @@ def main():
                     page.locator("#local-save").click()
                 local_id=stored.value.json()["id"]
                 expect(page.locator("#history")).to_contain_text("本地自动报告")
+                # Saving has cancelled the previous timers. A late cache commit
+                # must still refresh the visible draft without collecting or saving.
+                with page.expect_response(lambda r:"/api/local-report?" in r.url and "save=" not in r.url and "collect=" not in r.url,timeout=16000) as late:
+                    service.creator_report_version="late-commit"
+                assert late.value.json()["creator_report_version"]=="late-commit"
                 printable=page.request.get(page.evaluate("location.origin")+"/api/history/"+local_id+"/print")
                 assert printable.ok and printable.body().count(b"<button")==1
                 page.locator("#optional-analysis summary").first.click()
