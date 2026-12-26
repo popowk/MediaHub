@@ -733,6 +733,26 @@ class CommentInboxTests(unittest.TestCase):
             if work==3:
                 self.assertEqual(CommentInbox(self.path).next_work(self.source,10301)["work_id"],9)
 
+    def test_channels_first_page_retry_keeps_account_and_work_deadlines(self):
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+            db.executemany("INSERT INTO accountwork VALUES(?,'shipinhao',3,?,'',?,?)",
+                           [(i,"v"+str(i),int(i in (10,73,74)),now-100+i) for i in range(10,75)])
+        with closing(self.inbox.connect()) as db,db:
+            db.executemany("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,?,?,NULL,'unverified')",
+                           [("v10",now-5000),("v73",now-300),("v74",now+120)])
+            for item in ("v73","v74"):
+                db.execute("INSERT INTO comment_read_retry VALUES('shipinhao',3,'work',?,'unverified_entry',1,?,?,1)",
+                           (item,now-4000,item))
+            db.execute("INSERT INTO comment_account_pause VALUES('shipinhao',3,?)",(now+30,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+31)["work_id"],73)
+        self.assertEqual(self.inbox.next_work(self.source,now+121)["work_id"],74)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_read_retry SET level=2")
+        self.assertEqual(self.inbox.next_work(self.source,now+121)["work_id"],10)
+
     def test_channels_scheduler_persists_repeated_scope_failures_between_works(self):
         from urllib.error import HTTPError
         now=2_000_000_000

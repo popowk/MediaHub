@@ -257,13 +257,22 @@ class CommentInbox:
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
                     WHEN s.state='interrupted' THEN -1
+                    -- After one unverified Channels entry, try recent first-page
+                    -- works once before repeatedly searching deep history. Both
+                    -- durable work and account deadlines above still apply.
+                    WHEN w.platform='shipinhao' AND f.level=1 AND f.reason='unverified_entry'
+                         AND w.create_time BETWEEN ? AND ? AND NOT EXISTS(
+                            SELECT 1 FROM accountwork newer WHERE newer.platform=w.platform
+                            AND newer.account_id=w.account_id AND newer.create_time>w.create_time
+                            LIMIT 1 OFFSET 19) THEN 2
                     WHEN f.level>0 AND f.work_count IS w.comment_count AND f.attempted_at>? THEN 4
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
+                    CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-86400,now-7*86400)).fetchone()
+                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
