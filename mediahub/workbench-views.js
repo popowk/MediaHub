@@ -341,7 +341,7 @@ function douyinReadHint(info){
  const states={auth_required:"需登录抖音主站",guarded:"账号暂缓读取",manual_window:"手动窗口使用中",
   browser_error:"账号浏览器读取失败",unsupported:"读取通道未就绪",disabled:"暂停读取",
   selector_missing:"未找到通知入口",no_detail:"未收到通知明细",partial:"已读取部分内容"};
- const hold={probe_gap:"等待恢复探测间隔结束",cooldown:"平台风控冷却中",probe_only:"账号正在逐步恢复"};
+ const hold={busy:"本机采集任务排队中，稍后复查",probe_gap:"等待恢复探测间隔结束",cooldown:"平台风控冷却中",probe_only:"账号正在逐步恢复"};
  const detail=info.state==="guarded"&&hold[info.hold]?hold[info.hold]:info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }

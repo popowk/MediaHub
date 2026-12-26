@@ -6,6 +6,7 @@ endpoints, raw payload logs, or writes are introduced by this compatibility patc
 from __future__ import annotations
 import asyncio
 import json
+import re
 import time
 from urllib.parse import urlsplit, parse_qs
 from .source_patch import transform_staged, source_file, replace_source
@@ -52,10 +53,8 @@ def post_list(url):
     try:
         u=urlsplit(url)
         return (u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and
-                u.path.rstrip("/") in ("/cgi-bin/mmfinderassistant-bin/post/post_list",
-                                       "/mmfinderassistant-bin/post/post_list",
-                                       "/cgi-bin/mmfinderassistant-bin/statistic/post_list",
-                                       "/mmfinderassistant-bin/statistic/post_list"))
+                bool(re.fullmatch(r"/(?:cgi-bin/)?mmfinderassistant-bin/(?:post|statistic)/"
+                                  r"post_list(?:_v[1-9][0-9]?)?/?",u.path)))
     except (ValueError,TypeError):
         return False
 
@@ -407,6 +406,8 @@ class CommentCapture:
         self.post_route=""
         self.route_receipts=0
         self.post_requests=0
+        self.other_list_api={}
+        self.post_menu_candidates=0
         self.post_request_failures=0
         self._post_pending={}
         self.extra_wait=0.0
@@ -444,6 +445,16 @@ class CommentCapture:
                 self.overflow=True
             else:
                 self._post_pending[request]=self.post_route
+        elif self.post_route and getattr(request,"resource_type","") in ("xhr","fetch"):
+            # Keep only category counts. No query strings, raw routes or identifiers.
+            try:
+                u=urlsplit(request.url)
+                m=re.fullmatch(r"/(?:cgi-bin/)?mmfinderassistant-bin/([^/]+)/.+",u.path)
+                if u.scheme=="https" and u.netloc=="channels.weixin.qq.com" and m:
+                    kind=m[1] if m[1] in ("post","statistic","comment","auth") else "other"
+                    self.other_list_api[kind]=self.other_list_api.get(kind,0)+1
+            except (ValueError,TypeError):
+                pass
 
     def post_failed(self,request):
         if request in self._post_pending:
@@ -744,6 +755,7 @@ class CommentCapture:
                 "post_responses":self.post_responses,"post_peak":self.post_row_peak,"post_scrolls":self.post_scrolls,
                 "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
                 "post_requests":self.post_requests,"post_request_failures":self.post_request_failures,
+                "other_list_api":dict(self.other_list_api),"post_menu_candidates":self.post_menu_candidates,
                 "native_wait":self.wait_stages,"read_timeout":self.read_timeout,
                 "post_sidebar":self.post_sidebar_status,"post_sidebar_opens":self.post_sidebar_opens,
                 "trusted_frame_peak":self.trusted_frame_peak,"management_scroll_stop":self.management_scroll_stop}
@@ -859,20 +871,30 @@ POST_RENDER_EDITS=((
                 continue""",
 ),)
 
+_POST_ROWS='tbody tr,[role=row],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card'
+_WORK_PAGERS='mp-pagination,.weui-desktop-pagination,.ant-pagination,.rc-pagination'
+
+
 async def advance_post_rows(page,route):
-    """Scroll the visible work list inside its own trusted frame, without clicking."""
+    """Scroll a visible work row, including rows inside a Wujie open shadow root."""
     if not on_post_list(page.url,route,allow_query=True) or len(page.frames)>12:
         return False
     for frame in page.frames:
         if not await _trusted_frame(page,frame):
             continue
         try:
-            moved=await frame.evaluate("""()=>{
-                const rows=document.querySelectorAll('tbody tr,[role=row],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.video-item,.post-card');
+            moved=await frame.locator(_POST_ROWS).evaluate_all("""rows=>{
                 if(rows.length>500)return false;
                 for(let i=rows.length-1;i>=0;--i){
                     const row=rows[i];
-                    if(!row.getClientRects().length || row.closest('[hidden],[aria-hidden=true],nav,header,form'))continue;
+                    let hidden=false;
+                    for(let n=row;n;n=n.assignedSlot || n.parentElement || n.parentNode?.host){
+                        if(n.matches('[hidden],[inert],[aria-hidden=true],nav,aside,header,form,dialog,[role=dialog]')){
+                            hidden=true;
+                            break;
+                        }
+                    }
+                    if(hidden || !row.getClientRects().length)continue;
                     if(!row.querySelector('img,[data-object-id],[data-export-id],[class*="cover"],[class*="comment"]')
                        && !row.matches('[data-object-id],[data-export-id],[data-row-key]'))continue;
                     const before=row.getBoundingClientRect().top;
@@ -886,6 +908,163 @@ async def advance_post_rows(page,route):
         except Exception:
             continue
     return False
+
+
+# The native work reader recognizes these pager components and their "1 / 24"
+# indicators. Require an explicit direction and work-list scope for this read.
+_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers})=>{
+    if(!nodes.length || nodes.length>160)return null;
+    const parent=n=>n.assignedSlot || n.parentElement || n.parentNode?.host;
+    const chain=n=>{
+        const result=[];
+        for(;n && result.length<40;n=parent(n))result.push(n);
+        return result;
+    };
+    const visible=n=>!!n.getClientRects().length && getComputedStyle(n).visibility==='visible';
+    const excluded='form,dialog,[role=dialog],[aria-modal=true],header,aside,[hidden],[inert],[aria-hidden=true],[contenteditable]:not([contenteditable=false])';
+    const pager=chain(nodes[0]).find(n=>n.matches(pagers));
+    if(!pager || chain(pager).some(n=>n.matches(excluded)))return null;
+    const area=chain(pager).find(n=>n.matches('main,[role=main],section,article,.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]'));
+    if(!area)return null;
+    const rows=area.querySelectorAll('tr[data-object-id],tr[data-export-id],[role=row][data-object-id],li[data-object-id],.post-item,.post-list-item,.finder-post-item,.post-card,.video-item');
+    if(rows.length>500)return null;
+    const workRows=[...rows].filter(n=>visible(n) && !chain(n).some(p=>p.matches(excluded)));
+    const nativeArea=area.matches('.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]');
+    const headings=area.querySelectorAll('h1,h2,[role=heading]');
+    if(!nativeArea && !workRows.length &&
+       (headings.length>30 || ![...headings].some(n=>visible(n) && n.innerText.trim()===heading)))return null;
+    const explicit=['data-object-id','data-objectid','data-export-id','data-exportid','data-finder-object-id'];
+    const hasTarget=workRows.some(n=>{
+        const nested=n.querySelectorAll(explicit.map(k=>'['+k+']').join(','));
+        if(nested.length>16)return false;
+        const ids=[n,...nested].flatMap(el=>explicit.map(k=>el.getAttribute(k))).filter(Boolean);
+        return ids.length>0 && ids.every(id=>id===target);
+    });
+    const pairs=new Set();
+    const current=new Set();
+    for(const n of nodes){
+        if(!visible(n) || chain(n).some(x=>x.matches('[hidden],[inert],[aria-hidden=true]')))continue;
+        const t=(n.innerText || '').trim();
+        const ratio=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(t);
+        if(ratio)pairs.add(ratio[1]+'/'+ratio[2]);
+        if(n.matches('[aria-current=page]')){
+            if(!/^[1-9]\d{0,4}$/.test(t))return null;
+            current.add(Number(t));
+        }
+    }
+    if(pairs.size!==1)return null;
+    const [page,total]=[...pairs][0].split('/').map(Number);
+    if(page>total || [...current].some(n=>n!==page) || (direction==='next'?page>=total:page<=1))return null;
+    const next=direction==='next';
+    const label=next?'下一页':'上一页';
+    const english=next?'next page':'previous page';
+    const token=next?'.ant-pagination-next,.rc-pagination-next':'.ant-pagination-prev,.rc-pagination-prev';
+    const opposite=next?'.ant-pagination-prev,.rc-pagination-prev':'.ant-pagination-next,.rc-pagination-next';
+    const hits=[];
+    for(let i=0;i<nodes.length;i++){
+        const n=nodes[i];
+        if(!n.matches('button,[role=button],a:not([href])') || !visible(n))continue;
+        const path=chain(n);
+        if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target]') ||
+                /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(p.className))))continue;
+        if(n.querySelector('button,a,input,select,textarea,[role=button]') ||
+           path.slice(1,path.indexOf(pager)).some(p=>p.matches('button,a,[role=button]')))continue;
+        const controls=path.slice(0,path.indexOf(pager));
+        const wrapper=controls.find(p=>p.matches(token));
+        if(controls.some(p=>p.matches(opposite)))continue;
+        const labels=[n.innerText,n.getAttribute('aria-label'),n.title,wrapper?.title]
+            .filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
+        const known=v=>v===label || v===english;
+        const glyphs=next?['›','»','>','→']:['‹','«','<','←'];
+        if((!wrapper && !labels.some(known)) || labels.some(v=>!known(v) && !glyphs.includes(v)))continue;
+        if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
+        hits.push(i);
+    }
+    return hits.length===1?{index:hits[0],page,total,hasTarget}:null;
+}"""
+
+
+async def _work_pager(page,route,target,direction):
+    match=None
+    for frame in page.frames:
+        if not await _trusted_frame(page,frame):
+            continue
+        if (frame!=page.main_frame and urlsplit(frame.url).path.startswith("/platform/")
+                and not on_post_list(frame.url,route)):
+            continue
+        roots=frame.locator(f':is({_WORK_PAGERS}):visible')
+        # mp-pagination can wrap a weui-desktop-pagination in an open root.
+        leaves=await roots.evaluate_all("""nodes=>{
+            if(nodes.length>8)return null;
+            const nested=new Set();
+            for(const n of nodes){
+                for(let p=n.parentElement || n.parentNode?.host;p;p=p.parentElement || p.parentNode?.host){
+                    if(nodes.includes(p))nested.add(p);
+                }
+            }
+            return nodes.map((n,i)=>nested.has(n)?-1:i).filter(i=>i>=0);
+        }""")
+        if leaves is None or len(leaves)>1 or (leaves and match is not None):
+            return None
+        if leaves:
+            match=frame,roots.nth(leaves[0])
+    if match is None:
+        return None
+    frame,pager=match
+    children=pager.locator("*")
+    evidence=await children.evaluate_all(_PAGER_STEP,{"direction":direction,"target":target,
+                                         "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route]})
+    if evidence:
+        return frame,children.nth(evidence["index"]),evidence
+    return None
+
+
+async def step_work_pager(page,route,probe,pending,origin=None):
+    """One native next-page read; restore page one only for a positively seen target."""
+    def permitted():
+        if (not on_post_list(page.url,route) or len(page.frames)>12 or pending or probe._post_pending
+                or probe.verified or probe.overflow or probe.hard_error or probe._index_invalid
+                or probe.post_route!=route or probe.entry_status not in ("missing","no_control","unscoped","identity_mismatch")):
+            return False
+        if origin is None:
+            return not probe.route_receipts and not probe.post_responses
+        return (origin[1]==1 and origin[3] and probe.route_receipts>0
+                and len(probe._entry_owners)>origin[4] and not probe.indexed_target())
+    if not permitted():
+        return None
+    direction="next" if origin is None else "prev"
+    pinned=None
+    try:
+        found=await _work_pager(page,route,probe.object_id,direction)
+        if not found:
+            return None
+        frame,candidate,facts=found
+        if origin is not None and (frame!=origin[0] or facts["page"]!=2
+                or facts["total"]!=origin[2] or facts["hasTarget"]):
+            return None
+        pinned=await candidate.element_handle(timeout=1000)
+        if pinned is None:
+            return None
+        again=await _work_pager(page,route,probe.object_id,direction)
+        if (not again or again[0]!=frame or again[2]!=facts or
+                not await again[1].evaluate("(node,pin)=>node===pin",pinned) or not permitted()):
+            return None
+        before=len(probe._entry_owners)
+        try:
+            # An element handle preserves the checked receiver across rerenders.
+            # Playwright verifies hit-target and enabled state immediately before dispatch.
+            await pinned.click(timeout=1500)
+        except Exception:
+            return False
+        return frame,facts["page"],facts["total"],facts["hasTarget"],before
+    except Exception:
+        return None
+    finally:
+        if pinned is not None:
+            try:
+                await pinned.dispose()
+            except Exception:
+                pass
 
 
 # Upgrade the already-patched entry point as well as the pinned source.
@@ -987,21 +1166,30 @@ def on_post_list(url,route,*,allow_query=False):
         return False
 
 
-_SIDEBAR = 'nav,aside,[role=navigation],[class*="sidebar" i],[class*="side-bar" i],.weui-desktop-menu'
+_SIDEBAR = 'nav,aside,[role=navigation],[role=menu],[class*="sidebar" i],[class*="side-bar" i],[class*="menu" i]'
 _MENU_CONTROL = 'a[href],button,[role=button],[role=menuitem],li,.weui-desktop-menu__link,.el-menu-item'
 _MENU_KIND = """(node,{route,label,sidebar,panelId})=>{
-    const nav=node.closest(sidebar);
-    if(!nav || node.closest('form,header[aria-hidden=true],[hidden],[inert],[aria-hidden=true],[aria-disabled=true],[contenteditable=true]')
-        || node.matches(':disabled,[download],[form],[formaction]'))return '';
+    const parent=n=>n.assignedSlot || n.parentElement || n.parentNode?.host;
+    const above=[];
+    for(let p=parent(node);p;p=parent(p)){
+        if(above.length>=64)return '';
+        above.push(p);
+    }
+    const nav=above.find(p=>p.matches(sidebar));
+    if(!nav || [node,...above].some(n=>n.matches('form,dialog,[role=dialog],[hidden],[inert],[aria-hidden=true],[aria-disabled=true],[contenteditable=true],:disabled,[disabled],[download],[form],[formaction]')))return '';
     const doc=node.ownerDocument;
+    const root=node.getRootNode();
     if(panelId){
-        const panel=doc.getElementById(panelId);
-        if(!panel || !panel.contains(node))return '';
+        const panel=root.getElementById(panelId);
+        if(!panel || !above.includes(panel))return '';
     }
     const actions='a[href],button,input,select,textarea,[role=button],[role=menuitem],[contenteditable=true]';
     if(node.querySelector(actions+',.weui-desktop-menu__link,.el-menu-item'))return '';
     const ancestors=node.matches('a[href]')?'a[href],button,[role=button]':actions;
-    if(node.parentElement?.closest(ancestors))return '';
+    if(above.some(n=>n.matches(ancestors+',[href],[to],[data-href],[data-url],[data-route],[data-path]')))return '';
+    const plain=node.matches('div,span') && !node.matches('[role=button],[role=menuitem],.weui-desktop-menu__link,.el-menu-item');
+    if(plain && (above.some(n=>n.matches('main,[role=main],li,.weui-desktop-menu__link,.el-menu-item'))
+            || node.querySelector('div,span') || node.hasAttribute('target')))return '';
     const path=new URL(route).pathname;
     const exact=value=>{
         try{
@@ -1025,9 +1213,9 @@ _MENU_KIND = """(node,{route,label,sidebar,panelId})=>{
     if(!attrs.length && !panelId && named('内容管理') && node.getAttribute('aria-expanded')==='false'){
         const id=node.getAttribute('aria-controls')||'';
         if(!/^[A-Za-z_][A-Za-z0-9_:.-]{0,79}$/.test(id))return '';
-        const panel=doc.getElementById(id);
+        const panel=root.getElementById(id);
         if(panel && nav.contains(panel) && !panel.contains(node) &&
-                doc.querySelectorAll('[id="'+id+'"]').length===1)return 'expand';
+                root.querySelectorAll('[id="'+id+'"]').length===1)return 'expand';
     }
     return '';
 }"""
@@ -1042,7 +1230,10 @@ async def mount_post_sidebar(page,route,click,probe):
         return "unavailable"
     work_rows=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.video-item,.post-card,"
                "tr[data-object-id],tr[data-row-key],[role=row][data-object-id]):visible")
-    selector=f':is({_SIDEBAR}) :is({_MENU_CONTROL}):visible'
+    label=_NATIVE_POST_LISTS[route]
+    selector=(f':is({_SIDEBAR}) :is({_MENU_CONTROL}):visible,'
+              f':is({_SIDEBAR}) :is(div,span):text-is("{label}"):visible,'
+              f':is({_SIDEBAR}) :is(div,span):text-is("内容管理"):visible')
     args={"route":route,"label":_NATIVE_POST_LISTS[route],"sidebar":_SIDEBAR,"panelId":""}
     owner=None
     try:
@@ -1066,6 +1257,7 @@ async def mount_post_sidebar(page,route,click,probe):
                 }""",args)
                 if hits is None:
                     return "ambiguous"
+                probe.post_menu_candidates=max(probe.post_menu_candidates,len(hits))
                 for index,kind in hits:
                     (parents if kind=="expand" else leaves).append((frame,items.nth(index),kind))
             matches=leaves or parents
@@ -1191,8 +1383,33 @@ POST_WAIT_EDITS=(
 )
 
 
+# Preserve installed 773 fetchers as an exact reversible stage.
+PAGER_EDITS=(
+    ("import advance_post_rows, mount_post_sidebar, on_post_list, open_scoped_entry",
+     "import advance_post_rows, mount_post_sidebar, on_post_list, open_scoped_entry, step_work_pager"),
+    ("""                for step in range(min(max_scrolls,6)):
+                    if (not on_post_list(page.url,route,allow_query=True) or capture.overflow""",
+     """                pager_origin=None
+                pager_finished=False
+                for step in range(min(max_scrolls,6)):
+                    if (not on_post_list(page.url,route,allow_query=True) or capture.overflow"""),
+    ("""                    moved=await advance_post_rows(page,route)
+                    if not moved:""",
+     """                    moved=await advance_post_rows(page,route)
+                    if not moved and not pager_finished:
+                        page_step=await step_work_pager(page,route,capture,pending,pager_origin)
+                        if page_step is False:
+                            break
+                        pager_finished=pager_origin is not None or page_step is None
+                        if page_step is not None:
+                            pager_origin=page_step
+                            moved=True
+                    if not moved:"""),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

@@ -14,6 +14,24 @@ from mediahub.web import Workbench, create_server
 
 
 class WebTest(unittest.TestCase):
+    def test_report_client_disconnect_is_not_a_second_response(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            service=Workbench(Path(tmp)/"source.db",Path(tmp)/"data"/"metrics.db",8000)
+            with create_server(service,0) as server:
+                handler=object.__new__(server.RequestHandlerClass)
+                handler.path="/api/report"
+                handler.allowed=lambda:True
+                handler.dispatch_native=lambda:False
+                handler._response_started=True
+                handler.response=Mock(side_effect=ConnectionResetError())
+                with patch("mediahub.web.bridge_request",return_value=False), \
+                        patch.object(service,"report",return_value={}),patch("mediahub.web.log_error") as log:
+                    with self.assertRaises(ConnectionResetError):
+                        handler.do_GET()
+                    handler.response.assert_called_once_with({})
+                    log.assert_not_called()
+
     def test_local_interface_and_access_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

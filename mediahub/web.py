@@ -790,6 +790,10 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 detail = log_error(workbench.logger, exc, "Web", "查询或导出", stage="参数校验")
                 self.response({"error": error_text(detail), "detail": detail}, 400)
             except Exception as exc:
+                # The outer handler closes disconnected clients. A second reply
+                # here would produce a spurious error and another failed write.
+                if self._response_started and isinstance(exc,(ConnectionResetError,BrokenPipeError)):
+                    raise
                 detail = log_error(workbench.logger, exc, "Web", "查询或导出")
                 self.response({"error": error_text(detail), "detail": detail}, 500)
 

@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from .ks_work_feed import ID_RE, ProfileFeed, self_web_id
@@ -127,7 +127,8 @@ _RESERVATION_NODES = ("scheduleInfo","schedule_info","scheduledPublishInfo","sch
                       "timingPublishInfo","timing_publish_info","reservePublishInfo","reserve_publish_info")
 _PUBLISH_STATES = ("publishStatus","publish_status","publishState","publish_state","status",
                    "publishStatusText","publish_status_text","publishStatusDesc","publish_status_desc",
-                   "statusText","status_text")
+                   "statusText","status_text","statusDesc","status_desc","publishStateText","publish_state_text",
+                   "scheduleStatusText","schedule_status_text","timingStatusText","timing_status_text")
 _RESERVATION_TIMES = ("scheduledPublishTime","schedulePublishTime","scheduled_publish_time","schedule_publish_time",
                       "scheduledTime","scheduled_time","timingPublishTime","timing_publish_time",
                       "reservePublishTime","reserve_publish_time","scheduledAt","scheduled_at","publishTime","publish_time")
@@ -153,16 +154,29 @@ def _reservation_state(nodes,has_reservation):
         for key in _PUBLISH_STATES:
             value=node.get(key)
             if isinstance(value,dict):
-                states.update(v.strip().lower() for name in ("text","label","name","statusText")
+                states.update(v.strip().lower() for name in ("text","label","name","statusText","desc","description","statusDesc","status_text")
                               if isinstance((v:=value.get(name)),str))
     # An early release may retain its original reservation timestamp.
     if states & {"published","publish_success","已发布","发布成功"}:
         return "published"
+    # Accept creator status text only, never a caption or a bare numeric enum.
+    # A past appointment or a cancellation is not evidence of a pending work.
+    now=time.time()
+    for status in states:
+        stamp=r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?"
+        match=(re.fullmatch(r"(?:将于|预计于|已预约于)\s*"+stamp+r"\s*(?:定时)?发布",status) or
+               re.fullmatch(r"(?:预约发布|定时发布)(?:时间)?\s*[:：]?\s*"+stamp,status))
+        if match:
+            try:
+                scheduled=datetime(*map(int,match.groups("0")),tzinfo=timezone(timedelta(hours=8)))
+                if now+60 < scheduled.timestamp() < now+366*86400:
+                    return "scheduled"
+            except (ValueError,OverflowError,OSError):
+                continue
     if states & {"scheduled","pending_publish","scheduled_publish","定时发布中","预约中","待定时发布",
                  "预约待发布","已预约发布","定时待发布","预约发布","定时发布","已预约","已定时","等待定时发布","待预约发布"}:
         return "scheduled"
     has_time=False
-    now=time.time()
     for node in nodes:
         for key in _RESERVATION_TIMES:
             if key not in node:
@@ -189,6 +203,8 @@ def _reservation_state(nodes,has_reservation):
     if has_time:
         return "unconfirmed_time"
     if any(key in node for node in nodes for key in _PUBLISH_STATES):
+        if not states and any(type(node.get(key)) is int for node in nodes for key in _PUBLISH_STATES):
+            return "unconfirmed_status_code"
         return "unconfirmed_status"
     if any(key in node for node in nodes for key in ("isScheduled","is_scheduled","isScheduledPublish","is_scheduled_publish")):
         return "unconfirmed_flag"

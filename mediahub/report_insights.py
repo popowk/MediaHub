@@ -1,6 +1,7 @@
 """Read a bounded selection of creator analytics through the guarded local bridge."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
 import logging
 import re
@@ -19,8 +20,54 @@ _LOCK=threading.Lock()
 
 
 def matches(text,number):
-    values=re.findall(r"(?m)^\s*抖音号\s*[:：]?\s*([A-Za-z0-9_.-]+)\s*$",text)
-    return bool(number and values and set(values)=={number})
+    # A line break or a copy button may separate the label and full handle.
+    # Never accept a prefix, display name, or a partially masked second label.
+    text=text.replace("\u200b","").replace("\ufeff","")
+    labels=re.findall(r"(?m)^[ \t\u00a0]*抖音号",text)
+    values=re.findall(r"(?m)^[ \t\u00a0]*抖音号\s*[:：]?\s*([A-Za-z0-9_.-]+)"
+                      r"(?:[ \t\u00a0]*[|｜]?[ \t\u00a0]*复制(?:号码)?)?[ \t\u00a0]*$",text)
+    return bool(number and values and len(values)==len(labels) and set(values)=={number})
+
+
+def _ids(account):
+    return tuple(str(getattr(account,key,"") or "").strip() for key in ("douyin_id","uid","sec_uid"))
+
+
+def _self_match(user,expected):
+    number,uid,sec_uid=expected
+    handle=str(user.get("unique_id") or user.get("short_id") or "").strip()
+    if handle and handle!="0" and number and handle!=number:
+        return False
+    comparable=[]
+    for name,value in (("uid",uid),("sec_uid",sec_uid)):
+        actual=str(user.get(name) or "").strip()
+        if value not in ("","0") and actual not in ("","0"):
+            comparable.append(actual==value)
+    return all(comparable) if comparable else None
+
+
+def _self_response(response,page):
+    # Only a self response made by this creator page may stand in for a
+    # missing handle. A public profile, a main-site session or an iframe cannot.
+    url=urlsplit(response.url)
+    return (url.scheme=="https" and url.netloc=="creator.douyin.com"
+            and url.path.rstrip("/")=="/aweme/v1/web/user/profile/self"
+            and response.request.frame==page.main_frame)
+
+
+def _page_state(url,path,shell,status=200):
+    current=urlsplit(url)
+    if status in (403,429,461,471):
+        return "limited"
+    if re.search(r"安全验证|请完成验证|人机验证|滑块验证",shell) or re.search("/(?:captcha|verifycenter)(?:/|$)",current.path):
+        return "verification"
+    if re.search("访问过于频繁|访问频繁|操作频繁",shell):
+        return "limited"
+    if status==401 or re.search("请先登录|验证码登录|扫码登录|登录后使用",shell) or re.search("/login(?:/|$)",current.path):
+        return "login"
+    if current.scheme!="https" or current.netloc!="creator.douyin.com" or current.path.rstrip("/")!=path.split("?",1)[0]:
+        return "redirect"
+    return "" if status==200 else "unavailable"
 
 
 def _preset(first,last,today):
@@ -43,15 +90,22 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
         return {}
     with get_session() as db:
         account=db.get(model,account_id)
-        if not account or account.platform!="douyin" or account.status!="active" or not account.storage_state:
+        if not account or account.platform!="douyin" or account.status!="active":
             return {}
-        number=str(account.douyin_id or "").strip()
-        if not number:
-            return {}
+        if not (account.storage_state or getattr(account,"creator_storage_state","")):
+            return {"state":"login"}
+        expected=_ids(account)
+        number=expected[0]
+        if not any(v not in ("","0") for v in expected):
+            return {"state":"account_missing"}
         revision=account.login_revision
         if body.get("revision")!=revision:
             return {}
         identity=runtime.browser.identity_for(account)
+
+    def unchanged(current):
+        return (current and current.platform=="douyin" and current.status=="active"
+                and current.login_revision==revision and _ids(current)==expected)
 
     def allowed():
         return not leases._lease_is_alive(runtime.open_browsers.get(account_id))
@@ -71,105 +125,160 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
     async def collect():
         if not allowed():
             return {},"risk_deferred:manual"
-        page=await runtime.browser.new_page(identity,True)
-        try:
-            async def visible(path):
-                if not allowed():
-                    return ""
-                response=await page.goto(ORIGIN+path,wait_until="domcontentloaded",timeout=9000)
-                if not response or response.status!=200:
-                    return ""
-                app=page.locator('div[id^="garfish_app_for_creator_mono_pc"]:visible').first
-                # Profile and counters hydrate independently. Re-read the same
-                # page only, never reload it or repeat a blocked navigation.
-                text=""
-                preset=_preset(first,last,datetime.now(ZONE).date()) if path==HOME else ""
-                for delay in (950,1000,1500,2000):
-                    await page.wait_for_timeout(delay)
-                    if not allowed():
-                        return ""
-                    shell=await page.locator("body").inner_text(timeout=2000)
-                    if re.search("请先登录|安全验证|访问过于频繁|请完成验证|验证码登录",shell):
-                        return ""
-                    if "抖音号" in shell and not matches(shell,number):
-                        text=""
+        with get_session() as db:
+            if not unchanged(db.get(model,account_id)):
+                return {},"risk_deferred:changed"
+        page=await runtime.browser.new_page(identity,False)
+        profiles=[]
+        verified_self=False
+        def observe(response):
+            try:
+                if _self_response(response,page):
+                    profiles.append(response)
+            except Exception:
+                # A detached worker/frame provides no evidence of ownership.
+                return
+
+        async def check_profile():
+            nonlocal verified_self
+            while profiles:
+                response=profiles.pop(0)
+                if response.status in (403,429,461,471):
+                    return "limited"
+                if response.status==401:
+                    return "login"
+                if response.status!=200:
+                    continue
+                try:
+                    from app.platforms.douyin.auth import parse_self_profile_response
+                    raw=await asyncio.wait_for(response.body(),timeout=2)
+                    if len(raw)>1_000_000:
                         continue
-                    text=await app.inner_text(timeout=2000) if await app.count() else ""
-                    if path==HOME:
-                        if not matches(shell,number):
-                            text=""
-                            continue
-                        if "抖音号" in text and not matches(text,number):
-                            return ""
-                        if home(text,first,last):
-                            break
-                        if (preset and delay<=1000 and preset in text and allowed()
-                                and page.url.split("?")[0].rstrip("/")==ORIGIN+HOME):
-                            # Select only an unambiguous analytics tab, never a link.
-                            tab=app.get_by_role("tab",name=preset,exact=True)
-                            preset=""
-                            if (await tab.count()==1 and await tab.is_visible() and
-                                    await tab.evaluate("""e=>e.getAttribute('aria-selected')==='false' &&
-                                        !e.closest('a,form,[disabled],[aria-disabled=true]') &&
-                                        !!e.closest('[role=tablist]')""") and allowed()):
-                                await tab.click(timeout=1800)
-                                text=""
-                                continue
-                    elif detail(text):
+                    user,error=parse_self_profile_response(json.loads(raw))
+                except Exception:
+                    continue
+                if error=="logged_out":
+                    return "login"
+                if user:
+                    matched=_self_match(user,expected)
+                    if matched is False:
+                        return "identity"
+                    if matched:
+                        verified_self=True
+            return ""
+
+        async def panel(path):
+            if not allowed():
+                return "","manual"
+            shell=await page.locator("body").inner_text(timeout=2000)
+            state=_page_state(page.url,path,shell) or await check_profile()
+            if state:
+                return "",state
+            if "抖音号" in shell and not matches(shell,number):
+                return "","identity"
+            app=page.locator('div[id^="garfish_app_for_creator_mono_pc"]:visible').first
+            text=await app.inner_text(timeout=2000) if await app.count() else ""
+            if "抖音号" in text and not matches(text,number):
+                return "","identity"
+            if path==HOME and not (verified_self or matches(shell,number) or matches(text,number)):
+                return "","account_missing"
+            if not allowed():
+                return "","manual"
+            # The homepage can live outside the work-detail micro frontend.
+            # The date and metric parsers still require exact, unambiguous labels.
+            return (text.strip() or shell.strip())[:60000],_page_state(page.url,path,text)
+
+        async def visible(path):
+            if not allowed():
+                return "","manual"
+            response=await page.goto(ORIGIN+path,wait_until="domcontentloaded",timeout=9000)
+            if not response:
+                return "","unavailable"
+            state=_page_state(page.url,path,"",response.status)
+            if state:
+                return "",state
+            preset=_preset(first,last,datetime.now(ZONE).date()) if path==HOME else ""
+            for delay in (950,1000,1500,2000):
+                await page.wait_for_timeout(delay)
+                text,state=await panel(path)
+                if state=="account_missing":
+                    continue
+                if state:
+                    return "",state
+                if path!=HOME:
+                    if detail(text):
                         break
-                current=urlsplit(page.url)
-                if (current.scheme!="https" or current.netloc!="creator.douyin.com" or
-                    current.path.rstrip("/")!=path.split("?",1)[0] or not allowed() or
-                    re.search("请先登录|安全验证|访问过于频繁|请完成验证|验证码登录",text)):
-                    return ""
-                return text[:60000]
-            overview=await visible(HOME)
-            if not overview:
-                return {},"risk_deferred:unverified"
-            values={"home":home(overview,first,last),"details":{}}
+                    continue
+                if home(text,first,last):
+                    break
+                if preset and delay<=1500 and preset in text and allowed():
+                    tab=page.get_by_role("tab",name=preset,exact=True)
+                    preset=""
+                    if (await tab.count()==1 and await tab.is_visible() and
+                            await tab.evaluate("""e=>e.getAttribute('aria-selected')==='false' &&
+                                !e.closest('a,form,[disabled],[aria-disabled=true]') &&
+                                !!e.closest('[role=tablist]')""") and allowed()
+                            and not _page_state(page.url,path,"")):
+                        await tab.click(timeout=1800)
+                        text=""
+            return text,state or ("" if text else "no_panel")
+
+        values={"home":{},"details":{}}
+        def finish(state):
+            with get_session() as db:
+                if not unchanged(db.get(model,account_id)) or not allowed():
+                    return {},"risk_deferred:changed"
+            if not state:
+                return values,""
+            if state in ("identity","account_missing","manual","login","redirect"):
+                return {},"risk_deferred:"+state
+            error={"limited":"访问频繁","verification":"安全验证"}.get(state,"risk_deferred:"+state)
+            result=values if values["home"] or values["details"] else {}
+            return {**result,"state":state},error
+
+        try:
+            page.on("response",observe)
+            overview,state=await visible(HOME)
+            if state:
+                return finish(state)
+            values["home"]=home(overview,first,last)
             for item in items:
                 try:
-                    path="/creator-micro/work-management/work-detail/"+item
-                    text=await visible(path+"?enter_from=content")
-                    if not text or ("抖音号" in text and not matches(text,number)):
-                        break
+                    path="/creator-micro/work-management/work-detail/"+item+"?enter_from=content"
+                    text,state=await visible(path)
+                    if state:
+                        return finish(state)
                     data=detail(text)
                     if not data:
                         continue
                     values["details"][item]=data
                     tab=page.get_by_text("流量分析",exact=True)
                     if allowed() and await tab.count()==1 and await tab.is_visible():
-                        # No link navigation, form submission or promotion actions.
-                        if await tab.evaluate("e=>!!e.closest('[role=tab],.semi-tabs-tab')&&!e.closest('a,form')"):
+                        if (await tab.evaluate("e=>!!e.closest('[role=tab],.semi-tabs-tab')&&!e.closest('a,form')")
+                                and allowed() and not _page_state(page.url,path,"")):
                             await tab.click(timeout=1800)
                             await page.wait_for_timeout(950)
-                            traffic=await page.locator('div[id^="garfish_app_for_creator_mono_pc"]:visible').first.inner_text(timeout=2000)
-                            if (page.url.split("?")[0]!=ORIGIN+path or not allowed() or
-                                    ("抖音号" in traffic and not matches(traffic,number)) or
-                                    re.search("安全验证|请先登录|访问过于频繁",traffic)):
-                                break
+                            traffic,state=await panel(path)
+                            if state:
+                                return finish(state)
                             if not re.search("加载失败|页面出错|请求失败",traffic):
                                 fields=detail(traffic)
                                 for field in ("dou_plus","average_seconds","completion_pct","bounce_pct"):
                                     if field in fields:
                                         data.setdefault(field,fields[field])
                 except Exception as exc:
-                    # Retain verified observations; never continue navigating after failure.
                     logging.getLogger(__name__).info("creator detail stopped account=%s error=%s",account_id,type(exc).__name__)
-                    values["state"]="interrupted"
-                    break
-            with get_session() as db:
-                current=db.get(model,account_id)
-                if not current or current.login_revision!=revision or current.douyin_id!=number or not allowed():
-                    return {},"risk_deferred:changed"
-            return values,""
+                    return finish(await check_profile() or "interrupted")
+            return finish(await check_profile())
         finally:
+            page.remove_listener("response",observe)
             await runtime.browser.finish_page(identity,page)
     data,err=await runtime.engine.guarded_read_pair(account_id,kind,"creator-report:"+str(account_id),collect,empty_result={})
-    if err:
-        state={"risk_deferred:manual":"manual","risk_deferred:unverified":"identity",
-               "risk_deferred:changed":"changed"}.get(err,"guarded" if str(err).startswith("risk_deferred:") else "unavailable")
-        return {"state":state}
+    if err and not data:
+        reason=str(err).removeprefix("risk_deferred:")
+        if reason in ("manual","identity","account_missing","changed","login","redirect"):
+            return {"state":reason}
+        return {"state":"guarded" if str(err).startswith("risk_deferred:") else "unavailable"}
     return data
 
 
@@ -200,7 +309,10 @@ def cached(wb,key,start,last):
 
 
 STATES={"interrupted":"作品页读取中断，保留已核实数据","reading":"正在读取创作者中心","waiting":"等待平台操作间隔后自动重试","pacing":"仍在平台操作间隔内",
-        "guarded":"平台暂缓读取","manual":"账号页面正在使用","identity":"未核实创作者页面或账号",
+        "guarded":"平台暂缓读取","manual":"账号页面正在使用","identity":"创作者账号标识不一致或不完整",
+        "account_missing":"未检测到可核实的创作者账号标识","login":"创作者中心提示登录",
+        "redirect":"未打开目标统计页","no_panel":"统计区域尚未加载",
+        "verification":"平台要求安全验证，已暂停读取","limited":"平台限制访问，已暂停读取",
         "changed":"登录状态已变化","unavailable":"未取得有效响应","period":"未核实所选周期的首页数据",
         "verified":"已核实首页数据"}
 
@@ -237,8 +349,9 @@ def resume_recent(wb):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creator_reports'").fetchone():
             return
         rows=db.execute("""SELECT account,first,last,checked,payload FROM creator_reports
-                           WHERE checked>=? ORDER BY checked DESC LIMIT 32""",(now-86400,)).fetchall()
+                           WHERE checked>=? ORDER BY checked DESC LIMIT 32""",(now-7*86400,)).fetchall()
     selected={}
+    recent=set()
     for account,first,last,checked,raw in rows:
         if not re.fullmatch(r"[1-9][0-9]{0,15}/[0-9]+",account):
             continue
@@ -246,7 +359,18 @@ def resume_recent(wb):
             payload=json.loads(raw)
             if not isinstance(payload,dict):
                 continue
-            if payload.get("state")=="guarded":
+            # One upgrade retry for the latest empty legacy report per login.
+            # Even an unsuccessful new attempt carries a reader version.
+            legacy=(account not in recent and 1800<=now-checked and
+                    set(payload)=={"home","details","state"} and
+                    payload["home"]=={} and payload["details"]=={} and
+                    payload["state"] in ("identity","guarded"))
+            recent.add(account)
+            if legacy:
+                pass
+            elif now-checked>86400:
+                continue
+            elif payload.get("state")=="guarded":
                 if type(payload.get("retry_at")) is not int or not checked<payload["retry_at"]<=now:
                     continue
             elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
@@ -314,7 +438,7 @@ def request_insights(wb,report,*,resume=None):
                         continue
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
-                                   (*args,int(time.time()),json.dumps({**previous,"state":"reading"})))
+                                   (*args,int(time.time()),json.dumps({**previous,"reader":2,"state":"reading"})))
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
                                     {"start":args[1],"last":args[2],"items":items[:3],"revision":int(args[0].split("/")[1])},timeout=75,xhs_auto_token=token)
@@ -334,7 +458,8 @@ def request_insights(wb,report,*,resume=None):
                     for ident,fields in incoming.items():
                         if ident in items[:3] and fields:
                             known[ident]={**known.get(ident,{}),**fields}
-                    payload={"home":result.get("home") or previous.get("home",{}),"details":known,"state":state}
+                    payload={"home":{**previous.get("home",{}),**(result.get("home") or {})},
+                             "details":known,"state":state,"reader":2}
                     if (state=="guarded" and type(result.get("retry_at")) is int
                             and "retry_at" not in previous and now<result["retry_at"]<now+86400):
                         payload["retry_at"]=result["retry_at"]

@@ -248,6 +248,17 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             leases._lease_is_alive.return_value=True
             self.assertEqual((await run())["state"],"manual_window")
             leases._lease_is_alive.return_value=False
+            @asynccontextmanager
+            async def slow(*args,**kw):
+                await asyncio.sleep(60)
+                yield identity
+            runtime.engine.operation_guard=slow
+            with patch.object(auto,"QUEUE_SECONDS",.01):
+                self.assertEqual(await run(),{"state":"guarded","categories":0,
+                                              "reason":"account_guard","defer_reason":"busy"})
+            runtime.browser.context_for.assert_not_awaited()
+            risk.record_failure.assert_not_called()
+            runtime.engine.operation_guard=lease
             context.service_workers=[object()]
             self.assertEqual((await run())["reason"],"service_worker_unknown")
             context.new_page.assert_not_awaited()
@@ -300,6 +311,7 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
                            interaction_notify_wake=Mock())
         for reply,delay in (({"state":"partial","categories":1,"verified_rows":2},auto.INTERVAL),
                             ({"state":"auth_required","reason":"login_missing"},auto.READ_GUARD),
+                            ({"state":"guarded","reason":"account_guard","defer_reason":"busy"},auto.LOCAL_RECHECK),
                             ({"state":"guarded","reason":"platform_http","blocked_status":429},auto.READ_GUARD)):
             worker=auto.XHSAuto()
             with patch.object(auto.time,"monotonic",return_value=100), patch("mediahub.catalog.accounts",

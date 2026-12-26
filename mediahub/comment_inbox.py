@@ -12,6 +12,10 @@ from . import catalog
 from .diagnostics import task_detail, record
 
 PLATFORMS=("douyin","xhs","shipinhao")
+WORK_RETRY_SECONDS=(3600,7200,14400,21600)
+ENTRY_ACCOUNT_RETRY=(300,900,1800,3600)
+READ_ACCOUNT_RETRY=ENTRY_ACCOUNT_RETRY[1:]
+RETRY_MEMORY=2*86400
 WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     w.desc AS title,w.comment_count,w.create_time,
     COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未知账号') AS account_name
@@ -20,6 +24,31 @@ WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     AND NOT EXISTS (SELECT 1 FROM accountwork other WHERE other.platform=w.platform
         AND other.item_id=w.item_id AND other.id<>w.id)
     AND (?='' OR w.platform=?)"""
+
+
+def _retry_delays(db,key,reason,now,work_count,*,legacy_partial=False):
+    """Called inside the transaction that saves this exact read's result."""
+    platform,account,item=key
+    periods=ENTRY_ACCOUNT_RETRY if reason=="unverified_entry" else READ_ACCOUNT_RETRY
+    waits=[]
+    for scope,identity,steps in (("work",item,WORK_RETRY_SECONDS),("account","",periods)):
+        lookup=(platform,account,scope,identity)
+        old=db.execute("""SELECT reason,level,attempted_at,last_item FROM comment_read_retry
+            WHERE platform=? AND account_id=? AND scope=? AND identity=?""",lookup).fetchone()
+        level=1
+        if old and old[0]==reason and 0<=now-old[2]<=RETRY_MEMORY:
+            # One bad work increases its own wait. Rotate across failing works
+            # before extending the account pause, except for an explicit account restriction.
+            advance=scope=="work" or old[3]!=item or reason in ("auth_required","platform_hold")
+            level=min(len(steps),old[1]+int(advance))
+        elif old is None and scope=="work" and legacy_partial:
+            # Older stores already applied a two-hour wait to another empty reply.
+            level=2
+        db.execute("""INSERT OR REPLACE INTO comment_read_retry
+            (platform,account_id,scope,identity,reason,level,attempted_at,last_item,work_count)
+            VALUES(?,?,?,?,?,?,?,?,?)""",(*lookup,reason,level,now,item,work_count))
+        waits.append(steps[level-1])
+    return waits
 
 
 def set_comment_handled(db,key,handled,stamp):
@@ -76,6 +105,11 @@ class CommentInbox:
             db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
                 PRIMARY KEY(platform,account_id))""")
+            # Keep the legacy scan/pause schemas compatible with existing installations.
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_read_retry(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,scope TEXT NOT NULL,identity TEXT NOT NULL,
+                reason TEXT NOT NULL,level INTEGER NOT NULL,attempted_at REAL NOT NULL,last_item TEXT NOT NULL,
+                work_count INTEGER,PRIMARY KEY(platform,account_id,scope,identity))""")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_config(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO comment_inbox_config VALUES(1,0)")
             db.execute("CREATE TABLE IF NOT EXISTS comment_inbox_baseline(id INTEGER PRIMARY KEY CHECK(id=1),started REAL NOT NULL)")
@@ -135,9 +169,12 @@ class CommentInbox:
                 # Persist account admission before dispatch. Separate accounts
                 # can progress while this one waits for its five-minute slot.
                 with closing(self.connect()) as db,db:
-                    db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
-                               "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                               (candidate["platform"],candidate["account_id"],now+300))
+                    admitted=db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
+                               "ON CONFLICT(platform,account_id) DO UPDATE SET due=excluded.due "
+                               "WHERE comment_account_pause.due<=?",
+                               (candidate["platform"],candidate["account_id"],now+300,now)).rowcount
+                if not admitted:
+                    return
                 outcome=self.sync(wb,candidate["work_id"])
                 if wb.stop_event.is_set() and outcome.get("state")=="unavailable":
                     # This scheduler did not dispatch. Never remove a newer pause.
@@ -203,23 +240,27 @@ class CommentInbox:
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
-                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later') OR n.latest>max(?,coalesce(s.due-300,0)))
+                LEFT JOIN mh.comment_read_retry f ON f.platform=w.platform AND f.account_id=w.account_id
+                    AND f.scope='work' AND f.identity=w.item_id
+                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
+                    OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
-                  AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,s.due-300)
+                  AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0))
                        OR s.seen_count<>w.comment_count
                        OR (w.create_time>=? AND s.due<=?))
                 ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
-                    WHEN s.state='interrupted' THEN -2
-                    WHEN n.latest>max(?,coalesce(s.due-300,0)) THEN -1
+                    WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
+                    WHEN s.state='interrupted' THEN -1
+                    WHEN f.level>0 AND f.work_count IS w.comment_count AND f.attempted_at>? THEN 4
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400)).fetchone()
+                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -492,6 +533,17 @@ class CommentInbox:
                 if not wb.upstream_status.status(max_age=2)["ready"]:
                     task_detail(wb.logger,"comment_collect","unavailable",**context,state="unavailable")
                     return {"state":"unavailable"}
+                # Manual and background reads use the same authenticated upstream.
+                # Preserve any known platform hold without changing verified scan data.
+                cooldowns=getattr(sync,"cooldowns",None)
+                if w["platform"] in ("douyin","shipinhao") and callable(cooldowns):
+                    hold=cooldowns(now).get(w["account_id"])
+                    if isinstance(hold,dict) and hold.get("platform")==w["platform"]:
+                        reason="manual_review_required" if hold.get("manual") else "cooldown"
+                        until=hold.get("until")
+                        task_detail(wb.logger,"comment_collect","deferred",**context,state="deferred",
+                                    defer_reason=reason,next_due=until)
+                        return {"state":"deferred","reason":reason,"next_due":until}
                 # Persist admission before dispatch; an interrupted request is
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
@@ -510,31 +562,33 @@ class CommentInbox:
                         and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
                         and getattr(exc,"creatorhub_reason","")=="读取评论时浏览器页面已关闭"):
                     result={"target_closed":True}
-                elif w["platform"] in ("shipinhao","douyin","xhs") and exc.code in (400,403,429,461,471):
-                    # Repeated failures across different works can indicate a
-                    # shared browser or account fault. Pause only automatic
-                    # comment selection for this account; leave DM scheduling
-                    # and the existing manual per-work cooldown unchanged.
+                elif exc.code in (400,403,429,461,471) or (exc.code==401 and w["platform"] in ("shipinhao","douyin")):
+                    route=getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
+                    label=getattr(exc,"creatorhub_reason","") if route else ""
+                    entry={"shipinhao":"视频号评论按钮缺少明确作品标识",
+                           "douyin":"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"}
+                    reason=None
+                    if w["platform"] in entry:
+                        if exc.code==400 and label==entry[w["platform"]]:
+                            reason="unverified_entry"
+                        elif exc.code==401 or label in ("账号登录态已失效","抖音评论接口缺少登录信息"):
+                            reason="auth_required"
+                        elif exc.code in (403,429,461,471) or label in (
+                                "需要安全验证","平台限制或风控暂缓","抖音评论接口需要验证或处于冷却期"):
+                            reason="platform_hold"
+                    finished=time.time()
                     with closing(self.connect()) as db,db:
+                        db.execute("BEGIN IMMEDIATE")
                         pause=900
-                        reason={"shipinhao":"视频号评论按钮缺少明确作品标识",
-                                "douyin":"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"}
-                        if (exc.code==400 and w["platform"] in reason
-                                and getattr(exc,"creatorhub_route","")==f"POST /api/account-works/{work_id}/comments/sync"
-                                and getattr(exc,"creatorhub_reason","")==reason[w["platform"]]):
-                            # Keep the one-hour cooldown for this exact work.
-                            # If another work also failed within 15 minutes,
-                            # preserve the full account-wide cooldown.
-                            recent=db.execute("""SELECT 1 FROM comment_inbox_scan
-                                WHERE platform=? AND account_id=? AND item_id<>?
-                                AND state='unverified' AND due>? LIMIT 1""",(*key,now+3600-900)).fetchone()
-                            db.execute("""UPDATE comment_inbox_scan SET state='unverified'
-                                WHERE platform=? AND account_id=? AND item_id=?""",key)
-                            if not recent:
-                                pause=300
+                        if reason:
+                            wait,pause=_retry_delays(db,key,reason,finished,w["comment_count"])
+                            db.execute("""UPDATE comment_inbox_scan SET due=max(due,?),
+                                state=CASE WHEN ? AND state<>'retry_later' THEN 'unverified' ELSE state END
+                                WHERE platform=? AND account_id=? AND item_id=?""",
+                                (finished+wait,reason=="unverified_entry",*key))
                         db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                    "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                                   (w["platform"],w["account_id"],time.time()+pause))
+                                   (w["platform"],w["account_id"],finished+pause))
                     raise
                 else:
                     raise
@@ -560,17 +614,8 @@ class CommentInbox:
             defer_reason=safe_dm_defer_reason(metrics.get("reason") or metrics.get("skipped")) if state=="deferred" else None
             wait=300 if state=="collected" or defer_reason in ("kind_gap","operation_pacing") else 3600
             retry=metrics.get("retry_after_seconds")
-            if state=="deferred" and type(retry) is int:
-                wait=max(wait,retry)
             saved_state=state
             previous=row[2] if row else ""
-            # A second empty reply response should not consume another read
-            # each hour. Back off only this work, retaining its pending cursor.
-            if (w["platform"]=="douyin" and state==previous=="partial"
-                    and metrics.get("error")=="douyin_api_comments:risk_empty_body"
-                    and metrics.get("added")==0):
-                wait=max(wait,7200)
-                defer_reason="cooldown"
             pending=previous in ("interrupted","retry_later")
             if interrupted:
                 defer_reason="target_closed"
@@ -578,15 +623,40 @@ class CommentInbox:
                 wait=3600 if pending else 300
             elif state=="deferred" and previous in ("interrupted","retry_later","partial"):
                 saved_state=previous
-            due=time.time()+wait
+            added=metrics.get("added")
+            finished=time.time()
             with closing(self.connect()) as db,db:
+                db.execute("BEGIN IMMEDIATE")
+                pause=300 if interrupted and not pending else 900
+                if (w["platform"]=="douyin" and state=="partial" and not interrupted
+                        and type(added) is int and added==0):
+                    empty=metrics.get("error")=="douyin_api_comments:risk_empty_body"
+                    if empty or metrics.get("fetched") in (None,0):
+                        reason="empty_reply" if empty else "partial_no_progress"
+                        wait,pause=_retry_delays(db,key,reason,finished,w["comment_count"],
+                                                legacy_partial=empty and previous=="partial")
+                        if wait>3600 or empty:
+                            defer_reason="cooldown"
+                if w["platform"] in ("shipinhao","douyin") and (
+                        state=="collected" or state=="partial" and type(added) is int and added>0):
+                    db.execute("""DELETE FROM comment_read_retry WHERE platform=? AND account_id=?
+                        AND (scope='account' OR (scope='work' AND identity=?))""",key)
+                    if state=="partial" and w["platform"]=="douyin":
+                        # Distinguish verified progress from a legacy partial with no retry metadata.
+                        db.execute("""INSERT INTO comment_read_retry VALUES(?,?,'work',?,'progress',0,?,?,?)""",
+                                   (*key,finished,key[2],w["comment_count"]))
+                # A native retry deadline can exceed our bounded scheduler delays.
+                if type(retry) is int and (state=="deferred" or state=="partial" and w["platform"]=="douyin"):
+                    wait=max(wait,retry)
+                    if state=="partial":
+                        pause=max(pause,retry)
+                due=finished+wait
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,saved_state,*key))
                 if interrupted or state=="partial" and w["platform"]=="douyin":
                     db.execute("INSERT INTO comment_account_pause VALUES(?,?,?) "
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
-                               (w["platform"],w["account_id"],time.time()+(300 if interrupted and not pending else 900)))
-            added=metrics.get("added")
+                               (w["platform"],w["account_id"],finished+pause))
             wake=getattr(wb,"comment_notify_wake",None)
             if type(added) is int and added>0 and wake is not None:
                 wake.set()

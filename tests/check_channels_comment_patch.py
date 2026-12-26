@@ -41,12 +41,13 @@ from mediahub.channels_comment_patch import EVIDENCE_EDITS
 released745,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS),PATH)
 from mediahub.channels_comment_patch import POST_RENDER_EDITS
 released756,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS),PATH)
-from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, POST_MENU_EDITS, mount_post_sidebar, on_post_list
+from mediahub.channels_comment_patch import POST_PAGE_EDITS, POST_PROGRESS_EDITS, POST_SIDEBAR_EDITS, POST_MENU_EDITS, POST_WAIT_EDITS, mount_post_sidebar, on_post_list, step_work_pager
 released764,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS),PATH)
 released_previous,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS),PATH)
 released_sidebar,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS),PATH)
 released_menu,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS),PATH)
-for source in (released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+released_wait,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS),PATH)
+for source in (released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -60,6 +61,81 @@ with TemporaryDirectory() as directory:
     assert repair(directory)=="applied"
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
+
+PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return")
+
+
+def native_pager_fixture(case):
+    return """<script>
+    const pagerCase=CASE_VALUE;
+    const f=document.createElement('iframe');
+    f.style='height:250px;width:700px';
+    f.onload=()=>{
+      const w=f.contentWindow;
+      const root=f.contentDocument.querySelector('wujie-app').attachShadow({mode:'open'});
+      root.innerHTML='<main class="post-list"><h1>动态管理</h1><div id="works"></div><mp-pagination></mp-pagination></main>';
+      const cards=root.querySelector('#works');
+      const pager=root.querySelector('mp-pagination').attachShadow({mode:'open'});
+      pager.innerHTML='<div class="weui-desktop-pagination"><button type="button" id="prev">上一页</button><span>1 / 3</span><button type="button" id="next">下一页</button></div>';
+      const previous=pager.querySelector('#prev'),next=pager.querySelector('#next');
+      previous.disabled=true;
+      const work='local-test-work';
+      function targetCard(){
+        cards.innerHTML='<div class="post-item" data-object-id="'+work+'"><button>评论管理</button></div>';
+        const owner=pagerCase==='pager_wrong'?'other-work':work;
+        cards.querySelector('button').onclick=()=>w.fetch('/cgi-bin/mmfinderassistant-bin/comment/list?objectId='+owner);
+      }
+      if(pagerCase==='pager_return')cards.innerHTML='<div class="post-item" data-object-id="'+work+'">缓存里的目标作品</div>';
+      async function move(n){
+        pager.querySelector('span').textContent=n+' / 3';
+        previous.disabled=n===1;
+        await w.fetch('/cgi-bin/mmfinderassistant-bin/post/post_list?page='+n).then(r=>r.json());
+        if((pagerCase==='pager_return' || pagerCase==='pager_no_return') && n===2){
+          cards.innerHTML='<div class="post-item" data-object-id="other-work">其他作品</div>';
+        }else if(pagerCase==='pager_virtual' && n===2){
+          cards.innerHTML='<div class="post-item" data-object-id="other-work" style="margin-top:240vh">其他作品</div>';
+          w.addEventListener('scroll',targetCard,{once:true});
+        }else targetCard();
+      }
+      next.onclick=()=>move(2);
+      previous.onclick=()=>move(1);
+    };
+    f.srcdoc='<wujie-app></wujie-app>';
+    document.body.append(f);
+    </script>""".replace("CASE_VALUE",repr(case))
+
+
+async def reject_unsafe_work_pagers(page):
+    route="https://channels.weixin.qq.com/platform/post/list"
+    await page.goto(route)
+    head='<span>1 / 3</span>'
+    btn='<button type="button">下一页</button>'
+    def wrap(content):
+        return '<mp-pagination>'+content+'</mp-pagination>'
+    for markup in (
+        wrap(head+btn+btn),wrap('<span>3 / 3</span>'+btn),wrap('<span>1 / 2</span>'+head+btn),
+        wrap(head+'<form>'+btn+'</form>'),wrap(head+'<button disabled>下一页</button>'),
+        wrap(head+'<a role="button" href="/platform/publish">下一页</a>'),
+        wrap(head+'<button aria-label="删除">下一页</button>'),wrap(head+'<button>›</button>'),
+        wrap(head+btn)+wrap(head+btn),'<section><h2>评论</h2>'+wrap(head+btn)+'</section>',
+    ):
+        await page.set_content('<main class="post-list">'+markup+'</main>')
+        probe=CommentCapture("A")
+        probe.enter_route(route)
+        probe.record_entry("unscoped")
+        assert await step_work_pager(page,route,probe,set()) is None,markup
+    await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
+    for state in ("pending","seen","restricted","overflow","verified"):
+        probe=CommentCapture("A")
+        probe.enter_route(route)
+        probe.record_entry("unscoped")
+        if state=="pending": probe._post_pending[object()]=route
+        if state=="seen": probe.index_posts(200,{"data":{"list":[]}})
+        if state=="restricted": probe.hard_error="risk_http"
+        if state=="overflow": probe.overflow=True
+        if state=="verified": probe.verified=1
+        assert await step_work_pager(page,route,probe,set()) is None,state
+
 
 async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,direct=False,late_post=False,late_index=""):
     from contextlib import suppress
@@ -87,7 +163,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         if '/cgi-bin/mmfinderassistant-bin/post/post_list' in req.request.url:
             if late_post=="wait_pending":
                 await release_response.wait()
-            await req.fulfill(json={"data":{"list":[{"objectId":"older" if "?first" in req.request.url else obj}]}})
+            older=("?first" in req.request.url or (late_post in ("pager_return","pager_no_return") and "?page=2" in req.request.url))
+            await req.fulfill(json={"data":{"list":[{"objectId":"older" if older else obj}]}})
         elif '/cgi-bin/' in req.request.url:
             await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
@@ -100,6 +177,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                          f'fetch("/cgi-bin/mmfinderassistant-bin/comment/list?objectId={scope}")</script>')
             if late_post and "/platform/post/list" in req.request.url:
                 markup+='<button id="unrelated">评论</button>'
+                if late_post in PAGER_CASES:
+                    markup+=native_pager_fixture(late_post)
                 if late_post in delayed_cases:
                     markup+='<nav><button id="mount">动态管理</button></nav>'
                     if late_post=="wait_pending":
@@ -180,7 +259,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             await p.evaluate("loaded()")
         elif late_post:
             if "/platform/post/list" in p.url:
-                if late_post in delayed_cases:
+                if late_post in delayed_cases or late_post in PAGER_CASES:
                     return
                 if late_post in sidebar_cases:
                     # Only the native sidebar control can mount this work list.
@@ -206,6 +285,13 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                         _COMMENT_WINDOW=.8 if late_post=="wait_comment" else .1,
                         _READ_WINDOW=.1 if late_post=="deadline" else 60),patch.object(imports["_log"],"info") as logged:
         rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
+    if late_post in PAGER_CASES:
+        pages=[url.split("?page=")[-1] for url in calls if "/post/post_list?" in url]
+        assert pages==(["2","1"] if late_post=="pager_return" else ["2"]),(late_post,pages,err)
+        assert clicks==([] if late_post=="pager_no_return" else ["评论管理"]),(late_post,clicks)
+        assert sum("/comment/list?" in url for url in calls)==len(clicks)
+        assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)
+        return
     if late_post in delayed_cases:
         summary=logged.call_args.args[1]
         assert page.is_closed()
@@ -450,6 +536,9 @@ async def check_entry():
         await exercise_patched_entry(browser,fixed,expect_rows=False,late_post="sidebar_wrong")
         for case in ("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline"):
             await exercise_patched_entry(browser,fixed,expect_rows=case not in ("wait_wrong","deadline"),late_post=case)
+        await reject_unsafe_work_pagers(page)
+        for case in PAGER_CASES:
+            await exercise_patched_entry(browser,fixed,expect_rows=case not in ("pager_wrong","pager_no_return"),late_post=case,appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="indexed_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
@@ -462,6 +551,10 @@ async def check_entry():
         await page.goto(side_route)
         for markup,status in (
                 ('<main><button>动态管理</button></main>',"no_link"),
+                ('<main><div class="content-menu"><span>动态管理</span></div></main>',"no_link"),
+                ('<nav><div data-route="/wrong"><span>动态管理</span></div></nav>',"no_link"),
+                ('<nav><span>动态管理</span><div>动态管理</div></nav>',"ambiguous"),
+                ('<nav><div aria-disabled="true"><span>动态管理</span></div></nav>',"no_link"),
                 ('<nav><button>图文</button><button>动态管理设置</button></nav>',"no_link"),
                 ('<nav><button data-route="/platform/post/finderNewLifePostList">动态管理</button></nav>',"no_link"),
                 ('<nav><a href="javascript:void(0)">动态管理</a></nav>',"no_link"),
@@ -479,6 +572,25 @@ async def check_entry():
             async def unexpected_click(*args,**kwargs):
                 raise AssertionError("unexpected navigation")
             assert await mount_post_sidebar(page,side_route,unexpected_click,CommentCapture("A"))==status
+        await page.set_content('<div class="finder-menu"><div><span id="native-menu">动态管理</span></div></div>')
+        probe=CommentCapture("A")
+        assert await mount_post_sidebar(page,side_route,click,probe)=="opened"
+        assert clicked[-1]=="native-menu" and probe.summary()["post_menu_candidates"]==1
+        await page.set_content('<nav><wujie-app></wujie-app></nav>')
+        await page.evaluate("""()=>{document.querySelector('wujie-app').attachShadow({mode:'open'})
+            .innerHTML='<div><span id="shadow-menu">动态管理</span></div>'}""")
+        assert await mount_post_sidebar(page,side_route,click,CommentCapture("A"))=="opened"
+        assert clicked[-1]=="shadow-menu"
+        await page.locator("nav").evaluate("n=>n.setAttribute('aria-disabled','true')")
+        assert await mount_post_sidebar(page,side_route,unexpected_click,CommentCapture("A"))=="no_link"
+        from mediahub.channels_comment_patch import post_list
+        api="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+        assert post_list(api+"_v2?cursor=1") and not post_list(api+"_different")
+        assert not post_list(api.replace("channels.weixin.qq.com","example.invalid"))
+        probe.enter_route(side_route)
+        probe.post_requested(type("Request",(),{"url":api+"_preview?private=secret","resource_type":"xhr"})())
+        assert probe.summary()["other_list_api"]=={"post":1} and "secret" not in str(probe.summary())
+        assert not probe.post_busy()
         article_route="https://channels.weixin.qq.com/platform/post/finderNewLifePostList"
         assert on_post_list("https://channels.weixin.qq.com/#/platform/post/list",side_route)
         assert not on_post_list(article_route+"#/platform/post/list",side_route)

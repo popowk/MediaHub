@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing, suppress
+from contextlib import AsyncExitStack, closing, suppress
 from datetime import datetime, timezone
 import math
 import hmac
@@ -29,6 +29,9 @@ READ_GUARD=1800
 # These retries only revisit the local preflight/lease. They do not shorten
 # the interval between actual platform reads or override an upstream deadline.
 LOCAL_RECHECK=60
+# Queueing behind an account or shared network lease isn't a page read.
+QUEUE_SECONDS=10
+BRIDGE_SECONDS=65
 PACING_SIGNALS={"kind_gap","operation_pacing"}
 LABELS={"mentions":("评论和@","评论和＠","评论和@消息"),
         "likes":("赞和收藏","赞与收藏"),"connections":("新增关注","新增粉丝")}
@@ -522,8 +525,14 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
         decision=risk.preflight(account_id,kind)
         if not decision.allowed:
             return deferred(decision)
-        async with runtime.engine.operation_guard(
-                account_id,kind,f"{platform}-notifications:{account_id}",operation_target=identity) as guarded:
+        async with AsyncExitStack() as stack:
+            lease=runtime.engine.operation_guard(
+                account_id,kind,f"{platform}-notifications:{account_id}",operation_target=identity)
+            try:
+                guarded=await asyncio.wait_for(stack.enter_async_context(lease),timeout=QUEUE_SECONDS)
+            except asyncio.TimeoutError:
+                # No navigation was started. Recheck the full preflight next time.
+                return {**outcome("guarded","account_guard"),"defer_reason":"busy"}
             if not allowed():
                 return stopped()
             decision=risk.preflight(account_id,kind)
@@ -565,7 +574,7 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
                         await asyncio.to_thread(send_window_to_back,snapshot,CHROMIUM_WINDOW_CLASSES,"",0.4)
                     if platform=="douyin":
                         from .douyin_auto_notifications import collect_page as collect_douyin
-                        result=await asyncio.wait_for(collect_douyin(page,path,account_id,allowed),timeout=24)
+                        result=await asyncio.wait_for(collect_douyin(page,path,account_id,allowed),timeout=32)
                     else:
                         result=await collect_page(page,path,account_id,allowed,private_tab=True)
                 finally:
@@ -662,7 +671,7 @@ class NotificationAuto:
         details={reason_key:"bridge_invalid"}
         try:
             result=catalog.call(workbench.upstream_port,self.route+"?account_id="+str(account),{},
-                                timeout=50 if self.platform=='douyin' else 35,xhs_auto_token=workbench.xhs_auto_token)
+                                timeout=BRIDGE_SECONDS,xhs_auto_token=workbench.xhs_auto_token)
             if isinstance(result,dict) and isinstance(result.get("state"),str) and result["state"] in OUTCOMES:
                 state=result["state"]
                 count=result.get("categories")
@@ -678,6 +687,8 @@ class NotificationAuto:
                         details["defer_reason"] in PACING_SIGNALS and type(delay) is int
                         and LOCAL_RECHECK<=delay<=7*86400):
                     retry_after=delay
+                elif state=="guarded" and details[reason_key]=="account_guard" and details["defer_reason"]=="busy":
+                    retry_after=LOCAL_RECHECK
                 for key,out,lo,hi in (("blocked_status","remote_http",400,599),
                                       ("verified_rows","verified_rows",0,10000),
                                       ("snapshot_categories","snapshot_categories",0,3),("http_categories","http_categories",0,3)):
@@ -724,7 +735,7 @@ class NotificationAuto:
             from .douyin_auto_notifications import ISSUES
             reason=details.get(reason_key)
             self.latest[account]={"state":state,
-                **({"hold":details["defer_reason"]} if state=="guarded" and details.get("defer_reason") in ("cooldown","probe_gap","probe_only") else {}),"at":int(time.time()),"verified":details.get("verified_rows",0),
+                **({"hold":details["defer_reason"]} if state=="guarded" and details.get("defer_reason") in ("cooldown","probe_gap","probe_only","busy") else {}),"at":int(time.time()),"verified":details.get("verified_rows",0),
                 "reason":reason if isinstance(reason,str) and reason in ISSUES else "",
                 "read_source":details.get("douyin_read_source",""),
                 "next_at":int(time.time()+max(0,self.due[account]-time.monotonic()))}

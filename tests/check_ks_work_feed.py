@@ -416,6 +416,17 @@ def verify(root):
     import time
     from datetime import timezone
     future=datetime.fromtimestamp(time.time()+3600,timezone.utc).isoformat()
+    from mediahub.ks_creator_works import _reservation_state
+    from datetime import timedelta
+    cst=timezone(timedelta(hours=8))
+    when=datetime.fromtimestamp(time.time()+3600,cst).strftime("%Y年%m月%d日 %H:%M")
+    label=f"将于 {when} 发布"
+    assert _reservation_state([{"publishStatus":{"desc":label}}],False)=="scheduled"
+    assert _reservation_state([{"statusText":"预约发布时间："+when}],False)=="scheduled"
+    assert _reservation_state([{"statusText":label,"publishStatus":"published"}],False)=="published"
+    assert _reservation_state([{"statusText":"取消预约 "+label}],False)=="unconfirmed_status"
+    assert _reservation_state([{"statusText":"定时发布：2001-01-02 15:30"}],False)=="unconfirmed_status"
+    assert _reservation_state([{"status":7,"caption":label}],False)=="unconfirmed_status_code"
     nested=dict(gaps[0],photoId="",publish_info={"schedule_info":{"scheduled_at":future}})
     timed_text=dict(gaps[1],photoId="",photo_info={"publishStatusText":"预约待发布"})
     replay(anchors+[nested,timed_text],history=direct,stored=direct,live=["123"]*3,

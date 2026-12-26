@@ -733,6 +733,102 @@ class CommentInboxTests(unittest.TestCase):
             if work==3:
                 self.assertEqual(CommentInbox(self.path).next_work(self.source,10301)["work_id"],9)
 
+    def test_channels_scheduler_persists_repeated_scope_failures_between_works(self):
+        from urllib.error import HTTPError
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+            db.executemany("INSERT INTO accountwork VALUES(?,'shipinhao',3,?,'',2,?)",
+                           [(i,"work-"+str(i),now-100+i) for i in range(10,20)])
+        self.inbox.configure(True)
+        attempted=[]
+        def fail(port,path,**kwargs):
+            attempted.append(int(path.split("/")[3]))
+            error=HTTPError("http://127.0.0.1",400,"failed",{},None)
+            error.creatorhub_route="POST "+path
+            error.creatorhub_reason="视频号评论按钮缺少明确作品标识"
+            raise error
+        with patch("mediahub.comment_inbox.time.time") as clock,patch("mediahub.comment_inbox.catalog.call",side_effect=fail) as read:
+            for index,delay in enumerate((300,900,1800,3600,3600,3600,3600,3600),1):
+                clock.return_value=now
+                inbox=CommentInbox(self.path)
+                inbox.run(self.wb)
+                inbox.run(self.wb)
+                self.assertEqual(read.call_count,index)
+                with closing(inbox.connect()) as db:
+                    self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone()[0],now+delay)
+                self.assertIsNone(inbox.next_work(self.source,now+delay-1))
+                now+=delay
+            self.assertEqual(len(set(attempted)),8)
+            self.assertEqual(self.wb.logger.error.call_count,8)
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("INSERT INTO accountwork VALUES(30,'shipinhao',4,'separate','',1,?)",(now-1,))
+            self.assertEqual(inbox.next_work(self.source,now-1)["account_id"],4)
+            clock.return_value=now
+            read.side_effect=None
+            read.return_value={"ok":True,"added":0}
+            self.assertEqual(inbox.sync(self.wb,attempted[-1])["state"],"collected")
+            read.side_effect=fail
+            clock.return_value=now+300
+            with self.assertRaises(HTTPError):
+                inbox.sync(self.wb,10)
+            with closing(inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone()[0],now+600)
+
+    def test_stalled_replies_back_off_per_work_without_hiding_new_comments(self):
+        from mediahub.interaction_probe import InteractionProbe
+        now=2_000_000_000
+        InteractionProbe(self.path)
+        self.wb.comment_notify_wake=Mock()
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id<>1")
+            db.execute("INSERT INTO accountwork VALUES(9,'douyin',1,'fresh-work','',0,?)",(now,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',0,1,'collected')")
+        empty={"partial":True,"added":0,"fetched":0,"error":"douyin_api_comments:risk_empty_body"}
+        with patch("mediahub.comment_inbox.time.time") as clock,patch("mediahub.comment_inbox.catalog.call",return_value=empty) as read:
+            for index,delay in enumerate((3600,7200,14400,21600,21600,21600,21600),1):
+                clock.return_value=now
+                inbox=CommentInbox(self.path)
+                self.assertEqual(inbox.sync(self.wb,1),{"state":"partial","next_due":now+delay})
+                clock.return_value=now+delay-1
+                self.assertEqual(inbox.sync(self.wb,1)["state"],"deferred")
+                self.assertEqual(read.call_count,index)
+                with closing(inbox.connect()) as db:
+                    self.assertEqual(db.execute("SELECT state,seen_count FROM comment_inbox_scan WHERE account_id=1").fetchone(),("partial",1))
+                    self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=1").fetchone()[0],now+900)
+                now+=delay
+            self.wb.comment_notify_wake.set.assert_not_called()
+            ready=now-delay+901
+            with closing(inbox.connect()) as db,db:
+                db.execute("""INSERT INTO interaction_event(platform,account_id,event_id,category,event_time,actor,title,
+                    body,note_id,note_title,comment_id) VALUES('douyin',1,'fresh','mentions',?,'','评论','新评论','fresh-work','','new')""",(ready,))
+            self.assertEqual(inbox.next_work(self.source,ready)["work_id"],9)
+            self.assertEqual(inbox.list(self.source,"douyin",status="pending")["comments"][0]["comment_id"],"new")
+            clock.return_value=now
+            read.return_value={"partial":True,"added":1}
+            self.assertEqual(inbox.sync(self.wb,1)["state"],"partial")
+            self.wb.comment_notify_wake.set.assert_called_once()
+            clock.return_value=now+3600
+            read.return_value=empty
+            self.assertEqual(inbox.sync(self.wb,1)["next_due"],now+7200)
+
+    def test_manual_reads_preserve_platform_hold_and_longer_native_deadline(self):
+        self.wb.account_sync=Mock()
+        self.wb.account_sync.begin_comment_read.return_value=True
+        self.wb.account_sync.cooldowns.return_value={1:{"platform":"douyin","manual":True,"until":None}}
+        with patch("mediahub.comment_inbox.time.time",return_value=10000),patch("mediahub.comment_inbox.catalog.call") as read:
+            self.assertEqual(self.inbox.sync(self.wb,1)["reason"],"manual_review_required")
+            read.assert_not_called()
+            with closing(self.inbox.connect()) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM comment_inbox_scan").fetchone())
+            self.wb.account_sync.cooldowns.return_value={}
+            read.return_value={"partial":True,"added":0,"error":"douyin_api_comments:risk_empty_body",
+                               "retry_after_seconds":100000}
+            self.assertEqual(self.inbox.sync(self.wb,1),{"state":"partial","next_due":110000})
+            with closing(self.inbox.connect()) as db:
+                self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],110000)
+
     def test_comment_error_reason_is_allowlisted_and_route_scoped(self):
         from io import BytesIO
         from urllib.error import HTTPError
