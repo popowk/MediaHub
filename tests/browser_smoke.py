@@ -1574,8 +1574,8 @@ async def creator_report_smoke():
                             (both.replace('<div><a','<div data-comment-id="wrong"><a'),False),
                             (both.replace("</div><div>",""),False)):
                 await page.set_content(selected+html)
-                seen=await page.evaluate(_VISIBLE_COMMENTS,twin)
-                assert seen["repeated"]==1 and (seen["matched"]==2)==ok,(seen,html)
+                row_proof=await page.evaluate(_VISIBLE_COMMENTS,twin)
+                assert row_proof["repeated"]==1 and (row_proof["matched"]==2)==ok,(row_proof,html)
             twins=dict(twin,items=[dict(row,name="同名",minute="2025-01-04 08:10") for row in twin["items"]])
             identical=both.replace("作者甲","同名").replace("作者乙","同名")
             pinned=identical.replace('<div><a','<div data-comment-id="r1"><a').replace('<div><span','<div data-comment-id="r2"><span')
@@ -1587,8 +1587,8 @@ async def creator_report_smoke():
             for icon,ok in ((glyph,True),(glyph.replace("emoji","avatar"),False),
                             (glyph.replace("[赞]","[微笑]"),False),(glyph.replace("<img ","<img hidden "),False)):
                 await page.set_content(selected+rows.replace("第一条内容","好"+icon))
-                seen=await page.evaluate(_VISIBLE_COMMENTS,rich)
-                assert (seen["matched"]==2)==ok and "作者甲" not in str(seen),(seen,icon)
+                row_proof=await page.evaluate(_VISIBLE_COMMENTS,rich)
+                assert (row_proof["matched"]==2)==ok and "作者甲" not in str(row_proof),(row_proof,icon)
             control='<div data-photo-id="123"><button>查看评论</button></div>'
             sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
                      '<td><a href="#">查看评论</a></td></tr></table>')
