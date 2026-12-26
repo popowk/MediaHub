@@ -54,7 +54,7 @@ jobs:
               delta = subprocess.check_output(["git", "diff", "--no-renames", "-U0", base, "HEAD", "--", release])
               changes = [row for row in delta.splitlines() if row.startswith((b"+",b"-"))
                          and not row.startswith((b"+++",b"---"))]
-              if len(changes)==2 and all(re.fullmatch(rb"[+-]        os: \[macos-\d{2}, windows-latest\]",row)
+              if len(changes)==2 and all(re.fullmatch(rb"[+-]        os: \[macos-(?:15|26)(?:-intel)?, windows-latest\]",row)
                                          for row in changes):
                   automation.add(release)
           sync = parser | {"mediahub/work_timing.py", "mediahub/account_sync.py", "tests/test_account_sync.py",
