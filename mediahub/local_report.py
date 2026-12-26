@@ -449,7 +449,8 @@ def generate(report,wb):
                         value=num(w.get(field),unit)
                         if field=="dou_plus" and w.get(field) is None:
                             reason={"no_label":"流量来源未显示 DOU+ 标签","unparsed":"未显示明确的投放播放次数",
-                                    "conflict":"页面数值不一致","unavailable":"流量分析未能加载"}.get(w.get("dou_plus_status"))
+                                    "conflict":"页面数值不一致","unavailable":"流量分析未能加载",
+                                    "no_tab":"未找到可核实的流量分析入口"}.get(w.get("dou_plus_status"))
                             if reason:
                                 value+="（"+reason+"）"
                         parts.append(name+" "+value)

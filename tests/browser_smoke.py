@@ -1318,7 +1318,10 @@ async def creator_report_smoke():
             assert probe.get("comparisonGroup") and probe["summaryMask"]==63 and probe["compared"]==6,probe
             calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
             assert not calendar and all(rolling[k]==12 for k in ("plays","visits","likes","shares","comments","net_followers")),probe
-            for html in (split.replace("较前7日","昨日"),split.replace("近7天","近30天",1),split+split,
+            marker='<header><span>近7天</span></header>'
+            shifted=split.replace(marker,'').replace('<section>','<section>'+marker*2,1)
+            cumulative=shifted.replace('</section><section>','</section><section><h3>全部时间</h3>').replace("作品点赞</div><b>12","作品点赞</div><b>999")
+            for html in (shifted,cumulative,split.replace("较前7日","昨日"),split.replace("近7天","近30天",1),split+split,
                          split.replace("净增粉丝","总粉丝"),split.replace("<section>","<section>热门作品",1),
                          split.replace("<header>",'<header aria-selected="false">',1),
                          split.replace("<header><span>近7天</span></header>","<figure>近7天</figure>")):

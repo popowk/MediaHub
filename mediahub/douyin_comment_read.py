@@ -110,6 +110,19 @@ class OwnWorkPages:
         adjusted=[]
         previews=[]
         seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        # Index every candidate before accepting any of them. A CID
+        # claimed by two roots must never be attributed by list order.
+        parents={}
+        for root in rows:
+            for key in ("reply_comment","reply_comments","reply_comment_list"):
+                items=root.get(key)
+                if isinstance(items,list) and len(items)<=100:
+                    for c in items:
+                        if isinstance(c,dict) and c.get("cid"):
+                            cid=str(c["cid"])
+                            if parents.setdefault(cid,str(root["cid"]))!=str(root["cid"]):
+                                seen.add(cid)
+                                self._bad_fields=True
         for root in rows:
             adjusted.append(root)
             parent=str(root["cid"])
@@ -117,6 +130,11 @@ class OwnWorkPages:
             if (type(total) in (int,str) and str(total).isascii() and
                     str(total).isdecimal() and len(str(total))<=9):
                 self._expected[parent]=max(self._expected.get(parent,0),int(total))
+            elif total is not None and total!="":
+                # Native pagination calls int(total) on every root. Suppress
+                # only that conversion, never mark the thread verified empty.
+                self._bad_fields=True
+                adjusted[-1]={k:v for k,v in root.items() if k!="reply_comment_total"}
             # Different root-page variants expose embedded replies under
             # different names. Conflicting previews never suppress a read.
             variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")

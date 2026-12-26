@@ -1056,21 +1056,20 @@ DY_REPAIR_EDITS = {
             if platform == "kuaishou" and fresh:''',
          '''        added = repaired = 0
         with get_session() as s:
-            repair_owner = False
-            if repairable and source == "api" and any(c["comment_id"] in repairable for c in fresh):
+            if dy_revision is not None and source == "api" and fresh:
                 from app.models import AccountWork
                 current = s.get(DouyinAccount, account_id)
                 owners = s.exec(select(AccountWork.account_id).where(
                     AccountWork.platform == platform, AccountWork.item_id == item_id)).all()
-                repair_owner = (current and current.platform == platform and current.status == "active" and
-                                (current.login_revision, current.sec_uid or "") == dy_revision and
-                                list(owners) == [account_id])
+                if (not current or current.platform != platform or current.status != "active" or
+                        (current.login_revision, current.sec_uid or "") != dy_revision or list(owners) != [account_id]):
+                    return {"ok": False, "error": "douyin_comments_scope"}
             if platform == "kuaishou" and fresh:'''),
         ('''                if exists:
                     if platform == "kuaishou" and (not (exists.text or "").strip() or not exists.create_time):''',
          '''                if cid in repairable:
                     # A row removed during the read must not be re-created.
-                    if exists and repair_owner:
+                    if exists and source == "api":
                         from mediahub.douyin_comment_read import fill_missing_comment
                         if fill_missing_comment(exists, c):
                             s.add(exists)

@@ -226,7 +226,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         result.compared=0;
         if(!candidates.size && rolling.test(marker) && result.periods===1 &&
                 (result.summaryMask & 7)===7 && leafDates.length<=8){
-            const danger=/热门|排行榜?|趋势|同行|同类|对标|行业|竞品|作品列表|单条作品|作品累计|视频详情|累计数据|总累计|粉丝画像|内容分析/;
+            const danger=/热门|排行榜?|趋势|同行|同类|对标|行业|竞品|作品列表|单条作品|累计|全部时间|全部时期|历史总计|视频详情|粉丝画像|内容分析/;
             const unrelated='figure,[role=img],canvas,svg,table,[role=table],[role=tabpanel]';
             const visited=new Set();
             for(const [date] of leafDates){
@@ -242,14 +242,25 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     if(danger.test(body) || /昨日|今日|昨天|上周|本周|近30[天日]|过去30[天日]/.test(body)
                             || p.querySelector('canvas,figure,[role=tabpanel],table,[role=table]'))break;
                     const local=leafDates.filter(([e])=>p.contains(e));
+                    const group=e=>{
+                        let branch=e;
+                        while(branch.parentElement && branch.parentElement!==p)branch=branch.parentElement;
+                        return branch;
+                    };
+                    const blocks=new Set();
+                    let common=false;
                     if(local.some(([e])=>{
-                        const t=option(e), panel=e.closest('section,article,[role=region]');
-                        return e.closest(unrelated) || t.closest(off) ||
-                            (t.closest(groupSelector) && t.matches(optionSelector) && !t.matches(on)) ||
-                            (t.hasAttribute('aria-controls') && !t.matches(on)) ||
-                            (panel && panel!==p && p.contains(panel) && !panel.matches('header') &&
-                             !rows.some(([node])=>panel.contains(node)) && !panel.closest('header'));
+                        const t=option(e), region=group(e);
+                        if(e.closest(unrelated) || t.closest(off) || t.hasAttribute('aria-controls') ||
+                           (t.closest(groupSelector) && t.matches(optionSelector) && !t.matches(on)))return true;
+                        if(region.matches('header,[role=heading]'))common=true;
+                        else if(rows.some(([node])=>region.contains(node)))blocks.add(region);
+                        else return true;
+                        return false;
                     }))continue;
+                    // Every output card needs a date in its own group or
+                    // a shared heading. Never borrow a sibling's date.
+                    if(!common && hits.some(([e])=>p.contains(e) && !blocks.has(group(e))))continue;
                     let compared=0;
                     for(const [label] of rows){
                         for(let c=label,d=0;c && c!==p && d<7;c=c.parentElement,d++){
@@ -304,12 +315,27 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
 }"""
 
 
+def _merge_detail(previous,fields):
+    merged={**previous,**fields}
+    if fields.get("dou_plus_status")=="conflict":
+        # Retain the old observation for audit without presenting it as
+        # current when the new page has incompatible counts.
+        if "dou_plus" in merged:
+            merged["previous_dou_plus"]=merged.pop("dou_plus")
+    elif "dou_plus" in merged:
+        merged.pop("dou_plus_status",None)
+        merged.pop("previous_dou_plus",None)
+    return merged
+
+
 def _paid_status(phase,observed,conflicts):
     if "dou_plus" in conflicts:
         return "conflict"
-    if phase in ("load_error","tab_unverified","inactive","tab_missing","missing","expanded_missing"):
+    if phase in ("tab_unverified","tab_missing"):
+        return "no_tab"
+    if phase=="load_error":
         return "unavailable"
-    if any(str(k).lower().startswith("dou+") for k in observed):
+    if "paid_in_panel" in observed:
         return "unparsed"
     return "no_label" if "source_panel" in observed else "unconfirmed"
 
@@ -688,10 +714,11 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if re.search("加载失败|页面出错|请求失败",traffic):
                     return "","load_error"
                 observed.update(evidence.get("labels",[]))
-                if re.search(r"流量来源|额外流量|来源分布",traffic):
-                    observed.add("source_panel")
-                if re.search(r"DOU\s*[+＋]",traffic,re.I):
-                    observed.add("dou+mention")
+                if evidence.get("paneId") and isinstance(evidence.get("panel"),str):
+                    if re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布)[ \t]*[:：]?[ \t]*$",traffic):
+                        observed.add("source_panel")
+                    if re.search(r"DOU\s*[+＋]",traffic,re.I):
+                        observed.add("paid_in_panel")
                 sample=traffic_cards(traffic,evidence.get("cards",[]),conflicts)
                 _accumulate(data,sample,conflicts)
                 if any(k in data for k in TRAFFIC):
@@ -763,8 +790,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     logging.getLogger(__name__).info(
                         "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","dou+mention"}),len(conflicts),
-                        any(str(k).lower().startswith("dou+") for k in observed),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel"}),len(conflicts),
+                        "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
@@ -1016,9 +1043,7 @@ def request_insights(wb,report,*,resume=None):
                     incoming=result.get("details",{})
                     for ident,fields in incoming.items():
                         if ident in items[:3] and fields:
-                            known[ident]={**known.get(ident,{}),**fields}
-                            if "dou_plus" in known[ident]:
-                                known[ident].pop("dou_plus_status",None)
+                            known[ident]=_merge_detail(known.get(ident,{}),fields)
                     payload={"home":{**previous.get("home",{}),**(result.get("home") or {})},
                              "details":known,"state":state,"reader":_READER}
                     rolling=result.get("rolling") or previous.get("rolling")

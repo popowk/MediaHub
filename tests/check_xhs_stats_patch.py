@@ -345,6 +345,12 @@ def main(root):
             conflict=dict(complete,**{key:[dict(child,reply_id="other")]})
             result,opened,replies=asyncio.run(exercise(mode,"",[conflict],reply_error="empty_body"))
             assert result[2:] == (True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
+        left=dict(complete,reply_comment=[child,{}])
+        right=dict(roots[1],reply_comment=[dict(child,reply_id="two")])
+        for pair in ([left,right],[right,left]):
+            result,opened,replies=asyncio.run(exercise(mode,"",pair,reply_error="empty_body"))
+            assert [r["comment_id"] for r in result[0]]==[p["cid"] for p in pair]
+            assert result[2] and not opened and replies==[pair[0]["cid"]]
         for count in (1,2):
             preview=dict(complete,reply_comment_total=count,reply_comment_has_more=1)
             result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
@@ -429,9 +435,16 @@ def main(root):
         async def session_scope(self):
             yield
         async def fetch_comments_page(self,*args,**kwargs):
+            if transition:
+                with Session(engine) as s:
+                    if transition=="login":
+                        s.get(FixtureAccount,2).login_revision+=1
+                    else:
+                        s.get(FixtureWork,10).account_id=99
+                    s.commit()
             return dict(status_code=0,total=2,has_more=0,comments=[
-                dict(complete,text="root",reply_comment_total=3,reply_comment=[sample,dict(sample,cid="second")]),
-                dict(cid="malformed",aweme_id="work",digg_count="--")])
+                dict(cid="malformed",aweme_id="work",digg_count="--",reply_comment_total="--"),
+                dict(complete,text="root",reply_comment_total=3,reply_comment=[sample,dict(sample,cid="second")])])
         async def fetch_replies_page(self,*args,**kwargs):
             self.last_error="empty_body"
             return {}
@@ -450,6 +463,18 @@ def main(root):
     service.sync_work_comments=native["_sync_work_comments_locked"].__get__(service)
     timing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=AsyncMock()),jittered_sleep=AsyncMock())
     with patch.dict(sys.modules,{"app.models":storage,"app.pacing":timing}):
+        for transition in ("login","ownership"):
+            try:
+                asyncio.run(native["sync_work_comments"](10))
+            except HttpError as exc:
+                assert "douyin_comments_scope" in exc.detail
+            else:
+                raise AssertionError("account change during read was ignored")
+            with Session(engine) as s:
+                assert len(s.exec(select(FixtureComment)).all())==2 and not s.get(FixtureComment,19).text
+                s.get(FixtureWork,10).account_id=2
+                s.commit()
+        transition=None
         for index in range(2):
             receipt=asyncio.run(native["sync_work_comments"](10))
             assert receipt["partial"] and receipt["error"]=="douyin_api_comments:risk_empty_body",receipt
