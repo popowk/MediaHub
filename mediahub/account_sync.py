@@ -155,8 +155,8 @@ def upstream_finish_ms(value):
     except (ValueError,OverflowError,OSError):
         return None
 
-def tasks(port, *, on_snapshot=None):
-    response=catalog.call(port,"/api/progress/tasks",method="GET")
+def tasks(port, *, on_snapshot=None, timeout=25):
+    response=catalog.call(port,"/api/progress/tasks",method="GET",timeout=timeout)
     if not isinstance(response,dict) or not isinstance(response.get("tasks"),list):
         raise ValueError("invalid upstream progress response")
     if on_snapshot is not None:
@@ -172,6 +172,9 @@ class AccountSync:
         self.path=Path(path)
         self.lock=threading.RLock()
         self.comment_readers=set()
+        self.progress_wake=threading.Event()
+        self._following=None
+        self._snapshot_retry=None
         with closing(self.connect()) as db,db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS account_sync_plan(
@@ -299,6 +302,51 @@ class AccountSync:
         with closing(self.connect()) as db,db:
             db.execute("UPDATE account_sync_run SET status=?,detail=?,finished=? WHERE id=?",
                        (status,detail[:1000],now,ident))
+        if self._following and self._following[0]==ident:
+            self._following=None
+
+    def wait_for_progress(self,wb,interval):
+        """Use only the local progress service between regular scheduler ticks.
+
+        The current run ID fences late reads. No extra dispatch, browser work,
+        account scan, or background thread. An idle workbench waits as before.
+        """
+        deadline=time.monotonic()+interval
+        while True:
+            self.progress_wake.clear()
+            now=time.monotonic()
+            remaining=deadline-now
+            if remaining<=0 or wb.stop_event.is_set():
+                return
+            observed=self._following
+            retry=self._snapshot_retry
+            watching=observed and now+4<min(deadline,observed[2])
+            retry_ready=retry and now+4<deadline
+            if self.progress_wake.wait(4 if watching or retry_ready else remaining):
+                # A manual submission can wake an otherwise idle scheduler.
+                continue
+            if wb.stop_event.is_set() or time.monotonic()>=deadline:
+                return
+            if retry_ready:
+                with self.lock:
+                    if self._snapshot_retry is retry and not wb.stop_event.is_set():
+                        self._refresh_completed(retry[0],wb.refresh,getattr(wb,"logger",None),retry[1])
+            if not watching or self._following!=observed:
+                continue
+            try:
+                progress=tasks(wb.upstream_port,timeout=2)
+            except (OSError,ValueError):
+                # Leave the persisted run to the normal recovery path.
+                with self.lock:
+                    if self._following==observed:
+                        self._following=None
+                continue
+            if progress.get(observed[1],{}).get("status") not in TERMINAL:
+                continue
+            with self.lock:
+                if self._following==observed and not wb.stop_event.is_set():
+                    self.reconcile(progress,time.time(),getattr(wb,"logger",None),
+                                   refresh=getattr(wb,"refresh",None))
 
     def mark_rendered(self,run_id,logger):
         if type(run_id) is not int or not 0<run_id<=2**53-1:
@@ -393,13 +441,27 @@ class AccountSync:
                     task_detail(logger,"work_sync","finished",platform=row["platform"],account_id=row["account_id"],
                         state="uncertain",elapsed_ms=max(0,round((now-row["started"])*1000)))
         if completed and refresh is not None:
-            snapshot=refresh()
-            if isinstance(snapshot,dict) and snapshot.get("status")=="ok" and logger is not None:
-                ready_ms=time.time_ns()//1_000_000
-                for row in completed:
-                    task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
-                                account_id=row["account_id"],snapshot_ready_ms=ready_ms)
+            if self._snapshot_retry:
+                completed=self._snapshot_retry[0]+completed
+            self._refresh_completed(completed,refresh,logger,time.monotonic()+90)
         return bool(completed)
+
+    def _refresh_completed(self,completed,refresh,logger,until):
+        # A concurrent manual snapshot may still contain the pre-commit view.
+        # Coalesce completed runs and retry only the local snapshot, never the
+        # platform request. After the short window, normal refresh takes over.
+        self._snapshot_retry=None
+        snapshot=refresh()
+        if not isinstance(snapshot,dict):
+            return
+        if snapshot.get("status")=="busy" and time.monotonic()<until:
+            self._snapshot_retry=(completed,until)
+            self.progress_wake.set()
+        elif snapshot.get("status")=="ok" and logger is not None:
+            ready_ms=time.time_ns()//1_000_000
+            for row in completed:
+                task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
+                            account_id=row["account_id"],snapshot_ready_ms=ready_ms)
 
     def begin_comment_read(self,account_id):
         # Serialize admission, not the entire HTTP/browser read. A work
@@ -462,6 +524,10 @@ class AccountSync:
                             task_id=ident,state="submitted",elapsed_ms=round((time.monotonic()-sync_started)*1000))
                 with closing(self.connect()) as db,db:
                     db.execute("UPDATE account_sync_run SET status='running',detail='已提交上游，等待实际完成' WHERE id=?",(ident,))
+                # Follow only a successfully submitted run, briefly. Long or
+                # blocked jobs fall back to the regular scheduler automatically.
+                self._following=(ident,f"works_sync:{account_id}",time.monotonic()+90)
+                self.progress_wake.set()
                 return {"accepted":True,"status":"running","run_id":ident}
             except Exception as exc:
                 detail=record(logger,exc,"CreatorHub","提交作品同步",account=str(account_id),platform=account["platform"])

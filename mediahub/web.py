@@ -148,6 +148,7 @@ class Workbench:
     def stop_workers(self):
         """Signal all workers and release realtime connections before upstream exits."""
         self.stop_event.set()
+        self.account_sync.progress_wake.set()
         self.notify_wake.set()
         self.notify_scan_wake.set()
         self.comment_notify_wake.set()
@@ -277,7 +278,11 @@ class Workbench:
             if time.monotonic() >= next_sync:
                 self.refresh()
                 next_sync = time.monotonic() + self.interval
-            self.stop_event.wait(min(30, self.interval))
+            try:
+                self.account_sync.wait_for_progress(self,min(30,self.interval))
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","读取本机作品同步进度")
+                self.stop_event.wait(min(30,self.interval))
 
     def notification_scan_loop(self):
         # Keep scanning local committed messages even if a webhook is slow.

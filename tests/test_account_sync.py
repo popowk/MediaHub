@@ -101,6 +101,92 @@ class AccountSyncTest(unittest.TestCase):
                 service.tick(wb,20800)
                 self.assertEqual(send.call_count,2)
 
+    def test_manual_submit_wakes_idle_loop_and_reads_only_local_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),
+                               stop_event=threading.Event(),refresh=Mock(return_value={"status":"ok"}))
+            account={"id":3,"platform":"kuaishou","status":"active"}
+            def progress(status):
+                return {"tasks":[{"category":"works_sync","task_key":"works_sync:3","started_at":"new",
+                     "account_id":3,"platform":"kuaishou","status":status,"extra":{"result":{"fetched":29,"added":0}}}]}
+            waits=[]
+            with patch("mediahub.account_sync.time.monotonic",return_value=100) as clock, \
+                 patch("mediahub.account_sync.catalog.accounts",return_value=[account]), \
+                 patch("mediahub.account_sync.catalog.sync_account") as send, \
+                 patch("mediahub.account_sync.catalog.call",side_effect=[progress("running"),progress("completed")]) as call:
+                def wait(seconds):
+                    waits.append(seconds)
+                    if len(waits)==1:
+                        clock.return_value+=1
+                        self.assertTrue(service.submit(wb,3,progress={})["accepted"])
+                        return service.progress_wake.is_set()
+                    clock.return_value+=seconds
+                    return False
+                with patch.object(service.progress_wake,"wait",side_effect=wait):
+                    service.wait_for_progress(wb,30)
+                    service.wait_for_progress(wb,30)
+                self.assertEqual(waits,[30,4,4,21,30])
+                send.assert_called_once()
+                self.assertEqual(call.call_count,2)
+                for req in call.call_args_list:
+                    self.assertEqual(req.args,(8000,"/api/progress/tasks"))
+                    self.assertEqual(req.kwargs,{"method":"GET","timeout":2})
+                wb.refresh.assert_called_once()
+                self.assertEqual(service.public()["runs"][0]["status"],"completed")
+
+    def test_busy_snapshot_retries_only_local_refresh_after_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),
+                               stop_event=threading.Event(),refresh=Mock(side_effect=[{"status":"busy"},{"status":"ok"}]))
+            task={"category":"works_sync","task_key":"works_sync:1","status":"completed","started_at":"new"}
+            with patch("mediahub.account_sync.time.monotonic",return_value=0) as clock, \
+                 patch("mediahub.account_sync.catalog.accounts",return_value=[{"id":1,"platform":"douyin","status":"active"}]), \
+                 patch("mediahub.account_sync.catalog.sync_account") as send, \
+                 patch("mediahub.account_sync.catalog.call",return_value={"tasks":[task]}) as call:
+                def wait(seconds):
+                    clock.return_value+=seconds
+                    return False
+                with patch.object(service.progress_wake,"wait",side_effect=wait):
+                    run=service.submit(wb,1,progress={})["run_id"]
+                    service.wait_for_progress(wb,30)
+                    service.wait_for_progress(wb,30)
+                send.assert_called_once()
+                call.assert_called_once()
+                self.assertEqual(wb.refresh.call_count,2)
+                saved=[json.loads(entry.args[1]) for entry in wb.logger.info.call_args_list
+                       if entry.args[0]=="detail %s"]
+                self.assertEqual([row["task_id"] for row in saved if row["stage"]=="snapshot_ready"],[run])
+
+    def test_progress_timeout_returns_to_regular_schedule_without_resubmission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=None,upstream_port=8000,upstream_status=Mock(),logger=Mock(),
+                               stop_event=threading.Event(),refresh=Mock())
+            account={"id":1,"platform":"douyin","status":"active"}
+            with patch("mediahub.account_sync.time.monotonic",return_value=10) as clock, \
+                 patch("mediahub.account_sync.catalog.accounts",return_value=[account]), \
+                 patch("mediahub.account_sync.catalog.sync_account") as send, \
+                 patch("mediahub.account_sync.catalog.call",side_effect=TimeoutError()) as call:
+                def wait(seconds):
+                    clock.return_value+=seconds
+                    return False
+                with patch.object(service.progress_wake,"wait",side_effect=wait):
+                    service.submit(wb,1,progress={})
+                    service.wait_for_progress(wb,30)
+                    service.wait_for_progress(wb,30)
+                    wb.stop_event.set()
+                    service.wait_for_progress(wb,30)
+                self.assertEqual(clock.return_value,70)
+                call.assert_called_once()
+                send.assert_called_once()
+                self.assertEqual(service.public()["runs"][0]["status"],"running")
+                wb.refresh.assert_not_called()
+                service.reconcile({"works_sync:1":{"status":"completed","started_at":"new"}},
+                                  2000000000,wb.logger,refresh=wb.refresh)
+                wb.refresh.assert_called_once()
+
     def test_terminal_timing_and_visible_ui_ack(self):
         with tempfile.TemporaryDirectory() as tmp:
             service=AccountSync(Path(tmp)/"state.db")
