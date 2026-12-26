@@ -151,6 +151,7 @@ async def reject_unsafe_work_pagers(page):
         probe.record_entry("unscoped")
         probe.index_posts(201,{"errCode":0,"data":{"list":[{"exportId":"other"}]}})
         probe.route_receipts=1
+        assert probe.route_indexed and not probe.indexed_target() and not probe.entry_aliases()
         assert await step_work_pager(page,route,probe,set()) is None,right
     await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
     for state in ("pending","seen","restricted","overflow","verified"):

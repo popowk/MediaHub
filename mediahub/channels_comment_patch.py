@@ -686,7 +686,9 @@ class CommentCapture:
                 # This permits only the exact stored ID, never a new alias.
                 export_only=not object_ids and work==self.object_id and work in export_ids
                 owner=work if work in object_ids or export_only else None
-                if owner and self.post_route:
+                # A page of other works can contain export IDs only. It
+                # proves list progress, never a match to the requested work.
+                if self.post_route and (owner or (not object_ids and work in export_ids)):
                     self.route_indexed=True
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None

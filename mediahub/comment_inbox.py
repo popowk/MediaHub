@@ -268,6 +268,7 @@ class CommentInbox:
                     WHEN f.level>0 AND f.work_count IS w.comment_count AND f.attempted_at>? THEN 4
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
                     WHEN s.state='collected' THEN 2
+                    WHEN w.platform='shipinhao' AND s.state='unverified' THEN 3
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
