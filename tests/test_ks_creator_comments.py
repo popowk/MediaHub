@@ -48,6 +48,48 @@ class CreatorComments(unittest.TestCase):
         data["commentList"].append(dict(ROOT,photoId=123,content="conflict"))
         self.assertEqual(reader.parse_page(data,set(),IDS,1),([],"ks_comments_scope"))
 
+    def test_creator_picker_ignores_default_work_before_verified_selection(self):
+        async def run(held=False):
+            page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
+            page.wait_for_timeout=AsyncMock()
+            page.route=AsyncMock()
+            page.unroute=AsyncMock()
+            page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
+            page.evaluate=AsyncMock(return_value=dict(work=0,menu=0,expand=0))
+            def emit(photo,status):
+                url="https://cp.kuaishou.com/rest/creator/comment/list"
+                request=SimpleNamespace(url=url,resource_type="xhr",method="POST",post_data="{}",
+                                        post_data_json={"photoId":photo})
+                page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=status,
+                    json=AsyncMock(return_value=dict(result=1,comments=[ROOT if photo=="123" else CHILD]))))
+            async def navigate(url,**kwargs):
+                self.assertEqual(url,"https://cp.kuaishou.com/article/comment")
+                page.url=url
+                emit("other",429 if held else 200)
+            page.goto=AsyncMock(side_effect=navigate)
+            row=Mock(evaluate=AsyncMock(return_value=True),click=AsyncMock(side_effect=lambda **kw:emit("123",200)))
+            button=Mock(click=AsyncMock())
+            async def find(script,args):
+                self.assertEqual(script,reader._PICK)
+                self.assertEqual(args["when"],"2024-01-0208:00")
+                handle=Mock()
+                handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
+                return handle
+            page.evaluate_handle=AsyncMock(side_effect=find)
+            with patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
+                records,reason=await reader.read_manager_comments(page,"7",IDS,1,
+                    caption="完整测试标题",published=1704153600,minute=True)
+            if held:
+                button.click.assert_not_awaited()
+                self.assertEqual((records,reason),([],"ks_comments_hold"))
+            else:
+                button.click.assert_awaited_once()
+                row.click.assert_awaited_once()
+                self.assertEqual([r["comment_id"] for r in records],["a"])
+                self.assertEqual(reason,"")
+        asyncio.run(run())
+        asyncio.run(run(True))
+
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):
             page=Mock(url="https://cp.kuaishou.com/article/manage/video")

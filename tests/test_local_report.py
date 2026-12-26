@@ -142,6 +142,9 @@ class LocalReportTests(unittest.TestCase):
     def test_795_section_retry_preserves_existing_work_details(self):
         self._overview_only_upgrade(10)
 
+    def test_796_active_overview_retry_keeps_details(self):
+        self._overview_only_upgrade(11)
+
     def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock

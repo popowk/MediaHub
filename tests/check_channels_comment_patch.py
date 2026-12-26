@@ -659,6 +659,16 @@ async def check_entry():
         await page.set_content(lazy.replace('this.firstElementChild','this.dataset.objectId=\'B\';this.firstElementChild'))
         probe=indexed_probe()
         assert await open_scoped_entry(page,"A",click,probe)=="identity_mismatch" and len(clicked)==before+1
+        await page.mouse.move(800,620)
+        await page.set_content('<nav><button id="global">评论管理</button></nav>'+
+                               lazy.replace("post-item","postItem_abc").replace("data-object-id","data-objectid"))
+        probe=indexed_probe()
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="custom"
+        assert probe.entry_scans["video"]["hover"]=="done" and len(clicked)==before+2
+        for attr in ('data-action="send"','aria-pressed="false"','title="关闭评论"'):
+            await page.set_content(f'<div data-objectid="A"><button {attr}><span title="查看评论">评论管理</span></button></div>')
+            assert await open_scoped_entry(page,"A",click,indexed_probe())!="opened"
+        assert len(clicked)==before+2
         await page.goto(side_route)
         for markup,status in (
                 ('<main><button>动态管理</button></main>',"no_link"),
