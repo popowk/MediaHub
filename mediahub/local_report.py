@@ -181,7 +181,9 @@ def generate(report,wb):
             if note:
                 lines.append(note)
         data=[]
-        if key[0]=="douyin":
+        if key[0]=="douyin" and not home:
+            data.append("所选周期的账号首页数据未核实")
+        elif key[0]=="douyin":
             for field,name in (("plays","首页播放"),("visits","主页访问"),("likes","点赞"),("comments","评论"),("shares","分享")):
                 data.append(name+" "+num(home.get(field)))
             change=home.get("plays_change")
@@ -199,6 +201,15 @@ def generate(report,wb):
             lines.append("作品快照区间变化  "+"，".join(changes)+"。")
         if rows:
             lines+=["### 作品表现","以下为截至采集时的累计值，可能包含周期结束后的增长。账号首页数据与单条作品口径不同。"]
+        if key[0]=="douyin" and rows:
+            totals=[]
+            for field,name in FIELDS:
+                known=[w[field] for w in rows if type(w.get(field)) is int]
+                if known:
+                    coverage="" if len(known)==len(rows) else f"（覆盖 {len(known)}/{len(rows)} 条）"
+                    totals.append(name+" "+num(sum(known))+coverage)
+            if totals:
+                lines.append("本期新发作品累计小计  "+"，".join(totals)+"。")
         for w in rows[:30]:
             heading=plain(w["title"]) or "未命名作品"
             parts=[]

@@ -42,6 +42,11 @@ class LocalReportTests(unittest.TestCase):
                 self.assertIn(phrase,out)
             for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
+            with patch("mediahub.report_insights.cached",return_value=({},{"1":{"comments":0}})):
+                limited=generate(report,SimpleNamespace(source=path))
+            self.assertIn("本期新发作品累计小计  播放 4,977，点赞 15，评论 0（覆盖 1/3 条）",limited)
+            self.assertIn("所选周期的账号首页数据未核实",limited)
+            self.assertNotIn("首页播放 4,977",limited)
             rec={"model":MODEL,"markdown":out}
             self.assertEqual(markdown_bytes(rec).decode().strip(),out.strip())
             self.assertNotIn("AI 运营",printable_html(rec).decode())
@@ -100,6 +105,45 @@ class LocalReportTests(unittest.TestCase):
         runtime.browser.finish_page.assert_awaited_once()
         shell.inner_text=AsyncMock(return_value="抖音号：other")
         self.assertEqual(read(),{"state":"identity"})
+        app.count=AsyncMock(return_value=0)
+        header="抖音号\n：\u200bowner 复制\n2026-12-14 至 2026-12-20\n播放量 29"
+        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 8秒"])
+        page.get_by_text.return_value.count=AsyncMock(return_value=0)
+        result=read()
+        self.assertEqual(result["home"],{"plays":29})
+        self.assertEqual(result["details"][item],{"average_seconds":8})
+        app.count=AsyncMock(return_value=1)
+        app.inner_text=AsyncMock(side_effect=["加载中","平均播放时长 9秒"])
+        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 9秒"])
+        self.assertEqual(read()["home"],{"plays":29})
+        app.count=AsyncMock(return_value=0)
+        shell.inner_text=AsyncMock(return_value="创作者中心")
+        self.assertEqual(read(),{"state":"account_missing"})
+        shell.inner_text=AsyncMock(return_value="请先登录")
+        self.assertEqual(read(),{"state":"login"})
+        shell.inner_text=AsyncMock(return_value="安全验证")
+        self.assertEqual(read(),{"state":"verification"})
+        page.goto=AsyncMock(return_value=SimpleNamespace(status=429))
+        self.assertEqual(read(),{"state":"limited"})
+        page.goto=goto
+        account.uid="77"
+        body["items"]=[]
+        import sys
+        profile=Mock(url="https://creator.douyin.com/aweme/v1/web/user/profile/self/",status=200)
+        profile.request.frame=page.main_frame
+        profile.body=AsyncMock(return_value=b"{}")
+        auth=Mock()
+        page.on.side_effect=lambda name,listener:listener(profile)
+        shell.inner_text=AsyncMock(return_value="2026-12-14 至 2026-12-20\n播放量 33")
+        with patch.dict(sys.modules,{"app.platforms.douyin.auth":auth}):
+            auth.parse_self_profile_response.return_value=({"uid":"77"},"")
+            self.assertEqual(read()["home"],{"plays":33})
+            auth.parse_self_profile_response.return_value=({"uid":"78"},"")
+            self.assertEqual(read(),{"state":"identity"})
+            for url in ("https://creator.douyin.com/aweme/v1/web/user/profile/other/",
+                        "https://www.douyin.com/aweme/v1/web/user/profile/self/"):
+                profile.url=url
+                self.assertEqual(read(),{"state":"account_missing"})
 
     def test_pacing_rechecks_once_and_caches_only_verified_fields(self):
         from unittest.mock import Mock
@@ -161,6 +205,34 @@ class LocalReportTests(unittest.TestCase):
                 with patch.object(ri.time,"time",return_value=now+3600):
                     self.assertIsNone(ri.resume_recent(wb))
 
+    def test_upgrade_retries_only_latest_empty_legacy_report_and_only_once(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        import time
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=int(time.time())
+            empty='{"home":{},"details":{},"state":"identity"}'
+            with closing(wb.history.connect()) as db, db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.executemany("INSERT INTO creator_reports VALUES (?,'2025-01-01','2025-01-07',?,?)",
+                    [("2/0",now-160000,empty),("3/1",now-160000,empty),
+                     ("4/0",now-160000,'{"home":{"plays":1},"details":{},"state":"guarded"}'),
+                     ("5/0",now-800000,empty),("6/0",now-160000,'{"home":{},"details":{},"state":"guarded"}')])
+                db.execute("INSERT INTO creator_reports VALUES ('2/0','2024-12-01','2024-12-07',?,?)",(now-180000,empty))
+            with patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]), \
+                 patch.object(ri,"published",return_value=[]), \
+                 patch.object(ri.catalog,"call",return_value={"state":"identity"}) as call:
+                ri.resume_recent(wb).join(5)
+                self.assertEqual({x.args[1].split("=")[-1] for x in call.call_args_list},{"2","6"})
+                with patch.object(ri.time,"time",return_value=now+4000):
+                    self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,2)
+
     def test_reading_snapshot_shows_timestamp_and_coverage(self):
         from mediahub.local_report import reading_note
         text=reading_note({"one":{"end_at":"2026-12-24T02:57:19+00:00","end":1234},
@@ -176,6 +248,15 @@ class LocalReportTests(unittest.TestCase):
         self.assertEqual(_preset("2026-12-23","2026-12-23",today),"昨日")
 
     def test_account_identity(self):
+        from mediahub.report_insights import _self_match
+        expected=("video_123","42","secret")
+        self.assertTrue(_self_match({"uid":"42","sec_uid":"secret"},expected))
+        self.assertFalse(_self_match({"uid":"42","sec_uid":"other"},expected))
+        self.assertFalse(_self_match({"uid":"43","sec_uid":"secret"},expected))
+        self.assertFalse(_self_match({"uid":"42","unique_id":"other"},expected))
+        self.assertIsNone(_self_match({"unique_id":"video_123"},expected))
         self.assertTrue(matches("抖音号：video_123","video_123"))
+        self.assertTrue(matches("抖音号：\nvideo_123\u00a0| 复制","video_123"))
+        self.assertFalse(matches("抖音号：video_123\n抖音号：***","video_123"))
         self.assertFalse(matches("抖音号：video_1234","video_123"))
         self.assertFalse(matches("抖音号：video_123\n抖音号：other","video_123"))

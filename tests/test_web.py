@@ -78,6 +78,19 @@ class WebTest(unittest.TestCase):
                     report = json.load(response)
                     self.assertEqual(report["totals"]["plays"]["delta"], 50)
                     self.assertIsNone(report["totals"]["comments"]["delta"])
+                # Exercise the guarded HTTP entry point and its real socket cleanup.
+                from http.client import HTTPConnection, RemoteDisconnected
+                def disconnect(handler,*args,**kwargs):
+                    handler._response_started=True
+                    raise ConnectionResetError()
+                with patch.object(server.RequestHandlerClass,"response",autospec=True,side_effect=disconnect) as send, \
+                        patch("mediahub.web.log_error") as log, \
+                        closing(HTTPConnection(*server.server_address,timeout=5)) as client:
+                    client.request("GET","/api/report?"+q)
+                    with self.assertRaises(RemoteDisconnected):
+                        client.getresponse()
+                    send.assert_called_once()
+                    log.assert_not_called()
                 with urlopen(base + "/api/export?" + q, timeout=5) as response:
                     self.assertIn("attachment", response.headers["Content-Disposition"])
                     self.assertIn("observed", response.read().decode("utf-8-sig"))
