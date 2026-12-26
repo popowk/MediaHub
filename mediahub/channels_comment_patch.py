@@ -1445,7 +1445,9 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
         return !n.querySelector('button,[role=button],a,'+shell);
     });
     const markers=indicators.filter(n=>!indicators.some(other=>other!==n && n.contains(other)));
-    if(indexed && !markers.length && basis==='split' && controlNodes.length===2){
+    // A nav containing both buttons can expose the joined ratio while
+    // the actual indicator is split across several child spans.
+    if(indexed && !markers.length && (basis==='split' || basis==='ratio') && controlNodes.length===2){
         const [left,right]=controlNodes;
         if(left.parentElement===right.parentElement && left.getRootNode()===right.getRootNode() &&
                 nodes.indexOf(left)<nodes.indexOf(right)){
@@ -1453,8 +1455,10 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
             between.setStartAfter(left);
             between.setEndBefore(right);
             if(between.toString().replace(/\s/g,'').replace('／','/')===page+'/'+total &&
-                    !between.cloneContents().querySelector('button,input,select,a,[role=button],[aria-hidden=true],[hidden]'))
+                    !between.cloneContents().querySelector('button,input,select,a,[role=button],[aria-hidden=true],[hidden]')){
                 markers.push(between);
+                basis='split';
+            }
         }
     }
     let paired=null;

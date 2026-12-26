@@ -184,7 +184,7 @@ async def reject_unsafe_work_pagers(page):
     for body in (steps,steps.replace(head,field),steps.replace(head,parts),
                  head+'<button><i style="display:block;width:16px;height:16px" title="下页"></i></button>'):
         step,states=await indexed_step(body)
-        assert step and step[1:3]==(1,3),states
+        assert step and step[1:3]==(1,3),(body,states)
     for body in (steps.replace(" disabled",""),steps.replace('id="go"','id="delete"'),
                  steps.replace('id="go"','data-page="3"'),steps.replace('id="go"','data-action="send"'),
                  steps.replace('id="go"','aria-label="上一页"'),steps.replace('id="go"','disabled'),
