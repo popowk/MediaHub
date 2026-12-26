@@ -46,11 +46,11 @@ def build_report(store: Store, start: datetime, end: datetime,
         SELECT DISTINCT o.platform,o.account_id,o.item_id,o.metric,coalesce(p.published_at,'') AS valid_from
         FROM observation AS o INDEXED BY observation_metric_boundary
         LEFT JOIN work_publication p USING(platform,account_id,item_id)
-        WHERE p.state IS NULL OR p.state NOT IN ('scheduled','cancelled')""")
+        WHERE p.state IS NULL OR p.state NOT IN ('scheduled','cancelled','unconfirmed','creator_scheduled','creator_cancelled')""")
     # Use the same group, account and platform boundary for the separate
     # current reservation count as for the observation totals.
-    scheduled=_db.execute("SELECT count(*) FROM work_publication k WHERE k.state='scheduled' AND "+
-                          " AND ".join(filters),args[2:]).fetchone()[0]
+    pending=dict(_db.execute("SELECT state,count(*) FROM work_publication k WHERE k.state IN ('scheduled','unconfirmed') AND "+
+                            " AND ".join(filters)+" GROUP BY state",args[2:]))
     endpoint="""SELECT o.rowid FROM observation o INDEXED BY observation_metric_boundary
         WHERE o.platform=k.platform AND o.account_id=k.account_id AND o.item_id=k.item_id
           AND o.metric=k.metric AND o.observed_at>=k.valid_from AND o.observed_at<=?
@@ -123,7 +123,8 @@ def build_report(store: Store, start: datetime, end: datetime,
             group_rows.setdefault(group,[]).append(row)
     return {
         "start": a, "end": b, "platform": platform, "account": account,
-        "work_count": len(works), "account_count": len(groups), "scheduled_count": scheduled,
+        "work_count": len(works), "account_count": len(groups), "scheduled_count": pending.get("scheduled",0),
+        "unconfirmed_count":pending.get("unconfirmed",0),
         "method": "区间两端之前最近的观测值之差；仅合计有可比较观测的作品，覆盖不足不得视为全量。",
         "totals": summarize(works),
         "accounts": [{"platform": p, "account_id": acc, **account_info(directory,p,acc), "work_count": len(rows),

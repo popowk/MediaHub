@@ -31,8 +31,8 @@ class UpstreamTest(unittest.TestCase):
             store.observe("douyin","1","s",begin,{"plays":99},"creatorhub_accountwork")
             self.assertEqual(sync(source,destination)["processed"],1)
             report=build_report(store,begin,end,account_keys={("douyin","1")})
-            self.assertEqual((report["scheduled_count"],report["work_count"],report["totals"]["plays"]["end"]),(1,1,7))
-            self.assertEqual(build_report(store,begin,end)["scheduled_count"],2)
+            self.assertEqual((report["unconfirmed_count"],report["work_count"],report["totals"]["plays"]["end"]),(1,1,7))
+            self.assertEqual(build_report(store,begin,end)["scheduled_count"],1)
             with closing(sqlite3.connect(source)) as db,db:
                 db.execute("UPDATE accountwork SET play_count=123,fetched_at='2024-01-03 00:00:00' WHERE item_id='s' AND account_id=1")
             self.assertEqual(sync(source,destination)["processed"],2)
@@ -58,6 +58,18 @@ class UpstreamTest(unittest.TestCase):
             self.assertIsNone(work["metrics"]["plays"]["delta"])
             self.assertEqual(work["metrics"]["likes"]["end"],10)
             self.assertEqual(work["metrics"]["likes"]["end_at"],work["metrics"]["likes"]["start_at"])
+            later=datetime(2024,1,3,tzinfo=timezone.utc)
+            save_ks_partial(3,later,[{"item_id":"w","like_count":11}],store.path)
+            newer=build_report(store,begin,later)["works"][0]["metrics"]
+            self.assertEqual((newer["plays"]["end"],newer["likes"]["end"]),(73,11))
+            store.creator_publications(3,{"w":"scheduled"})
+            self.assertEqual(build_report(store,begin,later)["work_count"],0)
+            store.creator_publications(3,{"w":"cancelled"})
+            self.assertEqual(build_report(store,begin,later)["work_count"],0)
+            store.creator_publications(4,{"w":"published"})
+            self.assertEqual(build_report(store,begin,later)["work_count"],0)
+            store.creator_publications(3,{"w":"published"})
+            self.assertEqual(build_report(store,begin,later)["work_count"],1)
 
     def test_read_only_sync_and_missing_zero(self):
         with tempfile.TemporaryDirectory() as tmp:

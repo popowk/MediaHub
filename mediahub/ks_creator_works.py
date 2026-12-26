@@ -230,7 +230,9 @@ def _work_seconds(raw):
         return None
     try:
         text=re.sub(r"[/年月]","-",stamp.replace("日","")).replace("Z","+00:00")
-        parsed=datetime.fromisoformat(text)
+        date,clock=re.split("[T ]",text,maxsplit=1)
+        year,month,day=map(int,date.split("-"))
+        parsed=datetime.fromisoformat(f"{year:04d}-{month:02d}-{day:02d}T{clock}")
         if not parsed.tzinfo:
             parsed=parsed.replace(tzinfo=timezone(timedelta(hours=8)))
         seconds=int(parsed.timestamp())
@@ -239,7 +241,7 @@ def _work_seconds(raw):
         return None
 
 
-def _work(row,existing=()):
+def _work_id(row,existing):
     photos=[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
     photo=photos[0] if photos else row
     # Video metadata and the public ID can sit on different levels. A
@@ -251,7 +253,14 @@ def _work(row,existing=()):
     known=set(identifiers).intersection(existing)
     if not identifiers or len(known)>1:
         return None
-    ident=next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
+    return next(iter(known)) if known else next((i for i in identifiers if not i.isdecimal()),identifiers[0])
+
+
+def _work(row,existing=()):
+    ident=_work_id(row,existing)
+    if not ident:
+        return None
+    nodes=(*(row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)),row)
     work={"item_id":ident}
     for field,aliases in (("desc",("caption","photoCaption","photo_caption","title")),("cover_url",("coverUrl","photo_cover_url","photoCoverUrl","cover_url"))):
         val=next((n[k] for n in nodes for k in aliases if isinstance(n.get(k),str) and n[k].strip()),"")
@@ -662,6 +671,7 @@ class ManagerFeed:
         self.sparse_ids=set()
         self.id_only=0
         self.scheduled=self.cancelled=0
+        self.publications={}
         scheduled,cancelled,published=set(),set(),set()
         self.row_mismatch=self.unlinked=self.anonymous=False
         self.incomplete=0
@@ -698,11 +708,11 @@ class ManagerFeed:
                 if reservation in ("scheduled","cancelled"):
                     if not self.match(owners) and (role=="author" or not (self.session_bound or self.verified)):
                         self.unlinked=True
-                    ids={links.get(str(node[k]),str(node[k])) for node in nodes for k in _PHOTO_KEYS
-                         if type(node.get(k)) in (str,int) and str(node[k])!="0"
-                         and re.fullmatch("[a-zA-Z0-9_-]{1,96}",str(node[k]))}
-                    if len(ids)==1:
-                        (scheduled if reservation=="scheduled" else cancelled).update(ids)
+                    item=_work_id(row,self.existing)
+                    if item:
+                        if item not in self.existing:
+                            item=links.get(item,item)
+                        (scheduled if reservation=="scheduled" else cancelled).add(item)
                     elif reservation=="scheduled":
                         self.scheduled+=1
                     else:
@@ -751,12 +761,22 @@ class ManagerFeed:
                     direct.add(original)
                 if reservation=="published":
                     published.add(work["item_id"])
+                    work["status"]="published"
+                    if work.get("create_time",0)>time.time():
+                        work.pop("create_time")
                 saved=out.setdefault(work["item_id"],work)
                 for key,value in work.items():
                     saved.setdefault(key,value)
         # Merge repeated manager responses by stable ID. An explicit release
         # wins over a stale appointment. A cancellation vetoes pending status.
         excluded=(scheduled|cancelled)-published
+        self.publications={item:"cancelled" if item in cancelled else "scheduled" for item in excluded}
+        for item in published:
+            self.publications[item]="published"
+            out[item]["status"]="published"
+        for item,work in out.items():
+            if item not in excluded and 0<work.get("create_time",0)<=time.time():
+                self.publications[item]="published"
         self.scheduled+=len(scheduled-cancelled-published)
         self.cancelled+=len(cancelled-published)
         for item in excluded:
@@ -1046,7 +1066,7 @@ async def read_creator_works(mgr,identity,uid):
         if feed.pending or feed.unlinked or feed.anonymous:
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
-        tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id)
+        tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id,feed.publications)
         if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.
             return [],"empty_confirmed" if tracked and not feed.incomplete else "ks_manager_rows"

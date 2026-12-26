@@ -71,7 +71,7 @@ jobs:
                           "tests/test_ks_creator_identity.py","tests/test_metrics.py","tests/test_upstream.py",
                           "tests/test_work_labels.py","tests/test_report.py"}
               if {"mediahub/ks_creator_works.py","tests/check_ks_work_feed.py"} <= paths:
-                  reports.add("mediahub/xhs_stats_patch.py")
+                  reports |= {"mediahub/xhs_stats_patch.py","mediahub/work_timing.py"}
           mode = "full"
           if paths and paths <= parser:
               mode = "ks"

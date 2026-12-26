@@ -60,7 +60,7 @@ def publication_state(created, status="", fetched=None, *, now=None):
             if not stamp.tzinfo:
                 stamp=stamp.replace(tzinfo=timezone.utc)
             if created>stamp.timestamp():
-                return "scheduled"
+                return "unconfirmed"
         except (ValueError,OverflowError,OSError):
             pass
     return "published"
@@ -78,6 +78,17 @@ class Store:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         return db
+
+    def creator_publications(self, account_id, changes):
+        """Keep a manager's explicit hold even when an old source row remains."""
+        account=str(account_id)
+        with closing(self.connect()) as db, db:
+            db.executemany("""INSERT OR REPLACE INTO work_publication VALUES('kuaishou',?,?,?,'')""",
+                           ((account,item,"creator_"+state) for item,state in changes.items()
+                            if state in ("scheduled","cancelled")))
+            db.executemany("""DELETE FROM work_publication WHERE platform='kuaishou' AND account_id=?
+                            AND item_id=? AND state IN ('creator_scheduled','creator_cancelled')""",
+                           ((account,item) for item,state in changes.items() if state=="published"))
 
     @staticmethod
     def observation_rows(platform: str, account_id: str, item_id: str,

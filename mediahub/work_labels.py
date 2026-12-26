@@ -114,6 +114,9 @@ class WorkLabels:
             db.row_factory=sqlite3.Row
             db.execute("ATTACH DATABASE ? AS mh",(self.store.path.resolve().as_uri()+"?mode=ro",))
             found=db.execute(f"""SELECT {COLUMNS},{TRAFFIC_COLUMNS},COALESCE(m.content_group,'') AS content_group,
+                (SELECT substr(p.state,9) FROM mh.work_publication p WHERE p.platform=w.platform
+                 AND p.account_id=CAST(w.account_id AS TEXT) AND p.item_id=w.item_id
+                 AND p.state IN ('creator_scheduled','creator_cancelled')) AS creator_state,
                 (SELECT json_group_array(t.tag) FROM mh.work_tag t
                  WHERE t.platform=w.platform AND t.account_id=CAST(w.account_id AS TEXT) AND t.item_id=w.item_id) AS tags
                 FROM accountwork w LEFT JOIN mh.work_meta m ON m.platform=w.platform
@@ -128,7 +131,7 @@ class WorkLabels:
                 (platform,platform,account,account,search,search,search,group,group,tag,tag,max(0,int(offset)))).fetchall()
             import json
             return [{**dict(r),"tags":sorted(json.loads(r["tags"] or "[]")),
-                     "publication_state":publication_state(r["create_time"],r["status"],r["fetched_at"])}
+                     "publication_state":r["creator_state"] or publication_state(r["create_time"],r["status"],r["fetched_at"])}
                     for r in found]
 
     def group(self,source,name,offset=0):

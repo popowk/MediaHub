@@ -927,6 +927,27 @@ KS_COVERAGE_EDITS = {
             from mediahub.xhs_stats_patch import save_ks_partial
             work_stages["ks_metric_rows"] = save_ks_partial(account_id, now, ks_partial_samples)
         if platform == "xhs" and xhs_metric_observations:'''),
+        ('''        reader = track_verified_page(_fetch, work_stages) if platform == "kuaishou" else _fetch''',
+         '''        ks_publications = {}
+        reader = track_verified_page(_fetch, work_stages, ks_publications) if platform == "kuaishou" else _fetch'''),
+        ('''        if not items and err == "empty_confirmed":
+            if platform == "tiktok"''',
+         '''        if not items and err == "empty_confirmed":
+            if ks_publications:
+                from mediahub.work_timing import save_creator_publications
+                save_creator_publications(account_id, ks_publications)
+            if platform == "tiktok"'''),
+        ('''        if ks_partial_samples:
+            from mediahub.xhs_stats_patch import save_ks_partial''',
+         '''        if ks_publications:
+            from mediahub.work_timing import save_creator_publications
+            save_creator_publications(account_id, ks_publications)
+        if ks_partial_samples:
+            from mediahub.xhs_stats_patch import save_ks_partial'''),
+        ('''                    preserve_sample = work_stages.get("ks_omitted_rows") and any(
+                        key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)''',
+         '''                    preserve_sample = platform == "kuaishou" and any(
+                        key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)'''),
     ),
 }
 

@@ -76,7 +76,7 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
             published=instant(datetime.fromtimestamp(row["create_time"],timezone.utc)) if state=="published" else ""
             if "create_time" in columns or "status" in columns:
                 publications.append((*identity[:3],state,published))
-            if state in ("scheduled","cancelled") or not row["fetched_at"]:
+            if state in ("scheduled","cancelled","unconfirmed") or not row["fetched_at"]:
                 skipped+=1
                 continue
             if cache is not None:
@@ -117,7 +117,8 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
             local.executemany("""INSERT INTO work_publication VALUES(?,?,?,?,?)
                 ON CONFLICT(platform,account_id,item_id) DO UPDATE SET
                 state=excluded.state,published_at=excluded.published_at
-                WHERE state<>excluded.state OR published_at<>excluded.published_at""",publications)
+                WHERE state NOT IN ('creator_scheduled','creator_cancelled')
+                  AND (state<>excluded.state OR published_at<>excluded.published_at)""",publications)
     result={"processed": processed, "skipped": skipped, "zero_policy": "unknown"}
     if cache is not None:
         cache.update(generation=_generation(destination),rows=current)

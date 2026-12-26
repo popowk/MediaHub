@@ -81,6 +81,7 @@ class LocalReportTests(unittest.TestCase):
                       (4,'douyin',0,'later',1704153700,'质保','c',NULL,''),
                       (5,'douyin',0,'old',1704153700,'质保','d',NULL,''),
                       (6,'douyin',0,'shared',1704153700,'质保','e',NULL,''),
+                      (8,'douyin',0,'old',1704153710,'','blank',NULL,''),
                       (7,'douyin',0,'old',1704240000,'质保','f',NULL,'');
                 """)
             with closing(inbox.connect()) as db,db:
@@ -91,6 +92,7 @@ class LocalReportTests(unittest.TestCase):
                       ('douyin',1,'old','a',1704153700,1,NULL,'mentions','评论','质保',''),
                       ('douyin',1,'old','new',1704153700,2,NULL,'mentions','评论','安装',''),
                       ('douyin',2,'old','other',1704153700,3,NULL,'mentions','评论','质保',''),
+                      ('douyin',1,'old','blank',1704153711,5,NULL,'mentions','评论','拖影',''),
                       ('douyin',1,'old','x',1704153700,4,NULL,'mentions','提及','质保','');
                     INSERT INTO comment_deleted VALUES ('douyin',1,'old','d','local');
                 """)
@@ -101,7 +103,7 @@ class LocalReportTests(unittest.TestCase):
                     "ks_exclusions":{"2":{"pending":1,"unverified":1,"checked":1704240100}}}
             with patch("mediahub.report_insights.snapshot",return_value=({},{},"")):
                 out=generate(report,SimpleNamespace(source=path,comment_inbox=inbox))
-            for phrase in ("预约待发布 1 条","本地已核实 2 条评论","楼中楼 1 条","往期作品收到 2 条",
+            for phrase in ("预约待发布 1 条","本地已核实 3 条评论","楼中楼 1 条","往期作品收到 3 条","夜视拖影",
                            "通知补充 1 条","询价","安装条件","截至期末的快手累计播放 1,000 次",
                            "快手本地作品库共 2 条，播放 2,000","1 条发布时间待核实","已记录播放 699 次",
                            "编号或作品数据待核实 1 行","快手作品的评论数来自平台计数"):

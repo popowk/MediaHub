@@ -68,6 +68,10 @@ def _has_events(db):
     return bool(db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='interaction_event'").fetchone())
 
 
+COMMENT_EVENTS="""category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
+            AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))"""
+
+
 def _comment_rows(db, *, summary=False):
     # Keep read-only platform events out of CreatorHub's reply/notification tables.
     # A persisted comment supersedes a notice with the exact same owned identity.
@@ -79,8 +83,7 @@ def _comment_rows(db, *, summary=False):
         fields="" if summary else ",body,actor,NULL,rowid"
         sql+=f""" UNION ALL SELECT platform,note_id,comment_id,event_time,account_id,
             event_id,handled_at{fields} FROM mh.interaction_event e
-            WHERE category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
-            AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
+            WHERE {COMMENT_EVENTS}
             AND NOT EXISTS (SELECT 1 FROM commentrecord r WHERE r.platform=e.platform
                 AND r.aweme_id=e.note_id AND r.comment_id=e.comment_id AND r.watch_id=0
                 AND r.comment_id<>'' AND r.create_time>0)"""

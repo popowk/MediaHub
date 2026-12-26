@@ -202,7 +202,7 @@ def _drain(wb, state):
             outcome = "failed"
             wb.logger.warning("报告补采失败 %s %s", task[0], type(exc).__name__)
         with _lock:
-            state["recent"][task] = (time.monotonic() + COOLDOWN, outcome)
+            state["recent"][task] = (time.monotonic() + COOLDOWN, outcome, end)
             state["active"] = None
 
 
@@ -219,6 +219,10 @@ def request_missing(wb, report):
         if state is None:
             state = wb._report_collection = {"running": False, "active": None, "pending": {}, "recent": {}}
         recent = state["recent"] = {key: row for key, row in state["recent"].items() if row[0] > now}
+        # A completed local lookup for last week says nothing about this
+        # week. Preserve account-wide pacing for actual network attempts.
+        recent = {key: row for key,row in recent.items()
+                  if row[1]!="no_due_comments" or plan.get(key)==row[2]}
         fresh = {key: end for key, end in plan.items()
                  if key not in recent and key not in state["pending"] and key != state["active"]}
         state["pending"].update(fresh)
