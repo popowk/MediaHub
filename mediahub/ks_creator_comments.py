@@ -567,7 +567,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
 }"""
 
 
-_VISIBLE_COMMENTS=r"""({params,items,number})=>{
+_VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
     // The chooser must have closed on this exact CP work. Do not treat
     // a selected row, an account-wide list or a matching count as proof.
     const selected=("""+_PICK+r""")({...params,mode:'active'});
@@ -580,41 +580,75 @@ _VISIBLE_COMMENTS=r"""({params,items,number})=>{
         getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
     const nodes=document.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
     if(nodes.length>9000)return -2;
-    const texts=new Map();
+    const texts=new Map(), used=new Set(), leaves=new Map();
+    const counts={repeated:0,emojiRows:0};
+    const finish=issue=>measure?{matched:used.size,issue,...counts}:used.size;
+    // innerText drops inline emoji. Reconstruct only short visible fragments
+    // with an exact platform token. Never substitute arbitrary image alt text.
+    const inline=n=>{
+        const parts=[...n.childNodes];
+        if(!parts.length || parts.length>32 || !parts.some(p=>p.nodeName==='IMG'))return null;
+        const out=[];
+        for(const p of parts){
+            if(p.nodeType===Node.TEXT_NODE){out.push(p.data);continue;}
+            if(p.nodeName!=='IMG' || !visible(p) || !p.matches('[class*="emoji" i],[data-emoji]') ||
+               !/^(?:\[[^\s[\]]{1,18}\]|\p{Extended_Pictographic}\uFE0F?)$/u.test(p.alt||''))return null;
+            out.push(p.alt);
+        }
+        counts.emojiRows++;
+        return clean(out.join(''));
+    };
     for(const n of nodes){
         if(!visible(n) || n.contains(selected) || n.textContent.length>2600)continue;
-        const t=clean(n.innerText);
+        const t=n.querySelector('img')?inline(n):clean(n.innerText);
         if(t)texts.set(n,t);
     }
-    const used=new Set();
+    const bodies=new Set(items.map(x=>clean(x.body)));
+    for(const [el,t] of texts){
+        if(bodies.has(t) && ![...el.children].some(n=>texts.get(n)===t))leaves.set(el,t);
+    }
+    counts.repeated=items.length-bodies.size;
     for(const {id,body,name,minute} of items){
         const message=clean(body), author=clean(name), hits=new Set();
-        for(const [el,t] of texts){
-            if(t!==message || [...el.children].some(n=>texts.get(n)===message))continue;
+        const same=items.filter(x=>x.id!==id && clean(x.body)===message);
+        let bodiesSeen=0;
+        for(const [el,t] of leaves){
+            if(t!==message)continue;
+            if(++bodiesSeen>60)return finish('overflow');
             for(let n=el,d=0;n && n!==document.body && d<8;n=n.parentElement,d++){
                 if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
                     workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
-                const tags=[n,...n.querySelectorAll('[data-comment-id],[data-commentid]')];
+                const key='[data-comment-id],[data-commentid]';
+                const tags=[n,...n.querySelectorAll(key),n.closest(key)].filter(Boolean);
                 const refs=tags.flatMap(e=>[e.getAttribute('data-comment-id'),e.getAttribute('data-commentid')]).filter(Boolean);
                 if(refs.some(v=>v!==id))break;
                 if(n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]').length>1)break;
-                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td')];
+                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid]')];
                 if(parts.length>70)break;
-                if(items.some(x=>x.id!==id && parts.some(k=>texts.get(k)===clean(x.body))))break;
+                // One visible message per proof. Two identical bodies may
+                // occur in distinct rows, never borrow a sibling's author.
+                if(parts.some(k=>k!==el && !k.contains(el) && leaves.has(k)))break;
                 const named=author && author!==message && parts.some(k=>k!==el && !k.contains(el) &&
                     !el.contains(k) && clean(k.innerText)===author && k.getClientRects().length &&
                     getComputedStyle(k).visibility==='visible' && !k.closest('[hidden],[aria-hidden=true]'));
                 const dated=parts.some(k=>k!==el && !k.contains(el) && !el.contains(k) && visible(k) &&
                     clean(k.innerText).replace(/\//g,'-').replace(/(\d{2}:\d{2}):\d{2}$/, '$1')===minute);
-                if((refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id))) || named || dated){hits.add(el);break;}
+                const exact=refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id));
+                // A reused phrase requires independent metadata that uniquely
+                // matches one of the returned comments, or its exact ID.
+                if(exact || (named && !same.some(x=>clean(x.name)===author)) ||
+                   (dated && !same.some(x=>x.minute===minute))){
+                    hits.add(el);
+                    break;
+                }
             }
         }
-        if(hits.size!==1)return used.size;
+        if(hits.size!==1)return finish(hits.size?'ambiguous':bodiesSeen?'metadata':'body');
         const [hit]=hits;
-        if(used.has(hit))return used.size;
+        if(used.has(hit))return finish('reuse');
         used.add(hit);
     }
-    return used.size;
+    return finish('');
 }"""
 
 
@@ -669,7 +703,21 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         origin=_origin(page.url)
         if not origin or origin.path.rstrip("/")!="/article/comment":
             return []
-        seen=await page.evaluate(_VISIBLE_COMMENTS,dict(params=params,items=items,number=next(iter(numbers))))
+        seen=await page.evaluate(_VISIBLE_COMMENTS,dict(params=params,items=items,number=next(iter(numbers)),measure=True))
+        if isinstance(seen,dict):
+            issue=seen.get("issue")
+            if issue not in ("","body","metadata","ambiguous","overflow","reuse"):
+                return []
+            if issue:
+                stats["rowIssue"]=issue
+            else:
+                stats.pop("rowIssue",None)
+            for key in ("repeated","emojiRows"):
+                if type(seen.get(key)) is int and 0<=seen[key]<=9000:
+                    stats[key]=seen[key]
+            seen=seen.get("matched")
+            if issue and seen==expected:
+                return []
         if type(seen) is not int:
             return []
         stats["rendered"]=seen
