@@ -808,7 +808,35 @@ async def check_entry():
         result=await open_scoped_entry(page,"A",click,probe)
         assert result=="opened" and clicked[-1]=="comment-glyph",(result,probe.entry_scans)
         assert probe.entry_scans["video"]["rowControls"]["hintActions"]==1
+        # A unique glyph can be separate from all numeric counters. A
+        # global, unlinked, hidden or unsafe tooltip cannot authorize a click.
+        tooltip=('<span class="weui-desktop-tooltip__wrp" hidden>'
+                 '<i id="drawer-icon" class="comment-operation" style="display:inline-block;width:20px;height:20px;cursor:pointer" '
+                 'onmouseenter="this.nextElementSibling.hidden=false"></i>'
+                 '<span role="tooltip" id="local-tip" hidden>查看评论</span></span>')
+        card_with_tip=plain[:plain.index('<span class="data-item"')]+tooltip+'</div></div>'
+        for markup in (card_with_tip,card_with_tip.replace("weui-desktop-tooltip__wrp","actions").replace(
+                'id="drawer-icon"','id="drawer-icon" aria-describedby="local-tip"')):
+            await component([markup])
+            probe=preview_probe()
+            result=await open_scoped_entry(page,"A",click,probe)
+            assert result=="opened" and clicked[-1]=="drawer-icon",(result,probe.entry_scans,markup,
+                await page.locator("#drawer-icon").evaluate("""n=>[n.matches(':hover'),n.nextElementSibling.hidden,
+                    n.nextElementSibling.innerText,n.parentElement.childElementCount]"""))
+            assert probe.entry_scans["video"]["hintHover"]=="done"
         count=len(clicked)
+        for markup in (card_with_tip.replace("weui-desktop-tooltip__wrp","unlinked"),
+                       card_with_tip.replace("查看评论","关闭评论"),
+                       card_with_tip.replace("查看评论","评论设置"),
+                       card_with_tip.replace("hidden=false","hidden=true"),
+                       card_with_tip.replace("完整标题","其他标题"),
+                       card_with_tip.replace('id="drawer-icon"','id="drawer-icon" data-action="send"'),
+                       card_with_tip.replace('id="drawer-icon"','id="drawer-icon" aria-pressed="false"'),
+                       card_with_tip.replace("comment-operation","comment-delete"),
+                       card_with_tip.replace("hidden=false","hidden=false;this.closest('.listItem').dataset.id='B'")):
+            await component([markup],'<span role="tooltip">查看评论</span>')
+            assert await open_scoped_entry(page,"A",click,preview_probe())!="opened",markup
+        assert len(clicked)==count
         for card in (active_icon.replace("cursor:pointer","cursor:default"),
                      active_icon.replace("icon-comment","icon-like"),active_icon.replace("完整标题","其他标题"),
                      active_icon.replace("<i ",'<i title="删除" '),active_icon.replace("<i ",'<i aria-pressed="true" '),
