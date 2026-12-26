@@ -1,0 +1,71 @@
+"""Synthetic CP responses. No login, external requests, sends or notifications."""
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from mediahub import ks_creator_comments as reader
+
+
+ROOT=dict(commentId="a",content="正文",timestamp=1700000000123,user={"name":"甲"})
+CHILD=dict(commentId="b",content="回复",createTime=1700000001)
+IDS={"abc","123"}
+
+
+class CreatorComments(unittest.TestCase):
+    def test_ownership_paging_and_missing_fields(self):
+        row=dict(ROOT,photoId=123,subComments=[CHILD])
+        page=dict(result=1,data=dict(list=[row],total=2))
+        accepted,error=reader.parse_page(page,{"abc"},IDS,2)
+        self.assertFalse(error)
+        self.assertEqual([(r["comment_id"],r["reply_to"],r["create_time"]) for r in accepted],
+                         [("a","",1700000000),("b","a",1700000001)])
+        self.assertEqual(accepted[0]["user_nickname"],"甲")
+        self.assertEqual(reader.parse_page(page,{"999"},IDS,2),([],"ks_comments_scope"))
+        for wrong in (dict(page,result=109),dict(page,photoId=999),dict(page,data={"list":[]}),
+                      dict(page,data={"list":[dict(row,photoId="other")]})):
+            self.assertFalse(reader.parse_page(wrong,{"abc"},IDS,2)[0])
+        for invalid in (dict(ROOT,commentId=False),dict(ROOT,content=" "),dict(ROOT,timestamp=0)):
+            self.assertFalse(reader.parse_page(dict(code=0,comments=[invalid]),IDS,IDS,1)[0])
+        for change in ({"hasMore":True},{"total":9},{"list":[dict(row,replyCount=3)]}):
+            small=dict(page,data=dict(page["data"],**change))
+            self.assertEqual(reader.parse_page(small,{"123"},IDS,2)[1],"ks_comments_partial")
+
+    def test_account_feed_requires_exact_photo_on_each_row(self):
+        data=dict(success=True,commentList=[ROOT,dict(ROOT,photoId="abc"),dict(CHILD,photoId="xyz")])
+        rows,reason=reader.parse_page(data,set(),IDS,1)
+        self.assertEqual([r["comment_id"] for r in rows],["a"])
+        self.assertEqual(reason,"ks_comments_partial")
+        data["commentList"].append(dict(ROOT,photoId=123,content="conflict"))
+        self.assertEqual(reader.parse_page(data,set(),IDS,1),([],"ks_comments_scope"))
+
+    def test_read_through_manager_stops_on_session_change_and_hold(self):
+        async def run(final,code=200,entry=True):
+            page=Mock(url="https://cp.kuaishou.com/article/manage/video")
+            page.route=AsyncMock()
+            page.unroute=AsyncMock()
+            page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
+            request=SimpleNamespace(resource_type="xhr",method="POST",post_data="{}",post_data_json={"photoId":"123"},
+                                    url="https://cp.kuaishou.com/rest/creator/comment/list")
+            response=SimpleNamespace(url=request.url,request=request,status=code,
+                                     json=AsyncMock(return_value=dict(result=1,comments=[ROOT])))
+            for u in ("https://www.kuaishou.com/rest/comment/list","https://cp.kuaishou.com/rest/comment/delete"):
+                self.assertFalse(reader._response(SimpleNamespace(url=u,request=request)))
+            async def click(timeout):
+                page.on.call_args.args[1](response)
+            node=Mock(click=AsyncMock(side_effect=click))
+            handle=Mock()
+            handle.as_element.return_value=node if entry else None
+            page.evaluate_handle=AsyncMock(return_value=handle)
+            with patch.object(reader,"_live_number",new=AsyncMock(side_effect=["7",final])):
+                result=await reader.read_manager_comments(page,"7",IDS,1)
+            if not entry:
+                node.click.assert_not_awaited()
+            else:
+                node.click.assert_awaited_once()
+                page.remove_listener.assert_called_once()
+            return result
+        self.assertEqual(asyncio.run(run("7"))[0][0]["comment_id"],"a")
+        self.assertEqual(asyncio.run(run("8")),([],"ks_comments_login"))
+        self.assertEqual(asyncio.run(run("7",429)),([],"ks_comments_hold"))
+        self.assertEqual(asyncio.run(run("7",entry=False)),([],"ks_comments_entry"))

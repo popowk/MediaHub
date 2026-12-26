@@ -1206,7 +1206,7 @@ async def creator_report_smoke():
     <section><div>其他趋势图</div><div>2026-12-14 至 2026-12-20</div></section>
     <section hidden><button>上周</button><div>播放量 777</div></section>"""
     detail="""<meta charset=utf-8><div id="garfish_app_for_creator_mono_pc_test">
-    <div hidden><button>流量分析</button><button>展开更多</button></div>
+    <div hidden><button>流量分析</button></div><button>展开更多</button>
     <div role="tablist"><button role="tab" aria-selected="false" aria-controls="stats"
       onclick="this.setAttribute('aria-selected','true');stats.hidden=false;overview.hidden=true">流量分析</button></div>
     <div id="overview">播放量 3521</div>
@@ -1260,7 +1260,15 @@ async def creator_report_smoke():
                 <button role="tab" aria-selected="false">近30天</button></div>"""
             metrics="""<a href="/detail"><span>播放量</span><b>1,980</b></a>
                 <div><span>主页访问量</span><b>126</b></div>"""
+            radio="""<section><div role="radiogroup">
+                <button role="radio" aria-checked="false">昨日</button>
+                <button role="radio" aria-checked="true"><span>近7天</span></button>
+                <button role="radio" aria-checked="false">本周</button>
+                <button role="radio" aria-checked="false">近30天</button></div>"""+metrics+"</section>"
             for html,expect in (
+                (radio,True),
+                (radio.replace('aria-checked="false"','aria-checked="true"',1),False),
+                (radio.replace('aria-checked="false"','',1),False),
                 (tabs+'<section id="summary" role="tabpanel">'+metrics+"</section>",True),
                 ("<section><h3>数据概览（过去 7 天）</h3>"+metrics+"</section>",True),
                 ("<section><h3>近7天数据概览</h3>"+metrics+"</section>",True),
@@ -1271,6 +1279,24 @@ async def creator_report_smoke():
                 evidence=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 calendar,rolling=overview_panel(evidence,"2026-12-14","2026-12-20","上周")
                 assert not calendar and rolling==({"plays":1980,"visits":126} if expect else {}),evidence
+            from mediahub.report_analytics import traffic_cards
+            for header,value,expected in (("播放量","2,409",2409),("占比","24",None),
+                                           ("金额","12",None),("播放量","24%",None),("播放量","0",0)):
+                await page.set_content(f"""<div role="tab" aria-selected="true" aria-controls="traffic">流量分析</div>
+                    <div id="traffic" role="tabpanel"><table><tr><th>来源</th><th>{header}</th><th>占比</th></tr>
+                    <tr><td>DOU+投放</td><td>{value}</td><td>3.4%</td></tr></table></div>""")
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
+            from mediahub.ks_creator_comments import _ENTRY
+            control='<div data-photo-id="123"><button>查看评论</button></div>'
+            for html,expected in ((control,True),(control+control,False),
+                                  (control.replace('123','456'),False),
+                                  ('<a href="https://www.kuaishou.com/comment?photoId=123">评论管理</a>',False),
+                                  ('<a href="https://cp.kuaishou.com/article/comment">评论管理</a>',True)):
+                await page.set_content(html)
+                handle=await page.evaluate_handle(_ENTRY,["123","abc"])
+                assert (handle.as_element() is not None)==expected
+                await handle.dispose()
         finally:
             await browser.close()
 

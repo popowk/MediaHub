@@ -139,8 +139,21 @@ def verify(root):
     load_funcs(ns, (root/"app/browser/hub_common.py").read_bytes(), {"_num","_first"})
     api = "app/api/account_works.py"
     api_raw = (root/api).read_bytes()
+    engine="app/engine/work_sync.py"
+    patched_engine,status=transform(engine,(root/engine).read_bytes())
+    assert status=="applied" and b"await fetch_ks_comments(" not in patched_engine
+    assert b"await read_creator_works(" in patched_engine and b"current.login_revision != ks_revision" in patched_engine
+    assert transform(engine,patched_engine)==(None,"already_fixed")
+    for name,old,stage in ((engine,(root/engine).read_bytes(),len(KS_COVERAGE_EDITS[engine])),(api,api_raw,2)):
+        previous=old.replace(b"\r\n",b"\n")
+        for before,after in all_edits(name)[:-stage]:
+            assert previous.count(before.encode())==1
+            previous=previous.replace(before.encode(),after.encode(),1)
+        result,status=transform(name,previous)
+        assert status=="applied" and result==transform(name,old)[0].replace(b"\r\n",b"\n")
     installed_api,status=transform(api,api_raw)
     assert status=="applied"
+    assert b"/creator-comments/sync" in installed_api and b'"read_creator_works" not in' in installed_api
     # 747 and #216 installed the same account-works file, before stage instrumentation.
     previous=api_raw.replace(b"\r\n",b"\n")
     for before,after in all_edits(api)[:-len(WORK_TIMING_EDITS[api])-len(COMMENT_PAGE_EDITS[api])-len(KS_COVERAGE_EDITS[api])]:

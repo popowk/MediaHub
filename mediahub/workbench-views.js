@@ -1,7 +1,7 @@
 let commentsPending=false,commentsBusy=false,commentsGeneration=0;
 const commentStates={waiting:"待检查",collected:"已收取",partial:"部分收取，评论或回复未收全",deferred:"平台暂缓",uncertain:"结果待确认",unverified:"未核实评论，稍后重试",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
-function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
-function commentLink(w){const a=el("a","打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
+function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="kuaishou")return "https://cp.kuaishou.com/article/manage/video";if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
+function commentLink(w){const a=el("a",w.platform==="kuaishou"?"创作者作品管理":"打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
 let commentSummaryPending=false,commentOffset=0;
@@ -48,7 +48,7 @@ async function commentsLoad(){
   for(const c of rows){
    const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),(c.event_id?"互动通知 · ":"")+(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
    styleMessageRow(row,["content","author","account","work","time","status-cell","actions"]);
-   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin&&c.comment_id)row.lastElementChild.append(reply);
+   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin&&c.comment_id&&c.platform!=="kuaishou")row.lastElementChild.append(reply);
    row.lastElementChild.append(mark);
    if(c.event_id){row.lastElementChild.append(commentLink(c));continue;}
    if(c.deleted_origin!=="platform"){
@@ -64,6 +64,9 @@ async function commentsLoad(){
   }
   const pending=(data.comments||[]).filter(c=>c.status==="pending").length;
   $("comment-status").textContent=data.available?"本页 "+rows.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
+  const expired=(data.accounts||[]).filter(a=>a.status==="invalid"&&(!account||String(a.id)===account));
+  if(expired.length)$("comment-status").textContent+=" · "+expired.map(a=>(platforms[a.platform]||a.platform)+"「"+a.name+"」").join("、")+"登录失效，请在账号管理重新登录。已有评论保留。";
+  if(platform==="kuaishou")$("comment-status").textContent+=" · 作品评论数来自创作者平台，列表仅显示已核实的本地评论正文。";
  }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
 }

@@ -368,7 +368,8 @@ def task_detail(logger,task,stage,**fields):
     from .ks_work_feed import ERRORS as KS_FAILURES
     for key,allowed in (
         ("platform",("douyin","xhs","shipinhao","kuaishou","tiktok","bilibili","instagram","twitter","facebook","youtube","rednote")),
-        ("source",("api","browser","browser_fallback","protocol","native","hybrid")),
+        ("source",("api","browser","browser_fallback","protocol","native","hybrid","creator")),
+        ("comment_reason",("empty_reply","reply_incomplete","platform_hold","auth_required","creator_partial")),
         ("configured_mode",("api","browser","hybrid","auto","protocol","native","direct")),
         ("remote_stage",("navigate","get-finder-username","get-history-msg","get-new-msg","get-session-info","normalize")),
         ("defer_reason",("target_closed","kind_gap","operation_pacing","network_backoff","cooldown","probe_gap","probe_only","quiet_hours","session_rest","account_missing","auth_required","proxy_unavailable","manual_review_required","busy","already_running","unknown")),

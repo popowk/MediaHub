@@ -78,6 +78,11 @@ class OwnWorkPages:
         seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
         for root in rows:
             adjusted.append(root)
+            parent=str(root["cid"])
+            total=root.get("reply_comment_total")
+            if (type(total) in (int,str) and str(total).isascii() and
+                    str(total).isdecimal() and len(str(total))<=9):
+                self._expected[parent]=max(self._expected.get(parent,0),int(total))
             # Different root-page variants expose embedded replies under
             # different names. Conflicting previews never suppress a read.
             variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")
@@ -85,23 +90,29 @@ class OwnWorkPages:
             if not variants or any(value!=variants[0] for value in variants[1:]):
                 continue
             inline=variants[0]
-            total=root.get("reply_comment_total")
             if (not isinstance(inline,list) or not inline or len(inline)>100
-                    or type(total) not in (str,int) or not str(total).isascii()
-                    or not str(total).isdecimal() or len(str(total))>9 or int(total)<len(inline)):
+                    or parent not in self._expected or self._expected[parent]<len(inline)):
                 continue
-            parent=str(root["cid"])
-            try:
-                replies=_rows({"status_code":0,"comments":inline},aweme_id,parent)
-            except _PageRejected:
-                continue
-            ids={str(row["cid"]) for row in replies}
-            if (len(ids)!=len(replies) or ids & seen or
-                    any(not _usable_preview(row,aweme_id) for row in replies)):
-                continue
-            seen.update(ids)
-            previews.extend(replies)
-            if int(total)==len(ids) and all(root.get(key,0) in (0,"0") for key in
+            # Reject every occurrence of an ambiguous CID. An unrelated
+            # placeholder must not discard a fully verified sibling.
+            unique={}
+            for child in inline:
+                if not isinstance(child,dict):
+                    continue
+                cid=str(child.get("cid") or "")
+                unique[cid]=None if cid in unique else child
+            accepted=[]
+            for cid,child in unique.items():
+                if not child or cid in seen or not _usable_preview(child,aweme_id):
+                    continue
+                try:
+                    _rows({"status_code":0,"comments":[child]},aweme_id,parent)
+                except _PageRejected:
+                    continue
+                accepted.append(child)
+                seen.add(cid)
+            previews.extend(accepted)
+            if len(accepted)==len(inline)==self._expected[parent] and all(root.get(key,0) in (0,"0") for key in
                     ("has_more_reply","reply_comment_has_more","reply_has_more")):
                 adjusted[-1]=dict(root,reply_comment_total=0)
         self._remember(rows)
@@ -116,13 +127,18 @@ class OwnWorkPages:
         rows=_rows(page,aweme_id,comment_id)
         for row in rows:
             cid=str(row["cid"])
+            if cid in self._confirmed and str(self._confirmed[cid].get("reply_id"))!=str(comment_id):
+                raise _PageRejected("scope_mismatch")
             if cid in self._preview_ids:
-                if str(self._confirmed[cid]["reply_id"])!=str(comment_id):
-                    raise _PageRejected("scope_mismatch")
                 if _usable_preview(row,aweme_id):
                     self._confirmed[cid]=row
                     self._preview_ids.discard(cid)
-        return self._page(page,rows,cursor,comment_id)
+        result=self._page(page,rows,cursor,comment_id)
+        # Check distinct coverage at the end of this read. A short thread
+        # must not prevent other parents from being read at native pacing.
+        if not result["has_more"] and not cursor and not rows and page.get("total") in (0,"0"):
+            self._expected.pop(str(comment_id),None)
+        return result
 
     def _remember(self,rows):
         for row in rows:
@@ -131,6 +147,7 @@ class OwnWorkPages:
     async def read_work(self,item_id):
         self._confirmed={}
         self._preview_ids=set()
+        self._expected={}
         self._pages={}
         try:
             await super().fetch_all_comments(item_id)
@@ -147,4 +164,9 @@ class OwnWorkPages:
             if not str(self.last_error).startswith("network:"):
                 raise
             return list(self._confirmed.values()),self.last_error
-        return list(self._confirmed.values()),""
+        counts={}
+        for row in self._confirmed.values():
+            key=str(row.get("reply_id") or "")
+            counts[key]=counts.get(key,0)+1
+        incomplete=any(counts.get(parent,0)<n for parent,n in self._expected.items())
+        return list(self._confirmed.values()),"reply_incomplete" if incomplete else ""

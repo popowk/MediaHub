@@ -140,7 +140,7 @@ def upstream_error_reason(exc):
                 return EXACT_REPLY_CONFLICTS.get(value,"")
             if value in UPSTREAM_DETAILS:
                 return UPSTREAM_DETAILS[value]
-            if (exc.code==400 and re.fullmatch(r"POST /api/account-works/[0-9]+/comments/sync",
+            if (exc.code==400 and re.fullmatch(r"POST /api/account-works/[0-9]+/(?:creator-)?comments/sync",
                                                getattr(exc,"creatorhub_route",""))
                     and value.startswith("抓评论失败:")):
                 # Preserve only known failure categories, never the raw suffix.
@@ -151,7 +151,13 @@ def upstream_error_reason(exc):
                     if code in DOUYIN_COMMENT_FAILURES:
                         exc.creatorhub_comment_failure=code
                 for prefixes,label in (
-                    (("douyin_api_comments:api_missing_cookie",),"抖音评论接口缺少登录信息"),
+                    (("ks_manager_login","ks_comments_login"),"账号登录态已失效"),
+                    (("ks_feed_forbidden","rate_limit","ks_comments_hold"),"平台限制或风控暂缓"),
+                    (("ks_comments_entry",),"快手创作者平台未确认作品评论入口"),
+                    (("ks_comments_response",),"快手创作者平台未确认评论响应"),
+                    (("ks_comments_shape",),"快手创作者平台未确认评论正文"),
+                    (("ks_comments_scope","ks_manager_"),"快手创作者平台未确认作品归属"),
+                    (("douyin_api_comments:api_missing_cookie","douyin_api_comments:logged_out","douyin_api_comments:http_401"),"抖音评论接口缺少登录信息"),
                     (("douyin_api_comments:verification_required","douyin_api_comments:risk_"),"抖音评论接口需要验证或处于冷却期"),
                     (("douyin_api_comments:",),"抖音评论接口读取失败"),
                     (("未拦截到评论(",),"抖音作品页未收到可核实的评论列表，请检查登录和评论区加载情况"),

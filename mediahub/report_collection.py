@@ -70,7 +70,10 @@ def _plan(report, now):
         count = row.get("work_count", 0)
         metrics = row.get("metrics", {})
         comments = metrics.get("comments", {}).get("end")
-        if platform in COMMENT_PLATFORMS and (not count or comments is None or comments > 0):
+        # A KS report can receive new comments on older works even with
+        # zero new posts. Inspect local gaps before scheduling any CP read.
+        if (bool(row) if platform=="kuaishou" else
+                platform in COMMENT_PLATFORMS and (not count or comments is None or comments > 0)):
             plan[("comments", platform, account)] = (start.timestamp(), end.timestamp())
         # Reads and plays have separate meanings on XHS. Lack of an optional
         # play field must not refetch a complete set of native read endpoints.
@@ -124,8 +127,10 @@ def _comment_job(wb, platform, account, end, now):
         # native count alone even if comments were removed on the platform.
         target = db.execute("""SELECT w.work_id FROM (""" + WORK_SQL + """
             AND a.status='active' AND w.account_id=? AND w.comment_count>0
-            AND w.create_time>0 AND w.create_time>=? AND w.create_time<?
-            AND publication_state(w.create_time,""" + status + "," + fetched + """)='published') w
+            AND ((w.create_time>0 AND w.create_time>=? AND w.create_time<?
+                AND publication_state(w.create_time,""" + status + "," + fetched + """)='published')
+              OR (w.platform='kuaishou' AND coalesce(w.create_time,0)<?
+                AND publication_state(w.create_time,""" + status + "," + fetched + """) IN ('published','undated')))) w
             LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform AND s.account_id=w.account_id
                 AND s.item_id=w.item_id
             WHERE coalesce(s.due,0)<=? AND (s.state IS NULL OR s.state<>'collected'
@@ -136,7 +141,7 @@ def _comment_job(wb, platform, account, end, now):
                 WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                 AND c.comment_id<>'' AND c.create_time>0) < w.comment_count
             ORDER BY w.create_time DESC,w.work_id DESC LIMIT 1""",
-            (platform, platform, account, start, end, now, now)).fetchone()
+            (platform, platform, account, start, end, end, now, now)).fetchone()
     if not target:
         return "no_due_comments"
     # Share the same durable per-account pause as the automatic inbox worker.

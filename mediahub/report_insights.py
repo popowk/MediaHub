@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=5
+_READER=6
 
 # Read a bounded set of small, visible metric cards in the verified document.
 # No storage, network calls, page changes, titles or page contents in diagnostics.
@@ -29,7 +29,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     const apps=[...document.querySelectorAll('div[id^="garfish_app_for_creator_mono_pc"]')].filter(visible);
     if(!home && apps.length>1)return {};
     let root=home ? document.body : (apps[0] || document.body);
-    let panel;
+    let panel,paneId;
     if(traffic){
         const selected=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
             .filter(e=>visible(e) && tidy(e.innerText)==='流量分析');
@@ -41,6 +41,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 const panes=root.querySelectorAll('[id="'+id+'"]');
                 if(panes.length!==1 || !visible(panes[0]))return {inactive:true};
                 root=panes[0];
+                if(t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active'))paneId=id;
                 panel=root.innerText.slice(0,60000);
             }
         }
@@ -74,12 +75,40 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         if(dates.length>40 || hits.length>128)return {};
     }
     let box=root, result={...(panel===undefined?{}:{panel}), cards:[], labels:[...new Set(hits.map(h=>h[1]))]};
+    if(paneId){
+        result.paneId=paneId;
+        // Counts without a unit are admissible only at the intersection
+        // of one paid row and one explicit play-count column.
+        for(const table of [...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8)){
+            const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
+            if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
+            const cells=row=>[...row.children].filter(visible);
+            const heads=cells(rows[0]);
+            if(!heads.length || heads.some(e=>!e.matches('th,[role=columnheader]')))continue;
+            const column=re=>heads.map((h,i)=>re.test(tidy(h.innerText))?i:-1).filter(i=>i>=0);
+            const sources=column(/^(流量)?来源(?:类型)?$/), plays=column(/^播放(?:量|次数)(?:\(次\))?$/);
+            if(sources.length!==1 || plays.length!==1)continue;
+            const paid=rows.slice(1).map(cells).filter(row=>row.length===heads.length &&
+                row.every(e=>!e.matches('[colspan],[rowspan]')) && /^dou\+(投放)?$/.test(tidy(row[sources[0]].innerText)));
+            if(paid.length!==1 || heads.some(e=>e.matches('[colspan],[rowspan]')))continue;
+            const count=paid[0][plays[0]].innerText.normalize('NFKC').trim();
+            if(/^(?:\d{1,15}|\d{1,3}(?:,\d{3}){1,4})$/.test(count)){
+                result.cards.push(['DOU+投放','DOU+投放'+count+'次播放']);
+            }
+        }
+    }
     if(home){
         // Bind the switch to its own account summary. Do not borrow the
         // "近7天" selector of a chart, a trending video or a hidden tab.
         const candidates=new Map();
         result.scoped=dates.length>0;
         result.markers=dates.length;
+        result.periods=new Set(dates.map(([,m])=>m)).size;
+        const groupSelector='[role=tablist],[role=radiogroup],[role=group]';
+        const optionSelector='[role=tab],[role=radio],button,[aria-selected],[aria-checked],[aria-pressed],[data-state]';
+        const on='[aria-selected=true],[aria-checked=true],[aria-pressed=true],[data-state=active],[data-state=checked]';
+        const off='[aria-selected=false],[aria-checked=false],[aria-pressed=false],[data-state=inactive],[data-state=unchecked]';
+        const option=e=>e.closest(optionSelector)||e;
         const accountBox=p=>{
             const lines=p.innerText.split('\n').map(tidy);
             if(lines.some(s=>/^(?:热门作品|作品排行|作品趋势|视频趋势|热门视频|单条作品数据)$/.test(s)))return false;
@@ -87,13 +116,16 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 lines.some(s=>heading.test(s) || (markOf(s) && !period.test(s) && !range.test(s)));
         };
         for(const [el,mark] of dates){
-            const control=el.closest('[role=tab],[aria-selected],[aria-checked],[data-state],button')||el;
-            if(control.closest('[aria-selected=false],[aria-checked=false],[data-state=inactive]'))continue;
-            const selected=control.matches('[aria-selected=true],[aria-checked=true],[data-state=active]');
-            const list=control.closest('[role=tablist]');
+            const control=option(el);
+            if(control.closest(off))continue;
+            const selected=control.matches(on);
+            const list=control.closest(groupSelector);
+            if(list && (!selected || [...list.querySelectorAll(on)].filter(visible).length!==1))continue;
+            const sibling=e=>selected && list && option(e).closest(groupSelector)===list &&
+                option(e).matches(off) && !option(e).matches(on);
             if(mark==='上周' || mark==='昨日' || (rolling.test(mark) && control.hasAttribute('aria-controls'))){
                 const id=control.getAttribute('aria-controls');
-                if(!selected || !list || list.querySelectorAll('[role=tab][aria-selected=true]').length!==1 ||
+                if(!selected || !list ||
                     !id || !/^[A-Za-z0-9_:-]{1,100}$/.test(id))continue;
                 const panes=root.querySelectorAll('[id="'+id+'"]');
                 if(panes.length!==1 || !panes[0].matches('[role=tabpanel]') || !visible(panes[0]))continue;
@@ -110,10 +142,11 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(p===document.body || p.innerText.length>6500)break;
                 if(rolling.test(mark) && !accountBox(p))continue;
                 if(dates.some(([e,m])=>m!==mark && p.contains(e) &&
-                        !(selected && list && list.contains(e))))break;
+                        !sibling(e)))break;
                 const existing=candidates.get(p);
                 if(existing && existing.period!==mark)return result;
-                candidates.set(p,{period:mark,selected:selected||!!existing?.selected});
+                candidates.set(p,{period:mark,selected:selected||!!existing?.selected,excluded:
+                    dates.filter(([e])=>p.contains(e) && sibling(e)).map(([,m])=>m)});
                 break;
             }
         }
@@ -124,7 +157,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         const text=box.innerText.split('\n').filter(line=>{
             const v=tidy(line);
             return !choice.selected || !period.test(v) || v===choice.period ||
-                   !dates.some(([e,m])=>m===v && box.contains(e) && e.closest('[role=tablist]'));
+                   !(choice.excluded||[]).includes(v);
         }).map(line=>rolling.test(choice.period) && markOf(tidy(line))===choice.period ?
             choice.period : line).join('\n');
         result={...result,...choice,text};
@@ -460,10 +493,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         text=""
             if path==HOME:
                 logging.getLogger(__name__).info(
-                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d",
+                    "creator home account=%s labels=%d markers=%d candidates=%d cards=%d selected=%s calendar=%d rolling=%d periods=%d",
                     account_id,len(evidence.get("labels",[])),evidence.get("markers",0),evidence.get("candidates",0),
                     len(evidence.get("cards",[])),bool(evidence.get("selected")),len(values["home"]),
-                    len(values.get("rolling",{}).get("fields",{})))
+                    len(values.get("rolling",{}).get("fields",{})),evidence.get("periods",0))
             return text,state or ("" if text else "no_panel")
 
         async def check_interruption(path,previous_url,stage,exc):
@@ -524,7 +557,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if all(k in data for k in TRAFFIC):
                     break
                 if not expanded and delay!=1500:
-                    more=page.get_by_text("展开更多",exact=True).filter(visible=True)
+                    pane=evidence.get("paneId")
+                    scope=page
+                    if isinstance(pane,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",pane):
+                        scope=page.locator('[id="'+pane+'"]')
+                        if await scope.count()!=1:
+                            continue
+                    more=scope.get_by_text("展开更多",exact=True).filter(visible=True)
                     if (await more.count()==1 and await more.is_visible()
                             and await more.evaluate("""e=>{
                                 const box=e.closest('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane,div[id^="garfish_app_for_creator_mono_pc"]');
@@ -744,8 +783,10 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader")==4 and payload.get("state")=="period" and
-                             "retry_at" not in payload and not payload.get("home") and not payload.get("rolling"))
+                             payload.get("reader") in (4,5) and payload.get("state") in ("period","verified") and
+                             "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
+                             (payload.get("reader")==5 and isinstance(payload.get("details"),dict) and any(
+                                 isinstance(v,dict) and "dou_plus" not in v for v in payload["details"].values()))))
             recent.add(account)
             if not (legacy or stranded or basic_only or incomplete or missing_summary):
                 if now-checked>86400:
@@ -827,7 +868,7 @@ def request_insights(wb,report,*,resume=None):
                             items=[]
                         # Keep the platform deadline but start an upgraded pass
                         # with the work that still lacks one of the four fields.
-                        if previous.get("reader")==3:
+                        if previous.get("reader") in (3,5) and previous.get("state") not in ("batch","guarded","waiting"):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
                     items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]

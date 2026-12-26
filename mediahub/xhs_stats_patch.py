@@ -874,6 +874,61 @@ COMMENT_PAGE_EDITS = {
 
 
 KS_COVERAGE_EDITS = {
+    "app/engine/work_sync.py": (
+        ('''            direct_environment = douyin_client_environment(acc)
+            known = set(s.exec(select(CommentRecord.comment_id).where(''',
+         '''            direct_environment = douyin_client_environment(acc)
+            if platform == "kuaishou":
+                ks_uid = acc.sec_uid or ""
+                ks_revision = acc.login_revision
+            known = set(s.exec(select(CommentRecord.comment_id).where('''),
+        ('''            elif platform == "kuaishou":
+                source = configured_mode = "browser"
+                raw, err = await fetch_ks_comments(
+                    self.browser, identity, item_id, known,
+                    max_scrolls=self.cfg.engine.comment_max_scrolls,
+                    block_media=self.cfg.engine.block_media_resources)
+                error = err or ""
+                fresh = [c for c in (parse_ks_comment(rc) for rc in flatten_ks_comments(raw))
+                         if c and c["comment_id"] not in known]''',
+         '''            elif platform == "kuaishou":
+                from mediahub.ks_creator_works import read_creator_works
+                source = configured_mode = "creator"
+                if getattr(identity, "account_id", None) != account_id:
+                    return {"ok": False, "error": "ks_comments_scope"}
+                fresh, error = await read_creator_works(self.browser, identity, ks_uid, comment_item=item_id)
+                partial = bool(fresh and error)'''),
+        ('''        with get_session() as s:
+            for c in fresh:
+                cid = c.get("comment_id")''',
+         '''        with get_session() as s:
+            if platform == "kuaishou" and fresh:
+                from app.models import AccountWork
+                current = s.get(DouyinAccount, account_id)
+                owners = s.exec(select(AccountWork.account_id).where(
+                    AccountWork.platform == platform, AccountWork.item_id == item_id)).all()
+                if (not current or current.platform != platform or current.status != "active"
+                        or current.login_revision != ks_revision or (current.sec_uid or "") != ks_uid
+                        or list(owners) != [account_id]):
+                    return {"ok": False, "error": "ks_comments_scope"}
+            for c in fresh:
+                cid = c.get("comment_id")'''),
+        ('''                if exists:
+                    continue
+                s.add(CommentRecord(platform=platform, watch_id=0, aweme_id=item_id, **c))''',
+         '''                if exists:
+                    if platform == "kuaishou" and (not (exists.text or "").strip() or not exists.create_time):
+                        exists.text = (exists.text if (exists.text or "").strip() else c["text"])
+                        exists.create_time = exists.create_time or c["create_time"]
+                        exists.user_nickname = exists.user_nickname or c["user_nickname"]
+                        exists.reply_to = exists.reply_to or c["reply_to"]
+                        s.add(exists)
+                        added += 1
+                    continue
+                s.add(CommentRecord(platform=platform, watch_id=0, aweme_id=item_id, **c))'''),
+        ('        complete = not (platform == "douyin" and partial)',
+         '        complete = not (platform in ("douyin", "kuaishou") and partial)'),
+    ),
     "app/api/account_works.py": (
         ('''                    for k, v in w.items():
                         # XHS public note cards''',
@@ -948,6 +1003,28 @@ KS_COVERAGE_EDITS = {
                         key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)''',
          '''                    preserve_sample = platform == "kuaishou" and any(
                         key not in w and (getattr(existing, key, 0) or 0) > 0 for key in metric_keys)'''),
+        # A caller on a newer workbench gets a 404 on an older bridge.
+        # Also reject a partially applied patch before any browser read.
+        ('''@router.post("/api/account-works/{work_id}/comments/sync")
+async def sync_work_comments(work_id: int, async_mode: bool = False):''',
+         '''@router.post("/api/account-works/{work_id}/creator-comments/sync")
+async def sync_creator_comments(work_id: int):
+    reader = getattr(app_runtime.engine, "_sync_work_comments_locked", None)
+    if "read_creator_works" not in getattr(getattr(reader, "__code__", None), "co_names", ()):
+        raise HTTPException(503, "快手创作者评论读取未就绪")
+    with get_session() as s:
+        work = s.get(AccountWork, work_id)
+        if not work or work.platform != "kuaishou":
+            raise HTTPException(404, "作品不存在")
+    return await sync_work_comments(work_id)
+
+
+@router.post("/api/account-works/{work_id}/comments/sync")
+async def sync_work_comments(work_id: int, async_mode: bool = False):'''),
+        ('''        if platform == "douyin" and res.get("partial") is True:
+            return res''',
+         '''        if platform in ("douyin", "kuaishou") and res.get("partial") is True:
+            return res'''),
     ),
 }
 
