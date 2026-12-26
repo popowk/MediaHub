@@ -1498,6 +1498,10 @@ async def creator_report_smoke():
                 if ok:
                     assert await handle.as_element().inner_text()=="2025-01-03 17:12:08"
                 await handle.dispose()
+            metrics=card.replace('data-row-key="abc"','').replace('<b>23</b>','<b>23</b><b>1</b><b>2</b>')
+            await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+metrics+"</section>")
+            for counts,ok in ((["23","1","2"],True),(["24","1","2"],False),(["23","2","2"],False)):
+                assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,counters=counts))==ok
             await page.set_content(prompt+card)
             assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))

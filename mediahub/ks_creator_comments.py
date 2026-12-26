@@ -226,17 +226,37 @@ def _response(response):
                 and response.request.method in ("GET","POST") and response.request.resource_type in ("xhr","fetch"))
 
 
-def _ids(obj):
-    """Use photo identifiers only. authorId/userId may be the commenter."""
+def _ids(obj,*,response=False):
+    """Ignore absent optional IDs only in responses. Requests fail closed."""
+    def present(v):
+        return not response or not (v is None or type(v) in (str,int) and v in ("","0",0))
     result=set()
     for node in [obj]+[obj[k] for k in _PHOTO_NODES if isinstance(obj.get(k),dict)]:
         for key in _PHOTO_KEYS+("videoId","video_id"):
             if key in node:
                 values=node[key] if isinstance(node[key],list) else [node[key]]
-                result.update(str(v) for v in values)
-        if node is not obj and "id" in node:
+                result.update(str(v) for v in values if present(v))
+        if node is not obj and "id" in node and present(node["id"]):
             result.add(str(node["id"]))
     return result
+
+
+def _paired_ids(node,aliases,reserved):
+    """A CP object may carry both a public ID and an internal decimal ID.
+
+    Only an explicit same-object pair anchored by a manager ID is proof.
+    A request next to an unrelated response ID does not establish a link.
+    """
+    public={str(node[k]) for k in ("encryptedPhotoId","encrypted_photo_id","photoEid","photo_eid",
+                                  "photoIdStr","photo_id_str","photoId","photo_id")
+            if isinstance(node.get(k),str) and re.fullmatch(r"3[xX][a-zA-Z0-9_-]{13}",node[k])}
+    numbers={str(node[k]) for k in ("photoId","photo_id","photoID","photoIdStr","photo_id_str")
+             if type(node.get(k)) in (str,int) and re.fullmatch(r"[1-9][0-9]{8,19}",str(node[k]))}
+    pair=public|numbers
+    if (len(public)==len(numbers)==1 and aliases<=pair and aliases & pair and
+            not (pair-aliases) & reserved):
+        return pair
+    return set()
 
 
 def _one(obj,names):
@@ -265,10 +285,18 @@ def _record(row,root=""):
                 create_time=stamp,reply_to=parent or root)
 
 
-def parse_page(payload,requested,aliases,expected,*,prior=None):
+def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozenset(),stats=None,verified_pair=None):
     """Never use a work counter as proof of a readable or empty comment list."""
-    if not isinstance(payload,dict) or requested-aliases:
+    stats=stats if stats is not None else {}
+
+    def reject(where,ids=()):
+        stats["rejected"]=where
+        stats["extraNumber"]=sum(1 for v in ids if v not in aliases and v.isdecimal())
+        stats["extraText"]=sum(1 for v in ids if v not in aliases and not v.isdecimal())
         return [],"ks_comments_scope"
+
+    if not isinstance(payload,dict) or requested-aliases:
+        return reject("payload")
     data=payload.get("data",payload)
     if not isinstance(data,dict):
         return [],"ks_comments_shape"
@@ -276,13 +304,31 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
               (("result",("1",)),("code",("0",)),("success",("True",))) if k in node]
     if not statuses or not all(statuses):
         return [],"ks_comments_response"
-    envelope=_ids(payload)|_ids(data)
-    if envelope-aliases:
-        return [],"ks_comments_scope"
+    envelope=_ids(payload,response=True)|_ids(data,response=True)
     lists=[data[k] for k in ("commentList","comments","list","items","records","rootComments","rootCommentsV2")
            if isinstance(data.get(k),list)]
     if len(lists)!=1 or len(lists[0])>500:
         return [],"ks_comments_shape"
+    stats["listRows"]=len(lists[0])
+    stats["numeric"]=int(any(v.isdecimal() for v in aliases))
+    if requested and len(aliases)==1:
+        # Learn only within this read, never for the account or another
+        # work. Two different mappings invalidate the complete page.
+        pairs=set()
+        for obj in (payload,data,*lists[0]):
+            if not isinstance(obj,dict):
+                continue
+            for node in [obj]+[obj[k] for k in (*_PHOTO_NODES,"comment") if isinstance(obj.get(k),dict)]:
+                pairs.update(_paired_ids(node,aliases,reserved))
+        if verified_pair and aliases<=verified_pair:
+            pairs.update(verified_pair)
+        if len(pairs)>2:
+            return reject("conflicting_pairs",pairs)
+        if pairs:
+            aliases=aliases|pairs
+            stats["pairedId"]=1
+    if envelope-aliases:
+        return reject("envelope",envelope)
     scoped=bool(requested or envelope)
     rows=dict(prior or {})
     incomplete=False
@@ -291,10 +337,10 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
             incomplete=True
             continue
         row=entry["comment"] if isinstance(entry.get("comment"),dict) else entry
-        ids=_ids(entry)|_ids(row)
+        ids=_ids(entry,response=True)|_ids(row,response=True)
         if ids-aliases:
             if scoped or ids & aliases:
-                return [],"ks_comments_scope"
+                return reject("row",ids)
             continue
         if not scoped and not ids:
             continue
@@ -304,13 +350,13 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
             continue
         cid=record["comment_id"]
         if rows.setdefault(cid,record)!=record:
-            return [],"ks_comments_scope"
+            return reject("duplicate")
         children=next((d[k] for d in (row,entry) for k in
                        ("subCommentsV2","subComments","subComment","replies","replyList")
                        if isinstance(d.get(k),list)),[])
         seen=set()
         for child in children[:100]:
-            if not isinstance(child,dict) or _ids(child)-aliases:
+            if not isinstance(child,dict) or _ids(child,response=True)-aliases:
                 incomplete=True
                 continue
             reply=_record(child,cid)
@@ -319,7 +365,7 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
                 continue
             key=reply["comment_id"]
             if rows.setdefault(key,reply)!=reply:
-                return [],"ks_comments_scope"
+                return reject("reply")
             seen.add(key)
         incomplete |= len(children)>len(seen) or any(
             int(row[k])>len(seen) for k in ("subCommentCount","replyCount","subCommentsCount")
@@ -336,11 +382,13 @@ def parse_page(payload,requested,aliases,expected,*,prior=None):
         return [],"ks_comments_shape" if scoped else "ks_comments_scope"
     complete=(scoped and not incomplete and not more and len(rows)>=max([expected or 0,*totals])
               and (expected or totals or terminal))
+    if requested and verified_pair is not None and stats.get("pairedId"):
+        verified_pair.update(aliases)
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
 _MANAGE="https://cp.kuaishou.com/article/comment"
-_PICK=r"""({caption,when,ids,mode})=>{
+_PICK=r"""({caption,when,ids,mode,counters=[]})=>{
     const clean=s=>(s||'').replace(/[\s\u200b-\u200d\ufeff]/g,'');
     const blocked='a,[href],form,[role=link],[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true],input,textarea,[download],[target]';
     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
@@ -371,7 +419,20 @@ _PICK=r"""({caption,when,ids,mode})=>{
             const refs=refsFor(row);
             if(refs.some(id=>!ids.includes(id)))return null;
             if(mode!=='active'){
-                if(when.length===15 && !refs.length)continue;
+                if(when.length===15 && !refs.length){
+                    // Only minute precision is available for some works.
+                    // Require another independent signal on the same card.
+                    if(counters.length!==3 || !counters[0])continue;
+                    const seen=[], walk=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
+                    for(let n;(n=walk.nextNode());){
+                        if(!(stamp.compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
+                        const value=clean(n.nodeValue).replace(/,/g,'');
+                        if(/^\d{1,15}$/.test(value) && visible(n.parentElement))seen.push(value);
+                    }
+                    if(seen.length<3)continue;
+                    if(seen.length!==3 || counters[0]!==seen[0] ||
+                       seen.slice(1).sort().join('/')!==counters.slice(1).sort().join('/'))return null;
+                }
                 if(stamp.closest(blocked+',button,[role=button],[data-action]') ||
                    stamp.querySelector('*') || getComputedStyle(stamp).cursor!=='pointer')return null;
                 let sheet=row.parentElement;
@@ -425,7 +486,8 @@ async def _select_video(page,params,stats,check):
     return ""
 
 
-async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="",caption="",published=0,minute=False):
+async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="",caption="",published=0,
+                                minute=False,reserved=frozenset(),counters=()):
     evidence=dict(ids=sorted(aliases),cover=cover,title=title)
     stats={}
     queue=asyncio.Queue(maxsize=12)
@@ -508,11 +570,13 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                 return [],{401:"ks_comments_login",403:"ks_comments_hold",429:"ks_comments_hold"}.get(
                     nav.status,"ks_comments_response")
             if caption and when:
-                error=await _select_video(page,dict(caption=caption,when=when,ids=sorted(aliases)),stats,check)
+                params=dict(caption=caption,when=when,ids=sorted(aliases),counters=counters)
+                error=await _select_video(page,params,stats,check)
                 if error:
                     return [],error
         reason="ks_comments_response"
         combined={}
+        verified_pair=set()
         advanced=0
         gap=False
         for _ in range(12):
@@ -549,7 +613,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             except Exception:
                 continue
             stats["scoped"]=stats.get("scoped",0)+int(bool(target))
-            page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined)
+            page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined,
+                                        reserved=reserved,stats=stats,verified_pair=verified_pair)
             if reason and not page_rows:
                 if combined and reason=="ks_comments_scope":
                     return [],reason
