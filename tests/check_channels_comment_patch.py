@@ -622,6 +622,44 @@ async def check_entry():
         assert await open_scoped_entry(page,"A",click)=="identity_mismatch"
         side_route="https://channels.weixin.qq.com/platform/post/list"
         await page.goto(side_route)
+        post_url="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
+        def indexed_probe():
+            probe=CommentCapture("A")
+            probe.enter_route(side_route)
+            probe.ingest(post_url,200,None,{"data":{"list":[{"objectId":"A"}]}})
+            probe.route_target=True
+            return probe
+        custom=('<div class="post-item" data-object-id="A">'
+                '<span id="custom" style="cursor:pointer">查看评论</span></div>')
+        await page.set_content(custom)
+        assert await open_scoped_entry(page,"A",click)=="no_control"
+        assert await open_scoped_entry(page,"A",click,indexed_probe())=="opened" and clicked[-1]=="custom"
+        icon=custom.replace('id="custom"','id="metric" class="comment-action"').replace("查看评论","12")
+        await page.set_content(icon)
+        assert await open_scoped_entry(page,"A",click,indexed_probe())=="opened" and clicked[-1]=="metric"
+        before=len(clicked)
+        for html in (custom.replace('id="custom"','data-action="send"'),custom.replace("pointer","auto"),
+                     icon.replace("comment-action","comment-action-delete"),custom.replace('id="A"','id="B"'),
+                     custom.replace('<span','<button data-action="send"><span').replace('</span>','</span></button>').replace(
+                         "查看评论","发送评论"),custom+custom):
+            await page.set_content(html)
+            assert await open_scoped_entry(page,"A",click,indexed_probe())!="opened",html
+        assert len(clicked)==before
+        lazy=custom.replace('class="post-item"','class="post-item" style="width:240px;height:60px" '
+                            'onmouseenter="this.firstElementChild.hidden=false"').replace('<span','<span hidden')
+        await page.mouse.move(800,620)
+        await page.set_content(lazy+lazy)
+        probe=indexed_probe()
+        assert await open_scoped_entry(page,"A",click,probe)=="no_control" and not probe.entry_scans["video"].get("hover")
+        await page.set_content(lazy)
+        probe=indexed_probe()
+        assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="custom"
+        assert probe.entry_scans["video"]["hover"]=="done" and len(clicked)==before+1
+        await page.mouse.move(800,620)
+        await page.set_content(lazy.replace('this.firstElementChild','this.dataset.objectId=\'B\';this.firstElementChild'))
+        probe=indexed_probe()
+        assert await open_scoped_entry(page,"A",click,probe)=="identity_mismatch" and len(clicked)==before+1
+        await page.goto(side_route)
         for markup,status in (
                 ('<main><button>动态管理</button></main>',"no_link"),
                 ('<main><div class="content-menu"><span>动态管理</span></div></main>',"no_link"),

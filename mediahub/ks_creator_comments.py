@@ -26,9 +26,12 @@ _ENTRY=r"""input=>{
         'photo_eid','photoIdStr','photo_id_str','workId','work_id','videoId','video_id'];
     const controls='a,button,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,'+
         '[data-action="comment"],[aria-label*="评论"],[title*="评论"],[class*="comment"],[class*="Comment"],nav span,aside span,[role=menu] span';
-    const selected=new Set(), menus=new Set(), expand=new Set();
+    const navSelector='nav,aside,[role=navigation],[role=menu],.el-menu,.ant-menu,.ks-menu,[class*="sidebar" i],[class*="side-bar" i],[class*="sider" i],[class*="side-menu" i]';
+    const selected=new Set(), menus=new Set(), expand=new Set(), hover=new Set();
+    const clickable='button,a,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,[data-action="comment"]';
     const text=v=>(v||'').trim().replace(/\s+/g,' ');
-    let observed=0, identified=0, conflicts=0;
+    const unsafe=/reply|send|delete|remove|publish|update|block|edit|toggle|disable|close|report|ban[-_]|setting|like|thumb|heart|share|forward|pin[-_]|favorite|collect|switch|compose|restrict|upload|stick|download|follow/i;
+    let observed=0, identified=0, conflicts=0, labels=0, counters=0, blocked=0;
     const read=(node,out)=>{
         for(const key of attrs)if(node.getAttribute(key))out.add(node.getAttribute(key));
         if(!node.matches('a[href]'))return;
@@ -39,50 +42,97 @@ _ENTRY=r"""input=>{
         if(u.hash.startsWith('#/') && u.hash.includes('?'))parts.push(new URLSearchParams(u.hash.slice(u.hash.indexOf('?')+1)));
         for(const query of parts)for(const k of keys)for(const v of query.getAll(k))if(v)out.add(v);
     };
-    for(const e of [...document.querySelectorAll(controls)].slice(0,3000)){
-        if(!visible(e)||e.parentElement?.closest('button,[role=button],a,[role=menuitem]')||e.querySelector('a,button,input'))continue;
-        const label=[e.getAttribute('aria-label'),e.title,e.innerText].map(s=>text(s).replace(/\s/g,'')).filter(Boolean);
-        if(label.some(s=>/删除|回复|发送|关闭|屏蔽|置顶|精选|发布|设置|举报|禁止/.test(s)))continue;
-        const menu=e.closest('nav,aside,[role=menu],.el-menu,.ant-menu,.ks-menu,[class*="sidebar"]');
-        if(menu && label.includes('互动管理') && e.matches('[aria-expanded=false][aria-controls]') && !e.closest('a')){
+    const knownRow=row=>row && !row.querySelector(rowSelector) && !row.closest(navSelector);
+    const exactPair=row=>row && cover && title && [...row.querySelectorAll('img')].some(img=>
+        [img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(cover)) &&
+        [...row.querySelectorAll('[title],[aria-label],span,p,td,[class*="title"],[class*="caption"]')].some(t=>
+            [t.title,t.getAttribute('aria-label'),t.innerText].some(v=>text(v)===text(title)));
+    const inspectRow=(row,evidence)=>{
+        const markers=row.querySelectorAll(idSelector+',a[href]');
+        if(markers.length>50 || row.querySelector(rowSelector))return false;
+        read(row,evidence);
+        for(const sibling of markers)read(sibling,evidence);
+        return true;
+    };
+    const candidates=new Set([...document.querySelectorAll(controls)].slice(0,3000));
+    // A CSS menu can have no button role. Inspect short, exact labels,
+    // never arbitrary substrings in descriptions or comments.
+    const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+    for(let i=0,n;i<5000 && (n=walker.nextNode());i++){
+        const el=n.parentElement;
+        if(!el || n.length>36 || !/评论|互动管理|粉丝互动/.test(n.nodeValue) ||
+                !el.matches('span,div,li,p,strong,em,b,i'))continue;
+        const owner=el.closest(clickable);
+        if(owner)candidates.add(owner);
+        else if(el.closest(navSelector) || el.closest(rowSelector+','+idSelector))candidates.add(el);
+    }
+    for(const icon of [...document.querySelectorAll('i[class*="comment" i],svg[class*="comment" i],use[href*="comment" i]')].slice(0,120)){
+        const owner=icon.closest(clickable)||icon.closest('svg')?.parentElement||icon.parentElement;
+        if(owner)candidates.add(owner);
+    }
+    for(const e of candidates){
+        if(!visible(e)||e.parentElement?.closest(clickable)||e.querySelector('a,button,input,textarea,select'))continue;
+        const label=[e.getAttribute('aria-label'),e.getAttribute('title'),e.innerText].map(s=>text(s).replace(/\s/g,'')).filter(Boolean);
+        const menu=e.closest(navSelector);
+        const forbidden=/删除|回复|发送|关闭|屏蔽|置顶|精选|发布|设置|举报|禁止|管理权限|拉黑|隐藏|私信|点赞|分享|收藏/;
+        if(label.some(s=>forbidden.test(s)) || unsafe.test(e.getAttribute('data-action')||''))continue;
+        if(menu && label.length && label.every(s=>/^(互动管理|粉丝互动)$/.test(s)) &&
+                e.matches('[aria-expanded=false]:is([aria-controls],[aria-haspopup=menu])') && !e.closest('a')){
             expand.add(e);
             continue;
         }
-        const named=label.some(s=>/^(?:查看评论|评论管理|作品评论|全部评论|评论详情|评论列表|评论)(?:[（(]?\d+[）)]?)?$/.test(s));
+        const named=label.some(s=>/^(?:(?:查看评论|评论管理|作品评论|全部评论|评论详情|评论列表|评论数?|收到的评论)(?:[:：]?[（(]?\d+条?[）)]?)?|\d+条评论)$/.test(s));
         const numeric=label.length && label.every(s=>/^\d+$/.test(s)) &&
-            /comment[-_ ]?(?:num|count|btn|link)/i.test(e.className);
+            (/comment[-_ ]?(?:num|count|btn|link)/i.test(e.getAttribute("class")||'') ||
+             !!e.querySelector('i[class*="comment" i],svg[class*="comment" i],use[href*="comment" i]'));
         if(!named && !numeric)continue;
-        if(!e.matches('button,a,[role=button],[role=menuitem],.el-menu-item,.ant-menu-item,.ks-menu-item,[data-action="comment"]')
-                && getComputedStyle(e).cursor!=='pointer')continue;
-        if(!e.matches('button,a,[role=button]') && e.querySelector('[class*="comment"],[class*="Comment"]'))continue;
+        if(named)labels++;
+        if(numeric)counters++;
+        const action=[e.getAttribute("data-action"),e.getAttribute("class"),e.id,
+            ...[...e.querySelectorAll('i,svg,use')].slice(0,8).map(v=>[v.getAttribute('class'),v.getAttribute('href')].join(" "))].join(" ");
+        const container=e.closest('[data-action],[aria-pressed],[aria-checked],[role=switch],[role=checkbox]');
+        if(container && (container.matches('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') ||
+            !/^(?:comment|view[-_]?comments?|comments?[-_]?(?:list|detail|count|manage))$/i.test(container.getAttribute('data-action')||'')))continue;
+        if(unsafe.test(action) ||
+            (!e.matches(clickable) && getComputedStyle(e).cursor!=='pointer')){blocked++;continue;}
+        if(!e.matches(clickable)){
+            if(e.querySelector(clickable) || e.closest('[class*="caption" i],[class*="description" i],[class*="work-title" i]'))continue;
+            let ambiguous=false;
+            for(let p=e.parentElement;p && !p.matches(rowSelector+','+idSelector+','+navSelector);p=p.parentElement){
+                if(unsafe.test([p.id,p.getAttribute("class"),p.getAttribute("data-action")].join(" ")) ||
+                    forbidden.test(p.getAttribute("aria-label")||p.title||'') ||
+                    (p.innerText?.length<36 && forbidden.test(p.innerText))){ambiguous=true;break;}
+            }
+            if(ambiguous)continue;
+        }
         const a=e.closest('a'), inert=a && ['','#'].includes((a.getAttribute('href')||'').trim());
         if(a && (a.hasAttribute('download') || a.target && a.target!=='_self' || (!inert &&
             (a.origin!=='https://cp.kuaishou.com' || a.username || a.password || !/comment/i.test(a.pathname+a.hash)
-             || /reply|send|create|delete|remove|publish|update|block|edit/i.test(a.pathname+a.search+a.hash)))))continue;
+             || unsafe.test(a.pathname+a.search+a.hash) || /create/i.test(a.pathname+a.search+a.hash)))))continue;
         observed++;
-        const row=e.closest(rowSelector)||e.closest(idSelector)||(!menu && e.closest('li'));
+        const scope=e.closest(rowSelector)||e.closest(idSelector)||(!menu && e.closest('li'));
         const evidence=new Set();
         read(e,evidence);
-        if(row){
-            if(row.querySelector(rowSelector))continue;
-            const markers=row.querySelectorAll(idSelector+',a[href]');
-            if(markers.length>50)continue;
-            read(row,evidence);
-            for(const sibling of markers)read(sibling,evidence);
-        }
-        // A visible title alone never selects a work. The cover and title
-        // must be the unique pair supplied by the same verified CP manager.
-        const exact=row && cover && title && [...row.querySelectorAll('img')].some(img=>
-            [img.src,img.currentSrc,img.dataset.src,img.dataset.original].includes(cover)) &&
-            [...row.querySelectorAll('[title],[aria-label],span,p,td,[class*="title"],[class*="caption"]')].some(t=>
-                [t.title,t.getAttribute('aria-label'),t.innerText].some(v=>text(v)===text(title)));
+        if(scope && !inspectRow(scope,evidence))continue;
+        if(scope?.parentElement?.closest(idSelector+','+rowSelector))continue;
+        const exact=exactPair(scope);
         if(evidence.size && ![...evidence].every(id=>ids.includes(id))){conflicts++;continue;}
         if(evidence.size || exact){selected.add(e);identified++;}
-        else if(!row && !inert && label.some(s=>/^(评论管理|作品评论)$/.test(s)) && (a||menu))menus.add(e);
+        else if(!scope && !inert && label.some(s=>/^(评论管理|作品评论|收到的评论|评论列表)$/.test(s)) && (a||menu))menus.add(e);
     }
-    const options={work:selected,menu:menus,expand};
+    // Hover only a unique, verified work, never a link. Some managers
+    // mount row actions lazily, so check identity again after the hover.
+    if(!selected.size && !menus.size && !expand.size){
+        for(const row of [...document.querySelectorAll(rowSelector+','+idSelector)].slice(0,300)){
+            if(!knownRow(row)||!visible(row)||row.closest('a,button')||row.parentElement?.closest(rowSelector+','+idSelector))continue;
+            const idsInRow=new Set();
+            if(!inspectRow(row,idsInRow))continue;
+            if(idsInRow.size?[...idsInRow].every(id=>ids.includes(id)):exactPair(row))hover.add(row);
+        }
+    }
+    const options={work:selected,menu:menus,expand,hover};
     const pool=mode==='best'?(selected.size?selected:menus):options[mode];
-    if(measure)return {work:selected.size,menu:menus.size,expand:expand.size,observed,identified,conflicts};
+    if(measure)return {work:selected.size,menu:menus.size,expand:expand.size,hover:hover.size,observed,identified,conflicts,labels,counters,blocked};
     return pool.size===1?[...pool][0]:null;
 }"""
 
@@ -102,12 +152,12 @@ async def _locate(page,evidence,stats,*,expand=False):
     counts=[]
     for frame in frames:
         counts.append(await frame.evaluate(_ENTRY,dict(evidence,measure=True)))
-    for key in ("work","menu","expand","observed","conflicts"):
-        stats[key]=sum(c[key] for c in counts)
-    for kind in ("work","menu","expand"):
+    for key in ("work","menu","expand","hover","observed","conflicts","labels","counters","blocked"):
+        stats[key]=sum(c.get(key,0) for c in counts)
+    for kind in ("work","menu","expand","hover"):
         if not stats[kind]:
             continue
-        if stats[kind]!=1 or (kind=="expand" and not expand):
+        if stats[kind]!=1 or (kind in ("expand","hover") and not expand):
             return None
         frame=next(f for f,c in zip(frames,counts) if c[kind])
         if not _origin(frame.url):
@@ -304,6 +354,10 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             frame,node,kind=found
             if not _origin(frame.url) or not await node.is_visible():
                 return [],"ks_comments_entry"
+            if kind=="hover":
+                await node.hover(timeout=1500)
+                stats["hovered"]=1
+                continue
             if kind=="expand":
                 await node.click(timeout=1500)
                 continue

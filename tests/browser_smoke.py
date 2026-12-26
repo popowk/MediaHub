@@ -1328,6 +1328,21 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            # The live 792 probe found all six fields, two rolling
+            # headers and no shared comparison strip (9 labels / 4 hits).
+            individual=split.replace("<div>较前7日 +3</div>","")
+            await page.set_content(individual)
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert (len(probe["labels"]),probe["markers"],probe["distinctNodes"],probe["summaryMask"])==(9,4,2,63),probe
+            assert (probe["compared"],probe["bound"],len(probe["cards"]))==(0,6,6),probe
+            calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+            assert not calendar and rolling==dict.fromkeys(("plays","visits","likes","comments","shares","net_followers"),12),probe
+            for html in (individual.replace(marker,"",1),individual.replace("近7天","近30天",1),
+                         individual+individual,individual.replace(marker,"<figure>近7天</figure>"),
+                         individual.replace("作品点赞","累计作品点赞"),individual.replace("<header>",'<header aria-hidden="true">',1)):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),
@@ -1337,6 +1352,19 @@ async def creator_report_smoke():
                     <tr><td>DOU+投放</td><td>{value}</td><td>3.4%</td></tr></table></div>""")
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
+            linked_tab='<div id="source-tab" role="tab" aria-selected="true">流量分析</div>'
+            linked_pane=('<div id="source-panel" role="tabpanel" aria-labelledby="source-tab">'
+                         '<h3>流量来源</h3><table><tr><th>来源</th><th>播放量</th></tr>'
+                         '<tr><td>DOU+投放</td><td>321</td></tr></table></div>')
+            await page.set_content(linked_tab+linked_pane)
+            probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+            assert probe["paneId"]=="source-panel" and traffic_cards(probe["panel"],probe["cards"])["dou_plus"]==321,probe
+            for html in (linked_tab+linked_pane+linked_pane.replace("source-panel","second"),
+                         linked_tab.replace('role=', 'aria-controls="source-panel" role=')+linked_pane.replace("source-tab","other"),
+                         linked_tab.replace('true','false')+linked_pane):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert probe.get("inactive") and not probe.get("cards"),probe
             from mediahub.ks_creator_comments import _ENTRY
             control='<div data-photo-id="123"><button>查看评论</button></div>'
             sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
@@ -1349,6 +1377,19 @@ async def creator_report_smoke():
                                   ('<tr></tr><div data-photo-id="123"><a href="#">查看评论</a></div>',True),
                                   ('<div data-photo-id="123"><span class="comment-count" style="cursor:pointer">2</span></div>',True),
                                   ('<aside><span style="cursor:pointer">评论管理</span></aside>',True),
+                                  ('<div class="sideBar"><div style="cursor:pointer">评论管理</div></div>',True),
+                                  ('<div class="side-menu"><li style="cursor:pointer">收到的评论</li></div>',True),
+                                  ('<div class="side-menu"><li>收到的评论</li></div>',False),
+                                  ('<div class="sideBar"><div style="cursor:pointer">删除评论</div></div>',False),
+                                  ('<article data-work-id="123"><span style="cursor:pointer">2条评论</span></article>',True),
+                                  ('<article data-work-id="123"><button><i class="icon-comment"></i>2</button></article>',True),
+                                  ('<article data-work-id="123"><button><i class="icon-like"></i>2</button></article>',False),
+                                  ('<article data-work-id="123"><button data-action="send"><i class="icon-comment"></i>2</button></article>',False),
+                                  ('<article data-work-id="123"><button aria-pressed="false">评论</button></article>',False),
+                                  ('<article data-work-id="123"><button><i class="like-comment"></i>2</button></article>',False),
+                                  ('<article data-work-id="123"><button title="回复评论">评论</button></article>',False),
+                                  ('<article data-work-id="123"><div class="reply" style="cursor:pointer"><span>评论</span></div></article>',False),
+                                  ('<article data-work-id="123"><span class="caption" style="cursor:pointer">评论</span></article>',False),
                                   (control.replace('123','456'),False),
                                   ('<a href="https://www.kuaishou.com/comment?photoId=123">评论管理</a>',False),
                                   ('<a href="https://cp.kuaishou.com/article/comment">评论管理</a>',True)):
@@ -1356,6 +1397,21 @@ async def creator_report_smoke():
                 handle=await page.evaluate_handle(_ENTRY,["123","abc"])
                 assert (handle.as_element() is not None)==expected
                 await handle.dispose()
+            lazy='<article data-work-id="123" style="margin:100px;width:150px;height:70px">目标<button>查看评论</button></article>'
+            await page.set_content('<style>article:not(:hover) button{display:none}</style>'+lazy)
+            await page.mouse.move(0,0)
+            count=await page.evaluate(_ENTRY,dict(ids=["123"],measure=True))
+            assert count["hover"]==1 and count["work"]==0,count
+            handle=await page.evaluate_handle(_ENTRY,dict(ids=["123"],mode="hover"))
+            await handle.as_element().hover(timeout=1500)
+            await handle.dispose()
+            assert (await page.evaluate(_ENTRY,dict(ids=["123"],measure=True)))["work"]==1
+            await page.locator("article").evaluate("row=>row.dataset.workId='other'")
+            assert (await page.evaluate(_ENTRY,dict(ids=["123"],measure=True)))["work"]==0
+            await page.set_content(lazy.replace('<button>查看评论</button>','')*2)
+            handle=await page.evaluate_handle(_ENTRY,dict(ids=["123"],mode="hover"))
+            assert handle.as_element() is None
+            await handle.dispose()
             await page.set_content('<article><img src="https://example.invalid/cover"><p>作品标题</p><button>评论</button></article>')
             for title,expected in (("作品标题",True),("不同标题",False)):
                 handle=await page.evaluate_handle(_ENTRY,dict(ids=["abc"],cover="https://example.invalid/cover",title=title))

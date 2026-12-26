@@ -128,11 +128,15 @@ def post_identity(row):
     return work,{(cover,title) for cover in covers for title in titles}
 
 
+ENTRY_ROWS='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]'
 ENTRY_SELECTOR='button, a, [role="button"], [aria-label], [title], [class*="comment-count"], [class*="comment-btn"], li:text-is("评论管理"), [role="menuitem"]:text-is("评论管理"), [data-e2e="comment"], [class*="commentCount"], [class*="commentBtn"], [class*="comment-num"]'
+ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','div')
+                              for label in ('评论管理','查看评论','查看全部评论','评论'))
+ENTRY_SELECTOR+=', [class*="comment-action" i], [class*="commentAction"], [class*="comment-icon" i], [class*="commentIcon"]'
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
-    const rowSelector='tr,[role=row],li,[role=listitem],.post-item,.post-list-item,.feed-item,.finder-post-item,.weui-desktop-table__tr,.weui-desktop-table__row,.video-item,.post-card,div[data-row-key],div[data-rowkey]';
+    const rowSelector=evidence.rowSelector;
     // A menu is a list of operations, not a nested list of works. A
     // genuine inner work (or any conflicting identity) still vetoes a click.
     const actionList='ul[role=menu],ol[role=menu],ul.action-menu,ul.operation-list,ul.weui-desktop-dropdown__list';
@@ -192,24 +196,47 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
     for(let i=0;i<nodes.length;i++){
         const node=nodes[i], label=(node.innerText||'').trim();
         const classes=String(node.getAttribute('class')||'');
-        // The pinned native view also uses a plain li for its 评论管理
-        // entry. Never click a container holding other controls.
-        if(node.matches('li') && (label!=='评论管理'||node.querySelector(
-            'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
-        const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
-        const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
-        const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
-            node.getAttribute('data-e2e')==='comment';
-        if(!knownLabel && !(knownClass && /^\d*$/.test(label)))continue;
-        if(node.closest('[hidden],[aria-hidden=true],:disabled,[aria-disabled=true],form')||!node.getClientRects().length)continue;
-        const link=node.closest('a[href]');
-        if(link){
-            let dest;
-            try{dest=new URL(link.getAttribute('href'),document.baseURI);}catch(_){continue;}
-            if(dest.origin!=='https://channels.weixin.qq.com'||dest.username||dest.password||
-               !['/platform/comment','/platform/interaction/comment'].includes(dest.pathname.replace(/\/$/,'')))continue;
+        if(node.closest('[hidden],[aria-hidden=true],:disabled,[aria-disabled=true],form,[contenteditable=true]')||
+           !node.getClientRects().length || getComputedStyle(node).visibility!=='visible')continue;
+        if(evidence.scanRows){
+            if(!node.matches(rowSelector) || enclosing(node.parentElement) || menuItem(node) ||
+               [...node.querySelectorAll(rowSelector)].some(n=>!menuItem(n)))continue;
+        }else{
+            // The pinned native view also uses a plain li for its 评论管理
+            // entry. Never click a container holding other controls.
+            if(node.matches('li') && (label!=='评论管理'||node.querySelector(
+                'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
+            const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
+            const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
+            const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
+                node.getAttribute('data-e2e')==='comment';
+            const counter=/(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes) &&
+                /^\d{1,8}$/.test(label);
+            if(!knownLabel && !counter && !(knownClass && /^\d*$/.test(label)))continue;
+            if(counter || (!node.matches('button,a,[role=button],li,[role=menuitem],[aria-label],[title]') && !knownClass)){
+                if(!indexed || !enclosing(node) || getComputedStyle(node).cursor!=='pointer' ||
+                   node.closest('button,a,[role=button],[role=menuitem]') ||
+                   node.parentElement?.closest('li')?.innerText.trim()==='评论管理' ||
+                   node.querySelector('a,button,input,textarea,select,form,[role=button],[contenteditable]'))continue;
+                const unsafe=/发送|回复|删除|关闭|开启|设置|举报|点赞|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|like|setting|block/i;
+                let blocked=false;
+                for(let p=node;p;p=p.parentElement){
+                    if(unsafe.test([p.id,p.getAttribute('class'),p.getAttribute('data-action'),p.getAttribute('aria-label'),p.title].join(' '))){
+                        blocked=true;break;
+                    }
+                    if(p.matches(rowSelector))break;
+                }
+                if(blocked)continue;
+            }
+            const link=node.closest('a[href]');
+            if(link){
+                let dest;
+                try{dest=new URL(link.getAttribute('href'),document.baseURI);}catch(_){continue;}
+                if(dest.origin!=='https://channels.weixin.qq.com'||dest.username||dest.password||
+                   !['/platform/comment','/platform/interaction/comment'].includes(dest.pathname.replace(/\/$/,'')))continue;
+            }
+            controls++;
         }
-        controls++;
         let scope=node, scoped=false;
         // A row's action menu may itself be a list. Only cross a menu
         // boundary inside a single work row, never a list of works.
@@ -254,7 +281,7 @@ async def open_scoped_entry(page, target, click, probe=None):
         return "missing"
     if probe and (probe.object_id!=target or probe.hard_error or probe.verified):
         return "changed"
-    evidence={"target":target,"previews":probe.previews() if probe else [],
+    evidence={"target":target,"rowSelector":ENTRY_ROWS,"previews":probe.previews() if probe else [],
               "indexed":bool(probe and probe.indexed_target()),
               "aliases":probe.entry_aliases() if probe else []}
     matches=[]
@@ -278,12 +305,17 @@ async def open_scoped_entry(page, target, click, probe=None):
             incomplete=True
     if probe and probe.post_route:
         phase="video" if probe.post_route.endswith("/list") else "article"
-        probe.entry_scans[phase]={"indexed":probe.route_target,"controls":controls,
-                                  "unscoped":unscoped,"conflicts":conflicts,"matches":len(matches)}
+        stats=probe.entry_scans.setdefault(phase,{})
+        stats.update(indexed=probe.route_target,controls=controls,
+                     unscoped=unscoped,conflicts=conflicts,matches=len(matches))
     if incomplete:
         return "scan_incomplete"
     if not matches:
         if not controls:
+            if (probe and probe.post_route and probe.route_target and evidence["indexed"] and not probe.overflow
+                    and not stats.get("hover") and on_post_list(page.url,probe.post_route,allow_query=True)):
+                if await _reveal_post_controls(page,probe,evidence,stats):
+                    return await open_scoped_entry(page,target,click,probe)
             return "no_control"
         if unscoped:
             return "unscoped"
@@ -307,6 +339,44 @@ async def open_scoped_entry(page, target, click, probe=None):
         return "opened"
     except Exception:
         return "click_failed"
+
+async def _reveal_post_controls(page,probe,evidence,stats):
+    """Hover once inside the unique indexed row. Never click the row itself."""
+    rows=[]
+    args={**evidence,"scanRows":True}
+    try:
+        for frame in page.frames[:12]:
+            if not await _trusted_frame(page,frame):
+                continue
+            loc=frame.locator(ENTRY_ROWS)
+            found=await loc.evaluate_all(ENTRY_MATCH,args)
+            if found["overflow"]:
+                return False
+            rows.extend((frame,loc.nth(i)) for i in found["indexes"])
+        stats["rows"]=len(rows)
+        if len(rows)!=1 or len(page.frames)>12:
+            return False
+        frame,row=rows[0]
+        if not await _trusted_frame(page,frame):
+            return False
+        handle=await row.element_handle(timeout=600)
+        try:
+            if (not handle or await handle.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",args)!=[0]
+                    or not on_post_list(page.url,probe.post_route,allow_query=True)
+                    or probe.hard_error or probe.verified or probe.overflow or not probe.route_target
+                    or not probe.indexed_target() or probe.entry_aliases()!=evidence["aliases"]
+                    or probe.previews()!=evidence["previews"]):
+                return False
+            stats["hover"]="attempted"
+            await handle.hover(timeout=1100)
+            await asyncio.sleep(0.35)
+            stats["hover"]="done"
+            return on_post_list(page.url,probe.post_route,allow_query=True) and not probe.overflow
+        finally:
+            if handle:
+                await handle.dispose()
+    except Exception:
+        return False
 
 async def open_scoped_entry_when_ready(page, target, click, probe=None):
     """Give a late-rendering comment control one bounded second scan."""

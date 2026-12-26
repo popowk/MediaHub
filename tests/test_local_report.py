@@ -133,6 +133,9 @@ class LocalReportTests(unittest.TestCase):
     def test_791_overview_retry_preserves_quality_and_pacing(self):
         self._overview_only_upgrade(7)
 
+    def test_792_home_only_upgrade_keeps_existing_work_details(self):
+        self._overview_only_upgrade(8)
+
     def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock
