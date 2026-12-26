@@ -31,6 +31,37 @@ class CreatorComments(unittest.TestCase):
             small=dict(page,data=dict(page["data"],**change))
             self.assertEqual(reader.parse_page(small,{"123"},IDS,2)[1],"ks_comments_partial")
 
+    def test_scoped_manager_pairs_require_a_same_object_witness(self):
+        key="3x0000000000001"
+        num="123456789012"
+        scope={key}
+        valid=dict(ROOT,photoId=int(num),encryptedPhotoId=key,videoId=None,workId="0")
+        payload=dict(code=0,data=dict(photoId=num,comments=[valid]))
+        stats={}
+        verified=set()
+        rows,error=reader.parse_page(payload,scope,scope,1,stats=stats,verified_pair=verified)
+        self.assertEqual([v["comment_id"] for v in rows],["a"])
+        self.assertEqual((error,stats["pairedId"],scope),("",1,{key}))
+        for args,blocked in (({},dict(ROOT,photoId=num)),({"reserved":{num}},valid),
+                             ({},dict(valid,encryptedPhotoId="3x0000000000002")),
+                             ({},dict(valid,workId="unrelated"))):
+            report={}
+            bad=dict(code=0,comments=[blocked])
+            self.assertEqual(reader.parse_page(bad,scope,scope,1,stats=report,**args),([],"ks_comments_scope"))
+            self.assertEqual(report["rejected"],"row")
+            self.assertNotIn(key,str(report))
+            self.assertNotIn(num,str(report))
+        self.assertEqual(verified,{key,num})
+        second=dict(result=1,comments=[dict(CHILD,photoId=num)])
+        self.assertTrue(reader.parse_page(second,scope,scope,1,verified_pair=verified)[0])
+        stale=dict(result=1,comments=[dict(valid,photoId=int(num)+1)])
+        self.assertFalse(reader.parse_page(stale,scope,scope,1,verified_pair=verified)[0])
+        self.assertFalse(reader.parse_page(payload,set(),scope,1)[0])
+        conflict=dict(code=0,comments=[valid,dict(valid,photoId=int(num)+1,commentId="b")])
+        self.assertFalse(reader.parse_page(conflict,scope,scope,2)[0])
+        self.assertFalse(reader.parse_page(dict(code=0,comments=[dict(ROOT,photoId=None)]),set(),scope,1)[0])
+        self.assertEqual(reader._ids({"photoId":None}),{"None"})
+
     def test_empty_requires_confirmed_work_and_zero_terminal_page(self):
         page=dict(result=1,data=dict(photoId="abc",comments=[],total=0,hasMore=False))
         self.assertEqual(reader.parse_page(page,set(),IDS,0),([],""))
