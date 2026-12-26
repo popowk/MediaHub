@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       mode: ${{ steps.paths.outputs.mode }}
+      ks_replay: ${{ steps.paths.outputs.ks_replay }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,6 +63,7 @@ jobs:
               mode = "reports"
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("mode="+mode, file=output)
+              print("ks_replay="+str(bool(paths & parser)).lower(), file=output)
           PY
   test:
     needs: scope
@@ -245,6 +247,11 @@ jobs:
         run: |
           python -m pip install sqlmodel==0.0.22
           python -m unittest discover -s tests -p test_channels_comment_scope.py -v
+      - name: Replay changed creator parser in mixed sync and report fixes
+        if: (needs.scope.outputs.mode == 'sync' || needs.scope.outputs.mode == 'reports') && needs.scope.outputs.ks_replay == 'true'
+        env:
+          PYTHONPATH: .
+        run: python tests/check_ks_work_feed.py .native-compat
       - name: Validate XHS follower and traffic statistics repair
         if: needs.scope.outputs.mode != 'ks' && needs.scope.outputs.mode != 'automation'
         run: python tests/check_xhs_stats_patch.py .native-compat

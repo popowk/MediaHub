@@ -130,17 +130,23 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 return {},"risk_deferred:changed"
         page=await runtime.browser.new_page(identity,False)
         profiles=[]
+        profile_count=0
         verified_self=False
         def observe(response):
+            nonlocal profile_count
             try:
                 if _self_response(response,page):
-                    profiles.append(response)
+                    profile_count+=1
+                    if profile_count<=4:
+                        profiles.append(response)
             except Exception:
                 # A detached worker/frame provides no evidence of ownership.
                 return
 
         async def check_profile():
             nonlocal verified_self
+            if profile_count>4:
+                return "interrupted"
             while profiles:
                 response=profiles.pop(0)
                 if response.status in (403,429,461,471):
@@ -186,7 +192,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 return "","manual"
             # The homepage can live outside the work-detail micro frontend.
             # The date and metric parsers still require exact, unambiguous labels.
-            return (text.strip() or shell.strip())[:60000],_page_state(page.url,path,text)
+            state=_page_state(page.url,path,text)
+            if not state and path==HOME and not home(text,first,last) and home(shell,first,last):
+                text=shell
+            return (text.strip() or shell.strip())[:60000],state
 
         async def visible(path):
             if not allowed():
@@ -366,15 +375,14 @@ def resume_recent(wb):
                     payload["home"]=={} and payload["details"]=={} and
                     payload["state"] in ("identity","guarded"))
             recent.add(account)
-            if legacy:
-                pass
-            elif now-checked>86400:
-                continue
-            elif payload.get("state")=="guarded":
-                if type(payload.get("retry_at")) is not int or not checked<payload["retry_at"]<=now:
+            if not legacy:
+                if now-checked>86400:
                     continue
-            elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
-                continue
+                if payload.get("state")=="guarded":
+                    if type(payload.get("retry_at")) is not int or not checked<payload["retry_at"]<=now:
+                        continue
+                elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
+                    continue
             start=datetime.strptime(first,"%Y-%m-%d").replace(tzinfo=ZONE)
             end=datetime.strptime(last,"%Y-%m-%d").replace(tzinfo=ZONE)+timedelta(days=1)
         except (TypeError,ValueError,OverflowError):
