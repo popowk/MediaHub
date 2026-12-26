@@ -820,7 +820,9 @@ async def check_entry():
             await component([markup])
             probe=preview_probe()
             result=await open_scoped_entry(page,"A",click,probe)
-            assert result=="opened" and clicked[-1]=="drawer-icon",(result,probe.entry_scans)
+            assert result=="opened" and clicked[-1]=="drawer-icon",(result,probe.entry_scans,markup,
+                await page.locator("#drawer-icon").evaluate("""n=>[n.matches(':hover'),n.nextElementSibling.hidden,
+                    n.nextElementSibling.innerText,n.parentElement.childElementCount]"""))
             assert probe.entry_scans["video"]["hintHover"]=="done"
         count=len(clicked)
         for markup in (card_with_tip.replace("weui-desktop-tooltip__wrp","unlinked"),

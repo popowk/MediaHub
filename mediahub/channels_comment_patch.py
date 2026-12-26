@@ -320,7 +320,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             // tooltip wrapper. A page-wide tooltip is never evidence.
             let described=false;
             if(evidence.indexedRoute && /comment/i.test(classes) && enclosing(node) &&
-               node.matches(':hover') && !label && !node.closest('a,[data-action],[data-route],'+
+               evidence.hovered===node && !label && !node.closest('a,[data-action],[data-route],'+
                    '[class*="caption" i],[class*="title" i],[class*="desc" i]') &&
                !node.parentElement?.closest('button,[role=button],a') &&
                (node.matches('button,[role=button]') || getComputedStyle(node).cursor==='pointer') &&
@@ -476,7 +476,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         paired:paired.size,shadow:shadow.size,duplicates,peerOverflow};
 }"""
 
-async def open_scoped_entry(page, target, click, probe=None):
+async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
     if not scalar(target):
         return "missing"
     # Only the official top-level page and its own HTTPS frames are evidence.
@@ -500,7 +500,8 @@ async def open_scoped_entry(page, target, click, probe=None):
             continue
         try:
             loc=frame.locator(selector)
-            found=await loc.evaluate_all(ENTRY_MATCH,evidence)
+            proof=dict(evidence,hovered=_tip[1]) if _tip and _tip[0]==frame else evidence
+            found=await loc.evaluate_all(ENTRY_MATCH,proof)
             controls+=found["controls"]
             unscoped+=found["unscoped"]
             conflicts+=found["conflicts"]
@@ -523,7 +524,13 @@ async def open_scoped_entry(page, target, click, probe=None):
         # indexed work's own control is still hidden until hover.
         if (probe and probe.post_route and probe.route_target and evidence["indexed"] and not probe.overflow
                 and not stats.get("hover") and on_post_list(page.url,probe.post_route,allow_query=True)):
-            if await _reveal_post_controls(page,probe,evidence,stats):
+            revealed=await _reveal_post_controls(page,probe,evidence,stats)
+            if isinstance(revealed,tuple):
+                try:
+                    return await open_scoped_entry(page,target,click,probe,_tip=revealed)
+                finally:
+                    await revealed[1].dispose()
+            if revealed:
                 return await open_scoped_entry(page,target,click,probe)
         if not controls:
             return "no_control"
@@ -541,6 +548,10 @@ async def open_scoped_entry(page, target, click, probe=None):
                       or probe.indexed_target()!=evidence["indexed"]
                       or probe.entry_aliases()!=evidence["aliases"]):
             return "changed"
+        if _tip:
+            if _tip[0]!=frame or not probe or not probe.route_target or not on_post_list(page.url,probe.post_route,allow_query=True):
+                return "changed"
+            evidence=dict(evidence,hovered=_tip[1])
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
             return "changed"
         if not _channels_frame(page) or not await candidate.is_visible():
@@ -670,8 +681,15 @@ async def _reveal_post_controls(page,probe,evidence,stats):
                                 await icon.hover(timeout=700)
                                 await asyncio.sleep(0.35)
                                 stats["hintHover"]="done"
+                                if (not probe.overflow and not probe.hard_error and not probe.verified and
+                                        on_post_list(page.url,probe.post_route,allow_query=True)):
+                                    # Keep the exact hovered node even when a
+                                    # tooltip changes layout and :hover moves.
+                                    pinned,candidate=candidate,None
+                                    return frame,pinned
                         finally:
-                            await candidate.dispose()
+                            if candidate:
+                                await candidate.dispose()
                 except Exception:
                     pass  # Diagnostics must not suppress the second scan.
             return on_post_list(page.url,probe.post_route,allow_query=True) and not probe.overflow
