@@ -419,7 +419,12 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     for(let node=pane.parentElement,d=0;node && node!==root && d<12;node=node.parentElement,d++){
                         if(!node.contains(bar))continue;
                         if(node.innerText.length>3500 || /收入变现|最新作品|同行对比/.test(tidy(node.innerText)) ||
-                           [...node.querySelectorAll(paneSel)].filter(visible).length!==1)break;
+                           [...node.querySelectorAll(paneSel)].filter(visible).length!==1 ||
+                           [...node.querySelectorAll('[role=tablist]')].filter(visible).some(t=>t!==bar) ||
+                           (pane.id && [...root.querySelectorAll(tabSel)].some(t=>t!==tab &&
+                                t.getAttribute('aria-controls')===pane.id)))break;
+                        if(!tab.hasAttribute('aria-controls') && !pane.hasAttribute('aria-labelledby') &&
+                           !node.matches('.semi-tabs,.ant-tabs,[data-testid="account-overview"]'))break;
                         const nearby=leafDates.filter(([date])=>node.contains(date));
                         if(!nearby.length)continue;
                         stops.pickers=nearby.length;
@@ -429,6 +434,8 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                         if(!combo || !node.contains(combo) || combo.closest('figure,table,[role=img],'+off) ||
                            pane.contains(combo) || !visible(combo) || combo.matches('[aria-expanded=true]') ||
                            !(combo.compareDocumentPosition(pane)&Node.DOCUMENT_POSITION_FOLLOWING))break;
+                        const region=combo.closest(regions);
+                        if(region && !region.contains(pane))break;
                         let caption=tidy(combo.innerText);
                         if(caption===marker && combo.parentElement && node.contains(combo.parentElement))
                             caption=tidy(combo.parentElement.innerText);

@@ -77,6 +77,7 @@ def verify_history_query():
     from mediahub.ks_creator_works import _previous_works
     class HistoryFixture(SQLModel,table=True):
         id:int=Field(primary_key=True)
+        create_time:int=1704153657
         item_id:str
         account_id:int
         platform:str
@@ -92,6 +93,9 @@ def verify_history_query():
     with patch.dict("sys.modules",{"app.db":SimpleNamespace(get_session=lambda:Session(engine)),
                                   "app.models":SimpleNamespace(AccountWork=HistoryFixture)}):
         assert _previous_works(SimpleNamespace(account_id=3))=={"exclusive"}
+        times={}
+        assert _previous_works(SimpleNamespace(account_id=3),times)=={"exclusive"}
+        assert times=={"exclusive":1704153657}
     engine.dispose()
 
 
@@ -521,7 +525,7 @@ def verify(root):
     from mediahub.ks_creator_works import _release_targets,_apply_releases
     undated=dict(item_id="fixture",desc="完整作品标题  #标签",play_count=73)
     candidates=_release_targets([undated],{"123":"fixture"})
-    assert candidates==[dict(key="fixture",ids=["123","fixture"],title="完整作品标题#标签",plays="73")]
+    assert candidates==[dict(key="fixture",ids=["123","fixture"],title="完整作品标题#标签",plays="73",pair="")]
     release={("fixture","完整作品标题#标签"):{"2024-01-02 08:00"}}
     for conflict in ("scheduled","cancelled"):
         assert _apply_releases([undated],release,{"fixture":conflict})==(1,0)

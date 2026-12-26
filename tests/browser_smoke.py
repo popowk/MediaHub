@@ -1411,6 +1411,9 @@ async def creator_report_smoke():
                          overview.replace('aria-controls="summary"','aria-controls="different"'),
                          overview.replace('aria-labelledby="summary-tab"','aria-labelledby="another"'),
                          overview.replace(combo,combo*2),overview.replace("时间","收入"),
+                         overview.replace(combo,'<section aria-label="直播筛选">'+combo+'</section>'),
+                         overview.replace(' aria-controls="summary"','').replace(' aria-labelledby="summary-tab"',''),
+                         overview.replace(combo,combo+'<div role="tablist"><button role="tab" aria-controls="summary">其他</button></div>'),
                          overview.replace("作品分享","作品评论"),overview+overview):
                 await page.set_content(desktop(html))
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
@@ -1438,12 +1441,13 @@ async def creator_report_smoke():
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert probe.get("inactive") and not probe.get("cards"),probe
             from mediahub.ks_creator_works import _RELEASE_ROWS
-            target=dict(key="abc",title="完整测试标题#场景",plays="1234",ids=["abc","456"])
+            target=dict(key="abc",title="完整测试标题#场景",plays="1234",pair="13/2",ids=["abc","456"])
             published=('<div><div>00:31</div><span>完整测试标题&nbsp;<span>#场景</span></span>'
                        '<div><span>已发布</span><time>2025-01-03 17:12</time></div>'
                        '<div><span>1,234</span><span>13</span><span>2</span></div></div>')
             for html,ok in ((published,True),(published.replace("1,234","0").replace("<div>",'<div data-photo-id="456">',1),True),
                             (published.replace("1,234","0"),False),(published.replace("已发布","待发布"),False),
+                            (published.replace("1,234","999").replace(">13<",">1,234<"),False),
                             (published.replace("已发布","预约发布"),False),(published*2,False),
                             (published.replace("<div>",'<div data-photo-id="other">',1),False),
                             (published.replace("完整测试标题","非完整测试标题"),False)):
@@ -1452,12 +1456,14 @@ async def creator_report_smoke():
             from mediahub.ks_creator_comments import _ENTRY,_PICK
             choice=dict(ids=["abc"],caption="完整测试标题#场景",when="2025-01-0317:12",mode="row")
             prompt='<button>选择视频</button>'
-            card=('<div style="cursor:pointer"><div>00:33</div><a href="https://example.invalid/">完整测试标题 #场景</a>'
+            card=('<div data-row-key="abc" style="cursor:pointer"><div>00:33</div><a href="https://example.invalid/">完整测试标题 #场景</a>'
                   '<span>2025-01-03 17:12:08</span><b>23</b></div>')
             for html,ok in ((card,True),(card*2,False),(card.replace("17:12","17:11"),False),
                             (card.replace("完整测试","其他测试"),False),(card.replace("pointer","auto"),False),
                             (card.replace("<span>",'<a href="/"><span>').replace("</span>","</span></a>"),False),
-                            (card.replace("<div style",'<div data-photo-id="other" style'),False)):
+                            (card.replace('data-row-key="abc"','data-row-key="other"'),False),
+                            (card.replace('data-row-key="abc"',''),False),
+                            (card.replace("https://example.invalid/","https://cp.kuaishou.com/detail?photoId=other"),False)):
                 await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+html+"</section>")
                 handle=await page.evaluate_handle(_PICK,choice)
                 assert (handle.as_element() is not None)==ok,html

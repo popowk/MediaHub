@@ -217,9 +217,14 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             if(node.matches('li') && (label!=='评论管理'||node.querySelector(
                 'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
             const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
-            if(node.closest('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') ||
-               /发送|回复|删除|关闭|开启|设置|举报|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|setting|block/i.test(
-                   [node.getAttribute('data-action'),node.getAttribute('aria-label'),node.title,label].join(' ')))continue;
+            const unsafe=/发送|回复|删除|关闭|开启|设置|举报|点赞|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|like|setting|block/i;
+            let blocked=node.closest('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') || unsafe.test(label);
+            for(let p=node;p && !blocked;p=p.parentElement){
+                blocked=unsafe.test([p.id,p.getAttribute('class'),p.getAttribute('data-action'),
+                    p.getAttribute('aria-label'),p.title].join(' '));
+                if(p.matches(rowSelector))break;
+            }
+            if(blocked)continue;
             const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v));
             const knownClass=/(^|\s)[\w-]*comment(?:-(?:count|btn|num)|Count|Btn)[\w-]*(\s|$)/.test(classes) ||
                 node.getAttribute('data-e2e')==='comment';
@@ -231,15 +236,6 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                    node.closest('button,a,[role=button],[role=menuitem]') ||
                    node.parentElement?.closest('li')?.innerText.trim()==='评论管理' ||
                    node.querySelector('a,button,input,textarea,select,form,[role=button],[contenteditable]'))continue;
-                const unsafe=/发送|回复|删除|关闭|开启|设置|举报|点赞|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|like|setting|block/i;
-                let blocked=false;
-                for(let p=node;p;p=p.parentElement){
-                    if(unsafe.test([p.id,p.getAttribute('class'),p.getAttribute('data-action'),p.getAttribute('aria-label'),p.title].join(' '))){
-                        blocked=true;break;
-                    }
-                    if(p.matches(rowSelector))break;
-                }
-                if(blocked)continue;
             }
             const link=node.closest('a[href]');
             if(link){

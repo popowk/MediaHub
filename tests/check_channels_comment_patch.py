@@ -666,7 +666,7 @@ async def check_entry():
         assert await open_scoped_entry(page,"A",click,probe)=="opened" and clicked[-1]=="custom"
         assert probe.entry_scans["video"]["hover"]=="done" and len(clicked)==before+2
         for attr in ('data-action="send"','aria-pressed="false"','title="关闭评论"'):
-            await page.set_content(f'<div data-objectid="A"><button {attr}>评论管理</button></div>')
+            await page.set_content(f'<div data-objectid="A"><button {attr}><span title="查看评论">评论管理</span></button></div>')
             assert await open_scoped_entry(page,"A",click,indexed_probe())!="opened"
         assert len(clicked)==before+2
         await page.goto(side_route)

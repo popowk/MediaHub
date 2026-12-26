@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _live_number, _work_seconds
+from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _ROW_REFS, _live_number, _work_seconds
 
 
 _ENTRY=r"""input=>{
@@ -352,8 +352,7 @@ _PICK=r"""({caption,when,ids,mode})=>{
     const list=/作品列表共\d+个作品/.test(clean(document.body.innerText));
     if(!caption || !when || (mode==='active' ? (!open || list) : !list))return null;
     const matches=new Set();
-    const attrs=['data-photo-id','data-photoid','data-work-id','data-video-id','data-photo-eid','data-photo-id-str','data-encrypted-photo-id'];
-    const selector=attrs.map(k=>'['+k+']').join(',');
+    const refsFor="""+_ROW_REFS+r""";
     const clock=/^\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d$/;
     const nodes=document.querySelectorAll('time,span,div,p,small,li');
     if(nodes.length>6000)return null;
@@ -369,10 +368,10 @@ _PICK=r"""({caption,when,ids,mode})=>{
                /预约发布|待发布|未通过|作品列表共|已取消/.test(raw))break;
             const before=raw.split(clean(stamp.innerText))[0].replace(/^(?:\d{1,2}:)?\d\d:\d\d/,'');
             if(before!==caption)continue;
-            const refs=[row,...row.querySelectorAll(selector),row.closest(selector)].filter(Boolean)
-                .flatMap(n=>attrs.map(k=>n.getAttribute(k))).filter(Boolean);
+            const refs=refsFor(row);
             if(refs.some(id=>!ids.includes(id)))return null;
             if(mode!=='active'){
+                if(when.length===15 && !refs.length)continue;
                 if(stamp.closest(blocked+',button,[role=button],[data-action]') ||
                    stamp.querySelector('*') || getComputedStyle(stamp).cursor!=='pointer')return null;
                 let sheet=row.parentElement;

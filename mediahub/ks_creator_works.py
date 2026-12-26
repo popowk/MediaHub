@@ -265,7 +265,27 @@ def _work_seconds(raw):
 
 # Read only manager rows. The published time can be present in the UI
 # even when the list response omits it. Never open a caption or a cover.
+_ROW_REFS=r"""row=>{
+    const attrs=['data-photo-id','data-photoid','data-video-id','data-work-id','data-photo-eid',
+        'data-photo-id-str','data-encrypted-photo-id','data-row-key'];
+    const ids=attrs.map(k=>'['+k+']').join(',');
+    const nodes=[row,...row.querySelectorAll(ids),row.closest(ids)].filter(Boolean);
+    const found=nodes.flatMap(n=>attrs.map(k=>n.getAttribute(k))).filter(Boolean);
+    for(const a of row.querySelectorAll('a[href]')){
+        let url;
+        try {url=new URL(a.getAttribute('href'),document.baseURI);}catch(_){continue;}
+        if(url.origin!=='https://cp.kuaishou.com')continue;
+        const queries=[url.searchParams];
+        if(url.hash.includes('?'))queries.push(new URLSearchParams(url.hash.slice(url.hash.indexOf('?')+1)));
+        for(const params of queries)for(const name of ['photoId','photoID','photo_id','encryptedPhotoId',
+                'encrypted_photo_id','photoEid','photo_eid','photoIdStr','photo_id_str','workId','work_id','videoId','video_id'])
+            for(const id of params.getAll(name))if(id)found.push(id);
+    }
+    return found;
+}"""
+
 _RELEASE_ROWS=r"""targets=>{
+    const refs="""+_ROW_REFS+r""";
     const clean=s=>s.replace(/[\s\u200b-\u200d\ufeff]/g,'');
     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
         !e.closest('form,nav,aside,dialog,[role=dialog],[aria-hidden=true],[contenteditable=true]');
@@ -273,9 +293,6 @@ _RELEASE_ROWS=r"""targets=>{
         .filter(n=>n.textContent.length<72 && n.textContent.includes('已发布') && visible(n) &&
             /^已发布(?:\d{4}[-/.年]|$)/.test(clean(n.innerText||'')));
     const hits=new Map(), lookup=new Map(targets.map(t=>[t.title,t]));
-    const attrs=['data-photo-id','data-photoid','data-video-id','data-work-id','data-photo-eid',
-        'data-photo-id-str','data-encrypted-photo-id','data-row-key'];
-    const ids=attrs.map(k=>'['+k+']').join(',');
     for(const el of marks.slice(0,180)){
         if(marks.some(m=>m!==el && el.contains(m)))continue;
         for(let row=el,d=0;row && row!==document.body && d<10;row=row.parentElement,d++){
@@ -289,14 +306,20 @@ _RELEASE_ROWS=r"""targets=>{
             const text=prefix.slice(0,-3).replace(/^(?:\d{1,2}:)?\d{2}:\d{2}/,'');
             const target=lookup.get(text);
             if(!target)continue;
-            const containing=row.closest(ids);
-            const nodes=[row,...row.querySelectorAll(ids)];
-            if(containing)nodes.push(containing);
-            const found=nodes.flatMap(n=>attrs.map(k=>n.getAttribute(k))).filter(Boolean);
-            const counters=raw.slice(match.index+match[0].length).match(/\d[\d,]*/g)||[];
-            const plays=target.plays && counters.some(x=>x.replace(/,/g,'')===target.plays);
-            if(!found.length && !plays && !counters.length)continue;
-            const valid=found.length ? found.every(id=>target.ids.includes(id)) : !!plays;
+            const found=refs(row);
+            // Adjacent inline counter cells may have no separator in
+            // innerText. Match the leading play cell, then both other
+            // counters. Never use a coincidentally matching like count.
+            const counters=[], walk=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
+            for(let node;(node=walk.nextNode());){
+                if(!(el.compareDocumentPosition(node)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
+                const value=clean(node.nodeValue).replace(/,/g,'');
+                if(/^\d{1,15}$/.test(value) && visible(node.parentElement))counters.push(value);
+            }
+            if(!found.length && counters.length<3)continue;
+            const valid=found.length ? found.every(id=>target.ids.includes(id)) :
+                target.plays && target.plays===counters[0] && target.pair &&
+                target.pair===[counters[1],counters[2]].sort().join('/');
             hits.set(target.key,!valid || hits.has(target.key)?'':match[1]+' '+match[2]);
             break;
         }
@@ -322,7 +345,9 @@ def _release_targets(works,links):
         for number,public in links.items():
             if item in (number,public):
                 ids.update((number,public))
-        targets.append(dict(key=item,title=title,ids=sorted(ids),plays=str(work.get("play_count") or "")))
+        pair=[str(work[k]) for k in ("like_count","comment_count") if k in work]
+        targets.append(dict(key=item,title=title,ids=sorted(ids),plays=str(work.get("play_count") or ""),
+                            pair="/".join(sorted(pair)) if len(pair)==2 else ""))
     return targets
 
 
@@ -418,7 +443,7 @@ def _work(row,existing=()):
     return work if len(work)>1 else None
 
 
-def _previous_works(identity):
+def _previous_works(identity,known_times=None):
     """Anonymous manager rows can only update IDs already owned by this account."""
     account=getattr(identity,"account_id",None)
     if type(account) is not int or account<=0:
@@ -427,11 +452,16 @@ def _previous_works(identity):
     from app.models import AccountWork
     from sqlmodel import select
     with get_session() as session:
-        own=select(AccountWork.item_id).where(
+        fields=(AccountWork.item_id,) if known_times is None else (AccountWork.item_id,AccountWork.create_time)
+        own=select(*fields).where(
             AccountWork.account_id==account,AccountWork.platform=="kuaishou")
         other=select(AccountWork.item_id).where(
             AccountWork.account_id!=account,AccountWork.platform=="kuaishou")
-        return set(session.exec(own.where(AccountWork.item_id.not_in(other))).all())
+        rows=session.exec(own.where(AccountWork.item_id.not_in(other))).all()
+        if known_times is None:
+            return set(rows)
+        known_times.update((item,stamp) for item,stamp in rows if stamp and 0<stamp<=time.time())
+        return {item for item,_ in rows}
 
 
 async def _live_number(page):
@@ -1068,7 +1098,8 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
         return ""
 
     try:
-        feed.existing=_previous_works(identity)
+        known_times={}
+        feed.existing=_previous_works(identity,known_times)
         page=await mgr.new_page(identity,True)
         initial=await _live_number(page) if saved or ID_RE.fullmatch(uid or "") else ""
         page.on("request",request_started)
@@ -1156,7 +1187,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             # Capture before pagination, then validate once more after all
             # ownership, late-response and appointment checks have passed.
             if feed.session_bound and not waiting and current_works:
-                targets=_release_targets(current_works,feed._work_links() or {})
+                targets=[t for t in _release_targets(current_works,feed._work_links() or {}) if t["key"] not in known_times]
                 if targets:
                     try:
                         titles={t["key"]:t["title"] for t in targets}
@@ -1220,7 +1251,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
         if feed.session_bound and works:
-            missing,applied=_apply_releases(works,releases,feed.publications)
+            missing,applied=_apply_releases([w for w in works if w["item_id"] not in known_times],releases,feed.publications)
             if missing:
                 logging.getLogger(__name__).info("KS creator publication missing=%d matched=%d applied=%d",
                                                  missing,len(releases),applied)
@@ -1249,8 +1280,9 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
                 caption=""
             return await read_manager_comments(page,binding,aliases,target.get("comment_count"),
                                                cover=cover,title=title,caption=caption,
-                                               published=target.get("create_time",0),
-                                               minute=(comment_item,caption) in releases)
+                                               published=target.get("create_time") or known_times.get(comment_item,0),
+                                               minute=(comment_item,caption) in releases or
+                                               (comment_item in known_times and known_times[comment_item]%60==0))
         tracked=mark_creator_exclusions(feed.scheduled,feed.missing_id,feed.publications)
         if (feed.scheduled or feed.cancelled) and not works:
             # Never signal an empty account to an untracked health probe.
