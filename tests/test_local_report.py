@@ -75,6 +75,8 @@ class LocalReportTests(unittest.TestCase):
         db.get.return_value=account
         runtime=Mock(open_browsers={})
         page=Mock()
+        page.evaluate=AsyncMock(return_value={})
+        page.get_by_text.return_value.filter.return_value=page.get_by_text.return_value
         runtime.browser.new_page=AsyncMock(return_value=page)
         runtime.browser.finish_page=AsyncMock()
         async def goto(url,**kwargs):
@@ -82,9 +84,9 @@ class LocalReportTests(unittest.TestCase):
             return SimpleNamespace(status=200)
         page.goto=goto
         page.wait_for_timeout=AsyncMock()
-        shell=Mock(inner_text=AsyncMock(side_effect=["载入中","抖音号：owner","明细"]))
+        shell=Mock(inner_text=AsyncMock(side_effect=["载入中","抖音号：owner","明细","明细"]))
         app=Mock(count=AsyncMock(return_value=1),inner_text=AsyncMock(side_effect=[
-            "载入中","2026-12-14 至 2026-12-20\n播放量 100\n作品评论 0","平均播放时长 12秒"]))
+            "载入中","2026-12-14 至 2026-12-20\n播放量 100\n作品评论 0","平均播放时长 12秒","平均播放时长 12秒"]))
         page.locator=lambda name:shell if name=="body" else SimpleNamespace(first=app)
         page.get_by_text.return_value.count=AsyncMock(side_effect=TimeoutError())
         async def guard(a,k,f,fn,**kwargs):
@@ -107,30 +109,39 @@ class LocalReportTests(unittest.TestCase):
         self.assertEqual(read(),{"state":"identity"})
         app.count=AsyncMock(return_value=0)
         header="抖音号\n：\u200bowner 复制\n2026-12-14 至 2026-12-20\n播放量 29"
-        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 8秒"])
+        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 8秒","平均播放时长 8秒"])
         page.get_by_text.return_value.count=AsyncMock(return_value=0)
         result=read()
         self.assertEqual(result["home"],{"plays":29})
         self.assertEqual(result["details"][item],{"average_seconds":8})
         app.count=AsyncMock(return_value=1)
-        app.inner_text=AsyncMock(side_effect=["加载中","平均播放时长 9秒"])
-        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 9秒"])
+        app.inner_text=AsyncMock(side_effect=["加载中","平均播放时长 9秒","平均播放时长 9秒"])
+        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 9秒","平均播放时长 9秒"])
         self.assertEqual(read()["home"],{"plays":29})
         app.count=AsyncMock(return_value=0)
         tab=Mock()
         more=Mock()
         for control in (tab,more):
+            control.filter.return_value=control
             control.count=AsyncMock(return_value=1)
             control.is_visible=AsyncMock(return_value=True)
             control.evaluate=AsyncMock(return_value=True)
             control.click=AsyncMock()
         page.get_by_text=lambda label,**kw:tab if label=="流量分析" else more
         shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","平均播放时长 8秒",
-            "平均播放时长 8秒\n完播率 12%\n2s跳出率 30%\n额外流量 DOU+投放 10次播放"])
+            "完播率 12%\n2s跳出率 30%","额外流量 DOU+投放 10次播放"])
         self.assertEqual(read()["details"][item],{"plays":70,"average_seconds":8,"completion_pct":12,
                                                  "bounce_pct":30,"dou_plus":10})
         more.click.assert_awaited_once()
         tab.click.assert_awaited_once()
+        tab.click.side_effect=TimeoutError()
+        for overlay,expected in (("安全验证","verification"),("请先登录","login"),("访问频繁","limited"),
+                                 ("抖音号：other","identity"),("播放量 70","interrupted")):
+            shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","播放量 70",overlay])
+            stopped=read()
+            self.assertEqual(stopped["state"],expected)
+            self.assertEqual(stopped.get("signal"),"detail_timeout" if expected=="interrupted" else None)
+        tab.click.side_effect=None
         shell.inner_text=AsyncMock(return_value="创作者中心")
         self.assertEqual(read(),{"state":"account_missing"})
         shell.inner_text=AsyncMock(return_value="请先登录")
@@ -298,6 +309,68 @@ class LocalReportTests(unittest.TestCase):
                 _,details,note=ri.snapshot(wb,("douyin","6"),datetime(2025,1,1),datetime(2025,1,7))
                 self.assertIn("有观看质量指标 7 条",note)
                 self.assertEqual(details[ids[0]],{"likes":5,"completion_pct":23})
+
+    def test_resume_784_partial_report_and_continue_after_timeout(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            ids=[str(10**17+i) for i in range(4)]
+            key=("douyin","6")
+            rows=[{"key":key,"item_id":v} for v in ids]
+            known={ids[0]:dict.fromkeys(ri.TRAFFIC,0),ids[1]:{"dou_plus":2409},ids[2]:{"plays":70}}
+            previous={"reader":3,"state":"interrupted","home":{},"details":known}
+            with closing(wb.history.connect()) as db, db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.execute("INSERT INTO creator_reports VALUES ('6/0','2025-01-01','2025-01-07',?,?)",
+                           (now-900,ri.json.dumps(previous)))
+                db.execute("INSERT INTO creator_reports VALUES ('7/0','2025-01-01','2025-01-07',?,?)",
+                           (now-900,ri.json.dumps(dict(previous,state="verification"))))
+            probe={"checked":now,"fields":{"plays":1980,"visits":126,"comments":0,"net_followers":-2}}
+            with patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]), \
+                 patch.object(ri.time,"time",return_value=now) as clock, \
+                 patch.object(ri,"published",return_value=rows), \
+                 patch.object(ri.catalog,"call",side_effect=[
+                     {"state":"interrupted","signal":"detail_timeout","completed":1,"rolling":probe,
+                      "details":{ids[3]:{"plays":1}}},
+                     {"home":{},"details":{ids[1]:{"average_seconds":10},ids[2]:{"bounce_pct":0}}}]) as call:
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],[ids[3],ids[1],ids[2]])
+                clock.return_value+=299
+                self.assertIsNone(ri.resume_recent(wb))
+                clock.return_value+=1
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],[ids[1],ids[2]])
+                clock.return_value+=3600
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,2)
+                home,details,note=ri.snapshot(wb,key,datetime(2025,1,1),datetime(2025,1,7))
+                self.assertEqual(home,{})
+                self.assertEqual(details[ids[1]],{"dou_plus":2409,"average_seconds":10})
+                self.assertEqual(details[ids[2]],{"plays":70,"bounce_pct":0})
+                self.assertIn("账号首页近 7 天快照",note)
+                self.assertIn("播放 1,980",note)
+                self.assertIn("评论 0",note)
+                self.assertIn("不计入本期合计",note)
+
+    def test_timeout_retry_budget_and_conflicts(self):
+        from mediahub import report_insights as ri
+        previous={}
+        for expected in (300,900,None):
+            payload={"state":"interrupted"}
+            ri._next_attempt(payload,dict(payload,signal="detail_timeout"),previous,1000)
+            self.assertEqual(payload.get("retry_at"),1000+expected if expected else None)
+            previous=payload
+        data={"completion_pct":10,"average_seconds":10}
+        conflicts=set()
+        ri._accumulate(data,{"completion_pct":20,"dou_plus":0},conflicts)
+        ri._accumulate(data,{"completion_pct":10},conflicts)
+        self.assertEqual(data,{"average_seconds":10,"dou_plus":0})
 
     def test_deferral_budget_does_not_overrule_platform(self):
         from mediahub import report_insights as ri

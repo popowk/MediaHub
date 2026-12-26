@@ -129,6 +129,30 @@ def reading_note(readings):
     return f"阅读快照覆盖 {len(values)}/{len(readings)} 篇，累计阅读小计 {sum(values):,} 次。{stamp}，不代表本期新增阅读。"
 
 
+def rolling_note(snapshot):
+    """Format a point-in-time reference without affecting calendar math."""
+    if not isinstance(snapshot,dict) or type(snapshot.get("checked")) is not int:
+        return ""
+    fields=snapshot.get("fields",{})
+    values=[]
+    for key,label in (("plays","播放"),("visits","主页访问"),("likes","点赞"),
+                      ("comments","评论"),("shares","分享"),("net_followers","净增粉丝")):
+        value=fields.get(key)
+        if type(value) is int:
+            rendered=num(value)
+        elif isinstance(value,str) and re.fullmatch(r"[+\-−]?\d{1,5}(?:\.\d{1,4})?万",value):
+            rendered="约 "+value
+        else:
+            continue
+        if key=="plays" and type(fields.get("plays_change")) is int:
+            rendered+=f"（较前 7 日{fields['plays_change']:+,}）"
+        values.append(label+" "+rendered)
+    if not values:
+        return ""
+    stamp=datetime.fromtimestamp(snapshot["checked"],ZONE).strftime("%Y-%m-%d %H:%M")
+    return f"账号首页近 7 天快照（北京时间 {stamp} 采集，仅供参考，不计入本期合计）  "+"，".join(values)+"。"
+
+
 def generate(report,wb):
     from .report_insights import snapshot
     start,end,last,kind=period(report)
@@ -219,9 +243,12 @@ def generate(report,wb):
                     continue
                 parts.append(name+" "+num(w.get(field)))
             if key[0]=="douyin":
-                for field,name,unit in (("average_seconds","平均播放"," 秒"),("completion_pct","完播率","%"),("bounce_pct","2 秒跳出率","%"),("followers","涨粉"," 人"),("dou_plus","DOU+ 播放"," 次")):
+                for field,name,unit in (("followers","涨粉"," 人"),("dou_plus","DOU+ 播放"," 次")):
                     if field in w or field=="dou_plus":
                         parts.append(name+" "+num(w.get(field),unit))
+                for field,name,unit in (("completion_pct","完播率","%"),("average_seconds","平均播放时长"," 秒"),("bounce_pct","2 秒跳出率","%")):
+                    if field in w:
+                        parts.append(name+" "+num(w[field],unit))
             lines+=["#### 《"+heading+"》"+(" · 共创" if w.get("co_created") else ""),"，".join(parts)+"。"+advice(w)]
         if len(rows)>30:
             lines.append(f"本节展示最近 30 条，另有 {len(rows)-30} 条可在作品明细查看。")

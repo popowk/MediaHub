@@ -18,9 +18,10 @@ _LABELS = {
     "favorites": ("作品收藏","收藏量", "收藏数"),
     "followers": ("新增粉丝", "新增粉丝数", "涨粉量", "涨粉数"),
     "net_followers": ("净增粉丝", "净增粉丝数", "净增粉丝量"),
-    "average_seconds": ("平均播放时长", "平均观看时长", "平均播放时长(秒)", "平均观看时长(秒)"),
-    "completion_pct": ("完播率", "视频完播率"),
-    "bounce_pct": ("2秒跳出率", "2s跳出率"),
+    "average_seconds": ("平均播放时长", "平均观看时长", "平均播放时长(秒)", "平均观看时长(秒)",
+                        "平均播放时长(s)", "平均观看时长(s)"),
+    "completion_pct": ("完播率", "视频完播率", "作品完播率", "完播率(%)"),
+    "bounce_pct": ("2秒跳出率", "2s跳出率", "2秒跳出率(%)", "2s跳出率(%)"),
     "dou_plus": ("DOU+播放量", "DOU+播放次数", "DOU+带来播放量", "DOU+带来的播放量",
                  "DOU+带来播放次数", "DOU+带来的播放次数", "DOU+ 带来的播放次数", "DOU+ 带来的播放量"),
     "co_created": ("是否共创", "是否共创作品", "共创状态", "作品类型"),
@@ -30,6 +31,8 @@ _LABELS = {
 _HOME = {"plays", "visits", "likes", "comments", "shares", "followers", "favorites",
          "net_followers", "plays_change"}
 _DETAIL = set(_LABELS) - {"net_followers", "plays_change"}
+QUALITY = ("average_seconds", "completion_pct", "bounce_pct")
+TRAFFIC = (*QUALITY, "dou_plus")
 _COUNT = r"(?:0|[1-9]\d{0,17}|[1-9]\d{0,2}(?:,\d{3}){1,5})"
 _DATE = r"(?:(\d{4})[-./年])?(\d{1,2})[-./月](\d{1,2})日?"
 _RANGE = re.compile(_DATE + r"\s*(?:至|到|~|–|—|-)\s*" + _DATE)
@@ -41,7 +44,7 @@ def _lines(text):
         return []
     result=[]
     for raw in unicodedata.normalize("NFKC", text).splitlines():
-        line=" ".join(raw.replace("\u200b","").split())
+        line=" ".join(re.sub(r"[\u200b-\u200d\ufeff]", "", raw).split())
         if line:
             result.append(re.sub(r"^2\s*([sS秒])\s*跳出率",r"2\1跳出率",line))
     return result
@@ -99,6 +102,12 @@ def _value(key, raw):
         if match and float(match[1]) <= 100:
             return float(match[1])
         return None
+    if key=="dou_plus":
+        value=re.sub(r"\s*次(?:\s*播放(?:量)?)?$","",value)
+    elif key in ("plays","visits","likes","comments","shares","favorites"):
+        value=re.sub(r"\s*次$","",value)
+    elif key in ("followers","net_followers"):
+        value=re.sub(r"\s*人$","",value)
     sign = r"[+-]?" if key in ("net_followers", "plays_change") else ""
     if not re.fullmatch(sign + _COUNT, value, re.ASCII):
         return None
@@ -107,17 +116,29 @@ def _value(key, raw):
     return int(value.replace(",", ""))
 
 
-def _extract(lines, keys):
+def _labeled_value(key, label, raw):
+    if re.fullmatch(r"\d{1,7}(?:\.\d{1,4})?", raw):
+        if key=="average_seconds" and label.casefold().endswith(("(秒)","(s)")):
+            raw+="秒"
+        elif key in ("completion_pct","bounce_pct") and label.endswith("(%)"):
+            raw+="%"
+    return _value(key,raw)
+
+
+def _extract(lines, keys, cards=(), conflicts=None):
     labels = {label.casefold(): key for key in keys for label in _LABELS[key]}
     pattern = re.compile(r"(" + "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
-                         + r")(?:(?:\s*:\s*|\s+)(.*))?", re.IGNORECASE)
-    seen = {}
+                         + r")(?:(?:\s*:\s*|\s+|(?=[+\-−\d]))(.*))?", re.IGNORECASE)
+    seen = _card_fields(cards,keys)
+    paired=set(seen)
     for i, line in enumerate(lines):
         if "dou_plus" in keys:
             # The extra-traffic card may split the source, value and unit
             # into several visible lines. A spend or a percentage is not a play count.
             paid=re.fullmatch(r"(?:额外流量\s*[:：]?\s*)?DOU\s*\+\s*投放\s*:?\s*(.*)",line,re.I)
             if paid:
+                if not paid[1] and "dou_plus" in paired:
+                    continue
                 raw=paid[1] or (lines[i+1] if i+1<len(lines) else "")
                 following=i+(1 if paid[1] else 2)
                 if following<len(lines) and re.fullmatch(_COUNT,raw,re.ASCII) and lines[following] in ("次播放","次播放量"):
@@ -132,11 +153,21 @@ def _extract(lines, keys):
         raw = match[2]
         value_index = i
         if not raw:
+            # For a structured card use its own number. In a reversed layout
+            # the next line is often the value of a different card.
+            if key in paired:
+                continue
             value_index += 1
             raw = lines[value_index] if value_index < len(lines) else ""
-        if key == "average_seconds" and match[1].endswith("(秒)") and re.fullmatch(r"\d{1,7}(?:\.\d{1,4})?", raw):
-            raw += "秒"
-        parsed = _value(key, raw)
+        # The creator app can put the numeric value and its unit in
+        # different block elements. Never guess units from the magnitude.
+        if key in TRAFFIC and re.fullmatch(r"[\d,.]+",raw) and value_index+1<len(lines):
+            if lines[value_index+1] in ("%","秒","s","S","次播放"):
+                value_index+=1
+                raw+=lines[value_index]
+        parsed = _labeled_value(key, match[1], raw)
+        if key in paired and parsed is None and raw.strip().endswith("万"):
+            continue
         seen.setdefault(key, set()).add(parsed)
         if key == "plays" and "plays_change" in keys and parsed is not None and value_index + 1 < len(lines):
             following = lines[value_index + 1]
@@ -145,21 +176,37 @@ def _extract(lines, keys):
                 seen.setdefault("plays_change", set()).add(_value("plays_change", comparison[1]))
             elif following == "较前7日" and value_index + 2 < len(lines):
                 seen.setdefault("plays_change", set()).add(_value("plays_change", lines[value_index + 2]))
+    if conflicts is not None:
+        conflicts.update(k for k,v in seen.items() if k in TRAFFIC and len(v-{None})>1)
     return {key: next(iter(values)) for key, values in seen.items() if len(values) == 1 and None not in values}
 
 
 def home(text, start_date, end_date):
     """Read an account overview only when its explicit displayed period matches both ISO dates."""
     lines = _lines(text)
+    if any(re.search(r"(?:近|最近|过去)\s*\d+\s*[天日]",s) for s in lines):
+        return {}
     return _extract(lines, _HOME) if _date_matches(lines, start_date, end_date) else {}
+
+
+def _competing_period(lines):
+    # A comparison such as "+12.5%" and a compact value like "1.2万" are
+    # not calendar hints. Keep rejecting unqualified dates and date ranges.
+    for line in lines:
+        if re.search(r"(?:近|过去|最近)\s*\d+\s*[天日]|本周|上周|昨日|昨天|今日|本月|上月",line):
+            return True
+        if _RANGE.search(line) or re.search(r"\d{4}[-./年]\d{1,2}[-./月]\d{1,2}",line):
+            return True
+        if re.search(r"(?<![\d+\-−])\d{1,2}[-./月]\d{1,2}(?![\d%万亿秒s])",line):
+            return True
+    return False
 
 
 def selected_home(text):
     """Caller has verified the current calendar preset on this statistics panel."""
     lines=_lines(text)
     # Any competing dates need verification via home(), not an inferred year.
-    if any(re.search(r"\d{1,2}[./月-]\d{1,2}|近\s*\d+\s*[天日]|过去\s*\d+\s*[天日]",line)
-           for line in lines):
+    if _competing_period(lines):
         return {}
     return _extract(lines,_HOME)
 
@@ -167,3 +214,85 @@ def selected_home(text):
 def detail(text):
     """Read exact visible counts, seconds, percentages (0–100), and explicit co-creation status."""
     return _extract(_lines(text), _DETAIL)
+
+def panel_labels(is_home):
+    keys=_HOME if is_home else set(TRAFFIC)
+    labels=[label for k in keys for label in _LABELS[k]]
+    if not is_home:
+        labels.append("DOU+投放")
+    return sorted(set(labels))
+
+
+def _card_fields(cards, keys):
+    """Read one value per small visible element, including value-before-label cards."""
+    if not cards:
+        return {}
+    labels={label.replace(" ","").casefold():key for key in keys for label in _LABELS[key]}
+    seen={}
+    for label,card in cards:
+        name="".join(_lines(label)).replace(" ","").casefold()
+        text="".join(_lines(card)).replace(" ","").casefold()
+        paid=name=="dou+投放" and "dou_plus" in keys
+        key="dou_plus" if paid else labels.get(name)
+        if not key or not name or text.count(name)!=1 or len(text)>120:
+            continue
+        if paid:
+            text=text.removeprefix("额外流量").lstrip(":")
+        # Ignore only a separately labelled comparison, never a second
+        # unlabelled value, cost, incomplete duration or another metric.
+        parts=re.split(r"(?:较前7[天日]|较昨日|较上周|环比|对比7日)",text,maxsplit=1)
+        head=parts[0]
+        if head.startswith(name):
+            raw=head[len(name):].lstrip(":")
+        elif head.endswith(name):
+            raw=head[:-len(name)]
+        else:
+            continue
+        if paid and not re.fullmatch(_COUNT+r"次播放(?:量)?",raw,re.ASCII):
+            continue
+        value=_labeled_value(key,name,raw)
+        if value is not None:
+            seen.setdefault(key,set()).add(value)
+            if key=="plays" and len(parts)==2 and "较前7日" in text:
+                change=_value("plays_change",parts[1].lstrip(":"))
+                if change is not None:
+                    seen.setdefault("plays_change",set()).add(change)
+        elif key in _HOME and re.fullmatch(r"[+\-−]?\d{1,5}(?:\.\d{1,4})?万",raw):
+            # Preserve the displayed precision. Never use a rounded amount
+            # in an exact sum or in place of a weekly account total.
+            if key=="net_followers" or raw[0].isdigit():
+                seen.setdefault(key,set()).add(raw)
+    return seen
+
+
+def overview_panel(probe, first, last, preset):
+    """Keep a rolling account snapshot separate from exact calendar metrics."""
+    text=probe.get("text","")
+    lines=_lines(text)
+    cards=probe.get("cards",[])
+    if not lines:
+        return {},{}
+    if _date_matches(lines,first,last):
+        if any(re.search(r"(?:近|最近|过去)\s*\d+\s*[天日]",s) for s in lines):
+            return {},{}
+        fields=_extract(lines,_HOME,cards)
+        return {k:v for k,v in fields.items() if type(v) is int},{}
+    marker=probe.get("period","")
+    if not marker:
+        return {},{}
+    remaining=[line for line in lines if line.replace(" ","")!=marker]
+    if _competing_period(remaining):
+        return {},{}
+    fields=_extract(remaining,_HOME,cards)
+    if marker==preset and probe.get("selected") is True:
+        return {k:v for k,v in fields.items() if type(v) is int},{}
+    if not re.fullmatch(r"(?:近|过去|最近)7[天日]",marker):
+        return {},{}
+    if "plays" not in fields or not {"visits","net_followers","likes","comments","shares"}.intersection(fields):
+        return {},{}
+    return {},fields
+
+
+def traffic_cards(text, cards, conflicts=None):
+    return _extract(_lines(text),_DETAIL,cards,conflicts)
+
