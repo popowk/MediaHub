@@ -104,7 +104,7 @@ class CreatorComments(unittest.TestCase):
         self.assertIsNone(reader._picker_stamp(dict(code=0,photos=[row],items=[row]),params))
 
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False,chooser=False,visible=None):
+        async def run(held=False,chooser=False,visible=None,expected=1):
             selected="123" if visible is None else "3x0000000000001"
             aliases=IDS if visible is None else {selected}
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
@@ -162,7 +162,7 @@ class CreatorComments(unittest.TestCase):
                 return handle
             page.evaluate_handle=AsyncMock(side_effect=find)
             with patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
-                records,reason=await reader.read_manager_comments(page,"7",aliases,1,
+                records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
                     caption="完整测试标题",published=1704153600,minute=True)
             if held:
                 button.click.assert_not_awaited()
@@ -175,7 +175,7 @@ class CreatorComments(unittest.TestCase):
                     self.assertEqual((records,reason),([],"ks_comments_scope"))
                     return
                 self.assertEqual([r["comment_id"] for r in records],["a"])
-                self.assertEqual(reason,"")
+                self.assertEqual(reason,"ks_comments_partial" if expected>1 else "")
         asyncio.run(run())
         asyncio.run(run(True))
         asyncio.run(run(chooser="exact"))
@@ -183,6 +183,7 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(chooser="minute",visible=1))
         asyncio.run(run(chooser="minute",visible=0))
         asyncio.run(run(chooser="deep",visible=1))
+        asyncio.run(run(chooser="deep",visible={"matched":1,"issue":""},expected=2))
 
     def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
         key="3x0000000000001"
@@ -194,9 +195,11 @@ class CreatorComments(unittest.TestCase):
         async def run():
             page=Mock(url=reader._MANAGE)
             page.wait_for_timeout=AsyncMock()
-            async def confirm(*,rows=None,reserved=frozenset(),state="selected",seen=2,expected=2,**other):
+            async def confirm(*,rows=None,reserved=frozenset(),state="selected",seen=2,expected=2,listed=False,**other):
                 page.evaluate=AsyncMock(return_value=seen)
                 stats=dict(picker=state,listId=1,listTitle=1)
+                if listed:
+                    stats.update(videoList=1,scoped=1)
                 payload=dict(result=1,commentList=[first,second] if rows is None else rows,**other)
                 self.assertFalse(reader.parse_page(payload,ids,ids,expected)[0])
                 records=await reader._confirmed_visible(page,params,payload,ids,ids,expected,1699990000,reserved,stats)
@@ -218,6 +221,14 @@ class CreatorComments(unittest.TestCase):
             self.assertEqual(await confirm(rows=[first,dict(second,createTime=1)]),[])
             self.assertEqual(await confirm(hasMore=True),[])
             self.assertEqual(await confirm(expected=3),[])
+            proof={"matched":2,"issue":""}
+            short=dict(listed=True,expected=3,seen=proof)
+            self.assertEqual(len(await confirm(**short,totalCount=3)),2)
+            for change in (dict(listed=False),dict(state="current"),dict(hasMore=True),
+                           dict(seen={"matched":1,"issue":"body"}),dict(seen={"matched":2,"issue":"reuse"}),
+                           dict(rows=[first,first]),dict(rows=[first,dict(second,photoId=number+1)]),
+                           dict(rows=[first,dict(second,replyList=[{}])]),dict(reserved={str(number)})):
+                self.assertEqual(await confirm(**{**short,**change}),[],change)
             page.url="https://cp.kuaishou.com/article/manage"
             self.assertEqual(await confirm(),[])
         asyncio.run(run())

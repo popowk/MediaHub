@@ -1564,6 +1564,14 @@ async def creator_report_smoke():
                             (selected+rows+'<section>作品列表 共30个作品</section>',False)):
                 await page.set_content(html)
                 assert (await page.evaluate(_VISIBLE_COMMENTS,proof)==2)==ok,html
+            # A larger work-level counter must not supply a missing row.
+            # Emit a count only for a verified body on this selected card.
+            partial=dict(proof,measure=True)
+            for contents,confirmed,issue in ((rows,2,""),(rows.replace("第二条内容","其他评论"),1,"body"),
+                                             (rows.replace("作者乙","未知"),1,"metadata")):
+                await page.set_content(selected+contents+'<footer>共 3 条评论</footer>')
+                feedback=await page.evaluate(_VISIBLE_COMMENTS,partial)
+                assert (feedback["matched"],feedback["issue"])==(confirmed,issue),feedback
             twin=dict(proof,measure=True,items=[dict(row,body="同一条内容") for row in proof["items"]])
             both=rows.replace("第一条内容","同一条内容").replace("第二条内容","同一条内容")
             # Equal text in two separate rows is common. A timestamp shared

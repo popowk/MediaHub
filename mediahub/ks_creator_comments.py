@@ -653,7 +653,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
 
 
 async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats):
-    """Validate a terminal page against the selected CP card and rendered rows.
+    """Validate the returned page against the selected CP card and rendered rows.
 
     No alias survives this response. The regular parser continues to reject
     an unrelated numeric work ID even on a request carrying the public ID.
@@ -689,7 +689,19 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         stats["proof"]="mixed"
         return []
     rows,reason=parse_page(payload,target,aliases|numbers,expected,reserved=reserved)
-    if reason or len(rows)!=expected or any(v["create_time"]<published for v in rows):
+    # A work counter can include replies absent from the visible list.
+    # Salvage a short batch only for an explicit chooser selection followed by
+    # one matching request. Every returned root must be valid, distinct and
+    # visibly confirmed. Never turn a truncated or mixed response into success.
+    short=(reason=="ks_comments_partial" and 0<len(rows)==len(lists[0])<expected
+           and stats.get("picker")=="selected" and stats.get("videoList")==1 and stats.get("scoped")==1
+           and not any(v.get("reply_to") for v in rows)
+           and not any(k in source and str(source[k]).lower() not in ("0","false")
+                       for source in (payload,data) for k in ("hasMore","has_more","hasNext"))
+           and not any(source.get(key) for entry in lists[0]
+                       for source in (entry,entry.get("comment") if isinstance(entry.get("comment"),dict) else {})
+                       for key in ("subCommentsV2","subComments","subComment","replies","replyList")))
+    if (not short and (reason or len(rows)!=expected)) or any(v["create_time"]<published for v in rows):
         stats["proof"]="incomplete"
         stats["parsed"]=len(rows)
         stats["beforePublish"]=int(any(v["create_time"]<published for v in rows))
@@ -704,6 +716,8 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         if not origin or origin.path.rstrip("/")!="/article/comment":
             return []
         seen=await page.evaluate(_VISIBLE_COMMENTS,dict(params=params,items=items,number=next(iter(numbers)),measure=True))
+        if short and not isinstance(seen,dict):
+            return []
         if isinstance(seen,dict):
             issue=seen.get("issue")
             if issue not in ("","body","metadata","ambiguous","overflow","reuse"):
@@ -716,13 +730,15 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
                 if type(seen.get(key)) is int and 0<=seen[key]<=9000:
                     stats[key]=seen[key]
             seen=seen.get("matched")
-            if issue and seen==expected:
+            if issue and seen==len(rows):
                 return []
         if type(seen) is not int:
             return []
         stats["rendered"]=seen
-        if seen==expected:
-            stats["proof"]="visible"
+        if seen==len(rows):
+            stats["proof"]="visible_partial" if short else "visible"
+            if short:
+                stats["counterGap"]=expected-len(rows)
             return rows
     stats["proof"]="card" if seen<0 else "rows"
     return []
@@ -956,7 +972,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     return [],error
                 if confirmed:
                     stats.pop("rejected",None)
-                    return confirmed,""
+                    return confirmed,("ks_comments_partial" if len(confirmed)<expected else "")
                 return [],reason
             if reason and not page_rows:
                 if combined and reason=="ks_comments_scope":
