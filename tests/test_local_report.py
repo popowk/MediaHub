@@ -145,6 +145,23 @@ class LocalReportTests(unittest.TestCase):
     def test_796_active_overview_retry_keeps_details(self):
         self._overview_only_upgrade(11)
 
+    def test_home_dates_must_be_explicit_and_cover_seven_days(self):
+        from mediahub.local_report import rolling_note
+        from mediahub.report_analytics import overview_panel
+        dates=["2025-02-10","2025-02-16"]
+        sample=dict(text="近7日",period="近7日",window=dates,cards=[["播放量","播放量23"],["主页访问量","主页访问量0"]])
+        expected=dict(plays=23,visits=0)
+        self.assertEqual(overview_panel(sample,*dates,"上周"),(expected,{}))
+        self.assertEqual(overview_panel(sample,"2025-02-09","2025-02-15","上周"),({},expected))
+        note=rolling_note(dict(checked=1739800000,fields=expected,window=dates))
+        self.assertIn("2025-02-10 至 2025-02-16",note)
+        bad=["2025-02-10","2025-02-17"]
+        self.assertEqual(overview_panel(dict(sample,window=bad),*bad,"上周"),({},expected))
+        self.assertNotIn("至 2025-02-17",rolling_note(dict(checked=1739800000,fields=expected,window=bad)))
+
+    def test_798_summary_retry_preserves_existing_traffic(self):
+        self._overview_only_upgrade(12)
+
     def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock

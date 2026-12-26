@@ -1121,8 +1121,8 @@ async def advance_post_rows(page,route):
 
 # The native work reader recognizes these pager components and their "1 / 24"
 # indicators. Require an explicit direction and work-list scope for this read.
-_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
-    if(!nodes.length || nodes.length>160)return null;
+_PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector})=>{
+    if(!nodes.length || nodes.length>160)return {stop:'pager_size'};
     const parent=n=>n.assignedSlot || n.parentElement || n.parentNode?.host;
     const chain=n=>{
         const result=[];
@@ -1132,17 +1132,22 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
     const visible=n=>!!n.getClientRects().length && getComputedStyle(n).visibility==='visible';
     const excluded='form,dialog,[role=dialog],[aria-modal=true],header,aside,[hidden],[inert],[aria-hidden=true],[contenteditable]:not([contenteditable=false])';
     const pager=chain(nodes[0]).find(n=>n.matches(pagers));
-    if(!pager || chain(pager).some(n=>n.matches(excluded)))return null;
-    const area=chain(pager).find(n=>n.matches('main,[role=main],section,article,.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]'))
-        || (indexed && chain(pager).find(n=>n.matches('div') && n.querySelector('.weui-desktop-table__tr,.weui-desktop-table__row,.post-item,.finder-post-item')));
-    if(!area)return null;
-    const rows=area.querySelectorAll('tr[data-object-id],tr[data-export-id],[role=row][data-object-id],li[data-object-id],.post-item,.post-list-item,.finder-post-item,.post-card,.video-item,.weui-desktop-table__tr,.weui-desktop-table__row');
-    if(rows.length>500)return null;
+    if(!pager || chain(pager).some(n=>n.matches(excluded)))return {stop:'pager_scope'};
+    // Share the same card vocabulary as the indexed entry reader.
+    // A bare list item, article or anonymous table row is not proof.
+    const known=rowSelector.split(',').map(s=>s.trim()).filter(
+        s=>!['tr','[role=row]','li','[role=listitem]','article'].includes(s));
+    const selector=['tr[data-object-id]','tr[data-export-id]','[role=row][data-object-id]','li[data-object-id]',...known].join(',');
+    const area=chain(pager).find(n=>n.matches('main,[role=main],section,article,.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]')
+        || (indexed && n.matches('div') && n.querySelector(selector)));
+    if(!area)return {stop:'pager_area'};
+    const rows=area.querySelectorAll(selector);
+    if(rows.length>500)return {stop:'pager_rows'};
     const workRows=[...rows].filter(n=>visible(n) && !chain(n).some(p=>p.matches(excluded)));
     const nativeArea=area.matches('.post-list,.post-list-container,.finder-post-list,[data-e2e="post-list"]');
     const headings=area.querySelectorAll('h1,h2,[role=heading]');
     if(!nativeArea && !workRows.length &&
-       (headings.length>30 || ![...headings].some(n=>visible(n) && n.innerText.trim()===heading)))return null;
+       (headings.length>30 || ![...headings].some(n=>visible(n) && n.innerText.trim()===heading)))return {stop:'pager_list'};
     const explicit=['data-object-id','data-objectid','data-export-id','data-exportid','data-finder-object-id'];
     const hasTarget=workRows.some(n=>{
         const nested=n.querySelectorAll(explicit.map(k=>'['+k+']').join(','));
@@ -1155,7 +1160,8 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
     for(const n of nodes){
         if(!visible(n) || chain(n).some(x=>x.matches('[hidden],[inert],[aria-hidden=true]')))continue;
         const t=(n.innerText || '').trim();
-        const ratio=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(t);
+        const ratio=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(t) ||
+            (indexed && /^第\s*([1-9]\d{0,4})\s*页\s*[/，,]\s*共\s*([1-9]\d{0,4})\s*页$/.exec(t));
         if(ratio){
             pairs.add(ratio[1]+'/'+ratio[2]);
             if(!n.querySelector('button,[role=button],a,input'))indicators.push(n);
@@ -1165,9 +1171,16 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
             current.add(Number(t));
         }
     }
-    if(pairs.size!==1)return null;
+    // When the ratio is direct text of the pager, it has no separate
+    // marker geometry. Only explicitly labelled buttons may be used.
+    if(!pairs.size && indexed && pager.matches('mp-pagination,.weui-desktop-pagination')){
+        const direct=[...pager.childNodes].filter(n=>n.nodeType===Node.TEXT_NODE).map(n=>n.textContent).join('').trim();
+        const pair=/^([1-9]\d{0,4})\s*\/\s*([1-9]\d{0,4})$/.exec(direct);
+        if(pair)pairs.add(pair[1]+'/'+pair[2]);
+    }
+    if(pairs.size!==1)return {stop:pairs.size?'pager_conflict':'pager_ratio'};
     const [page,total]=[...pairs][0].split('/').map(Number);
-    if(page>total || [...current].some(n=>n!==page) || (direction==='next'?page>=total:page<=1))return null;
+    if(page>total || [...current].some(n=>n!==page) || (direction==='next'?page>=total:page<=1))return {stop:'pager_boundary'};
     const next=direction==='next';
     const label=next?'下一页':'上一页';
     const english=next?'next page':'previous page';
@@ -1176,7 +1189,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
     // Native WeUI can render two icon buttons without direction text.
     // Only accept the pair on a confirmed, indexed work list. Require a
     // unique indicator between the two controls in both DOM and geometry.
-    const action='button,[role=button],a:not([href]),.weui-desktop-icon-btn';
+    const action='button,[role=button],a:not([href]),.weui-desktop-icon-btn,.weui-desktop-pagination__nav';
     const controlNodes=nodes.filter(n=>n.matches(action) && visible(n) &&
         !chain(n).slice(1).some(x=>x!==pager && x.matches(action)));
     const markers=indicators.filter(n=>!indicators.some(other=>other!==n && n.contains(other)));
@@ -1193,16 +1206,18 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
         const a=left.getBoundingClientRect(), b=center.getBoundingClientRect(), c=right.getBoundingClientRect();
         if(clean(left) && clean(right) && nodes.indexOf(left)<nodes.indexOf(center) && nodes.indexOf(center)<nodes.indexOf(right) &&
            a.right<=b.left+1 && c.left>=b.right-1 && Math.max(a.top,b.top,c.top)<Math.min(a.bottom,b.bottom,c.bottom) &&
-           (page!==1 || left.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled'))){
+           (page!==1 || left.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled') ||
+             /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(left.className)))){
             paired=next?right:left;
         }
     }
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
-        if(!(n.matches('button,[role=button],a:not([href])') || n===paired) || !visible(n))continue;
+        if(!(n.matches('button,[role=button],a:not([href])') || n===paired ||
+           (indexed && n.matches('.weui-desktop-pagination__nav,.weui-desktop-icon-btn'))) || !visible(n))continue;
         const path=chain(n);
-        if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target]') ||
+        if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target],[data-action],[aria-pressed],[aria-checked]') ||
                 /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(p.className))))continue;
         if(n.querySelector('button,a,input,select,textarea,[role=button]') ||
            path.slice(1,path.indexOf(pager)).some(p=>p.matches('button,a,[role=button]')))continue;
@@ -1217,7 +1232,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed})=>{
         if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
         hits.push(i);
     }
-    return hits.length===1?{index:hits[0],page,total,hasTarget}:null;
+    return hits.length===1?{index:hits[0],page,total,hasTarget}:{stop:hits.length?'pager_duplicate':'pager_buttons'};
 }"""
 
 
@@ -1253,7 +1268,11 @@ async def _work_pager(page,route,target,direction,probe):
     children=pager.locator("*")
     evidence=await children.evaluate_all(_PAGER_STEP,{"direction":direction,"target":target,
                                          "indexed":bool(probe.route_indexed and probe.route_receipts),
-                                         "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route]})
+                                         "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route],
+                                         "rowSelector":ENTRY_ROWS})
+    if evidence and evidence.get("stop"):
+        _bump(probe.pager_results,evidence["stop"])
+        return None
     if evidence:
         return frame,children.nth(evidence["index"]),evidence
     _bump(probe.pager_results,"no_confirmed_direction")

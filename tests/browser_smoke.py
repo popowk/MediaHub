@@ -1418,6 +1418,34 @@ async def creator_report_smoke():
                 await page.set_content(desktop(html))
                 probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
                 assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
+            stamp='数据中心 统计周期：2025.02.10-2025.02.16 （每天12点更新）'
+            await page.set_content('<section>'+stamp+overview+'</section><div>收入变现 近7日</div>')
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert probe.get("window")==["2025-02-10","2025-02-16"],probe
+            calendar,rolling=overview_panel(probe,"2025-02-10","2025-02-16","上周")
+            assert calendar["plays"]==2345 and not rolling
+            await page.set_content('<section>'+stamp+stamp+overview+'</section>')
+            probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert not probe.get("window"),probe
+            # Plain semantic sections and panels wrapped by the tab UI
+            # can still prove the exact six-card desktop comparison strip.
+            plain=overview.replace(' role="tabpanel" aria-labelledby="summary-tab"','').replace(
+                '<div id="summary">','<section id="summary">').replace('</div></div></div>','</div></section></div>')
+            assert '<section id="summary">' in plain
+            for sample in (plain,plain.replace(' aria-controls="summary"',''),
+                           overview+'<div hidden><div id="summary"></div><div id="summary-tab"></div></div>'):
+                await page.set_content(desktop(sample))
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                calendar,rolling=overview_panel(probe,"2026-12-14","2026-12-20","上周")
+                assert not calendar and probe["layout"]["strip"]==1 and rolling["plays"]==2345,probe
+            for sample in (plain.replace('aria-controls="summary"','aria-controls="elsewhere"'),
+                           plain.replace("较前7日","较昨日",1),plain.replace("近期作品","其他数据"),
+                           plain.replace(combo,'<section aria-label="直播筛选">'+combo+'</section>'),
+                           plain.replace("作品分享","作品评论"),plain.replace(combo,combo*2),
+                           plain.replace("作品点赞","作品点赞累计"),plain.replace("直播数据","收入变现")):
+                await page.set_content(desktop(sample))
+                probe=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+                assert overview_panel(probe,"2026-12-14","2026-12-20","上周")==({},{}),probe
             from mediahub.report_analytics import traffic_cards
             for title,header,value,expected in (("流量来源","播放量","2,409",2409),("流量来源","占比","24",None),
                     ("额外流量","金额","12",None),("流量来源","播放量","24%",None),("额外流量","播放量","0",0),

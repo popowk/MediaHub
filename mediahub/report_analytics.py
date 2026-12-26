@@ -297,6 +297,11 @@ def overview_panel(probe, first, last, preset):
         return {},{}
     if "plays" not in fields or not {"visits","net_followers","likes","comments","shares"}.intersection(fields):
         return {},{}
+    if (probe.get("window")==[first,last] and _date_matches([first+"至"+last],first,last)
+            and (date.fromisoformat(last)-date.fromisoformat(first)).days==6):
+        exact={k:v for k,v in fields.items() if type(v) is int}
+        if "plays" in exact:
+            return exact,{}
     return {},fields
 
 
