@@ -718,6 +718,37 @@ async def check_entry():
         assert await open_scoped_entry(page,"A",click,probe)!="opened"
         assert probe.entry_scans["video"]["artSeen"]==1 and probe.entry_scans["video"]["titleSeen"]==1
         assert len(clicked)==count
+        # Open components are visible to the locator as well as the
+        # uniqueness pass. A document-only scan used to find zero peers.
+        async def component(cards,extra=""):
+            await page.mouse.move(800,620)
+            await page.set_content(extra+"<section id='holder'></section>")
+            await page.evaluate("""cards=>{
+                for(const card of cards){
+                    const host=document.createElement('article-list');
+                    document.querySelector('#holder').appendChild(host);
+                    host.attachShadow({mode:'open'}).innerHTML=card;
+                }
+            }""",cards)
+        numeric=item.replace('class="metrics"','class="post-comment"').replace('5条评论','5')
+        await component([numeric])
+        probe=preview_probe()
+        result=await open_scoped_entry(page,"A",click,probe)
+        assert result=="opened" and clicked[-1]=="nested-count",(result,probe.entry_scans)
+        observed=probe.entry_scans["video"]
+        assert observed["shadow"]==observed["paired"]==1 and observed["hover"]=="done"
+        count=len(clicked)
+        for cards,light in (([numeric,numeric],""),([numeric],item),
+                            ([numeric.replace("完整标题","另一个标题"),numeric.replace(thumbnail,thumbnail+"2")],""),
+                            ([numeric.replace("post-comment","delete-comment")],""),
+                            ([numeric.replace("post-comment","caption comment")],""),
+                            ([numeric.replace('class="listItem"','class="listItem" data-key="B"')],"")):
+            await component(cards,light)
+            assert await open_scoped_entry(page,"A",click,preview_probe())!="opened"
+        await component([numeric])
+        await page.locator("article-list").evaluate("n=>n.dataset.objectId='B'")
+        assert await open_scoped_entry(page,"A",click,preview_probe())!="opened"
+        assert len(clicked)==count
         await page.goto(side_route)
         for markup,status in (
                 ('<main><button>动态管理</button></main>',"no_link"),

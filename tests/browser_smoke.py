@@ -1502,6 +1502,20 @@ async def creator_report_smoke():
             await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+metrics+"</section>")
             for counts,ok in ((["23","1","2"],True),(["24","1","2"],False),(["23","2","2"],False)):
                 assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,counters=counts))==ok
+            # A CP photo list can resolve the publication second for an otherwise
+            # unkeyed chooser. Only the isolated, non-navigating timestamp is safe.
+            split=card.replace('data-row-key="abc"','').replace("2025-01-03 17:12:08",
+                            "<span>2025-01-03</span><span>17:12:08</span>")
+            exact=dict(choice,when="2025-01-0317:12:08")
+            for html,ok in ((split,True),(split*2,False),(split.replace("12:08","12:09"),False),
+                            (split.replace("<span>17:",'<span tabindex="0">17:'),False),
+                            (split.replace("<span>17:","<a href='/'>17:").replace(":08</span>",":08</a>"),False)):
+                await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+html+"</section>")
+                assert await page.evaluate("a=>!!("+_PICK+")(a)",exact)==ok,html
+            await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+split+"</section>")
+            assert not await page.evaluate("a=>!!("+_PICK+")(a)",choice)
+            evidence=await page.evaluate(_PICK,dict(choice,mode="diagnose"))
+            assert evidence==dict(dates=1,atTime=1,fullTitle=1,metrics=0,safe=0),evidence
             await page.set_content(prompt+card)
             assert await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active"))
             assert not await page.evaluate("a=>!!("+_PICK+")(a)",dict(choice,mode="active",when="2025-01-0317:12:01"))

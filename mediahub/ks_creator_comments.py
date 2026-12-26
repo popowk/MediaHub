@@ -387,6 +387,63 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
     return list(rows.values()),"" if complete else "ks_comments_partial"
 
 
+def _picker_stamp(payload,params):
+    """Recognise a CP video chooser response. It is never a comment page.
+
+    A previously confirmed publication minute can be refined for this
+    selection only, using the exact CP work ID, full caption and minute.
+    """
+    if not isinstance(payload,dict):
+        return None
+    data=payload.get("data",payload)
+    if not isinstance(data,dict):
+        return None
+    statuses=[str(node[k]) in ok for node in (payload,data) for k,ok in
+              (("result",("1",)),("code",("0",)),("success",("True",))) if k in node]
+    names=("photoList","photoInfoList","photos","videoList","works","worksList","list","items","records")
+    lists=[data[k] for k in names if isinstance(data.get(k),list)]
+    if not statuses or not all(statuses) or len(lists)!=1 or not 0<len(lists[0])<=200:
+        return None
+    ids=set(params["ids"])
+    if (_ids(payload,response=True)|_ids(data,response=True))-ids:
+        return None
+    matches=[]
+    for row in lists[0]:
+        if not isinstance(row,dict) or any(k in row for k in (
+                "commentId","comment_id","comment","commentContent","content","text","comments")):
+            return None
+        nodes=[row]+[row[k] for k in _PHOTO_NODES if isinstance(row.get(k),dict)]
+        refs=_ids(row,response=True)
+        titles={re.sub(r"[\s\u200b-\u200d\ufeff]","",n[k]) for n in nodes
+                for k in ("caption","photoCaption","photo_caption","title") if isinstance(n.get(k),str) and n[k].strip()}
+        if not refs or not titles:
+            return None
+        if not refs & ids:
+            continue
+        if refs-ids or titles!={params["caption"]}:
+            return False
+        for keys in (("publishTime","publish_time","photoPublishTime","photo_publish_time","publishedAt","published_at"),
+                     ("createTime","photoCreateTime","photo_create_time","create_time","timestamp")):
+            values={_work_seconds(n[k]) for n in nodes for k in keys if k in n}
+            if values:
+                break
+        if not values:
+            return ""
+        if len(values)!=1 or None in values:
+            return False
+        stamp=values.pop()
+        if stamp>time.time():
+            return False
+        label=datetime.fromtimestamp(stamp,timezone(timedelta(hours=8))).strftime("%Y-%m-%d%H:%M:%S")
+        if not label.startswith(params["when"]):
+            return False
+        matches.append(label)
+    if len(matches)>1:
+        return False
+    # Do not interpret padded :00 as proof of seconds.
+    return matches[0] if matches and not matches[0].endswith(":00") else ""
+
+
 _MANAGE="https://cp.kuaishou.com/article/comment"
 _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
     const clean=s=>(s||'').replace(/[\s\u200b-\u200d\ufeff]/g,'');
@@ -401,13 +458,19 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
     if(!caption || !when || (mode==='active' ? (!open || list) : !list))return null;
     const matches=new Set();
     const refsFor="""+_ROW_REFS+r""";
-    const clock=/^\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d$/;
-    const nodes=document.querySelectorAll('time,span,div,p,small,li');
+    const clock=/^\d{4}-\d\d-\d\d\d\d:\d\d(?::\d\d)?$/;
+    const nodes=document.querySelectorAll('time,span,div,p,small,li,strong,label,td');
+    const diag={dates:0,atTime:0,fullTitle:0,metrics:0,safe:0};
     if(nodes.length>6000)return null;
     for(const stamp of nodes){
-        if(stamp.textContent.length>30 || !clock.test(stamp.textContent.trim()) ||
-           !visible(stamp) || !clean(stamp.innerText).startsWith(when))continue;
-        if([...stamp.children].some(c=>clock.test(c.textContent.trim())))continue;
+        if(stamp.textContent.length>48 || !clock.test(clean(stamp.textContent)) || !visible(stamp))continue;
+        const shown=clean(stamp.innerText);
+        if(!clock.test(shown) || [...stamp.children].some(c=>clean(c.textContent)===shown))continue;
+        if(stamp.parentElement && clock.test(clean(stamp.parentElement.textContent)) &&
+           clean(stamp.parentElement.textContent)!==shown)continue;
+        diag.dates++;
+        if(!shown.startsWith(when))continue;
+        diag.atTime++;
         // Only the isolated timestamp may select a video. Captions and
         // thumbnails are public navigation, never a selection control.
         for(let row=stamp.parentElement,d=0;row && row!==document.body && d<9;row=row.parentElement,d++){
@@ -416,6 +479,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
                /预约发布|待发布|未通过|作品列表共|已取消/.test(raw))break;
             const before=raw.split(clean(stamp.innerText))[0].replace(/^(?:\d{1,2}:)?\d\d:\d\d/,'');
             if(before!==caption)continue;
+            diag.fullTitle++;
             const refs=refsFor(row);
             if(refs.some(id=>!ids.includes(id)))return null;
             if(mode!=='active'){
@@ -426,15 +490,21 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
                     const seen=[], walk=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
                     for(let n;(n=walk.nextNode());){
                         if(!(stamp.compareDocumentPosition(n)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
-                        const value=clean(n.nodeValue).replace(/,/g,'');
+                        const value=clean(n.nodeValue).replace(/^(?:播放量?|点赞数?|评论数?)[：:]?/,'').replace(/,/g,'');
                         if(/^\d{1,15}$/.test(value) && visible(n.parentElement))seen.push(value);
                     }
                     if(seen.length<3)continue;
                     if(seen.length!==3 || counters[0]!==seen[0] ||
                        seen.slice(1).sort().join('/')!==counters.slice(1).sort().join('/'))return null;
                 }
-                if(stamp.closest(blocked+',button,[role=button],[data-action]') ||
-                   stamp.querySelector('*') || getComputedStyle(stamp).cursor!=='pointer')return null;
+                diag.metrics++;
+                // Some picker rows split the clock across plain spans.
+                // Never follow a link or a nested action inside the stamp.
+                const actions=blocked+',button,[role=button],[data-action]';
+                if(stamp.closest(actions) || stamp.querySelector(actions+',[onclick],[tabindex]') ||
+                   stamp.querySelector(':not(span,time,small,strong,b,em,br)') ||
+                   getComputedStyle(stamp).cursor!=='pointer')return null;
+                diag.safe++;
                 let sheet=row.parentElement;
                 while(sheet && sheet!==document.body && !/作品列表共\d+个作品/.test(clean(sheet.innerText)))
                     sheet=sheet.parentElement;
@@ -444,11 +514,12 @@ _PICK=r"""({caption,when,ids,mode,counters=[]})=>{
             break;
         }
     }
+    if(mode==='diagnose')return diag;
     return matches.size===1?[...matches][0]:null;
 }"""
 
 
-async def _select_video(page,params,stats,check):
+async def _select_video(page,params,stats,check,chooser=None):
     async def find(mode):
         if not _origin(page.url) or _origin(page.url).path.rstrip("/")!="/article/comment":
             return None
@@ -474,6 +545,23 @@ async def _select_video(page,params,stats,check):
         await page.wait_for_timeout(delay)
         if error:=await check():
             return error
+        while chooser:
+            response=chooser.pop(0)
+            try:
+                payload=await asyncio.wait_for(response.json(),timeout=0.5)
+            except Exception:
+                # Optional metadata. Keep the normal verified card path.
+                continue
+            more=_picker_stamp(payload,params)
+            if more is None:
+                continue
+            stats["videoList"]=1
+            if more is False:
+                stats["picker"]="conflict"
+                return "ks_comments_scope"
+            if more:
+                params=dict(params,when=more)
+                stats["exactTime"]=1
         node=await find("row")
         if node is None:
             continue
@@ -483,6 +571,13 @@ async def _select_video(page,params,stats,check):
         await node.click(timeout=1400)
         stats["picker"]="selected"
         break
+    else:
+        if _origin(page.url) and _origin(page.url).path.rstrip("/")=="/article/comment":
+            result=await page.evaluate(_PICK,dict(params,mode="diagnose"))
+            if isinstance(result,dict):
+                for field in ("dates","atTime","fullTitle","metrics","safe"):
+                    if type(result.get(field)) is int:
+                        stats[field]=result[field]
     return ""
 
 
@@ -491,6 +586,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     evidence=dict(ids=sorted(aliases),cover=cover,title=title)
     stats={}
     queue=asyncio.Queue(maxsize=12)
+    chooser=[]
     received=0
     blocked=""
     when=(datetime.fromtimestamp(published,timezone(timedelta(hours=8))).strftime(
@@ -506,6 +602,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             blocked="ks_comments_login"
         if not queue.full():
             queue.put_nowait(response)
+            if response.status==200 and stats.get("picker")=="open" and len(chooser)<3 and _origin(response.request.url):
+                chooser.append(response)
 
     async def check():
         if blocked:
@@ -571,7 +669,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     nav.status,"ks_comments_response")
             if caption and when:
                 params=dict(caption=caption,when=when,ids=sorted(aliases),counters=counters)
-                error=await _select_video(page,params,stats,check)
+                error=await _select_video(page,params,stats,check,chooser)
                 if error:
                     return [],error
         reason="ks_comments_response"
@@ -611,6 +709,9 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             try:
                 payload=await response.json()
             except Exception:
+                continue
+            if not target and stats.get("videoList") and _picker_stamp(payload,params) is not None:
+                reason="ks_comments_entry" if stats.get("picker")=="open" else reason
                 continue
             stats["scoped"]=stats.get("scoped",0)+int(bool(target))
             page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined,
