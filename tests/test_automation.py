@@ -12,6 +12,24 @@ def pr(n=1,head="fix/a",sha="a",**kw):
             "base":{"ref":"main","repo":{"full_name":a.REPO}},"labels":[],**kw}
 
 class AutomationTest(unittest.TestCase):
+    @patch.object(a.time,"sleep")
+    def test_concurrent_merge_exact_head_only(self,sleep):
+        import subprocess
+        failed=subprocess.CalledProcessError(1,["gh","api"])
+        merged=pr(merged=True,merge_commit_sha="merged")
+        with patch.object(a,"api",side_effect=[failed,pr(),merged]) as api:
+            self.assertIsNone(a.merge_current("repos/"+a.REPO,1,"a"))
+            self.assertEqual([x.args[0].endswith("/merge") for x in api.call_args_list],[True,False,False])
+        for invalid in (pr(sha="changed",merged=True,merge_commit_sha="merged"),pr(),
+                        pr(merged=False,merge_commit_sha="test-ref"),pr(merged=True)):
+            with patch.object(a,"api",side_effect=[failed,invalid,invalid,invalid]) as api:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    a.merge_current("repos/"+a.REPO,1,"a")
+                self.assertEqual(sum("PUT" in x.args for x in api.call_args_list),1)
+        with patch.object(a,"api",return_value={"merged":True,"sha":"ours"}) as api:
+            self.assertEqual(a.merge_current("repos/"+a.REPO,1,"a")["sha"],"ours")
+            api.assert_called_once()
+
     def test_trusted_and_held(self):
         self.assertTrue(a.eligible(pr()))
         self.assertTrue(a.eligible(pr(head="refactor/tested")))
