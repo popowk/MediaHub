@@ -1402,6 +1402,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
             if(!total || wrap.querySelectorAll('input').length!==1 || wrap.querySelector('button,a,[role=button]'))continue;
             pairs.add(n.value+'/'+total[1]);
             current.add(Number(n.value));
+            if(visible(wrap))indicators.push(wrap);
             basis='field';
         }
     }
@@ -1432,9 +1433,17 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
     // Native WeUI can render two icon buttons without direction text.
     // Only accept the pair on a confirmed, indexed work list. Require a
     // unique indicator between the two controls in both DOM and geometry.
-    const action='button,[role=button],a:not([href]),.weui-desktop-icon-btn,.weui-desktop-pagination__nav';
-    const controlNodes=nodes.filter(n=>n.matches(action) && visible(n) &&
-        !chain(n).slice(1).some(x=>x!==pager && x.matches(action)));
+    // A WeUI nav can be a shared container for both buttons. Count the
+    // actual buttons in this case, never the nav or an inner icon twice.
+    const button='button,[role=button],a:not([href])';
+    const shell='.weui-desktop-icon-btn,.weui-desktop-pagination__nav,.weui-desktop-pagination__btn';
+    const controlNodes=nodes.filter(n=>{
+        if(!visible(n) || !n.matches(button+','+shell))return false;
+        const parents=chain(n).slice(1);
+        if(parents.some(p=>p.matches('a,button,[role=button]')))return false;
+        if(n.matches(button))return true;
+        return !n.querySelector('button,[role=button],a,'+shell);
+    });
     const markers=indicators.filter(n=>!indicators.some(other=>other!==n && n.contains(other)));
     if(indexed && !markers.length && basis==='split' && controlNodes.length===2){
         const [left,right]=controlNodes;
@@ -1453,17 +1462,22 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
        pager.matches('mp-pagination,.weui-desktop-pagination') &&
        controlNodes.length===2 && markers.length===1){
         const [left,right]=controlNodes, center=markers[0];
-        const icon=n=>n.matches('.weui-desktop-icon-btn,.weui-desktop-pagination__nav') ||
-            !!n.querySelector('.weui-desktop-icon-btn,.weui-desktop-pagination__nav');
-        const clean=n=>!n.querySelector('a[href],input,select,textarea,button,[role=button],[title],[aria-label],[data-url],[data-action]') &&
-            !n.matches('[data-action],[data-url],[href],[formaction]') && !n.title && !n.getAttribute('aria-label') &&
+        const icon=n=>n.matches(shell) || !!n.querySelector(shell) ||
+            (n.matches(button) && n.closest('.weui-desktop-pagination__nav') && !!n.querySelector('i,svg'));
+        const unsafe='[data-action],[data-url],[href],[formaction],[data-route],[aria-pressed],[aria-checked],'+
+            '[role=switch],[role=checkbox],[title],[aria-label],[data-tooltip],[download],[target]';
+        const clean=n=>!n.querySelector('a,input,select,textarea,button,[role=button],'+unsafe) &&
+            !chain(n).slice(0,chain(n).indexOf(pager)).some(e=>e.matches(unsafe)) &&
+            ![n,...n.querySelectorAll('*')].some(e=>/send|delete|edit|remove|publish|toggle|like|reply|report|setting/i
+                .test([e.id,e.getAttribute('class')].join(' '))) &&
             !n.innerText.trim() && icon(n);
         const a=left.getBoundingClientRect(), b=center.getBoundingClientRect(), c=right.getBoundingClientRect();
         const ordered=center.nodeType && nodes.indexOf(left)<nodes.indexOf(center) && nodes.indexOf(center)<nodes.indexOf(right);
         if(clean(left) && clean(right) && (ordered || (!center.nodeType && basis==='split')) && b.width>0 &&
            a.right<=b.left+1 && c.left>=b.right-1 && Math.max(a.top,b.top,c.top)<Math.min(a.bottom,b.bottom,c.bottom) &&
-           (page!==1 || left.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled') ||
-             /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(left.className)))){
+           (page!==1 || chain(left).slice(0,chain(left).indexOf(pager)).some(p=>
+             p.matches(':disabled,[aria-disabled=true],[disabled],.disabled,.is-disabled') ||
+             /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(p.className))))){
             paired=next?right:left;
         }
     }
@@ -1480,16 +1494,31 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
         const controls=path.slice(0,path.indexOf(pager));
         const wrapper=controls.find(p=>p.matches(token));
         if(controls.some(p=>p.matches(opposite)))continue;
-        const labels=[n.innerText,n.getAttribute('aria-label'),n.title,wrapper?.title]
-            .filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
-        const known=v=>v===label || v===english;
+        if([...controls,...n.querySelectorAll('*')].some(k=>
+                /send|delete|edit|remove|publish|toggle|like|reply|report|setting|删除|发送|关闭|举报|回复|点赞/i
+                .test([k.id,k.getAttribute('class'),k.getAttribute('data-tooltip')].join(' '))))continue;
+        const labels=[n.innerText,n.getAttribute('aria-label'),n.title,wrapper?.title];
+        if(indexed && weui && (nativeArea || workRows.length)){
+            for(const k of [...controls.slice(1),...n.querySelectorAll('[title],[aria-label]')]){
+                if(n.contains(k) && !visible(k))continue;
+                labels.push(k.getAttribute('aria-label'),k.getAttribute('title'));
+            }
+        }
+        const captions=labels.filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
+        const known=v=>v===label || v===english || (indexed && weui && v===(next?'下页':'上页'));
         const glyphs=next?['›','»','>','→']:['‹','«','<','←'];
-        if(basis==='native' && !labels.some(known))continue;
-        if((n!==paired && !wrapper && !labels.some(known)) || labels.some(v=>!known(v) && !glyphs.includes(v)))continue;
+        if(basis==='native' && !captions.some(known))continue;
+        if((n!==paired && !wrapper && !captions.some(known)) || captions.some(v=>!known(v) && !glyphs.includes(v)))continue;
+        if(n.querySelector('[data-action],[data-url],[data-route],[formaction],[aria-pressed],[aria-checked],[role=switch]'))continue;
         if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
         hits.push(i);
     }
-    return hits.length===1?{index:hits[0],page,total,hasTarget,basis}:{stop:hits.length?'pager_duplicate':'pager_buttons'};
+    return hits.length===1?{index:hits[0],page,total,hasTarget,basis}:
+        {stop:hits.length?'pager_duplicate':'pager_buttons',
+         shape:[Number(weui),Number(!!nativePage),Number(!!workRows.length),Number(indexed),
+                Number(nodes.some(n=>n.matches('input'))),Number(nodes.some(n=>n.matches('[title],[aria-label]'))),
+                Number(controlNodes.length===2),Number(markers.length===1),Number(!!paired),
+                Number(controlNodes.length>2),Number(controlNodes.length===0),Number(basis==='native')]};
 }"""
 
 
@@ -1531,7 +1560,8 @@ async def _work_pager(page,route,target,direction,probe):
     if evidence and evidence.get("stop"):
         _bump(probe.pager_results,evidence["stop"])
         if evidence.get("shape"):
-            for key,value in zip(("weui","native","cards","indexedList","input","label"),evidence["shape"]):
+            for key,value in zip(("weui","native","cards","indexedList","input","label","twoControls",
+                                  "indicator","paired","extraControls","noControls","noRatio"),evidence["shape"]):
                 if value==1:
                     _bump(probe.pager_results,key)
         return None

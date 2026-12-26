@@ -1564,6 +1564,31 @@ async def creator_report_smoke():
                             (selected+rows+'<section>作品列表 共30个作品</section>',False)):
                 await page.set_content(html)
                 assert (await page.evaluate(_VISIBLE_COMMENTS,proof)==2)==ok,html
+            twin=dict(proof,measure=True,items=[dict(row,body="同一条内容") for row in proof["items"]])
+            both=rows.replace("第一条内容","同一条内容").replace("第二条内容","同一条内容")
+            # Equal text in two separate rows is common. A timestamp shared
+            # by both cannot settle identity without another discriminator.
+            for html,ok in ((both,True),(both.replace("作者乙","作者甲"),False),
+                            (both.replace("作者甲","其他人"),False),(both+both,False),
+                            (both.replace('href="/user"','href="/user" hidden'),False),
+                            (both.replace('<div><a','<div data-comment-id="wrong"><a'),False),
+                            (both.replace("</div><div>",""),False)):
+                await page.set_content(selected+html)
+                seen=await page.evaluate(_VISIBLE_COMMENTS,twin)
+                assert seen["repeated"]==1 and (seen["matched"]==2)==ok,(seen,html)
+            twins=dict(twin,items=[dict(row,name="同名",minute="2025-01-04 08:10") for row in twin["items"]])
+            identical=both.replace("作者甲","同名").replace("作者乙","同名")
+            pinned=identical.replace('<div><a','<div data-comment-id="r1"><a').replace('<div><span','<div data-comment-id="r2"><span')
+            for html,ok in ((identical,False),(pinned,True),(pinned.replace('="r2"','="r1"'),False)):
+                await page.set_content(selected+html)
+                assert ((await page.evaluate(_VISIBLE_COMMENTS,twins))["matched"]==2)==ok,html
+            glyph='<img class="emoji" alt="[赞]" width="16" height="16">'
+            rich=dict(proof,measure=True,items=[dict(proof["items"][0],body="好[赞]"),proof["items"][1]])
+            for icon,ok in ((glyph,True),(glyph.replace("emoji","avatar"),False),
+                            (glyph.replace("[赞]","[微笑]"),False),(glyph.replace("<img ","<img hidden "),False)):
+                await page.set_content(selected+rows.replace("第一条内容","好"+icon))
+                seen=await page.evaluate(_VISIBLE_COMMENTS,rich)
+                assert (seen["matched"]==2)==ok and "作者甲" not in str(seen),(seen,icon)
             control='<div data-photo-id="123"><button>查看评论</button></div>'
             sibling=('<table><tr><td><a href="https://cp.kuaishou.com/#/detail?photoIdStr=abc">详情</a></td>'
                      '<td><a href="#">查看评论</a></td></tr></table>')

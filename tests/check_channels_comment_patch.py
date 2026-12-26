@@ -177,6 +177,22 @@ async def reject_unsafe_work_pagers(page):
     arrows='<button disabled class="weui-desktop-icon-btn"></button>'+parts+'<button class="weui-desktop-icon-btn"></button>'
     step,states=await indexed_step(arrows)
     assert step and step[1]==1 and states.get("split")==1,states
+    # Shared navigation wrappers surround a pair, not a single target.
+    icon='<svg width="12" height="12"></svg>'
+    steps=('<span class="weui-desktop-pagination__nav"><button disabled>'+icon+
+           '</button>'+head+'<button id="go">'+icon+'</button></span>')
+    for body in (steps,steps.replace(head,field),steps.replace(head,parts),
+                 head+'<button><i style="display:block;width:16px;height:16px" title="下页"></i></button>'):
+        step,states=await indexed_step(body)
+        assert step and step[1:3]==(1,3),states
+    for body in (steps.replace(" disabled",""),steps.replace('id="go"','id="delete"'),
+                 steps.replace('id="go"','data-page="3"'),steps.replace('id="go"','data-action="send"'),
+                 steps.replace('id="go"','aria-label="上一页"'),steps.replace('id="go"','disabled'),
+                 steps.replace('id="go"','data-tooltip="关闭评论"'),steps.replace("<svg ","<svg data-action='send' "),
+                 steps.replace(head,head+head),steps+btn.replace("下一页","提交"),
+                 head+'<button title="删除"><span title="下一页">›</span></button>'):
+        step,states=await indexed_step(body)
+        assert step is None and not states.get("advanced"),(body,states)
     for body in (arrows.replace(" disabled",""),parts+parts+nav,
                  head+nav.replace('下一页','删除'),head+nav.replace('<span','<span data-action="send"'),
                  head+nav+nav,nav,head+nav.replace('下一页','上一页')):

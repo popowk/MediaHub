@@ -204,6 +204,10 @@ class CreatorComments(unittest.TestCase):
                 self.assertNotIn("正文",str(stats))
                 return records
             self.assertEqual([r["comment_id"] for r in await confirm()],["a","b"])
+            self.assertEqual(len(await confirm(seen={"matched":2,"issue":"","repeated":1,"emojiRows":0})),2)
+            self.assertEqual(await confirm(seen={"matched":1,"issue":"metadata","repeated":1}),[])
+            self.assertEqual(await confirm(seen={"matched":2,"issue":"reuse"}),[])
+            self.assertEqual(await confirm(seen={"matched":2,"issue":"正文"}),[])
             self.assertEqual(await confirm(seen=1),[])
             self.assertEqual(await confirm(seen=-1),[])
             self.assertEqual(await confirm(state="open"),[])
