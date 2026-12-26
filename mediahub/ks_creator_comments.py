@@ -477,6 +477,37 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
     const nodes=document.querySelectorAll('time,span,div,p,small,li,strong,label,td');
     const diag={dates:0,atTime:0,fullTitle:0,metrics:0,safe:0};
     if(nodes.length>6000)return null;
+    if(mode==='advance'){
+        // Only the chooser may scroll. Never advance a document or a
+        // global comment list to hunt for an unverified work.
+        const headers=[...document.querySelectorAll('div,span,header,h1,h2,h3,h4,p,strong,section')]
+            .filter(n=>n.textContent.length<72 && visible(n) &&
+                /^作品列表共[\d,]+个作品$/.test(clean(n.innerText)));
+        const heads=headers.filter(h=>!headers.some(n=>h!==n && h.contains(n)));
+        if(heads.length!==1)return 'heading';
+        const dates=[...nodes].filter(n=>n.textContent.length<=48 && visible(n) &&
+            clock.test(clean(n.innerText)) && ![...n.children].some(c=>clean(c.innerText)===clean(n.innerText)));
+        for(let sheet=heads[0].parentElement,d=0;sheet && d<9;sheet=sheet.parentElement,d++){
+            if(sheet===document.body || sheet===document.documentElement || sheet.contains(open) ||
+                sheet.closest('form,nav,aside,[contenteditable=true]'))break;
+            const stamps=dates.filter(n=>sheet.contains(n));
+            if(stamps.length<2)continue;
+            if(stamps.some(n=>clean(n.innerText).startsWith(when)))return 'present';
+            const candidates=[];
+            for(let n=stamps[0].parentElement;n && sheet.contains(n);n=n.parentElement){
+                if(n.clientHeight>0 && n.scrollHeight>n.clientHeight+1 && stamps.every(s=>n.contains(s)) &&
+                    /^(auto|scroll|overlay)$/.test(getComputedStyle(n).overflowY) &&
+                    !n.matches('a,button,form,[role=button],[contenteditable=true]'))candidates.push(n);
+            }
+            if(candidates.length>1)return 'ambiguous';
+            if(!candidates.length)continue;
+            const box=candidates[0], before=box.scrollTop;
+            if(box.scrollHeight-box.clientHeight<=before+1)return 'end';
+            box.scrollTo({top:box.scrollHeight,behavior:'instant'});
+            return box.scrollTop>before+1?'moved':'stalled';
+        }
+        return 'no_box';
+    }
     for(const stamp of nodes){
         if(stamp.textContent.length>48 || !clock.test(clean(stamp.textContent)) || !visible(stamp))continue;
         const shown=clean(stamp.innerText);
@@ -671,10 +702,11 @@ async def _select_video(page,params,stats,check,chooser=None):
         return ""
     stats["picker"]="open"
     await button.click(timeout=1400)
-    for delay in (350,700,1050):
+    for turn,delay in enumerate((350,600,700,750)):
         await page.wait_for_timeout(delay)
         if error:=await check():
             return error
+        fresh=False
         while chooser:
             response=chooser.pop(0)
             try:
@@ -682,10 +714,15 @@ async def _select_video(page,params,stats,check,chooser=None):
             except Exception:
                 # Optional metadata. Keep the normal verified card path.
                 continue
-            more=_picker_stamp(payload,params,stats)
+            info={}
+            more=_picker_stamp(payload,params,info)
             if more is None:
                 continue
             stats["videoList"]=1
+            stats["lists"]=stats.get("lists",0)+1
+            fresh=True
+            if not params.get("listBound") or more:
+                stats.update(info)
             if more is False:
                 stats["picker"]="conflict"
                 return "ks_comments_scope"
@@ -694,6 +731,14 @@ async def _select_video(page,params,stats,check,chooser=None):
                 params=dict(params,when=more,listBound=True)
         node=await find("row")
         if node is None:
+            if (turn<3 and stats.get("scrolls",0)<2 and (fresh or not stats.get("scrolls"))
+                    and stats.get("listId")==stats.get("listTitle")==0 and not params.get("listBound")
+                    and _origin(page.url) and _origin(page.url).path.rstrip("/")=="/article/comment"):
+                result=await page.evaluate(_PICK,dict(params,mode="advance"))
+                if result in ("moved","end","heading","no_box","stalled","ambiguous","present"):
+                    stats["scroll"]=result
+                    if result=="moved":
+                        stats["scrolls"]=stats.get("scrolls",0)+1
             continue
         # Pin the node and confirm it still belongs to the same row.
         if not await node.evaluate("(el,args)=>("+_PICK+")(args)===el",dict(params,mode="row")):
@@ -812,6 +857,9 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
         advanced=0
         gap=False
         for _ in range(12):
+            if not combined and queue.empty() and stats.get("picker")=="open" and stats.get("videoList"):
+                reason="ks_comments_entry"
+                break
             try:
                 response=await asyncio.wait_for(queue.get(),timeout=4 if not received else (1.2 if combined else 2.5))
             except asyncio.TimeoutError:

@@ -772,7 +772,28 @@ async def check_entry():
         assert result=="opened" and clicked[-1]=="nested-count",(result,probe.entry_scans)
         observed=probe.entry_scans["video"]
         assert observed["shadow"]==observed["paired"]==1 and observed["hover"]=="done"
+        assert observed["rowControls"]["pointers"]>=1
+        # A naked count has no meaning. Require explicit comment semantics
+        # on a visible sibling glyph or a tooltip belonging to that count.
+        plain=numeric.replace("post-comment","data-item")
+        glyph='<i class="weui-desktop-icon-comment" style="display:inline-block;width:10px;height:10px"></i>'
+        badge=plain.replace(">5</span>",f'>{glyph}<span>5</span></span>')
+        for card in (badge,badge.replace(glyph,'<svg width="10" height="10"><use href="#icon-comment"/></svg>'),
+                     plain.replace('class="data-item"','data-tooltip="评论数"')):
+            await component([card])
+            probe=preview_probe()
+            result=await open_scoped_entry(page,"A",click,probe)
+            assert result=="opened" and clicked[-1]=="nested-count",(result,probe.entry_scans)
         count=len(clicked)
+        for card in (plain,badge.replace("icon-comment","icon-like"),badge.replace("icon-comment","icon-comment-edit"),
+                     badge.replace("<i ",'<i data-action="delete" '),badge.replace("display:inline-block","display:none"),
+                     badge.replace("data-item","caption"),badge.replace("完整标题","另一个标题"),
+                     badge.replace('id="nested-count"','data-action="send"'),
+                     badge.replace('id="nested-count"','data-original-title="关闭评论"'),
+                     badge.replace('class="listItem"','class="listItem" data-key="B"')):
+            await component([card])
+            assert await open_scoped_entry(page,"A",click,preview_probe())!="opened"
+        assert len(clicked)==count
         for cards,light in (([numeric,numeric],""),([numeric],item),
                             ([numeric.replace("完整标题","另一个标题"),numeric.replace(thumbnail,thumbnail+"2")],""),
                             ([numeric.replace("post-comment","delete-comment")],""),

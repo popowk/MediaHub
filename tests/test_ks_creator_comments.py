@@ -112,7 +112,13 @@ class CreatorComments(unittest.TestCase):
             page.route=AsyncMock()
             page.unroute=AsyncMock()
             page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
+            scrolls=[]
             async def evaluate(script,*args):
+                if script==reader._PICK:
+                    self.assertEqual(args[0]["mode"],"advance")
+                    scrolls.append(1)
+                    await choose()
+                    return "moved"
                 return visible if script==reader._VISIBLE_COMMENTS else dict(work=0,menu=0,expand=0)
             page.evaluate=AsyncMock(side_effect=evaluate)
             def emit(photo,status):
@@ -133,6 +139,8 @@ class CreatorComments(unittest.TestCase):
                     url="https://cp.kuaishou.com/rest/creator/comment/photo/list"
                     request=SimpleNamespace(url=url,resource_type="xhr",method="GET")
                     row=dict(photoId=selected,caption="完整测试标题")
+                    if chooser=="deep" and len(scrolls)<2:
+                        row=dict(photoId="different"+str(len(scrolls)),caption="另外的作品")
                     if chooser=="exact":
                         row["publishTime"]=1704153641
                     data=dict(result=1,photoList=[row])
@@ -142,6 +150,10 @@ class CreatorComments(unittest.TestCase):
             async def find(script,args):
                 self.assertEqual(script,reader._PICK)
                 if args["mode"]=="row":
+                    if chooser=="deep" and len(scrolls)<2:
+                        h=Mock()
+                        h.as_element.return_value=None
+                        return h
                     self.assertEqual(bool(args.get("listBound")),bool(chooser))
                 seconds=":41" if chooser=="exact" and args["mode"]=="row" else ""
                 self.assertEqual(args["when"],"2024-01-0208:00"+seconds)
@@ -157,6 +169,7 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual((records,reason),([],"ks_comments_hold"))
             else:
                 button.click.assert_awaited_once()
+                self.assertEqual(len(scrolls),2 if chooser=="deep" else 0)
                 row.click.assert_awaited_once()
                 if visible==0:
                     self.assertEqual((records,reason),([],"ks_comments_scope"))
@@ -169,6 +182,7 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(chooser="minute"))
         asyncio.run(run(chooser="minute",visible=1))
         asyncio.run(run(chooser="minute",visible=0))
+        asyncio.run(run(chooser="deep",visible=1))
 
     def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
         key="3x0000000000001"

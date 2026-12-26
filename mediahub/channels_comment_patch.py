@@ -191,6 +191,12 @@ ENTRY_SELECTOR+=', '+', '.join(f'{tag}:text-is("{label}")' for tag in ('span','d
 ENTRY_SELECTOR+=', [class*="comment-action" i], [class*="commentAction"], [class*="comment-icon" i], [class*="commentIcon"]'
 _INDEXED_COUNTERS=r', span:text-matches("^[0-9]{1,8}条评论$"), div:text-matches("^[0-9]{1,8}条评论$")'
 _INDEXED_COUNTERS+=', span[class*="comment" i], div[class*="comment" i], [data-action="view-comments"]'
+# Some counters expose the metric only on an immediate child icon.
+# Select the wrapper, then require a single visible, named glyph, a
+# numeric label and the same per-work identity checks as text controls.
+_INDEXED_COUNTERS+=(', :is(div,span,button,[role=button]):has(> :is(i,span,svg)[class*="comment" i]),'
+                    ' :is(div,span,button,[role=button]):has(> svg > use),'
+                    ' [data-tooltip*="评论"],[data-original-title*="评论"],[data-title*="评论"]')
 ENTRY_MATCH=r"""(nodes, evidence) => {
     const {target,previews=[],aliases=[],indexed=false}=evidence;
     const accepted=new Set([target,...aliases]);
@@ -298,11 +304,11 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
             if(node.matches('li') && (label!=='评论管理'||node.querySelector(
                 'a,button,input,textarea,select,form,[contenteditable=true],[role=button],[role=link]')))continue;
             const labels=[label,node.getAttribute('aria-label'),node.getAttribute('title')].filter(Boolean).map(v=>v.trim());
-            const unsafe=/发送|回复|删除|关闭|开启|设置|举报|点赞|屏蔽|忽略|send|reply|delete|remove|publish|toggle|disable|close|report|like|setting|block/i;
+            const unsafe=/发送|回复|删除|编辑|关闭|开启|设置|举报|点赞|屏蔽|忽略|send|reply|delete|remove|edit|publish|toggle|disable|close|report|like|setting|block/i;
             let blocked=node.closest('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') || unsafe.test(label);
             for(let p=node;p && !blocked;p=p.parentElement){
                 blocked=unsafe.test([p.id,p.getAttribute('class'),p.getAttribute('data-action'),
-                    p.getAttribute('aria-label'),p.title].join(' '));
+                    p.getAttribute('aria-label'),p.title,p.dataset.tooltip,p.dataset.originalTitle,p.dataset.title].join(' '));
                 if(p.matches(rowSelector))break;
             }
             if(blocked)continue;
@@ -317,12 +323,36 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                 /(?:^|\s)(?:(?:post|feed|video|stat)[_-]+)?comment(?:s|[-_]?(?:number|total|metric))?(?:\s|$)/i.test(classes)) &&
                 !node.closest('[class*="title" i],[class*="desc" i],[class*="caption" i]') &&
                 !node.querySelector('[data-action],input,textarea,[aria-pressed],[aria-checked],[role=switch]');
-            const counter=(metric || /(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes)) &&
-                /^\d{1,8}$/.test(label);
+            const number=/^\d{1,8}$/.test(label);
+            let iconMetric=false;
+            if(evidence.indexedRoute && number && enclosing(node) && node.matches('span,div,button,[role=button]') &&
+               !node.closest('a,[class*="title" i],[class*="desc" i],[class*="caption" i]') &&
+               !node.parentElement?.closest('button,[role=button],[role=menuitem]') &&
+               !node.querySelector('[data-action],[onclick],[aria-pressed],[aria-checked],[role=switch],[role=checkbox]') &&
+               (!node.dataset.action || node.dataset.action==='view-comments')){
+                const glyphs=[...node.querySelectorAll(':scope > i,:scope > svg,:scope > span[class*="icon" i]')];
+                const glyph=glyphs[0],use=glyph?.querySelector(':scope > use');
+                const symbol=use?.getAttribute('href')||use?.getAttribute('xlink:href')||'';
+                const named=/(?:^|\s)(?:[\w-]+[-_])?icon[-_]?comments?(?:\s|$)/i;
+                const hint=[node.dataset.tooltip,node.dataset.originalTitle,node.dataset.title,...labels.slice(1)]
+                    .filter(Boolean).map(s=>s.trim());
+                const safeHint=s=>/^(?:查看)?评论(?:数|管理|详情)?$/.test(s);
+                iconMetric=glyphs.length<=1 && node.childElementCount<=2 && hint.every(safeHint) &&
+                    (!glyph || (glyph.getClientRects().length && getComputedStyle(glyph).visibility==='visible' &&
+                     !unsafe.test([glyph.id,glyph.getAttribute('class'),glyph.getAttribute('aria-label'),glyph.title,
+                         glyph.dataset.tooltip,glyph.dataset.title,symbol].join(' ')))) &&
+                    ((glyph && named.test(glyph.getAttribute('class')||'')) ||
+                     (/^#[\w-]+$/.test(symbol) && named.test(symbol.slice(1))) ||
+                     hint.length>0);
+            }
+            const counter=number && (iconMetric || metric ||
+                /(?:^|\s)[\w-]*comment(?:-?(?:action|icon))[\w-]*(?:\s|$)/i.test(classes));
             if(!knownLabel && !counter && !(knownClass && /^\d*$/.test(label)))continue;
+            if(counter && node.querySelector('[aria-pressed],[aria-checked],[role=switch],[role=checkbox]'))continue;
             if(counter || (!node.matches('button,a,[role=button],li,[role=menuitem],[aria-label],[title]') && !knownClass)){
-                if(!indexed || !enclosing(node) || getComputedStyle(node).cursor!=='pointer' ||
-                   node.closest('button,a,[role=button],[role=menuitem]') ||
+                const ownButton=iconMetric && node.matches('button,[role=button]');
+                if(!indexed || !enclosing(node) || (!ownButton && getComputedStyle(node).cursor!=='pointer') ||
+                   (!ownButton && node.closest('button,a,[role=button],[role=menuitem]')) ||
                    node.parentElement?.closest('li')?.innerText.trim()==='评论管理' ||
                    node.querySelector('a,button,input,textarea,select,form,[role=button],[contenteditable]'))continue;
             }
@@ -395,6 +425,7 @@ async def open_scoped_entry(page, target, click, probe=None):
               "aliases":probe.entry_aliases() if probe else []}
     selector=ENTRY_SELECTOR
     if evidence["indexed"] and probe.route_target and probe.post_route:
+        evidence["indexedRoute"]=True
         evidence["rowSelector"]+=_INDEXED_ROWS
         selector+=_INDEXED_COUNTERS
     matches=[]
@@ -472,6 +503,31 @@ _PREVIEW_COUNTS=r"""(nodes,previews)=>{
 }"""
 
 
+# Diagnostic totals only. Do not collect titles, identifiers or attribute values.
+_ROW_CONTROL_COUNTS=r"""row=>{
+    const counts={numbers:0,pointers:0,glyphs:0,hints:0,hiddenHints:0,more:0,innerRoots:0};
+    for(const n of [...row.querySelectorAll('*')].slice(0,240)){
+        if(n.shadowRoot)counts.innerRoots++;
+        const text=(n.innerText||'').trim();
+        const hint=/评论|comment/i.test([n.getAttribute('class'),n.getAttribute('title'),n.getAttribute('aria-label'),
+            n.getAttribute('data-tooltip'),n.getAttribute('data-title'),n.getAttribute('data-original-title'),
+            n.matches('use') && (n.getAttribute('href')||n.getAttribute('xlink:href'))].join(' '));
+        if(!n.getClientRects().length || getComputedStyle(n).visibility!=='visible'){
+            if(hint)counts.hiddenHints++;
+            continue;
+        }
+        if(hint)counts.hints++;
+        if(n.matches('i,svg,[class*="icon" i]'))counts.glyphs++;
+        if(/^更多(?:操作)?$/.test(text))counts.more++;
+        if(/^\d{1,8}$/.test(text)){
+            counts.numbers++;
+            if(n.matches('button,[role=button]') || getComputedStyle(n).cursor==='pointer')counts.pointers++;
+        }
+    }
+    return counts;
+}"""
+
+
 async def _reveal_post_controls(page,probe,evidence,stats):
     """Hover once inside the unique indexed row. Never click the row itself."""
     rows=[]
@@ -517,6 +573,11 @@ async def _reveal_post_controls(page,probe,evidence,stats):
             await handle.hover(timeout=1100)
             await asyncio.sleep(0.35)
             stats["hover"]="done"
+            if not probe.verified and not probe.hard_error and on_post_list(page.url,probe.post_route,allow_query=True):
+                try:
+                    stats["rowControls"]=await handle.evaluate(_ROW_CONTROL_COUNTS)
+                except Exception:
+                    pass  # Diagnostics must not suppress the second scan.
             return on_post_list(page.url,probe.post_route,allow_query=True) and not probe.overflow
         finally:
             if handle:
