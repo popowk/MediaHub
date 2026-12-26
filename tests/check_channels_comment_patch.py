@@ -168,6 +168,12 @@ async def reject_unsafe_work_pagers(page):
     for body in (head+nav,'1 / 8'+nav,head.replace("1 / 3","第 1 页 / 共 3 页")+nav,parts+nav):
         step,states=await indexed_step(body)
         assert step and step[1]==1 and states["advanced"]==1,states
+    field='<span><input aria-label="当前页" value="1"> / 3</span>'
+    for html in (field+nav,parts+nav+'<span>跳至</span><input><span>页</span>'):
+        step,states=await indexed_step(html)
+        assert step and step[1:3]==(1,3),states
+    step,states=await indexed_step(field.replace("当前页","跳转页")+nav)
+    assert step is None and states.get("input")==1,states
     arrows='<button disabled class="weui-desktop-icon-btn"></button>'+parts+'<button class="weui-desktop-icon-btn"></button>'
     step,states=await indexed_step(arrows)
     assert step and step[1]==1 and states.get("split")==1,states
@@ -197,7 +203,9 @@ async def reject_unsafe_work_pagers(page):
     assert step and step[1:3]==(1,3) and p.pager_results.get("indexed")==1,p.pager_results
     p.enter_route(route)
     assert p.route_page is None
-    for args in (("",),(active.replace(">1",">2"),),(active,None),(active,'{"currentPage":1,"pageSize":20}'),
+    step,p=await numbered("")
+    assert step and step[1:3]==(1,3) and p.pager_results.get("native")==1,p.pager_results
+    for args in (("",None),("<span>第3页</span>",),(active.replace(">1",">2"),),(active,None),(active,'{"currentPage":1,"pageSize":20}'),
                  (active,'{"currentPage":1,"pageSize":2}',2),(active+head.replace("3","5"),)):
         step,p=await numbered(*args)
         assert step is None and not p.pager_results.get("advanced"),args

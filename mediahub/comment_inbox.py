@@ -269,10 +269,22 @@ class CommentInbox:
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
                     WHEN s.state='interrupted' THEN -1
-                    -- After one unverified Channels entry, try recent first-page
-                    -- works once before repeatedly searching deep history. Both
-                    -- durable work and account deadlines above still apply.
-                    WHEN w.platform='shipinhao' AND f.level=1 AND f.reason='unverified_entry'
+                    -- Keep the first Channels retry. After a failed historical
+                    -- lookup allow one more recent Channels turn, or one CP
+                    -- chooser retry. A recent miss hands the turn back to
+                    -- history. No extra requests or changes to either deadline.
+                    WHEN f.reason='unverified_entry'
+                         AND ((w.platform='shipinhao' AND f.level=1) OR (
+                            ((w.platform='shipinhao' AND f.level=2 AND f.attempted_at<=?)
+                             OR (w.platform='kuaishou' AND f.level=1))
+                            AND EXISTS (
+                                SELECT 1 FROM mh.comment_read_retry prev JOIN accountwork old
+                                ON old.platform=prev.platform AND old.account_id=prev.account_id
+                                   AND old.item_id=prev.last_item
+                                WHERE prev.platform=w.platform AND prev.account_id=w.account_id
+                                   AND prev.scope='account' AND prev.identity=''
+                                   AND prev.reason='unverified_entry' AND prev.attempted_at>f.attempted_at
+                                   AND old.create_time>0 AND old.create_time<?)))
                          AND w.create_time BETWEEN ? AND ? AND NOT EXISTS(
                             SELECT 1 FROM accountwork newer WHERE newer.platform=w.platform
                             AND newer.account_id=w.account_id AND newer.create_time>w.create_time
@@ -285,7 +297,8 @@ class CommentInbox:
                     ELSE 3 END,
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
+                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,
+                 now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
     @staticmethod

@@ -1294,6 +1294,8 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
     });
     const pairs=new Set(), indicators=[];
     const current=new Set();
+    const weui=pager.matches('mp-pagination,.weui-desktop-pagination');
+    const skip=/^(?:\s*(?:跳转|跳至|前往|到第)\s*\d{0,5}\s*页?\s*(?:确定|跳转)?\s*)$/;
     for(const n of nodes){
         if(!visible(n) || chain(n).some(x=>x.matches('[hidden],[inert],[aria-hidden=true]')))continue;
         const t=(n.innerText || '').trim().replace(/[\u200b-\u200d\ufeff]/g,'').replace(/／/g,'/');
@@ -1319,11 +1321,27 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
     // page buttons. Never infer the page count from a truncated button strip.
     let basis='ratio';
     if(!pairs.size && indexed && pager.matches('mp-pagination,.weui-desktop-pagination')){
-        const raw=(pager.innerText||'').trim().replace(/[\u200b-\u200d\ufeff]/g,'');
+        const text=(pager.innerText||'').trim().replace(/[\u200b-\u200d\ufeff]/g,'');
+        const suffix=text.search(/跳转|跳至|前往|到第/);
+        const raw=suffix>0 && skip.test(text.slice(suffix))?text.slice(0,suffix).trim():text;
         const split=/^(?:上一页\s*)?(?:第\s*)?([1-9]\d{0,4})\s*页?\s*[/／]\s*(?:共\s*)?([1-9]\d{0,4})\s*页?(?:\s*下一页)?$/.exec(raw);
         if(split){
             pairs.add(split[1]+'/'+split[2]);
             basis='split';
+        }
+    }
+    if(!pairs.size && indexed && weui && (nativeArea || workRows.length)){
+        // Some page selectors render the current page in a text field.
+        // A jump-to input elsewhere in the pager is not the current page.
+        for(const n of nodes){
+            if(!visible(n) || !n.matches('input[aria-label="当前页"],input[aria-label="当前页码"],input[readonly]') ||
+                !/^[1-9]\d{0,4}$/.test(n.value) || !n.parentElement || n.type==='hidden')continue;
+            const wrap=n.parentElement;
+            const total=/^\s*[/／]\s*([1-9]\d{0,4})\s*页?\s*$/.exec(wrap.innerText);
+            if(!total || wrap.querySelectorAll('input').length!==1 || wrap.querySelector('button,a,[role=button]'))continue;
+            pairs.add(n.value+'/'+total[1]);
+            current.add(Number(n.value));
+            basis='field';
         }
     }
     if(indexed && nativePage && (nativeArea || workRows.length)){
@@ -1332,9 +1350,17 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
         if(!pairs.size && current.size===1 && current.has(observed)){
             pairs.add(observed+'/'+maximum);
             basis='indexed';
+        }else if(!pairs.size && !current.size && !nodes.some(n=>visible(n) &&
+                    /\d\s*[/／]|[/／]\s*\d|第\s*\d+\s*页/.test(n.innerText||''))){
+            // An official list can have a direction-only pager. A complete
+            // current response and a labelled next control are both required.
+            pairs.add(observed+'/'+maximum);
+            basis='native';
         }
     }
-    if(pairs.size!==1)return {stop:pairs.size?'pager_conflict':current.size?'pager_current':'pager_ratio'};
+    if(pairs.size!==1)return {stop:pairs.size?'pager_conflict':current.size?'pager_current':'pager_ratio',
+        shape:[Number(weui),Number(!!nativePage),Number(!!workRows.length),Number(indexed),
+               Number(nodes.some(n=>n.matches('input'))),Number(nodes.some(n=>n.matches('[title],[aria-label]')))]};
     const [page,total]=[...pairs][0].split('/').map(Number);
     if(page>total || [...current].some(n=>n!==page) || (direction==='next'?page>=total:page<=1))return {stop:'pager_boundary'};
     const next=direction==='next';
@@ -1397,6 +1423,7 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
             .filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
         const known=v=>v===label || v===english;
         const glyphs=next?['›','»','>','→']:['‹','«','<','←'];
+        if(basis==='native' && !labels.some(known))continue;
         if((n!==paired && !wrapper && !labels.some(known)) || labels.some(v=>!known(v) && !glyphs.includes(v)))continue;
         if(controls.some(p=>p.hasAttribute('data-page') && p.getAttribute('data-page')!==String(page+(next?1:-1))))continue;
         hits.push(i);
@@ -1438,9 +1465,14 @@ async def _work_pager(page,route,target,direction,probe):
     evidence=await children.evaluate_all(_PAGER_STEP,{"direction":direction,"target":target,
                                          "indexed":bool(probe.route_indexed and probe.route_receipts),
                                          "pagers":_WORK_PAGERS,"heading":_NATIVE_POST_LISTS[route],
-                                         "rowSelector":ENTRY_ROWS,"nativePage":probe.route_page})
+                                         "rowSelector":ENTRY_ROWS+(_INDEXED_ROWS if probe.route_indexed else ""),
+                                         "nativePage":probe.route_page})
     if evidence and evidence.get("stop"):
         _bump(probe.pager_results,evidence["stop"])
+        if evidence.get("shape"):
+            for key,value in zip(("weui","native","cards","indexedList","input","label"),evidence["shape"]):
+                if value==1:
+                    _bump(probe.pager_results,key)
         return None
     if evidence:
         return frame,children.nth(evidence["index"]),evidence
@@ -1498,7 +1530,7 @@ async def step_work_pager(page,route,probe,pending,origin=None):
         except Exception:
             return False
         _bump(probe.pager_results,"advanced")
-        if facts.get("basis") in ("split","indexed"):
+        if facts.get("basis") in ("split","indexed","field","native"):
             _bump(probe.pager_results,facts["basis"])
         probe.page_advances+=1
         return frame,facts["page"],facts["total"],facts["hasTarget"],before,started_indexed,receipts
