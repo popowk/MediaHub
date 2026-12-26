@@ -18,7 +18,7 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=12
+_READER=13
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -407,6 +407,30 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 const bar=tab && tab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
                 const pane=undated[0].e.closest(paneSel);
                 const unique=(id,node)=>!!id && node.id===id && document.querySelectorAll('#'+CSS.escape(id)).length===1;
+                stops.bar=Number(!!bar);
+                stops.panel=Number(!!pane);
+                stops.order=undated.map(c=>c.index).join('');
+                stops.common=Number(!!pane && undated.every(c=>pane.contains(c.e)));
+                // Retain the explicit date range only if the same data
+                // center identifies a single period before the active tab.
+                const overview=()=>{
+                    const out={...result,bound:6,candidates:1,grouped:true,period:marker,text:marker,
+                               selected:false,cards:undated.map(c=>[c.label,c.value])};
+                    for(let p=tab.parentElement;p && p!==root;p=p.parentElement){
+                        if(!undated.every(c=>p.contains(c.e)))continue;
+                        const text=tidy(p.innerText);
+                        if(text.length>6500 || /收入变现/.test(text))break;
+                        if(!text.includes('统计周期'))continue;
+                        const range=text.match(/数据中心统计周期:?(\d{4}\.\d\d\.\d\d)[-~至](\d{4}\.\d\d\.\d\d)\(每天12点更新\)/);
+                        if(range && text.indexOf(range[0])<text.indexOf('账号总览') &&
+                           text.split('统计周期').length===2 && text.split('账号总览').length===2)
+                            out.window=range.slice(1).map(s=>s.replace(/\./g,'-'));
+                        break;
+                    }
+                    return out;
+                };
+                stops.link=Number(!!tab && tab.hasAttribute('aria-controls'))+
+                    2*Number(!!pane && pane.hasAttribute('aria-labelledby'));
                 if(bar && pane && visible(pane) && !pane.closest(off) &&
                    [...bar.querySelectorAll(tabSel)].filter(t=>visible(t) && t.matches(selected)).length===1 &&
                    /近期作品|直播数据/.test(tidy(bar.innerText)) &&
@@ -441,8 +465,69 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                             caption=tidy(combo.parentElement.innerText);
                         if(caption!=='时间'+marker && caption!=='时间:'+marker)break;
                         stops.time=1;
-                        return {...result,bound:6,candidates:1,grouped:true,period:marker,text:marker,
-                                selected:false,cards:undated.map(c=>[c.label,c.value])};
+                        return overview();
+                    }
+                }
+                // Some desktop layouts use ordinary sections, or nest the
+                // selected panel inside another tab container. Prove the
+                // complete visible header and ordered comparison strip in
+                // one widget without depending on library-specific classes.
+                if(tab){
+                    const before=(a,b)=>!!(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+                    const first=undated[0].e;
+                    const between=leafDates.filter(([el])=>before(tab,el) && before(el,first));
+                    stops.between=between.length;
+                    let group=first;
+                    while(group && !undated.every(c=>group.contains(c.e)))group=group.parentElement;
+                    const core=group && group!==root && primary.filter(([e])=>group.contains(e)).length===6;
+                    const panels=new Set(undated.map(c=>c.e.closest('[role=tabpanel]')));
+                    stops.panels=panels.size;
+                    const target=tab.getAttribute('aria-controls');
+                    const named=first.closest('[role=tabpanel]');
+                    const owner=named?.getAttribute('aria-labelledby');
+                    if(core && panels.size===1 && between.length===1 &&
+                       !undated.some(c=>c.e.closest(off)) && !group.contains(tab)){
+                        const date=between[0][0];
+                        let widget=group;
+                        while(widget && (!widget.contains(tab) || !widget.contains(date)))widget=widget.parentElement;
+                        // Multiple independent tab widgets can reuse generated
+                        // IDs. Resolve both references in this component only.
+                        const resolve=id=>{
+                            if(!id || !widget)return null;
+                            const found=widget.querySelectorAll('#'+CSS.escape(id));
+                            return found.length===1?found[0]:null;
+                        };
+                        const controlled=resolve(target), label=resolve(owner);
+                        const badOwner=(target && (!controlled || !undated.every(c=>controlled.contains(c.e)))) ||
+                            (owner && (!label || !(label===tab || tab.contains(label) || label.contains(tab)))) ||
+                            (named && !owner && !target && named.getAttribute('aria-label')!=='账号总览') ||
+                            (named?.id && widget && [...widget.querySelectorAll(tabSel)].some(t=>t!==tab &&
+                                t.getAttribute('aria-controls')===named.id));
+                        stops.ownerConflict=Number(!!badOwner);
+                        const region=date.closest(regions);
+                        const foreign=region && !region.contains(first) && !region.contains(tab);
+                        stops.foreign=Number(!!foreign);
+                        if(widget && widget!==root && !foreign && !badOwner && !date.closest('figure,table,[role=img],'+off) &&
+                           !date.closest('[aria-expanded=true]') && widget.innerText.length<=6500){
+                            const text=tidy(widget.innerText);
+                            const header=text.match(/账号总览近期作品直播数据时间:?(?:近|最近|过去)7[天日]/g)||[];
+                            const strip=tidy(group.innerText);
+                            const compared=(strip.match(/较前7[天日]/g)||[]).length;
+                            stops.headers=header.length;
+                            stops.comparisons=compared;
+                            const order=undated.map(c=>c.label).join('|');
+                            const prefix=header.length===1 ? text.split(header[0])[1] : '';
+                            const unrelated=/直播筛选|收入变现|其他账号|最新作品|单个作品|单篇|视频详情|近30[天日]|本月|上月/;
+                            if(header.length===1 && header[0].endsWith(marker) && prefix.startsWith(undated[0].label) &&
+                               order==='播放量|主页访问量|作品点赞|作品分享|作品评论|净增粉丝' &&
+                               compared===6 && !reject.test(strip) && !unrelated.test(strip) &&
+                               !undated.some(c=>unrelated.test(c.e.closest(regions)?.getAttribute('aria-label')||'')) &&
+                               ![...widget.querySelectorAll('[role=tablist]')].some(b=>visible(b) && !b.contains(tab) &&
+                                   before(tab,b) && before(b,first))){
+                                stops.strip=1;
+                                return overview();
+                            }
+                        }
                     }
                 }
             }
@@ -859,6 +944,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     break
                 if rolling:
                     values["rolling"]={"fields":rolling,"checked":int(time.time())}
+                    if evidence.get("window"):
+                        values["rolling"]["window"]=evidence["window"]
                     if delay!=950 and (not preset or preset not in text):
                         break
                 if not switched and preset and delay<=1500 and preset in text and allowed():
@@ -1154,7 +1241,7 @@ def resume_recent(wb):
                             isinstance(fields,dict) and not all(k in fields for k in TRAFFIC)
                             for fields in payload["details"].values())))
             missing_summary=(account not in recent and 300<=now-checked<=7*86400 and
-                             payload.get("reader") in (4,5,6,7,8,9,10,11) and (payload.get("state") in ("period","verified") or
+                             payload.get("reader") in (4,5,6,7,8,9,10,11,12) and (payload.get("state") in ("period","verified") or
                              (payload.get("reader")==6 and payload.get("state")=="unavailable" and payload.get("details"))) and
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
@@ -1234,7 +1321,7 @@ def request_insights(wb,report,*,resume=None):
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
                         summary_only=(previous.get("summary_only") is True or (
-                            previous.get("reader") in (4,7,8,9,10,11) and previous.get("state")=="period"
+                            previous.get("reader") in (4,7,8,9,10,11,12) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
                             items=[]

@@ -346,7 +346,16 @@ def rolling_note(snapshot):
     if not values:
         return ""
     stamp=datetime.fromtimestamp(snapshot["checked"],ZONE).strftime("%Y-%m-%d %H:%M")
-    return f"账号首页近 7 天快照（北京时间 {stamp} 采集，仅供参考，不计入本期合计）  "+"，".join(values)+"。"
+    window=snapshot.get("window")
+    dates=""
+    if isinstance(window,list) and len(window)==2 and all(
+            isinstance(d,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",d) for d in window):
+        try:
+            if (datetime.fromisoformat(window[1])-datetime.fromisoformat(window[0])).days==6:
+                dates=f"{window[0]} 至 {window[1]}，"
+        except ValueError:
+            pass
+    return f"账号首页近 7 天快照（{dates}北京时间 {stamp} 采集，仅供参考，不计入本期合计）  "+"，".join(values)+"。"
 
 
 def generate(report,wb):

@@ -153,6 +153,24 @@ async def reject_unsafe_work_pagers(page):
         probe.route_receipts=1
         assert probe.route_indexed and not probe.indexed_target() and not probe.entry_aliases()
         assert await step_work_pager(page,route,probe,set()) is None,right
+    # An indexed WeUI card and a sibling pager can be inside plain
+    # containers. Explicit nav labels and the disabled first arrow matter.
+    async def indexed_step(content):
+        await page.set_content('<div><div class="weui-desktop-list__item">作品</div>'+wrap(content)+'</div>')
+        probe=CommentCapture("A")
+        probe.enter_route(route)
+        probe.record_entry("unscoped")
+        probe.index_posts(201,{"errCode":0,"data":{"list":[{"exportId":"other"}]}})
+        probe.route_receipts=1
+        return await step_work_pager(page,route,probe,set()),probe.pager_results
+    nav='<span class="weui-desktop-pagination__nav" title="下一页" style="display:inline-block;width:25px;height:25px"></span>'
+    for body in (head+nav,'1 / 8'+nav,head.replace("1 / 3","第 1 页 / 共 3 页")+nav):
+        step,states=await indexed_step(body)
+        assert step and step[1]==1 and states["advanced"]==1,states
+    for body in (head+nav.replace('下一页','删除'),head+nav.replace('<span','<span data-action="send"'),
+                 head+nav+nav,nav,head+nav.replace('下一页','上一页')):
+        step,states=await indexed_step(body)
+        assert step is None and not states.get("advanced"),states
     await page.set_content('<main class="post-list">'+wrap(head+btn)+'</main>')
     class ListRequest:
         url="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
