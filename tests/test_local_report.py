@@ -134,6 +134,14 @@ class LocalReportTests(unittest.TestCase):
                                                  "bounce_pct":30,"dou_plus":10})
         more.click.assert_awaited_once()
         tab.click.assert_awaited_once()
+        tab.click.side_effect=TimeoutError()
+        for overlay,expected in (("安全验证","verification"),("请先登录","login"),("访问频繁","limited"),
+                                 ("抖音号：other","identity"),("播放量 70","interrupted")):
+            shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","播放量 70",overlay])
+            stopped=read()
+            self.assertEqual(stopped["state"],expected)
+            self.assertEqual(stopped.get("signal"),"detail_timeout" if expected=="interrupted" else None)
+        tab.click.side_effect=None
         shell.inner_text=AsyncMock(return_value="创作者中心")
         self.assertEqual(read(),{"state":"account_missing"})
         shell.inner_text=AsyncMock(return_value="请先登录")

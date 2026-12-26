@@ -125,17 +125,20 @@ def _labeled_value(key, label, raw):
     return _value(key,raw)
 
 
-def _extract(lines, keys):
+def _extract(lines, keys, cards=(), conflicts=None):
     labels = {label.casefold(): key for key in keys for label in _LABELS[key]}
     pattern = re.compile(r"(" + "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
                          + r")(?:(?:\s*:\s*|\s+|(?=[+\-−\d]))(.*))?", re.IGNORECASE)
-    seen = {}
+    seen = _card_fields(cards,keys)
+    paired=set(seen)
     for i, line in enumerate(lines):
         if "dou_plus" in keys:
             # The extra-traffic card may split the source, value and unit
             # into several visible lines. A spend or a percentage is not a play count.
             paid=re.fullmatch(r"(?:额外流量\s*[:：]?\s*)?DOU\s*\+\s*投放\s*:?\s*(.*)",line,re.I)
             if paid:
+                if not paid[1] and "dou_plus" in paired:
+                    continue
                 raw=paid[1] or (lines[i+1] if i+1<len(lines) else "")
                 following=i+(1 if paid[1] else 2)
                 if following<len(lines) and re.fullmatch(_COUNT,raw,re.ASCII) and lines[following] in ("次播放","次播放量"):
@@ -150,6 +153,10 @@ def _extract(lines, keys):
         raw = match[2]
         value_index = i
         if not raw:
+            # For a structured card use its own number. In a reversed layout
+            # the next line is often the value of a different card.
+            if key in paired:
+                continue
             value_index += 1
             raw = lines[value_index] if value_index < len(lines) else ""
         # The creator app can put the numeric value and its unit in
@@ -159,6 +166,8 @@ def _extract(lines, keys):
                 value_index+=1
                 raw+=lines[value_index]
         parsed = _labeled_value(key, match[1], raw)
+        if key in paired and parsed is None and raw.strip().endswith("万"):
+            continue
         seen.setdefault(key, set()).add(parsed)
         if key == "plays" and "plays_change" in keys and parsed is not None and value_index + 1 < len(lines):
             following = lines[value_index + 1]
@@ -167,12 +176,16 @@ def _extract(lines, keys):
                 seen.setdefault("plays_change", set()).add(_value("plays_change", comparison[1]))
             elif following == "较前7日" and value_index + 2 < len(lines):
                 seen.setdefault("plays_change", set()).add(_value("plays_change", lines[value_index + 2]))
+    if conflicts is not None:
+        conflicts.update(k for k,v in seen.items() if k in TRAFFIC and len(v-{None})>1)
     return {key: next(iter(values)) for key, values in seen.items() if len(values) == 1 and None not in values}
 
 
 def home(text, start_date, end_date):
     """Read an account overview only when its explicit displayed period matches both ISO dates."""
     lines = _lines(text)
+    if any(re.search(r"(?:近|最近|过去)\s*\d+\s*[天日]",s) for s in lines):
+        return {}
     return _extract(lines, _HOME) if _date_matches(lines, start_date, end_date) else {}
 
 
@@ -212,6 +225,8 @@ def panel_labels(is_home):
 
 def _card_fields(cards, keys):
     """Read one value per small visible element, including value-before-label cards."""
+    if not cards:
+        return {}
     labels={label.replace(" ","").casefold():key for key in keys for label in _LABELS[key]}
     seen={}
     for label,card in cards:
@@ -250,17 +265,6 @@ def _card_fields(cards, keys):
     return seen
 
 
-def _merge_cards(data, cards, keys):
-    for key,values in _card_fields(cards,keys).items():
-        if key in data:
-            values.add(data[key])
-        if len(values)==1:
-            data[key]=next(iter(values))
-        else:
-            data.pop(key,None)
-    return data
-
-
 def overview_panel(probe, first, last, preset):
     """Keep a rolling account snapshot separate from exact calendar metrics."""
     text=probe.get("text","")
@@ -269,7 +273,9 @@ def overview_panel(probe, first, last, preset):
     if not lines:
         return {},{}
     if _date_matches(lines,first,last):
-        fields=_merge_cards(_extract(lines,_HOME),cards,_HOME)
+        if any(re.search(r"(?:近|最近|过去)\s*\d+\s*[天日]",s) for s in lines):
+            return {},{}
+        fields=_extract(lines,_HOME,cards)
         return {k:v for k,v in fields.items() if type(v) is int},{}
     marker=probe.get("period","")
     if not marker:
@@ -277,7 +283,7 @@ def overview_panel(probe, first, last, preset):
     remaining=[line for line in lines if line.replace(" ","")!=marker]
     if _competing_period(remaining):
         return {},{}
-    fields=_merge_cards(_extract(remaining,_HOME),cards,_HOME)
+    fields=_extract(remaining,_HOME,cards)
     if marker==preset and probe.get("selected") is True:
         return {k:v for k,v in fields.items() if type(v) is int},{}
     if not re.fullmatch(r"(?:近|过去|最近)7[天日]",marker):
@@ -287,6 +293,6 @@ def overview_panel(probe, first, last, preset):
     return {},fields
 
 
-def traffic_cards(text, cards):
-    return _merge_cards(detail(text),cards,set(TRAFFIC))
+def traffic_cards(text, cards, conflicts=None):
+    return _extract(_lines(text),_DETAIL,cards,conflicts)
 

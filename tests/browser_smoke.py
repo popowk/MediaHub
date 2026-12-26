@@ -1202,6 +1202,7 @@ async def creator_report_smoke():
     <div><div>播放量</div><div>1,980</div><div>较前7日 +399</div></div>
     <div><div>主页访问量</div><div>126</div></div>
     <div><div>作品评论</div><div>0</div></div><div><div>净增粉丝</div><div>-2</div></div></section>
+    <section><div>其他趋势图</div><div>2026-12-14 至 2026-12-20</div></section>
     <section hidden><button>上周</button><div>播放量 777</div></section>"""
     detail="""<meta charset=utf-8><div id="garfish_app_for_creator_mono_pc_test">
     <div hidden><button>流量分析</button><button>展开更多</button></div>
@@ -1248,6 +1249,11 @@ async def creator_report_smoke():
                 plays=1980,plays_change=399,visits=126,comments=0,net_followers=-2),result
             assert result.get("details",{}).get(item)==dict(plays=3521,average_seconds=10,completion_pct=4.26,
                     bounce_pct=31.55,dou_plus=2409),result
+            from mediahub.report_insights import _CARD_PROBE,panel_labels
+            await page.set_content("""<div><section>趋势图<button>近7天</button></section>
+                <section>作品累计<div>播放量</div>900<div>主页访问量</div>12</section></div>""")
+            evidence=await page.evaluate(_CARD_PROBE,dict(home=True,labels=panel_labels(True)))
+            assert not evidence.get("period") and not evidence.get("cards"),evidence
         finally:
             await browser.close()
 

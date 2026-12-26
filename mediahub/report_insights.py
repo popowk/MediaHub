@@ -52,9 +52,12 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     for(let n=0,e; n<4500 && (e=walker.nextNode());n++){
         if(e.childElementCount>8 || e.textContent.length>64)continue;
         const s=tidy(e.textContent);
-        if(!(names.has(s) || (home && (period.test(s)||range.test(s)))) || !visible(e))continue;
+        // A metric and its value may share one text node on compact pages.
+        const name=names.has(s)?s:(home && e.childElementCount===0 ?
+            s.replace(/:?[+\-−]?[\d,.]+(?:万|次|人)?$/,''):'');
+        if(!(names.has(name) || (home && (period.test(s)||range.test(s)))) || !visible(e))continue;
         if(tidy(e.innerText||'')!==s)continue;
-        if(names.has(s))hits.push([e,s]);
+        if(names.has(name))hits.push([e,name]);
         else dates.push([e,s]);
         if(dates.length>40 || hits.length>128)return {};
     }
@@ -63,18 +66,32 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         // Bind the switch to its own account summary. Do not borrow the
         // "近7天" selector of a chart, a trending video or a hidden tab.
         const candidates=new Map();
+        result.scoped=dates.length>0;
         for(const [el,mark] of dates){
             const control=el.closest('[role=tab],[aria-selected],[aria-checked],[data-state],button')||el;
             if(control.closest('[aria-selected=false],[aria-checked=false],[data-state=inactive]'))continue;
             const selected=control.matches('[aria-selected=true],[aria-checked=true],[data-state=active]');
-            for(let p=el.parentElement,depth=0; p && depth<9; p=p.parentElement,depth++){
-                const names=hits.filter(([e])=>p.contains(e)).map(h=>h[1]);
+            const list=control.closest('[role=tablist]');
+            if(mark==='上周' || mark==='昨日'){
+                const id=control.getAttribute('aria-controls');
+                if(!selected || !list || list.querySelectorAll('[role=tab][aria-selected=true]').length!==1 ||
+                    !id || !/^[A-Za-z0-9_:-]{1,100}$/.test(id))continue;
+                const panes=root.querySelectorAll('[id="'+id+'"]');
+                if(panes.length!==1 || !panes[0].matches('[role=tabpanel]') || !visible(panes[0]))continue;
+                if(panes[0].innerText.length<=6500)candidates.set(panes[0],{period:mark,selected:true});
+                continue;
+            }
+            const boundary=el.closest('section,article,[role=tabpanel],[role=region]')||root;
+            for(let p=el.parentElement,depth=0; p && boundary.contains(p) && depth<7; p=p.parentElement,depth++){
+                const names=hits.filter(([e])=>p.contains(e) &&
+                    (e.closest('section,article,[role=tabpanel],[role=region]')||root)===boundary).map(h=>h[1]);
                 if(!names.some(k=>/^(作品|视频)?播放(量|次数)$/.test(k)) ||
                    !names.some(k=>/^(主页访问|净增粉丝|作品点赞|作品分享|作品评论)/.test(k)))continue;
                 if(p===document.body || p.innerText.length>6500)break;
-                if(!selected && dates.some(([e,m])=>m!==mark && p.contains(e)))break;
+                if(dates.some(([e,m])=>m!==mark && p.contains(e) &&
+                        !(selected && list && list.contains(e))))break;
                 const existing=candidates.get(p);
-                if(existing && existing.period!==mark)return {};
+                if(existing && existing.period!==mark)return result;
                 candidates.set(p,{period:mark,selected:selected||!!existing?.selected});
                 break;
             }
@@ -84,14 +101,15 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         box=el;
         const text=box.innerText.split('\n').filter(line=>{
             const v=tidy(line);
-            return !choice.selected || !period.test(v) || v===choice.period;
+            return !choice.selected || !period.test(v) || v===choice.period ||
+                   !dates.some(([e,m])=>m===v && box.contains(e) && e.closest('[role=tablist]'));
         }).join('\n');
         result={...result,...choice,text};
     }
     const seen=new Set();
     for(const [el,label] of hits){
         if(!box.contains(el))continue;
-        for(let p=el.parentElement,n=0;p && box.contains(p) && n<5;p=p.parentElement,n++){
+        for(let p=el,n=0;p && box.contains(p) && n<6;p=p.parentElement,n++){
             const txt=tidy(p.innerText||'');
             if(txt.length>120)break;
             if(!txt || txt===label || !/\d/.test(txt.replace(label,'')))continue;
@@ -111,7 +129,10 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
 def _accumulate(data,sample,conflicts):
     """Missing fields on a later render do not erase earlier evidence."""
     for key in TRAFFIC:
-        if key not in sample or key in conflicts:
+        if key in conflicts:
+            data.pop(key,None)
+            continue
+        if key not in sample:
             continue
         if key in data and data[key]!=sample[key]:
             conflicts.add(key)
@@ -376,6 +397,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
             if state:
                 return "",state
             preset=_preset(first,last,datetime.now(ZONE).date()) if path==HOME else ""
+            switched=False
             for delay in (950,1000,1500,2000):
                 await page.wait_for_timeout(delay)
                 text,state=await panel(path)
@@ -385,7 +407,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     return "",state
                 evidence=await probe(path)
                 if path!=HOME:
-                    sample=traffic_cards(text,evidence.get("cards",[]))
+                    sample=traffic_cards(text,evidence.get("cards",[]),conflicts)
                     observed.update(evidence.get("labels",[]))
                     data.update((k,v) for k,v in sample.items() if k not in TRAFFIC)
                     _accumulate(data,sample,conflicts)
@@ -393,16 +415,18 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         break
                     continue
                 calendar,rolling=overview_panel(evidence,first,last,preset)
-                values["home"]=calendar or home(text,first,last)
+                values["home"]=calendar
+                if not evidence.get("scoped") and not rolling:
+                    values["home"]=home(text,first,last)
                 if values["home"]:
                     break
                 if rolling:
                     values["rolling"]={"fields":rolling,"checked":int(time.time())}
                     if delay!=950 and (not preset or preset not in text):
                         break
-                if preset and delay<=1500 and preset in text and allowed():
+                if not switched and preset and delay<=1500 and preset in text and allowed():
                     tab=page.get_by_role("tab",name=preset,exact=True)
-                    preset=""
+                    switched=True
                     if (await tab.count()==1 and await tab.is_visible() and
                             await tab.evaluate("""e=>e.getAttribute('aria-selected')==='false' &&
                                 !e.closest('a,form,[disabled],[aria-disabled=true]') &&
@@ -411,6 +435,26 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         await tab.click(timeout=1800)
                         text=""
             return text,state or ("" if text else "no_panel")
+
+        async def check_interruption(path,previous_url,stage,exc):
+            """Recheck visible platform signals before scheduling any retry."""
+            reason=await check_profile()
+            if reason or not allowed():
+                return reason or "manual",False
+            target=path
+            if (stage=="overview" and page.url==previous_url
+                    and previous_url.startswith(ORIGIN+"/creator-micro/")):
+                target=urlsplit(previous_url).path
+            try:
+                shell=await page.locator("body").inner_text(timeout=1200)
+            except Exception:
+                return _page_state(page.url,target,"") or "interrupted",False
+            reason=_page_state(page.url,target,shell) or await check_profile()
+            if reason:
+                return reason,False
+            if "抖音号" in shell and not matches(shell,number):
+                return "identity",False
+            return "interrupted",bool(shell.strip() and type(exc).__name__=="TimeoutError")
 
         async def extra_traffic(path,data,conflicts,observed):
             """Read the same work across overview, traffic and expansion renders."""
@@ -443,7 +487,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if re.search("加载失败|页面出错|请求失败",traffic):
                     return "","load_error"
                 observed.update(evidence.get("labels",[]))
-                sample=traffic_cards(traffic,evidence.get("cards",[]))
+                sample=traffic_cards(traffic,evidence.get("cards",[]),conflicts)
                 _accumulate(data,sample,conflicts)
                 if any(k in data for k in TRAFFIC):
                     phase="parsed"
@@ -535,12 +579,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
-                    state=await check_profile() or _page_state(page.url,path,"") or "interrupted"
-                    if (state=="redirect" and stage=="overview" and type(exc).__name__=="TimeoutError"
-                            and page.url==previous_url and previous_url.startswith(ORIGIN+"/creator-micro/")):
-                        state="interrupted"  # navigation may not have committed yet
+                    state,retry=await check_interruption(path,previous_url,stage,exc)
                     result,error=finish(state)
-                    if result.get("state")=="interrupted" and type(exc).__name__=="TimeoutError":
+                    if result.get("state")=="interrupted" and retry:
                         result.update(signal="detail_timeout",completed=slot)
                     return result,error
             return finish(await check_profile())

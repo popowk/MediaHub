@@ -88,6 +88,9 @@ DOU+带来的播放次数：17
                            ("DOU+投放","DOU+投放13元"),("DOU+投放","DOU+投放13"),("DOU+投放","DOU+投放13%")):
             self.assertEqual(traffic_cards("",[(label,card)]),{})
         self.assertEqual(traffic_cards("完播率 4%",[["完播率","7%完播率"]]),{})
+        conflicts=set()
+        self.assertEqual(traffic_cards("完播率 4%\n完播率 7%",[["完播率","4%完播率"]],conflicts),{})
+        self.assertEqual(conflicts,{"completion_pct"})
 
     def test_calendar_and_rolling_home_are_never_combined(self):
         from mediahub.report_analytics import overview_panel,selected_home
@@ -100,6 +103,8 @@ DOU+带来的播放次数：17
         for bad in ("上周","2026-12-10 至 2026-12-16","近30天","12.10-12.16"):
             self.assertEqual(parse(dict(probe,text=probe["text"]+"\n"+bad)),({},{}))
         selected=dict(text="上周\n播放量 100\n较前7日 +12.5%\n主页访问量 126",period="上周")
+        self.assertEqual(home("近7天\n播放量 900\n主页访问量 12\n趋势\n2026-12-14 至 2026-12-20",
+                              "2026-12-14","2026-12-20"),{})
         self.assertEqual(parse(selected),({},{}))
         self.assertEqual(parse(dict(selected,selected=True)),({"plays":100,"visits":126},{}))
 
