@@ -35,7 +35,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     let root=home ? document.body : (apps[0] || document.body);
     const sourceName=/^(?:流量来源|额外流量|来源分布|流量来源分布|播放来源)$/;
     const otherScope=/同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|昨日|今日|近\s*\d+\s*[天日]|过去\s*\d+\s*[天日]/;
-    let panel,paneId,paneLabel,activePane=false,tabActive=false,adjacentSource=false;
+    let panel,paneId,paneLabel,activeTab,activePane=false,tabActive=false,adjacentSource=false;
     if(traffic){
         const tabs=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
             .filter(e=>visible(e) && tidy(e.innerText)==='流量分析');
@@ -48,6 +48,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             if(tablist && [...tablist.querySelectorAll('[role=tab][aria-selected=true]')].filter(visible).length>1)
                 return {inactive:true};
             tabActive=t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active');
+            if(tabActive && !id)activeTab=t;
             // Some views declare only the reverse tab-panel relationship.
             // Require a unique visible panel, the exact active tab and a
             // stable id so expansion remains scoped to the same view.
@@ -157,6 +158,50 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     }
     let box=root, result={...(panel===undefined?{}:{panel}), cards:[], labels:[...new Set(hits.map(h=>h[1]))]};
     if(traffic)result.tabActive=tabActive;
+    // A work can render the traffic cards directly, without a tabpanel.
+    // Only read compact groups after the active tab, never the document or
+    // the entire app. A second active view or a comparison disqualifies it.
+    const flat=[];
+    if(!activePane && activeTab && apps.length===1 && root===apps[0] &&
+       ![...root.querySelectorAll('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane')].some(visible)){
+        const marked=[...root.querySelectorAll('[role=tab][aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')].filter(visible);
+        const active=marked.filter(a=>!marked.some(b=>a!==b && a.contains(b)));
+        const after=e=>!!(activeTab.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+            !activeTab.contains(e) && !e.closest('a,form,dialog,[role=tab],[role=tablist],[aria-labelledby],nav,aside,[contenteditable=true]');
+        const quality=s=>/^(?:平均(?:播放|观看)时长(?:\((?:s|秒)\))?|(?:作品|视频)?完播率(?:\(%\))?|2(?:秒|s)跳出率(?:\(%\))?)$/.test(s);
+        const metrics=hits.filter(([e,k])=>quality(k) && after(e));
+        if(active.length===1 && active[0]===activeTab && new Set(metrics.map(([,k])=>k)).size>=2){
+            const groups=new Set(),sources=new Set();
+            for(const [el] of metrics){
+                for(let p=el,d=0;p && p!==root && d<9;p=p.parentElement,d++){
+                    if(!after(p) || p.innerText.length>2500 || otherScope.test(p.innerText) ||
+                       p.querySelector('[role=tab],form,[role=dialog]'))break;
+                    if(new Set(metrics.filter(([n])=>p.contains(n)).map(([,k])=>k)).size>=2){
+                        groups.add(p);break;
+                    }
+                }
+            }
+            if(groups.size===1){
+                const group=[...groups][0];
+                flat.push(group);
+                for(const e of [...root.querySelectorAll('h2,h3,h4,[role=heading],span,div,p')].slice(0,2400)){
+                    if(e.textContent.length>20 || !sourceName.test(tidy(e.textContent)) || !visible(e) ||
+                       !after(e) || group.contains(e))continue;
+                    for(let p=e.parentElement,d=0;p && p!==root && d<5;p=p.parentElement,d++){
+                        if(!after(p) || p.contains(group) || p.innerText.length>2500 ||
+                           p.querySelector('[role=tab],form,[role=dialog]') || otherScope.test(p.innerText))break;
+                        if(/DOU\s*[+＋]/i.test(p.innerText)){sources.add(p);break;}
+                    }
+                }
+                if(sources.size===1)flat.push(...sources);
+                result.flatTraffic=true;
+                result.activePane=true;
+                result.sourceVisible=flat.length>1;
+                result.panel=flat.map(e=>e.innerText).join('\n');
+                result.labels=[...new Set(hits.filter(([e])=>flat.some(p=>p.contains(e))).map(([,k])=>k))];
+            }
+        }
+    }
     if(activePane){
         result.activePane=true;
         result.sourceVisible=adjacentSource;
@@ -676,8 +721,9 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     }
     const seen=new Set();
     for(const [el,label] of hits){
-        if(!box.contains(el))continue;
+        if(!box.contains(el) || (flat.length && !flat.some(k=>k.contains(el))))continue;
         for(let p=el,n=0;p && box.contains(p) && n<6;p=p.parentElement,n++){
+            if(flat.length && !flat.some(k=>k.contains(p)))break;
             let txt=tidy(p.innerText||'');
             if(home && result.period && rolling.test(result.period)){
                 txt=txt.replace(result.period,'');
@@ -1094,6 +1140,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 evidence=await probe(path,traffic=True)
                 if evidence.get("tabActive") is True:
                     observed.add("tab_active")
+                if evidence.get("flatTraffic") is True:
+                    observed.add("flat_traffic")
                 if evidence.get("inactive"):
                     phase="inactive"
                     continue
@@ -1124,6 +1172,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         scope=page.locator('[id="'+pane+'"]')
                     elif isinstance(label,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",label):
                         scope=page.locator('[role=tabpanel][aria-labelledby="'+label+'"]').filter(visible=True)
+                    elif evidence.get("flatTraffic") is True:
+                        scope=page.locator('div[id^="garfish_app_for_creator_mono_pc"]').filter(visible=True)
                     elif evidence.get("adjacentSource") is True:
                         scope=tab.locator("xpath=ancestor-or-self::*[@role='tablist'][1]/following-sibling::*[1]")
                     else:
@@ -1133,8 +1183,21 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         continue
                     more=scope.get_by_text("展开更多",exact=True).filter(visible=True)
                     if (await more.count()==1 and await more.is_visible()
-                            and await more.evaluate("""(e,adjacent)=>{
-                                if(adjacent){
+                            and await more.evaluate("""(e,layout)=>{
+                                if(layout==='flat'){
+                                    const app=e.closest('div[id^="garfish_app_for_creator_mono_pc"]');
+                                    if(!app || e.closest('[role=tabpanel],[aria-labelledby],nav,aside'))return false;
+                                    const selected=[...app.querySelectorAll('[role=tab][aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')].filter(n=>n.getClientRects().length);
+                                    if(selected.length!==1 || selected[0].innerText.trim()!=='流量分析' ||
+                                       !(selected[0].compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING))return false;
+                                    let box=e.parentElement;
+                                    while(box && box!==app && box.innerText.length<=2500 && !box.querySelector('[role=tab]')){
+                                        if(/其他作品|同类作品|同行|对标|作品对比/.test(box.innerText))return false;
+                                        if(/平均播放时长|完播率|流量来源|额外流量/.test(box.innerText))break;
+                                        box=box.parentElement;
+                                    }
+                                    if(!box || box===app || box.innerText.length>2500 || box.querySelector('[role=tab]'))return false;
+                                }else if(layout==='adjacent'){
                                     let block=e,bar;
                                     while(block && !(bar=block.previousElementSibling)?.matches('[role=tablist]'))block=block.parentElement;
                                     if(!block || !bar || !block.closest('div[id^="garfish_app_for_creator_mono_pc"]'))return false;
@@ -1147,7 +1210,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                                 return !!box && /流量来源|额外流量|来源分布|完播率|平均播放时长/.test(box.innerText)
                                     && !e.closest('a,form,dialog,[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true]')
                                     && !e.querySelector('a,button,input,form');
-                            }""",evidence.get("adjacentSource") is True) and allowed() and not _page_state(page.url,path,"")):
+                            }""","flat" if evidence.get("flatTraffic") else "adjacent" if evidence.get("adjacentSource") else "") and allowed() and not _page_state(page.url,path,"")):
                         await more.click(timeout=1500)
                         expanded=True
             return "",("expanded_"+phase if expanded else phase)
@@ -1196,13 +1259,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
                         "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
-                        "play_column" in observed,"paid_share" in observed)
+                        "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)

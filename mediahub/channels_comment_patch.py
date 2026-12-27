@@ -1662,19 +1662,30 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
             paired=next?right:left;
         }
     }
+    // WeUI also renders event-only anchors. A real URL, a non-empty
+    // script or an inline handler must never pass as list pagination.
+    const placeholder=n=>n.matches('a[href]') &&
+        (/^javascript:(?:;|void\(0\);?)$/i.test(n.getAttribute('href')) ||
+         (n.getAttribute('href')==='#' && !n.ownerDocument.querySelector('base[href],base[target]')));
+    const navAnchors=indexed && weui && nativePage && (workRows.length || nativeArea) &&
+        ['native','indexed'].includes(basis) ? nodes.filter(n=>visible(n) && placeholder(n)) : [];
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
+        const anchor=navAnchors.includes(n) && getComputedStyle(n).cursor==='pointer' &&
+            !n.closest('[onclick],[data-command],[data-event],[role=switch],[role=checkbox],[contenteditable]') &&
+            !n.querySelector('[onclick],[href],[to],[data-href],[data-path],[data-command],[data-event]');
         // Some native pagers render both arrows as plain elements.
         // Require an explicit direction, never infer it from position.
         const plain=basis==='native' && indexed && weui && nativePage &&
             n.matches('span,div,i') && getComputedStyle(n).cursor==='pointer' &&
             !n.closest('a,button,[role=button],[role=switch],[role=checkbox],[role=link],[onclick],[contenteditable]') &&
             !n.querySelector('[role],[onclick],[contenteditable],[data-href],[href]');
-        if(!(n.matches('button,[role=button],a:not([href])') || n===paired || plain ||
+        if(!(n.matches('button,[role=button],a:not([href])') || n===paired || plain || anchor ||
            (indexed && n.matches('.weui-desktop-pagination__nav,.weui-desktop-icon-btn'))) || !visible(n))continue;
         const path=chain(n);
-        if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target],[data-action],[aria-pressed],[aria-checked]') ||
+        if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],[to],[data-href],[data-url],[data-route],[data-path],[download],[target],[data-action],[aria-pressed],[aria-checked]') ||
+                (p.hasAttribute('href') && !(p===n && anchor)) ||
                 /(?:^|\s|[-_])disabled(?:$|\s|[-_])/.test(String(p.className))))continue;
         if(n.querySelector('button,a,input,select,textarea,[role=button]') ||
            path.slice(1,path.indexOf(pager)).some(p=>p.matches('button,a,[role=button]')))continue;
@@ -1705,6 +1716,26 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
                 captions.push(label);
             }
         }
+        if(anchor){
+            const arrow=(e,right)=>{
+                const token=right?'right':'left';
+                return e.querySelector('.weui-desktop-icon_arrow-'+token+',.weui-desktop-icon-arrow-'+token+
+                    ',.weui-desktop-icon_arrow_'+token+',.icon-arrow-'+token);
+            };
+            if(arrow(n,!next))continue;
+            if(!captions.some(known)){
+                const peer=navAnchors.filter(p=>p!==n && p.parentElement===n.parentElement && arrow(p,!next));
+                if(arrow(n,next) && peer.length===1 && !arrow(peer[0],next) &&
+                   (page!==1 || peer[0].matches('[disabled],[aria-disabled=true],.disabled,.is-disabled'))){
+                    captions.push(label);
+                }else if(n.innerText.trim()===String(page+(next?1:-1)) && captions.length===1){
+                    const before=next?n.previousElementSibling:n.nextElementSibling;
+                    if(!before || !visible(before) || before.innerText.trim()!==String(page) ||
+                       !before.matches('[aria-current=page],.current,.active,.weui-desktop-pagination__num_current'))continue;
+                    captions[0]=label;
+                }else continue;
+            }
+        }
         if(basis==='native' && !captions.some(known))continue;
         if((n!==paired && !wrapper && !captions.some(known)) || captions.some(v=>!known(v) && !glyphs.includes(v)))continue;
         if(n.querySelector('[data-action],[data-url],[data-route],[formaction],[aria-pressed],[aria-checked],[role=switch]'))continue;
@@ -1719,7 +1750,9 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
                 Number(controlNodes.length>2),Number(controlNodes.length===0),Number(basis==='native'),
                 Number(nodes.some(n=>visible(n) && getComputedStyle(n).cursor==='pointer')),
                 Number(nodes.some(n=>visible(n) && n.matches('[class*="next" i],[class*="prev" i]'))),
-                Number(nodes.some(n=>visible(n) && n.matches('a[href]')))]};
+                Number(nodes.some(n=>visible(n) && n.matches('a[href]'))),Number(!!navAnchors.length),
+                Number(navAnchors.some(n=>/^[0-9]+$/.test(n.innerText.trim()))),
+                Number(navAnchors.some(n=>!n.innerText.trim() && n.querySelector('i,svg')))]};
 }"""
 
 
@@ -1763,7 +1796,7 @@ async def _work_pager(page,route,target,direction,probe):
         if evidence.get("shape"):
             for key,value in zip(("weui","native","cards","indexedList","input","label","twoControls",
                                   "indicator","paired","extraControls","noControls","noRatio",
-                                  "pointer","directionClass","anchor"),evidence["shape"]):
+                                  "pointer","directionClass","anchor","placeholder","pageLink","iconLink"),evidence["shape"]):
                 if value==1:
                     _bump(probe.pager_results,key)
         return None
