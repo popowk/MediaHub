@@ -828,7 +828,7 @@ async def check_entry():
                 card_with_tip.replace("weui-desktop-tooltip__wrp","weui-desktop-popover").replace(
                     'role="tooltip"','class="weui-desktop-popover__inner"').replace("查看评论","作品评论"),
                 card_with_tip.replace("comment-operation","icon-view-comments").replace(
-                    "weui-desktop-tooltip__wrp","actions").replace("hidden=false","hidden=true"),
+                    "weui-desktop-tooltip__wrp","actions").replace("nextElementSibling.hidden=false","nextElementSibling.hidden=true"),
                 card_with_tip.replace("weui-desktop-tooltip__wrp","actions").replace(
                 'id="drawer-icon"','id="drawer-icon" aria-describedby="local-tip"')):
             await component([markup])
@@ -844,7 +844,7 @@ async def check_entry():
                        card_with_tip.replace("查看评论","发表评论"),
                        card_with_tip.replace("查看评论","评论").replace('id="drawer-icon"','id="drawer-icon" data-content="开启评论"'),
                        card_with_tip.replace("查看评论","评论设置"),
-                       card_with_tip.replace("hidden=false","hidden=true"),
+                       card_with_tip.replace("nextElementSibling.hidden=false","nextElementSibling.hidden=true"),
                        card_with_tip.replace("完整标题","其他标题"),
                        card_with_tip.replace('id="drawer-icon"','id="drawer-icon" data-action="send"'),
                        card_with_tip.replace('id="drawer-icon"','id="drawer-icon" aria-pressed="false"'),
