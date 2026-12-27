@@ -188,6 +188,7 @@ class OwnWorkPages:
                     else:
                         unique[cid]=child
                     in_list.add(cid)
+            self._preview_peak[parent]=max(self._preview_peak.get(parent,0),len(unique))
             accepted=[]
             for cid,child in unique.items():
                 prior=self._confirmed.get(cid)
@@ -199,6 +200,14 @@ class OwnWorkPages:
                 # the child independently names this exact parent.
                 if str(child.get("root_comment_id",parent))!=parent:
                     continue
+                # Some previews name the root in root_comment_id only.
+                # Normalize the omitted reply_id only when the child itself
+                # identifies both the work and the root. Never infer them
+                # together from list position, or override an explicit 0.
+                if ("reply_id" not in child and str(child.get("root_comment_id") or "")==parent and
+                        str(child.get("parent_comment_id",parent))==parent and
+                        str(child.get("aweme_id",child.get("item_id")))==str(aweme_id)):
+                    child=dict(child,reply_id=parent)
                 if ("aweme_id" not in child and "item_id" not in child and
                         str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
                         str(child.get("reply_id",""))==parent and str(child.get("parent_comment_id",parent))==parent):
@@ -234,9 +243,10 @@ class OwnWorkPages:
             if self.last_error=="empty_body":
                 import logging
                 logging.getLogger(__name__).info(
-                    "Douyin reply page empty expected=%d previews=%d first_page=%s",
+                    "Douyin reply page empty expected=%d previews=%d first_page=%s preview_candidates=%d root_pages=%d",
                     self._expected.get(str(comment_id),0),sum(
-                        str(c.get("reply_id"))==str(comment_id) for c in self._confirmed.values()),not cursor)
+                        str(c.get("reply_id"))==str(comment_id) for c in self._confirmed.values()),not cursor,
+                    self._preview_peak.get(str(comment_id),0),self._root_pages)
             raise _PageRejected(self.last_error)
         rows=_rows(page,aweme_id,comment_id)
         for row in rows:
@@ -300,6 +310,7 @@ class OwnWorkPages:
         while True:
             await pacer.step()
             page=await self.fetch_comments_page(item_id,cursor)
+            self._root_pages+=1
             if not page["has_more"]:
                 break
             cursor=page["cursor"]
@@ -329,6 +340,8 @@ class OwnWorkPages:
         self._parents={}
         self._complete_previews=set()
         self._preview_ids=set()
+        self._preview_peak={}
+        self._root_pages=0
         self._bad_fields=False
         self._limit_hit=False
         self._expected={}

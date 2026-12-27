@@ -2082,8 +2082,42 @@ async def step_work_pager(page,route,probe,pending,origin=None):
     direction="prev" if origin is not None and origin[3] else "next"
     pinned=None
     try:
+        # A native page can finish before its pager mounts. Retry only
+        # absence, never an ambiguous, disabled or already clicked control.
+        # No new navigation. A changed list invalidates every prior check.
+        def snapshot():
+            return (page.url,probe.route_page,probe.route_receipts,probe.post_requests,
+                    probe.post_responses,len(probe._entry_owners),probe.entry_status)
+        initial=snapshot()
+        absent=probe.pager_results.get("not_visible",0)
         found=await _work_pager(page,route,probe.object_id,direction,probe)
-        if not found:
+        late=False
+        if (not found and probe.route_indexed and probe.route_receipts and not probe.auth_results.get("rejected")
+                and (not probe.route_page or probe.route_page[0]<probe.route_page[1] or direction=="prev")
+                and probe.pager_results.get("not_visible",0)>absent):
+            start=time.monotonic()
+            deadline=min(probe.started+_READ_WINDOW,start+_EXTRA_WAIT_LIMIT-probe.extra_wait)
+            try:
+                for delay in (150,350,750,1000):
+                    if time.monotonic()+delay/1000>deadline:
+                        break
+                    await page.wait_for_timeout(delay)
+                    if (not permitted() or snapshot()!=initial or probe.auth_results.get("rejected")
+                            or time.monotonic()>deadline):
+                        _bump(probe.pager_results,"render_changed")
+                        return None
+                    absent=probe.pager_results["not_visible"]
+                    found=await _work_pager(page,route,probe.object_id,direction,probe)
+                    if found:
+                        late=True
+                        break
+                    if probe.pager_results["not_visible"]==absent:
+                        return None
+            finally:
+                probe.extra_wait+=time.monotonic()-start
+            if not found:
+                _bump(probe.pager_results,"render_missing")
+        if not found or snapshot()!=initial:
             return None
         frame,candidate,facts=found
         if probe.route_indexed and facts["hasTarget"]:
@@ -2096,7 +2130,8 @@ async def step_work_pager(page,route,probe,pending,origin=None):
             return None
         again=await _work_pager(page,route,probe.object_id,direction,probe)
         if (not again or again[0]!=frame or again[2]!=facts or
-                not await again[1].evaluate("(node,pin)=>node===pin",pinned) or not permitted()):
+                not await again[1].evaluate("(node,pin)=>node===pin",pinned) or not permitted() or
+                snapshot()!=initial or (late and probe.auth_results.get("rejected"))):
             return None
         before=len(probe._entry_owners)
         receipts=probe.route_receipts
@@ -2107,6 +2142,8 @@ async def step_work_pager(page,route,probe,pending,origin=None):
             await pinned.click(timeout=1500)
         except Exception:
             return False
+        if late:
+            _bump(probe.pager_results,"render_recovered")
         _bump(probe.pager_results,"advanced")
         if facts.get("basis") in ("split","indexed","field","native"):
             _bump(probe.pager_results,facts["basis"])
