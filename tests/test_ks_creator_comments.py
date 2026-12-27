@@ -456,6 +456,26 @@ class CreatorComments(unittest.TestCase):
                            ("",'{"photoId":"x","photoId":"y"}'),("",'{"params":{"photoId":"y"}}')):
             self.assertEqual(fields(query,body),{})
 
+    def test_disclosure_waits_only_for_reported_children_without_retrying_clicks(self):
+        async def run(hint,late,kind):
+            stats={"childHint":hint}
+            empty=Mock(as_element=Mock(return_value=None),dispose=AsyncMock())
+            changed=Mock(evaluate=AsyncMock(return_value=None),click=AsyncMock())
+            second=Mock(as_element=Mock(return_value=changed)) if late else empty
+            page=Mock(evaluate_handle=AsyncMock(side_effect=[empty,second]),wait_for_timeout=AsyncMock(),
+                      evaluate=AsyncMock(return_value=kind))
+            self.assertEqual(await reader._expand_confirmed_replies(page,{},[dict(comment_id="a")],
+                       {"123456789012"},{"key"},1699990000,stats),([],False))
+            changed.click.assert_not_awaited()
+            self.assertEqual(page.evaluate_handle.await_count,2 if hint=="positive" else 1)
+            self.assertEqual(page.wait_for_timeout.await_count,int(hint=="positive"))
+            self.assertEqual(stats["replyState"],"control_changed" if late else "no_control")
+            self.assertEqual(stats.get("replyControl"),"row_label" if kind=="row_label" else None)
+        asyncio.run(run("positive",True,None))
+        asyncio.run(run("positive",False,"row_label"))
+        asyncio.run(run("positive",False,"private"))
+        asyncio.run(run("none",False,None))
+
     def test_disclosure_rechecks_visible_reply_after_the_click(self):
         key="3x0000000000001"
         root="a"
@@ -492,10 +512,13 @@ class CreatorComments(unittest.TestCase):
                 else:
                     events["response"](good)
             button=Mock(click=AsyncMock(side_effect=click),evaluate=AsyncMock(return_value=proof))
-            page.evaluate_handle=AsyncMock(return_value=Mock(as_element=Mock(return_value=button)))
+            missing=Mock(as_element=Mock(return_value=None),dispose=AsyncMock())
+            stats["childHint"]="positive"
+            page.evaluate_handle=AsyncMock(side_effect=[missing,Mock(as_element=Mock(return_value=button))])
             rows,end=await asyncio.wait_for(reader._expand_confirmed_replies(page,{"ids":[key]},[dict(comment_id=root)],
                                                    {"123456789012"},{key},1699990000,stats),timeout=1.65)
             self.assertEqual(events,{})
+            button.click.assert_awaited_once()
             if hold:
                 page.evaluate.assert_not_awaited()
                 self.assertEqual(stats["replyStop"],"login" if hold==401 else "hold")

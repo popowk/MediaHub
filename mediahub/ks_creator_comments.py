@@ -760,18 +760,21 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
 }"""
 
 
-_REPLY_DISCLOSURE=r"""({params,roots,numbers})=>{
-    if(!("""+_PICK+r""")({...params,mode:'active'}))return null;
+_REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
+    if(!("""+_PICK+r""")({...params,mode:'active'}))return measure?'selection':null;
     const refsFor="""+_ROW_REFS+r""";
     const key='[data-comment-id],[data-commentid]',hits=[];
-    for(const b of document.querySelectorAll('button[type=button][aria-expanded=false][aria-controls]')){
+    const labelled=n=>/^(?:展开|查看更多|查看全部|查看)(?:\d+条)?回复$/.test(
+        (n.innerText||'').replace(/[\s\u200b\ufeff]+/g,''));
+    const controls=document.querySelectorAll('button[type=button][aria-expanded=false][aria-controls]');
+    for(const b of controls){
         const unsafe=/发送|举报|删除|屏蔽|发布|管理|拉黑|赞|置顶|表单|send|publish|submit|delete|remove|block|report|like|edit|pin|compose/i;
         if(!b.getClientRects().length || getComputedStyle(b).visibility!=='visible' || b.form ||
            b.closest('form,a,[href],[hidden],[inert],[disabled],[aria-hidden=true],[aria-disabled=true],[contenteditable=true],dialog,[role=dialog]') ||
            b.querySelector('a,input,textarea,button,[href]') || b.hasAttribute('formaction') ||
            b.closest('[onclick],[formaction],[aria-pressed],[aria-checked]') ||
            [b.title,b.getAttribute('aria-label'),b.id,b.className].some(v=>unsafe.test(v||'')) ||
-           !/^(?:展开|查看更多|查看全部|查看)(?:\s*\d+\s*条)?回复$/.test(b.innerText.trim()))continue;
+           !labelled(b))continue;
         let badAction=false;
         for(let n=b;n && n!==document.body;n=n.parentElement){
             if(n.hasAttribute('data-action') && !/^(?:view|expand|show|list|load)[-_]?(?:repl(?:y|ies)|sub[-_]?comments?)$/i.test(n.dataset.action)){
@@ -788,6 +791,16 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers})=>{
         const ids=['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
         if(ids.length && ids.every(id=>id && id===ids[0] && roots.includes(id)) &&
            refsFor(row).every(id=>params.ids.includes(id)||numbers.includes(id)))hits.push(b);
+    }
+    if(measure){
+        if(hits.length)return hits.length===1?'late':'multiple';
+        if([...controls].some(labelled))return 'unverified';
+        // Diagnostic only. Never use a plain text node as a click target.
+        for(const n of document.querySelectorAll('button,[role=button],span,div,a')){
+            if(n.childElementCount || n.textContent.length>48 || !n.getClientRects().length || !labelled(n))continue;
+            return n.closest(key)?'row_label':'loose_label';
+        }
+        return 'absent';
     }
     return hits.length===1?hits[0]:null;
 }"""
@@ -997,6 +1010,18 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
     arguments=dict(params=params,roots=[r["comment_id"] for r in roots],numbers=sorted(numbers))
     handle=await page.evaluate_handle(_REPLY_DISCLOSURE,arguments)
     button=handle.as_element()
+    if button is None and stats.get("childHint")=="positive":
+        # A root row can render before its disclosure. Stay in the existing
+        # deadline, recheck the selection and never repeat a click or request.
+        await handle.dispose()
+        await page.wait_for_timeout(240)
+        handle=await page.evaluate_handle(_REPLY_DISCLOSURE,arguments)
+        button=handle.as_element()
+        if button is None:
+            await handle.dispose()
+            kind=await page.evaluate(_REPLY_DISCLOSURE,dict(arguments,measure=True))
+            if kind in ("selection","late","multiple","unverified","row_label","loose_label","absent"):
+                stats["replyControl"]=kind
     if button is None:
         stats["replyState"]="no_control"
         return [],False
