@@ -9,6 +9,29 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
+def check_channel_metadata():
+    cp=CommentCapture("work")
+    endpoint="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list?objectId=work"
+    row=dict(commentId="root",content="示例",commentTime="2024-01-01 08:00:01",authorContact=dict(nickName="甲"),
+             replyList=[dict(commentId="reply",commentTimestamp="1704067202000",commentUserInfo={"nickname":"乙"}),
+                        dict(commentId="anonymous",content="单独评论")])
+    cp.ingest(endpoint,201,None,{"errCode":0,"data":{"commentList":[row,
+        dict(commentId="unknown",content="时间未知",updateTime=1704067201,commentTime="昨天",replyContact={"nickName":"其他"}),
+        dict(commentId="mixed",username="A",authorContact=dict(username="B",nickName="不同用户")),
+        dict(commentId="conflict",commentTime=1704067201,createTimeMs=1704067202000,
+             nickName="甲",authorContact=dict(nickName="乙"))]}})
+    assert cp.rows["root"]["createtime"]==1704067201 and cp.rows["root"]["nickname"]=="甲"
+    assert "createtime" not in row and "nickname" not in row
+    reply,anonymous=cp.rows["root"]["replyList"]
+    assert reply["createtime"]==1704067202 and reply["nickname"]=="乙"
+    for missing in (cp.rows["unknown"],cp.rows["conflict"],cp.rows["mixed"],anonymous):
+        assert "createtime" not in missing and "nickname" not in missing
+    summary=cp.summary()
+    assert summary["timedRows"]==summary["namedRows"]==1 and "示例" not in str(summary)
+
+
+check_channel_metadata()
+
 raw=(Path(sys.argv[1])/PATH).read_bytes()
 fixed,status=transform(raw)
 assert status=="applied",status

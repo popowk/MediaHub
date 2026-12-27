@@ -31,6 +31,27 @@ class CommentInboxTests(unittest.TestCase):
                                 stop_event=threading.Event(),logger=Mock())
         self.wb.upstream_status.status.return_value={"ready":True}
 
+    def test_channels_body_without_time_stays_visible_as_history_only(self):
+        baseline=self.inbox.summary(self.source)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(?,?,?,?,?,?,?,?,?)",[
+                (21,"shipinhao",0,"c","ok","正文","",0,""),
+                (22,"shipinhao",0,"c","blank"," \n　","",0,""),
+                (23,"shipinhao",0,"c","", "缺编号","",0,""),
+                (24,"shipinhao",1,"c","watch","外部监控","",0,""),
+                (25,"shipinhao",0,"ambiguous","foreign","非唯一归属","",0,""),
+                (26,"douyin",0,"same","unknown","其他平台","",0,"")])
+        def ids(**kw):
+            return [r["comment_id"] for r in self.inbox.list(self.source,**kw)["comments"]]
+        self.assertEqual(ids(platform="shipinhao"),["m3","ok"])
+        self.assertEqual(ids(platform="shipinhao",account="3",search="正文",status="history"),["ok"])
+        self.assertNotIn("unknown",ids())
+        self.assertNotIn("ok",ids(status="pending"))
+        self.assertEqual(self.inbox.summary(self.source),baseline)
+        self.inbox.mark(self.source,3,"ok",True)
+        self.assertEqual(ids(platform="shipinhao",status="handled"),["ok"])
+        self.assertEqual(self.inbox.summary(self.source),baseline)
+
     def test_read_only_reply_status_survives_restart_and_rejects_reused_task(self):
         from mediahub.exact_comment_reply import MARKER,reservation_key,digest_value
         target=dict(work_id=1,account_id=1,item_id="123",comment_id="456")

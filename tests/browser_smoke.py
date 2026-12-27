@@ -1081,13 +1081,21 @@ def main():
                     "available":True,"enabled":False,"accounts":[{"id":1,"platform":"douyin","name":"运营账号 A"}],
                     "comments":[{"work_id":1,"comment_id":"fixture-comment","item_id":"fixture-work",
                         "title":"作品标题","account_name":"运营账号 A","platform":"douyin",
-                        "user_nickname":"测试评论人","text":comment_text,"comment_time":1760000000,"status":"pending"}],
+                        "user_nickname":"测试评论人","text":comment_text,"comment_time":1760000000,"status":"pending"},
+                        {"work_id":2,"comment_id":"fixture-channel","item_id":"fixture-video",
+                         "title":"另一件作品","account_name":"测试账号","platform":"shipinhao",
+                         "user_nickname":"","text":"未提供时间的评论","comment_time":0,"status":"history"}],
                     "works":[],"has_more":False}))
                 page.locator('.nav-button[data-tab="comments-view"]').click()
                 expect(page.locator("#view-comments-view")).to_be_visible()
                 comment_row=page.locator("#comment-rows .comment-entry").first
                 expect(comment_row.locator("td").first).to_have_text(comment_text)
                 expect(comment_row.locator("td").nth(1)).to_have_text("测试评论人")
+                undated=page.locator("#comment-rows .comment-entry").nth(1)
+                expect(undated.locator(".comment-time")).to_have_text("时间未核实")
+                expect(undated.locator(".comment-author")).to_have_text("未知评论人")
+                expect(undated.locator(".comment-status-cell")).to_have_text("历史")
+                expect(page.locator("#comment-status")).to_contain_text("不计入新消息")
                 expect(page.locator("#view-comments-view .comment-table th").first).to_have_text("评论内容")
                 expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")
                 assert comment_row.locator(".comment-content").evaluate("(node)=>node.scrollWidth<=node.clientWidth+1"), "comment text overflows"

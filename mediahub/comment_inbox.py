@@ -81,9 +81,14 @@ def _comment_rows(db, *, summary=False):
     # Keep read-only platform events out of CreatorHub's reply/notification tables.
     # A persisted comment supersedes a notice with the exact same owned identity.
     fields="" if summary else ",text,user_nickname,reply_to,id"
+    # Channels sometimes provides a real owned comment and no usable time.
+    # Show it as history only. Never manufacture a timestamp for notifications,
+    # weekly reports or the pending badge. Other platforms keep their filters.
+    undated="" if summary else """OR (platform='shipinhao' AND coalesce(create_time,0)=0
+        AND trim(comment_id)<>'' AND length(trim(coalesce(text,''),char(9,10,13,32,12288)))>0)"""
     sql=f"""SELECT platform,aweme_id,comment_id,create_time,NULL AS owner,
         NULL AS event_id,NULL AS handled_at{fields} FROM commentrecord
-        WHERE watch_id=0 AND comment_id<>'' AND create_time>0"""
+        WHERE watch_id=0 AND comment_id<>'' AND (create_time>0 {undated})"""
     if _has_events(db):
         fields="" if summary else ",body,actor,NULL,rowid"
         sql+=f""" UNION ALL SELECT platform,note_id,comment_id,event_time,account_id,
@@ -341,7 +346,7 @@ class CommentInbox:
                     SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
                     c.event_id,z.origin AS deleted_origin,
                     CASE WHEN h.comment_id IS NOT NULL OR c.handled_at IS NOT NULL THEN 'handled'
-                         WHEN c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
+                         WHEN c.create_time>0 AND c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
                          ELSE 'history' END AS status,
                     CASE WHEN d.comment_id IS NULL THEN 0 ELSE 1 END AS has_draft,
                     ROW_NUMBER() OVER (PARTITION BY w.platform,w.account_id,w.item_id,c.comment_id,

@@ -31,6 +31,59 @@ def ids(value):
         return set()
     return {v for key in OBJECT_KEYS if (v:=scalar(value.get(key)))}
 
+def _comment_seconds(raw):
+    """Only native absolute comment times. Never use collection or work time."""
+    if type(raw) not in (int,str):
+        return 0
+    s=str(raw).strip()
+    if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",s):
+        stamp=int(s[:10])
+    elif re.fullmatch(r"20[0-9]{2}[-/][0-9]{2}[-/][0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?",s):
+        from datetime import datetime,timedelta,timezone
+        try:
+            d=datetime.fromisoformat(s.replace("/","-").replace("Z","+00:00"))
+            if d.tzinfo is None:
+                if "T" in s:
+                    return 0
+                # The assistant renders its absolute wall times in Beijing.
+                d=d.replace(tzinfo=timezone(timedelta(hours=8)))
+            stamp=int(d.timestamp())
+        except (ValueError,OverflowError):
+            return 0
+    else:
+        return 0
+    return stamp if 1577836800<=stamp<=time.time()+300 else 0
+
+
+def _comment_fields(row):
+    """Normalize one already-scoped comment. Never borrow from the parent."""
+    clean=dict(row)
+    canonical=("createtime","createTime","create_time","create_time_raw")
+    times={stamp for key in (*canonical,"commentTime","comment_time","commentTimestamp","commentCreateTime",
+           "createTimestamp","createTimeMs","create_time_ms","commentTimeMs","createTimeStr","commentTimeStr")
+           if (stamp:=_comment_seconds(row.get(key)))}
+    native=next((row.get(k) for k in canonical if row.get(k) not in (None,"")),None)
+    if len(times)==1 and not re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",str(native)):
+        clean["createtime"]=next(iter(times))
+    author=row.get("authorContact")
+    if (not any(row.get(k) for k in ("nickname","userName","author_name"))
+            and not (isinstance(author,dict) and author.get("nickname"))):
+        names=[row.get(k) for k in ("nickName","authorNickname","authorNickName","commentNickname","commentNickName",
+               "commentUserNickname","commenterNickname","fromNickname")]
+        identity=("username","finderUsername","finder_username")
+        actors={scalar(row.get(key)) for key in identity}-{""}
+        for k in ("authorContact","author_contact","commentContact","commentUser","commentAuthor",
+                  "commentUserInfo","commenter","fromContact","author"):
+            profile=row.get(k)
+            if isinstance(profile,dict):
+                actors.update(scalar(profile.get(key)) for key in identity if scalar(profile.get(key)))
+                names.extend(profile.get(n) for n in ("nickname","nickName","nick_name"))
+        values={v.strip() for v in names if isinstance(v,str) and 0<len(v.strip())<=128}
+        if len(actors)<=1 and len(values)==1:
+            clean["nickname"]=next(iter(values))
+    return clean
+
+
 def request_ids(url, body):
     try:
         query=parse_qs(urlsplit(url).query,max_num_fields=100)
@@ -1378,11 +1431,11 @@ class CommentCapture:
                 continue
             # Replies inherit only the verified parent scope; explicit
             # conflicting work IDs are never admitted.
-            clean=dict(row)
+            clean=_comment_fields(row)
             for key in CHILD_KEYS:
                 children=clean.get(key)
                 if isinstance(children,list):
-                    clean[key]=[child for child in children if isinstance(child,dict)
+                    clean[key]=[_comment_fields(child) for child in children if isinstance(child,dict)
                                 and (not ids(child) or ids(child)==target)]
             if len(self.rows)>=1000 and cid not in self.rows:
                 self.overflow=True
@@ -1436,6 +1489,11 @@ class CommentCapture:
     def summary(self):
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
+                "timedRows":sum(any(_comment_seconds(r.get(k)) for k in ("createtime","createTime","create_time","create_time_raw"))
+                                for r in self.rows.values()),
+                "namedRows":sum(bool(r.get("nickname") or r.get("userName") or r.get("author_name") or
+                                  (isinstance(r.get("authorContact"),dict) and r["authorContact"].get("nickname")))
+                                for r in self.rows.values()),
                 "overflow":self.overflow,"restricted":bool(self.hard_error),
                 "entry":self.entry_status or "not_attempted","management_rescanned":self.management_rescanned,
                 "management_rescans":self.management_rescans,"option_peak":self.option_peak,
