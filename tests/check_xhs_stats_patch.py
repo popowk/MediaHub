@@ -108,6 +108,19 @@ def check_douyin_root_lookahead():
     detail_calls=[("detail",p,c) for p,c in details]
     ids,error,calls=read(root_pages=pages,detail_pages=details)
     assert (ids,error,calls)==(accepted|{"q1","q2","q3","p1","s1"},"",roots+detail_calls)
+    # The detail endpoint can name the thread via root_comment_id.
+    # The parser must get a usable parent without altering the raw response.
+    alternate=dict(p1,root_comment_id="first")
+    del alternate["reply_id"]
+    ids,error,calls=read(root_pages=[[early]],detail_pages={("first",0):page(alternate)})
+    assert (ids,error,calls)==({"first","first-reply","p1"},"",[("root",0),("detail","first",0)])
+    assert "reply_id" not in alternate
+    missing=dict(alternate)
+    del missing["aweme_id"]
+    for other in (missing,dict(alternate,reply_id="0"),dict(alternate,parent_comment_id="other"),
+                  dict(alternate,item_id="other"),dict(alternate,root_comment_id="other"),dict(alternate,text="")):
+        ids,error,calls=read(root_pages=[[early]],detail_pages={("first",0):page(other)})
+        assert (ids,error,calls)==({"first","first-reply"},"scope_mismatch",[("root",0),("detail","first",0)])
     details["first",0]="http_429"
     ids,error,calls=read(root_pages=pages,detail_pages=details)
     assert (ids,error,calls)==(accepted|{"q1"},"risk_http_429",roots+detail_calls[:2])
