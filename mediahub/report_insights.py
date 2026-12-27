@@ -336,6 +336,25 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                         result.paidRow=true;
                     }
                 }
+                // When "extra traffic" is inside "traffic sources" both
+                // headings can point at the same promotion row. Keep only
+                // the innermost region if every candidate contains it and
+                // sees precisely that one marker. Never merge siblings.
+                if(sources.size>1 && !flatTable){
+                    const boxes=[...sources];
+                    const inner=boxes.find(n=>boxes.every(p=>p.contains(n)));
+                    if(inner && sameSection(inner) && !/\d[ \t\u00a0]+\d/.test(inner.innerText) &&
+                       boxes.every(n=>(tidy(n.innerText).match(/dou\+/g)||[]).length===1 &&
+                           ![...n.querySelectorAll('[hidden],[aria-hidden=true],[inert],[data-state=inactive]')]
+                               .some(v=>tidy(v.textContent).length>0) &&
+                           !n.querySelector('table,[role=table],form,[role=tabpanel],aside,nav') &&
+                           !/相似作品|其他账号|投放建议|单次成本|订单金额|广告花费/.test(n.innerText))){
+                        sources.clear();
+                        sources.add(inner);
+                        result.sourceHeading=true;
+                        result.paidBinding='nested';
+                    }else result.paidBinding=inner?'nested_rejected':'separate';
+                }
                 if(flatTable && sources.size)flatTable=null;
                 else if(sources.size===1 && sameSection([...sources][0])){
                     const source=[...sources][0];
@@ -400,6 +419,9 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                             }
                         }
                     }
+                }
+                if(result.paidMarker && !result.paidBinding){
+                    result.paidBinding=flatTable?'table':flat.length>1?'source':result.paidRow?'row':'other_section';
                 }
                 result.flatTraffic=true;
                 result.activePane=true;
@@ -1367,7 +1389,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     if evidence.get(marker) is True:
                         observed.add(marker)
                 binding=evidence.get("paidBinding")
-                if binding in ("marker","ambiguous","position","boundary","unit","paired"):
+                if binding in ("marker","ambiguous","position","boundary","unit","paired","nested","nested_rejected",
+                               "separate","table","source","row","other_section"):
                     observed.add("binding_"+binding)
                 if evidence.get("tabActive") is True:
                     observed.add("tab_active")
@@ -1503,7 +1526,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed,
                         "source_heading" in observed,"source_breakdown" in observed,
                         "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed,
-                        next((k for k in ("paired","unit","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"))
+                        next((k for k in ("paired","nested","row","source","table","unit","nested_rejected","separate",
+                                          "other_section","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)

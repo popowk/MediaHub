@@ -1528,6 +1528,24 @@ async def creator_report_smoke():
                 if seconds:
                     parsed=traffic_cards(probe["panel"],probe["cards"])
                     assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
+            # Two nested source headings can describe one physical row.
+            outer='<article><h3>流量来源</h3>'
+            inner='<section><div>额外流量</div><div>DOU+投放</div><span>2,409次播放</span></section>'
+            nested=outer+inner+'</article>'
+            for block,expected in ((nested,2409),(nested.replace("2,409","0"),0),
+                                   (nested.replace("额外流量","额外流量<i aria-hidden='true'></i>"),2409),
+                                   (outer+'<div>来源分布'+inner+'</div></article>',2409),
+                                   (nested.replace("次播放","%"),None),(nested.replace("次播放","元"),None),
+                                   (nested.replace("2,409","2 409"),None),
+                                   (nested.replace("<section>",'<section data-work-id="other">'),None),
+                                   ('<div>其他作品</div>'+nested,None),
+                                   (nested+nested,None),(nested+nested.replace("2,409","12"),None),
+                                   (outer+'<div>DOU+投放 5次播放</div>'+inner+'</article>',None)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,(block,probe)
+                if expected is not None:
+                    assert probe.get("paidBinding")=="nested" and probe.get("sourceVisible"),probe
             paid_list='<dl><dt>DOU+投放</dt><dd>2,409 次播放</dd></dl>'
             paid_metric='<div><span>DOU+带来的播放量</span><b>2,409</b></div>'
             for block,expected in ((paid_list,2409),(paid_metric,2409),
