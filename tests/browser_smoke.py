@@ -1534,6 +1534,11 @@ async def creator_report_smoke():
             nested=outer+inner+'</article>'
             for block,expected in ((nested,2409),(nested.replace("2,409","0"),0),
                                    (nested.replace("额外流量","额外流量<i aria-hidden='true'></i>"),2409),
+                                   (outer+'<div aria-hidden="true">图表提示</div>'+inner+'</article>',2409),
+                                   ('<h3>播放趋势</h3>'+nested,2409),
+                                   ('<h3>其他栏目</h3>'+nested,None),
+                                   (outer+'<aside>提示</aside>'+inner+'</article>',2409),
+                                   (nested.replace("2,409次播放","<span hidden>5次播放</span>2,409次播放"),None),
                                    (outer+'<div>来源分布'+inner+'</div></article>',2409),
                                    (nested.replace("次播放","%"),None),(nested.replace("次播放","元"),None),
                                    (nested.replace("2,409","2 409"),None),
@@ -1545,7 +1550,7 @@ async def creator_report_smoke():
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,(block,probe)
                 if expected is not None:
-                    assert probe.get("paidBinding")=="nested" and probe.get("sourceVisible"),probe
+                    assert probe.get("paidBinding") in ("nested","nested_row") and probe.get("sourceVisible"),probe
             paid_list='<dl><dt>DOU+投放</dt><dd>2,409 次播放</dd></dl>'
             paid_metric='<div><span>DOU+带来的播放量</span><b>2,409</b></div>'
             for block,expected in ((paid_list,2409),(paid_metric,2409),
