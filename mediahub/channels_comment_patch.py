@@ -664,9 +664,18 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
             evidence=dict(evidence,hovered=_tip[1])
         if not await candidate.is_visible():
             return changed("not_visible")
-        # Repeat the complete control + work proof on this exact node, not
-        # one at its former index. Do not switch to a replacement on failure.
-        if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
+        if _tip:
+            # Run the identical selector in the original frame. Recheck
+            # uniqueness across the live controls, including ones inserted
+            # since hover. The retained node itself must still be the winner.
+            fresh=await frame.locator(selector).evaluate_all(ENTRY_MATCH,evidence)
+            winner=fresh.get("hoveredIndex",-1)
+            stats.update(finalGate=fresh.get("glyphGate") or "absent",
+                         finalMatches=len(fresh["indexes"]),finalControls=fresh["controls"])
+            if (fresh.get("overflow") or fresh.get("peerOverflow") or fresh.get("duplicates") or
+                    winner<0 or fresh["indexes"]!=[winner]):
+                return changed("list")
+        elif await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
             return changed("control")
         if not same_work():
             return changed("work_after_scan")
