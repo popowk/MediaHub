@@ -1088,7 +1088,7 @@ def main():
                     "works":[{"work_id":2,"item_id":"fixture-video","platform":"shipinhao","account_name":"测试账号",
                               "title":"另一件作品","comment_count":1,"local_comment_count":0,"scan_state":"collected"},
                              {"work_id":3,"item_id":"fixture-ks","platform":"kuaishou","account_name":"快手账号",
-                              "title":"快手作品","comment_count":3,"local_comment_count":2,"scan_state":"partial"}],"has_more":False}))
+                              "title":"快手作品","comment_count":3,"local_comment_count":2,"scan_state":"partial","next_due":4102444800}],"has_more":False}))
                 page.locator('.nav-button[data-tab="comments-view"]').click()
                 expect(page.locator("#view-comments-view")).to_be_visible()
                 comment_row=page.locator("#comment-rows .comment-entry").first
@@ -1103,6 +1103,30 @@ def main():
                 expect(work_rows.nth(0).locator("td").nth(3)).to_have_text("已检查，数量差异待核对")
                 expect(work_rows.nth(1).locator("td").nth(2)).to_have_text("平台 3 · 本地 2")
                 expect(work_rows.nth(1).locator("td").nth(3)).to_contain_text("部分收取")
+                expect(work_rows.nth(1).locator("td").nth(3)).to_contain_text("最早重试")
+                expect(work_rows.nth(1).locator("button")).to_be_disabled()
+                assert page.evaluate("""async ()=>{
+                    const first=document.querySelector('#comment-rows tr'), last=document.querySelector('#comment-works tr:last-child');
+                    await commentsLoad();
+                    return first===document.querySelector('#comment-rows tr') && last===document.querySelector('#comment-works tr:last-child');
+                }""")
+                assert page.evaluate("""()=>{
+                    const target=document.createElement('tbody'), rows=document.createElement('tbody');
+                    const c={platform:'shipinhao',title:'作品',text:'正文',status:'history',comment_time:0};
+                    renderCommentRows(rows,[c]);
+                    if(!rows.textContent.includes('时间未核实'))return false;
+                    renderCommentRows(rows,[{...c,comment_time:1760000000,user_nickname:'更新后昵称'}]);
+                    if(rows.textContent.includes('时间未核实') || !rows.textContent.includes('更新后昵称'))return false;
+                    const item={platform:'kuaishou',work_id:3,item_id:'test',scan_state:'partial',next_due:4102444800};
+                    const now=Date.now;
+                    try{
+                        renderCommentWorks(target,[item]);
+                        if(!target.querySelector('button').disabled)return false;
+                        Date.now=()=>4102444801000;
+                        renderCommentWorks(target,[item]);
+                        return !target.querySelector('button').disabled && !target.textContent.includes('最早重试');
+                    }finally{Date.now=now;}
+                }""")
                 expect(page.locator("#comment-status")).to_contain_text("不计入新消息")
                 expect(page.locator("#view-comments-view .comment-table th").first).to_have_text("评论内容")
                 expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")

@@ -264,6 +264,33 @@ class CommentInboxTests(unittest.TestCase):
         self.inbox.configure(True)
         self.assertTrue(CommentInbox(self.path).enabled())
 
+    def test_recovering_account_does_not_consume_a_comment_slot(self):
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                DELETE FROM accountwork WHERE id<>1;
+                CREATE TABLE accountriskstate(account_id INTEGER PRIMARY KEY,risk_level INTEGER);
+                INSERT INTO accountriskstate VALUES(1,1);
+            """)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,1,'partial')",(now-1,))
+        self.inbox.configure(True)
+        self.wb.account_sync=SimpleNamespace(risk_policy=lambda:(True,0))
+        with patch("mediahub.comment_inbox.time.time",return_value=now),patch.object(self.inbox,"sync") as sync:
+            self.inbox.run(self.wb)
+            sync.assert_not_called()
+        self.assertIsNone(self.inbox.next_work(self.source,now,cooldown_enabled=True,risk_window=0))
+        self.assertEqual(self.inbox.next_work(self.source,now,cooldown_enabled=False)["work_id"],1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO accountwork VALUES(8,'xhs',2,'new','',1,?)",(now-60,))
+        self.assertEqual(self.inbox.next_work(self.source,now,cooldown_enabled=True)["work_id"],8)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountriskstate SET risk_level=0")
+        self.assertEqual(self.inbox.next_work(self.source,now+1,cooldown_enabled=True)["work_id"],1)
+        with closing(self.inbox.connect()) as db:
+            self.assertEqual(db.execute("SELECT due,state FROM comment_inbox_scan").fetchall(),[(now-1,"partial")])
+            self.assertEqual(db.execute("SELECT count(*) FROM comment_account_pause").fetchone(),(0,))
+
     def test_direct_risk_pauses_only_automatic_direct_douyin_selection(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.executescript("""

@@ -2,7 +2,8 @@ let commentsPending=false,commentsBusy=false,commentsGeneration=0;
 const commentStates={waiting:"待检查",collected:"已收取",partial:"部分收取，评论或回复未收全",deferred:"平台暂缓",uncertain:"结果待确认",unverified:"未核实评论，稍后重试",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
 function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="kuaishou")return "https://cp.kuaishou.com/article/manage/video";if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
 function commentLink(w){const a=el("a",w.platform==="kuaishou"?"创作者作品管理":"打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
-function commentTime(value){return Number.isFinite(value)&&value>0?new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value*1000)):"—";}
+const commentClock=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
+function commentTime(value){return Number.isFinite(value)&&value>0?commentClock.format(new Date(value*1000)):"—";}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
 let commentSummaryPending=false,commentOffset=0;
 async function commentSummaryRefresh(){
@@ -20,31 +21,14 @@ function styleMessageRow(row,fields){
  fields.forEach((field,i)=>row.cells[i].classList.add("comment-"+field));
  return row;
 }
-async function commentsLoad(){
- if(commentsPending||commentsBusy)return;
- const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,search=$("comment-search").value,offset=commentOffset,seq=++commentsGeneration;
- commentsPending=true;
- const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&search===$("comment-search").value&&offset===commentOffset;
- try{
-  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,search,offset:String(offset)}));
-  if(seq!==commentsGeneration||!current())return;
-  const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
-  syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
-  if(account!==$("comment-account").value)return;
-  $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
-  const box=$("comment-rows"),works=$("comment-works");box.replaceChildren();works.replaceChildren();
-  const rows=data.comments||[];
-  const items=rows.filter(c=>!c.event_id&&c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
-  const events=rows.filter(c=>c.event_id&&c.status!=="handled").map(({platform,account_id,event_id})=>({platform,account_id,event_id}));
-  const total=items.length+events.length;
-  $("comment-handle-page").disabled=!total;
-  $("comment-handle-page").onclick=()=>{
-   if(!current()||commentsPending||commentsBusy||!confirm("将本页 "+total+" 条未处理评论标记为已处理？"))return;
-   commentReview("handle-page",{items},events);
-  };
-  if(!rows.length&&offset>0){commentOffset=Math.max(0,offset-200);return;}
-  $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
-  $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
+// Reuse the current DOM on unchanged polls. Keep comment and work
+// snapshots separate so a new work deadline cannot replace reply controls.
+const commentSnapshots=new WeakMap();
+function renderCommentRows(box,rows){
+  const snapshot=JSON.stringify(rows);
+  if(snapshot===commentSnapshots.get(box)&&box.firstChild)return;
+  commentSnapshots.delete(box);
+  box.replaceChildren();
   for(const c of rows){
    const when=c.platform==="shipinhao"&&!c.comment_time?"时间未核实":commentTime(c.comment_time);
    const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),when,(c.event_id?"互动通知 · ":"")+(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
@@ -59,14 +43,55 @@ async function commentsLoad(){
    }
   }
   if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
-  for(const w of data.works||[]){
+  commentSnapshots.set(box,snapshot);
+}
+function renderCommentWorks(works,list){
+  const now=Date.now()/1000;
+  const snapshot=JSON.stringify([list,list.map(w=>w.next_due>now)]);
+  if(snapshot===commentSnapshots.get(works)&&works.childElementCount===list.length)return;
+  commentSnapshots.delete(works);
+  works.replaceChildren();
+  for(const w of list){
    const compared=Number.isInteger(w.local_comment_count)&&["partial","collected"].includes(w.scan_state);
    const gap=compared&&w.local_comment_count!==w.comment_count;
    const counts=compared?"平台 "+fmt(w.comment_count)+" · 本地 "+fmt(w.local_comment_count):fmt(w.comment_count);
-   const state=gap&&w.scan_state==="collected"?"已检查，数量差异待核对":(commentStates[w.scan_state]||"待检查");
+   let state=gap&&w.scan_state==="collected"?"已检查，数量差异待核对":(commentStates[w.scan_state]||"待检查");
+   const waiting=w.next_due>now;
+   if(waiting&&["partial","deferred","unverified","retry_later","interrupted"].includes(w.scan_state)){
+    state+=" · 最早重试 "+commentTime(Math.ceil(w.next_due))+"（北京时间）";
+   }
    const row=tr(works,[(platforms[w.platform]||w.platform)+" / "+w.account_name,(w.title||w.item_id).slice(0,100),counts,state+(w.count_changed?" · 评论数变化":""),""]);
-   const sync=el("button","同步评论");sync.type="button";sync.disabled=w.next_due>Date.now()/1000;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
+   const sync=el("button","同步评论");sync.type="button";sync.disabled=waiting;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
   }
+  commentSnapshots.set(works,snapshot);
+}
+async function commentsLoad(){
+ if(commentsPending||commentsBusy)return;
+ const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,search=$("comment-search").value,offset=commentOffset,seq=++commentsGeneration;
+ commentsPending=true;
+ const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&search===$("comment-search").value&&offset===commentOffset;
+ try{
+  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,search,offset:String(offset)}));
+  if(seq!==commentsGeneration||!current())return;
+  const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
+  syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
+  if(account!==$("comment-account").value)return;
+  $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
+  const box=$("comment-rows"),works=$("comment-works");
+  const rows=data.comments||[];
+  const items=rows.filter(c=>!c.event_id&&c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
+  const events=rows.filter(c=>c.event_id&&c.status!=="handled").map(({platform,account_id,event_id})=>({platform,account_id,event_id}));
+  const total=items.length+events.length;
+  $("comment-handle-page").disabled=!total;
+  $("comment-handle-page").onclick=()=>{
+   if(!current()||commentsPending||commentsBusy||!confirm("将本页 "+total+" 条未处理评论标记为已处理？"))return;
+   commentReview("handle-page",{items},events);
+  };
+  if(!rows.length&&offset>0){commentOffset=Math.max(0,offset-200);return;}
+  $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
+  $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
+  renderCommentRows(box,rows);
+  renderCommentWorks(works,data.works||[]);
   const pending=(data.comments||[]).filter(c=>c.status==="pending").length;
   $("comment-status").textContent=data.available?"本页 "+rows.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
   const expired=(data.accounts||[]).filter(a=>a.status==="invalid"&&(!account||String(a.id)===account));
