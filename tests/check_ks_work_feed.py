@@ -81,21 +81,38 @@ def verify_history_query():
         item_id:str
         account_id:int
         platform:str
+    from mediahub.ks_creator_comments import _prior_roots
+    class LocalRootFixture(SQLModel,table=True):
+        id:int=Field(primary_key=True)
+        platform:str="kuaishou"
+        watch_id:int=0
+        aweme_id:str="exclusive"
+        comment_id:str="r"
+        text:str="sample"
+        user_nickname:str="tester"
+        create_time:int=1704153660
+        reply_to:str=""
     engine=create_engine("sqlite://")
     HistoryFixture.__table__.create(engine)
+    LocalRootFixture.__table__.create(engine)
     with Session(engine) as db:
         for i,(work,account,platform) in enumerate((
                 ("exclusive",3,"kuaishou"),("exclusive",5,"xhs"),
                 ("shared",3,"kuaishou"),("shared",4,"kuaishou"),
                 ("other",4,"kuaishou"),("different",3,"douyin")),1):
             db.add(HistoryFixture(id=i,item_id=work,account_id=account,platform=platform))
+        db.add_all([LocalRootFixture(id=1),LocalRootFixture(id=2,platform="xhs"),LocalRootFixture(id=3,watch_id=9)])
         db.commit()
     with patch.dict("sys.modules",{"app.db":SimpleNamespace(get_session=lambda:Session(engine)),
-                                  "app.models":SimpleNamespace(AccountWork=HistoryFixture)}):
+                                  "app.models":SimpleNamespace(AccountWork=HistoryFixture,CommentRecord=LocalRootFixture)}):
         assert _previous_works(SimpleNamespace(account_id=3))=={"exclusive"}
         times={}
         assert _previous_works(SimpleNamespace(account_id=3),times)=={"exclusive"}
         assert times=={"exclusive":1704153657}
+        assert _prior_roots(3,"exclusive","123456789",["r"])==[("exclusive","r","sample","tester",1704153660,"")]
+        assert _prior_roots(4,"exclusive","123456789",["r"]) is None
+        assert _prior_roots(3,"shared","123456789",["r"]) is None
+        assert _prior_roots(3,"exclusive","other",["r"]) is None
     engine.dispose()
 
 

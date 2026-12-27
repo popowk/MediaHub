@@ -556,7 +556,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
     }
     return {indexes:indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
         nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false,
-        glyphGate,visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size,
+        glyphGate,hoveredIndex:evidence.hovered?nodes.indexOf(evidence.hovered):-1,
+        visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size,
         paired:paired.size,shadow:shadow.size,duplicates,peerOverflow};
 }"""
 
@@ -596,7 +597,15 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
             conflicts+=found["conflicts"]
             incomplete=incomplete or found["overflow"] or found.get("peerOverflow") or found.get("duplicates")
             for index in found["indexes"]:
-                matches.append((frame,loc.nth(index)))
+                # A virtualized list can insert other controls between the
+                # full scan and the click. A positional locator would then
+                # point elsewhere. Keep only the exact matched hover handle.
+                if _tip:
+                    same=_tip[0]==frame and found.get("hoveredIndex")==index
+                    candidate=_tip[1].as_element() if same else None
+                else:
+                    candidate=loc.nth(index)
+                matches.append((frame,candidate))
                 if len(matches)>1:
                     return "ambiguous"
         except Exception:
@@ -629,24 +638,40 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
             return "identity_mismatch"
         return "missing"
     frame,candidate=matches[0]
+
+    def changed(reason):
+        if probe and probe.post_route:
+            stats["recheck"]=reason
+        return "changed"
+
+    def same_work():
+        return (_channels_frame(page) and (not probe or (
+            not probe.hard_error and not probe.verified and not probe.overflow and
+            probe.previews()==evidence["previews"] and probe.indexed_target()==evidence["indexed"] and
+            probe.entry_aliases()==evidence["aliases"])) and
+            (not _tip or (_tip[0]==frame and probe and probe.route_target and
+             probe.target_count()==evidence.get("nativeCount") and
+             on_post_list(page.url,probe.post_route,allow_query=True))))
+
     try:
-        # Recheck identity immediately before clicking, since list DOM can move.
+        if candidate is None:
+            return changed("different_node")
         if not await _trusted_frame(page,frame):
-            return "changed"
-        if probe and (probe.hard_error or probe.verified or probe.previews()!=evidence["previews"]
-                      or probe.indexed_target()!=evidence["indexed"]
-                      or probe.entry_aliases()!=evidence["aliases"]):
-            return "changed"
+            return changed("frame")
+        if not same_work():
+            return changed("work")
         if _tip:
-            if (_tip[0]!=frame or not probe or not probe.route_target or
-                    probe.target_count()!=evidence.get("nativeCount") or
-                    not on_post_list(page.url,probe.post_route,allow_query=True)):
-                return "changed"
             evidence=dict(evidence,hovered=_tip[1])
+        if not await candidate.is_visible():
+            return changed("not_visible")
+        # Repeat the complete control + work proof on this exact node, not
+        # one at its former index. Do not switch to a replacement on failure.
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
-            return "changed"
-        if not _channels_frame(page) or not await candidate.is_visible():
-            return "changed"
+            return changed("control")
+        if not same_work():
+            return changed("work_after_scan")
+        if _tip:
+            stats["recheck"]="pinned"
         await click(candidate,page=page,timeout=2500)
         return "opened"
     except Exception:

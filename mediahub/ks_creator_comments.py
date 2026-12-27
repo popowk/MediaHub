@@ -596,9 +596,9 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     const texts=new Map(), used=new Set(), leaves=new Map();
     const counts={repeated:0,emojiRows:0,inlineActions:0,missingWithId:0,missingWithToken:0};
     // Positions stay in this one evaluation. Never log comment IDs or text.
-    const positions=[];
+    const positions=[],corroborated=[];
     let absent=false;
-    const finish=issue=>measure?{matched:used.size,issue,positions,...counts}:used.size;
+    const finish=issue=>measure?{matched:used.size,issue,positions,corroborated,...counts}:used.size;
     // innerText drops inline emoji. Reconstruct only short visible fragments
     // with an exact platform token. Never substitute arbitrary image alt text.
     const inline=n=>{
@@ -678,8 +678,10 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 const exact=refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id));
                 // A reused phrase requires independent metadata that uniquely
                 // matches one of the returned comments, or its exact ID.
-                if(exact || (named && !same.some(x=>clean(x.name)===author)) ||
-                   (dated && !same.some(x=>x.minute===minute))){
+                const metadata=(named && !same.some(x=>clean(x.name)===author)) ||
+                    (dated && !same.some(x=>x.minute===minute));
+                if(exact || metadata){
+                    if(metadata)corroborated.push(index);
                     hits.add(el);
                     break;
                 }
@@ -801,7 +803,7 @@ def _visible_items(rows):
                  minute=datetime.fromtimestamp(v["create_time"],beijing).strftime("%Y-%m-%d %H:%M")) for v in rows]
 
 
-def _reply_fields(request):
+def _reply_fields(request,*,root_list=False):
     def unique(pairs):
         result=dict(pairs)
         if len(result)!=len(pairs):
@@ -824,7 +826,7 @@ def _reply_fields(request):
                     return {}
                 inner=body.pop(nested[0])
                 if (not isinstance(inner,dict) or any(isinstance(v,(dict,list)) for v in inner.values()) or
-                        not _ids(inner) or not _one(inner,_REPLY_PARENTS) or body.keys() & inner.keys()):
+                        not _ids(inner) or (not root_list and not _one(inner,_REPLY_PARENTS)) or body.keys() & inner.keys()):
                     return {}
                 body.update(inner)
             if fields.keys() & body.keys():
@@ -922,7 +924,87 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
         page.remove_listener("response",finished)
 
 
-async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats):
+def _prior_roots(account,item,number,ids):
+    """No comments leave this query's caller. Ownership is rechecked at commit."""
+    from app.db import get_session
+    from app.models import AccountWork, CommentRecord
+    from sqlmodel import select
+    with get_session() as db:
+        owners=db.exec(select(AccountWork.item_id,AccountWork.account_id).where(
+            AccountWork.platform=="kuaishou",AccountWork.item_id.in_([item,number]))).all()
+        if [tuple(o) for o in owners]!=[(item,account)]:
+            return None
+        local=db.exec(select(CommentRecord).where(
+            CommentRecord.platform=="kuaishou",CommentRecord.watch_id==0,
+            CommentRecord.comment_id.in_(ids)).limit(len(ids)+1)).all()
+        return [(v.aweme_id,v.comment_id,v.text,v.user_nickname,v.create_time,v.reply_to) for v in local]
+
+
+def _scoped_roots(account,item,number,rows,positions,entries,data,payload):
+    """Prove a CP photo ID for this selected response only, never as an alias.
+
+    For a single unrendered row, compare every other visible root to the
+    previous import. No association by counter, text alone or list order.
+    """
+    if type(account) is not int or account<=0 or len(positions)<2 or len(rows)!=len(positions)+1:
+        return "insufficient"
+    flags=[str(obj[k]).lower() for obj in (data,payload) for k in ("hasMore","has_more","hasNext") if k in obj]
+    totals=[str(obj[k]) for obj in (data,payload) for k in ("total","totalCount","commentCount") if k in obj]
+    cursors=[str(obj[k]).lower() for obj in (data,payload) for k in ("pcursor","nextCursor","next_cursor") if k in obj]
+    if any(k not in ("no_more","","0","none") for k in cursors):
+        return "pagination"
+    if "no_more" in cursors:
+        flags.append("false")
+    if not flags or any(f not in ("0","false") for f in flags) or any(t!=str(len(rows)) for t in totals):
+        return "pagination"
+    if not any(data.get(k) is entries for k in ("commentList","comments","rootComments","rootCommentsV2")):
+        return "list_type"
+    for entry,parsed in zip(entries,rows):
+        row=entry.get("comment",entry)
+        if (not isinstance(row,dict) or _record(row)!=parsed or parsed["reply_to"] or not parsed["user_nickname"]
+                or _one(entry,("id","commentId","comment_id","commentIdStr")) not in ("",parsed["comment_id"])):
+            return "row"
+        for obj in (entry,row):
+            if (any(obj.get(k) for k in ("subCommentsV2","subComments","subComment","replies","replyList"))
+                    or any(str(obj[k])!="0" for k in ("subCommentCount","replyCount","subCommentsCount") if k in obj)
+                    or _one(obj,_REPLY_PARENTS)!=""):
+                return "thread"
+            # The ordinary CP root list is a creator-readable source. Do
+            # not import a tombstone or a restricted / moderated entry.
+            for key,value in obj.items():
+                name=key.replace("_","").lower()
+                value=str(value).lower()
+                if name in ("deleted","isdeleted","isdelete","hidden","ishidden","ishide","blocked","isblocked",
+                            "private","isprivate","removed","isremoved","masked","ismasked","isfiltered","isfolded"):
+                    if value not in ("0","false"):
+                        return "restricted"
+                if name in ("visible","isvisible","canview","canread","ispublic","showcomment","isshow"):
+                    if value not in ("1","true"):
+                        return "restricted"
+                if name in ("visibility","commentstatus","status","auditstatus","reviewstatus","moderationstatus"):
+                    if value not in ("public","normal","published","approved","visible"):
+                        return "status"
+    ids=[row["comment_id"] for row in rows]
+    try:
+        prior=_prior_roots(account,item,number,ids)
+    except Exception:
+        return "history_unavailable"
+    if prior is None or len(prior) not in (len(positions),len(rows)):
+        return "owner_or_count"
+    needed={rows[i]["comment_id"] for i in positions}
+    if len({rows[i]["user_nickname"] for i in positions})<2:
+        return "authors"
+    current={v["comment_id"]:v for v in rows}
+    for work,cid,text,name,stamp,parent in prior:
+        anchor=current.pop(cid,None)
+        if (work!=item or parent not in ("","0",None) or not anchor or
+                (text,name,stamp)!=(anchor["text"],anchor["user_nickname"],anchor["create_time"])):
+            return "conflict"
+        needed.discard(cid)
+    return "matched" if not needed else "insufficient"
+
+
+async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,*,account_id=None):
     """Validate the returned page against the selected CP card and rendered rows.
 
     No alias survives this response. The regular parser continues to reject
@@ -1000,7 +1082,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     items=_visible_items(rows)
     stats["proof"]="render"
     for delay in (0,300,550):
-        subset=None
+        subset=corroborated=None
         if delay:
             await page.wait_for_timeout(delay)
         origin=_origin(page.url)
@@ -1028,6 +1110,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
                     and len(lists[0])==len(rows) and not any(v["reply_to"] for v in rows)
                     and seen.get("repeated")==0):
                 subset=seen.get("positions")
+                corroborated=seen.get("corroborated")
             seen=seen.get("matched")
             if issue and seen==len(rows):
                 return []
@@ -1042,6 +1125,13 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     if (isinstance(subset,list) and 2<=seen==len(subset)<len(rows)
             and all(type(i) is int and 0<=i<len(rows) for i in subset)
             and subset==sorted(set(subset))):
+        if (account_id and subset==corroborated and stats.get("afterSelect")==1 and stats.get("exactTime")==1
+                and stats.get("missingWithId")==0 and not stats.get("countSource") and len(rows)==seen+1):
+            stats["localProof"]=_scoped_roots(account_id,next(iter(target)),next(iter(numbers)),rows,subset,
+                                               lists[0],data,payload)
+            if stats["localProof"]=="matched":
+                stats.update(proof="creator_roots",nativeRows=len(rows))
+                return rows
         stats.update(proof="visible_partial",counterGap=expected-seen)
         return [rows[i] for i in subset]
     stats["proof"]="card" if seen<0 else "rows"
@@ -1127,12 +1217,25 @@ async def _select_video(page,params,stats,check,chooser=None):
 
 
 async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="",caption="",published=0,
-                                minute=False,reserved=frozenset(),counters=()):
+                                minute=False,reserved=frozenset(),counters=(),account_id=None):
     evidence=dict(ids=sorted(aliases),cover=cover,title=title)
     stats={}
     queue=asyncio.Queue(maxsize=12)
     chooser=[]
     selection_responses=set()
+    root_requests=[]
+    def started(request):
+        if stats.get("picker") not in ("selecting","selected") or len(root_requests)>=2:
+            return
+        origin=_origin(request.url)
+        if (not origin or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST") or
+                not re.fullmatch(r"/(?:rest|api)/(?:[\w-]+/)*comments?/(?:root/)?(?:list|query|page|feed)(?:v2)?/?",origin.path,re.I)
+                or re.search(r"history|delete|archive|blocked|trash|review|audit|reply|moderation",origin.path,re.I)):
+            return
+        fields=_reply_fields(request,root_list=True)
+        if _ids(fields)==aliases and _one(fields,_REPLY_PARENTS)=="":
+            root_requests.append(request)
+
     deadline=asyncio.get_running_loop().time()+12
     received=0
     blocked=""
@@ -1212,6 +1315,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             if error:=await check():
                 return [],error
             frame=page
+            page.on("request",started)
             page.on("response",capture)
             stats["manager"]=1
             nav=await page.goto(_MANAGE,wait_until="domcontentloaded",timeout=5500)
@@ -1277,9 +1381,14 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     and (stats.get("picker")=="current" or id(response) in selection_responses)):
                 if error:=await check():
                     return [],error
-                confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats)
+                bound=len(root_requests)==1 and root_requests[0] is request and response.url==request.url
+                stats["selectedRootRequest"]=int(bound)
+                confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
+                                                   account_id=account_id if bound else None)
                 if error:=await check():
                     return [],error
+                if stats.get("localProof")=="matched" and len(root_requests)!=1:
+                    return [],"ks_comments_scope"
                 if confirmed:
                     stats.pop("rejected",None)
                     partial=(type(expected) is not int or len(confirmed)<expected)
@@ -1381,6 +1490,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     finally:
         try:
             page.remove_listener("response",capture)
+            if stats.get("manager"):
+                page.remove_listener("request",started)
             await page.unroute("**/*",creator_only)
         except Exception:
             pass

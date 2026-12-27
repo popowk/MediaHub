@@ -1520,6 +1520,33 @@ async def creator_report_smoke():
                 if seconds:
                     parsed=traffic_cards(probe["panel"],probe["cards"])
                     assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
+            # Flat source tables have their own headers. The quality block
+            # and the source block are siblings of the verified work's tab bar.
+            paidrow='<tr><td>DOU+投放</td><td>1,234</td><td>7%</td></tr>'
+            table='<table><tr><th>来源</th><th>播放量</th><th>占比</th></tr>'+paidrow+'</table>'
+            section='<section><h3>流量来源</h3>'+table+'</section>'
+            for block,expected in (
+                (section,1234),
+                ('<section aria-label="额外流量">'+table.replace('1,234','0')+'</section>',0),
+                (table.replace('<table>','<table><caption>来源分布</caption>'),1234),
+                (section.replace('流量来源','同类作品流量来源'),None),
+                (section.replace('<section>','<section data-aweme-id="another">'),None),
+                (section.replace('<h3>','<h3 hidden>'),None),
+                (section.replace('<table>','<table hidden>'),None),
+                (section.replace('<th>播放量</th>','').replace('<td>1,234</td>',''),None),
+                (section.replace('播放量','花费'),None),
+                (section.replace('<td>1,234</td>','<td hidden>1,234</td>'),None),
+                (section.replace(paidrow,paidrow*2),None),
+                (section+section,None),
+                (table,None),
+            ):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert probe.get('flatTraffic') and '1,234' not in probe['panel'],probe
+                sample=traffic_cards(probe['panel'],probe['cards'])
+                assert sample.get('average_seconds')==10 and sample.get('dou_plus')==expected,probe
+                if expected is not None:
+                    assert all(probe.get(k) for k in ('sourceVisible','playColumn','paidRow','paidShare')),probe
             from mediahub.ks_creator_works import _RELEASE_ROWS
             target=dict(key="abc",title="完整测试标题#场景",plays="1234",pair="13/2",ids=["abc","456"])
             published=('<div><div>00:31</div><span>完整测试标题&nbsp;<span>#场景</span></span>'
@@ -1670,6 +1697,10 @@ async def creator_report_smoke():
             await page.set_content(selected+rows)
             result=await page.evaluate(_VISIBLE_COMMENTS,missing)
             assert (result["matched"],result["positions"],result["issue"])==(2,[1,2],"body"),result
+            assert result["corroborated"]==[1,2]
+            await page.set_content(selected+rows.replace('<p>第一条','<p data-comment-id="r1">第一条').replace("作者甲","其他人"))
+            id_only=await page.evaluate(_VISIBLE_COMMENTS,missing)
+            assert id_only["positions"]==[1,2] and id_only["corroborated"]==[2],id_only
             twin=dict(proof,measure=True,items=[dict(row,body="同一条内容") for row in proof["items"]])
             both=rows.replace("第一条内容","同一条内容").replace("第二条内容","同一条内容")
             # Equal text in two separate rows is common. A timestamp shared
