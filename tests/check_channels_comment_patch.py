@@ -30,6 +30,27 @@ def check_channel_metadata():
     assert summary["timedRows"]==summary["namedRows"]==1 and "示例" not in str(summary)
 
 
+    from mediahub.channels_comment_patch import _comment_fields,fill_channel_metadata
+    for value in ("2024年1月1日 8:00","2024/1/1 08:00","2024.1.1 08:00:00",
+                  1704067200.0,"1704067200.000","1704067200000000","2024-01-01T00:00Z",{"seconds":"1704067200","nanos":1}):
+        assert _comment_fields(dict(comment_create_time=value))["createtime"]==1704067200,value
+    for value in ("2024年1月1日","2024-01-01T08:00","2024-01/01 8:00",True,9999999999,"昨日 13:15"):
+        assert "createtime" not in _comment_fields(dict(createtime=value)),value
+    assert not _comment_fields(dict(createtime=1704067201,createTime=1704067202))
+    assert _comment_fields(dict(createtime=1704067201,commentTimeStr="2024/1/1 08:00"))["createtime"]==1704067201
+    assert "createtime" not in _comment_fields(dict(createtime=1704067201,commentTimeStr="2024/1/1 08:01"))
+    assert set(summary["timeShapes"])=={"commenttime_text","no_field","other_time_field","conflict"}
+    observed=dict(comment_id="cid",text="同一条",user_nickname="甲",reply_to="",user_sec_uid="one",create_time=1704067201)
+    original=dict(observed,platform="shipinhao",watch_id=0,user_nickname="",create_time=0)
+    for change in (dict(watch_id=1),dict(platform="other"),dict(comment_id="other"),dict(text="other"),
+                   dict(user_sec_uid="two"),dict(user_nickname="乙"),dict(reply_to="parent"),dict(create_time=1704067202)):
+        existing=SimpleNamespace(**dict(original,**change))
+        assert not fill_channel_metadata(existing,observed) and vars(existing)==dict(original,**change)
+    existing=SimpleNamespace(**original)
+    assert fill_channel_metadata(existing,observed) and not fill_channel_metadata(existing,observed)
+    assert (existing.user_nickname,existing.create_time)==("甲",1704067201)
+
+
 check_channel_metadata()
 
 raw=(Path(sys.argv[1])/PATH).read_bytes()

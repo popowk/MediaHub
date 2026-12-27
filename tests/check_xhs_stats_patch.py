@@ -1,4 +1,5 @@
 """Verify XHS statistics repairs against the exact pinned CreatorHub checkout."""
+from __future__ import annotations
 import ast
 from pathlib import Path
 import tempfile
@@ -17,16 +18,27 @@ def check_douyin_root_lookahead():
     first=dict(cid="first",aweme_id="work",reply_comment_total=3,reply_comment=[child])
     second=dict(cid="second",aweme_id="work",reply_comment_total=1,reply_comment=[later])
 
-    def read(second_rows,*,root_error="",detail_error="empty_body"):
+    def read(second_rows=(),*,root_error="",detail_error="empty_body",root_pages=None,detail_pages=None,
+             first_parent=0):
         calls=[]
+        pages=root_pages if root_pages is not None else [[first],second_rows]
         class Transport:
             async def fetch_comments_page(self,work,cursor,count):
+                assert work=="work" and count==20 and cursor%20==0
                 calls.append(("root",cursor))
                 self.last_error=root_error if cursor else ""
-                rows=second_rows if cursor else [first]
-                return dict(status_code=0,comments=rows,has_more=int(not cursor),cursor=20)
+                index=cursor//20
+                rows=pages[index]
+                if isinstance(rows,BaseException):
+                    raise rows
+                return dict(status_code=0,comments=rows,has_more=int(index+1<len(pages)),cursor=cursor+20)
             async def fetch_replies_page(self,work,parent,cursor,count):
+                assert work=="work" and count==20
                 calls.append(("detail",parent,cursor))
+                if detail_pages is not None:
+                    response=detail_pages[parent,cursor]
+                    self.last_error=response if isinstance(response,str) else ""
+                    return {} if self.last_error else response
                 self.last_error=detail_error
                 return dict(status_code=0,comments=[child],has_more=0)
         class Reader(OwnWorkPages,Transport):
@@ -34,9 +46,11 @@ def check_douyin_root_lookahead():
         pace=AsyncMock()
         delay=AsyncMock()
         pacing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=pace),jittered_sleep=delay)
-        with patch.dict("sys.modules",{"app.pacing":pacing}):
+        with patch.dict("sys.modules",{"app.pacing":pacing}),patch(
+                "mediahub.douyin_comment_read.randrange",return_value=first_parent):
             rows,reason=asyncio.run(Reader().read_work("work"))
-        assert pace.await_count==2
+        assert len(calls)==len(set(calls)),calls
+        assert pace.await_count==sum(call[0]=="root" for call in calls)
         assert delay.await_count==sum(call[0]=="detail" for call in calls)
         return {r["cid"] for r in rows},reason,calls
 
@@ -48,6 +62,15 @@ def check_douyin_root_lookahead():
     full=dict(first,reply_comment=[child,dict(child,cid="another"),dict(child,cid="last")])
     ids,error,calls=read([full,second])
     assert (ids,error,calls)==({"first","first-reply","another","last","second","later-reply"},"",requests[:2])
+    count_only=dict(first)
+    del count_only["reply_comment"]
+    full_ids={"first","first-reply","another","last","second","later-reply"}
+    three_roots=[("root",0),("root",20),("root",40)]
+    ids,error,calls=read(root_pages=[[full],[second],[count_only]],detail_pages={})
+    assert (ids,error,calls)==(full_ids,"",three_roots)
+    ids,error,calls=read(root_pages=[[full],[second],[dict(count_only,reply_comment_total=4)]],
+                         detail_pages={("first",0):"empty_body"})
+    assert (ids,error,calls)==(full_ids,"risk_empty_body",three_roots+[("detail","first",0)])
     wrong_child=dict(child,reply_id="second")
     ids,error,calls=read([dict(second,reply_comment_total=2,reply_comment=[wrong_child,later])])
     assert (ids,error,calls)==({"first","second","later-reply"},"risk_empty_body",requests)
@@ -59,6 +82,50 @@ def check_douyin_root_lookahead():
     assert (ids,error,calls)==({"first","first-reply","second","later-reply"},"risk_empty_body",requests)
     ids,error,calls=read([second],root_error="http_429")
     assert (ids,error,calls)==({"first","first-reply"},"risk_http_429",requests[:2])
+
+    def page(*rows,more=False,cursor=0):
+        return dict(status_code=0,comments=list(rows),has_more=int(more),cursor=cursor)
+
+    # Old two-page windows stopped on "first" before seeing pages 3 and 4.
+    # Three parents need details. The third page already covers its own root.
+    early=dict(first,reply_comment_total=2)
+    large=dict(second,reply_comment_total=4)
+    third_child=dict(child,cid="third-reply",reply_id="third")
+    third=dict(second,cid="third",reply_comment=[third_child])
+    last=dict(first,cid="last",reply_comment_total=1,reply_comment=[])
+    pages=[[early],[large],[third],[early,last]]
+    roots=[("root",20*i) for i in range(4)]
+    accepted={"first","first-reply","second","later-reply","third","third-reply","last"}
+    ids,error,calls=read(root_pages=pages,detail_pages={("first",0):"empty_body"},first_parent=1)
+    assert (ids,error,calls)==(accepted,"risk_empty_body",roots+[("detail","first",0)])
+
+    # All first detail pages get a turn before a deep parent gets page two.
+    q1=dict(later,cid="q1")
+    p1=dict(child,cid="p1")
+    s1=dict(child,cid="s1",reply_id="last")
+    details={("second",0):page(q1,more=True,cursor=7),("first",0):page(p1),("last",0):page(s1),
+             ("second",7):page(dict(later,cid="q2"),dict(later,cid="q3"))}
+    detail_calls=[("detail",p,c) for p,c in details]
+    ids,error,calls=read(root_pages=pages,detail_pages=details)
+    assert (ids,error,calls)==(accepted|{"q1","q2","q3","p1","s1"},"",roots+detail_calls)
+    details["first",0]="http_429"
+    ids,error,calls=read(root_pages=pages,detail_pages=details)
+    assert (ids,error,calls)==(accepted|{"q1"},"risk_http_429",roots+detail_calls[:2])
+    ids,error,calls=read(root_pages=[*pages[:3],TimeoutError()],detail_pages={})
+    assert (ids,error,calls)==(accepted-{"last"},"network:TimeoutError",roots)
+    wrong=dict(later,cid="wrong",root_comment_id="different")
+    ids,error,calls=read(root_pages=pages,detail_pages={("second",0):page(wrong)})
+    assert (ids,error,calls)==(accepted,"scope_mismatch",roots+[("detail","second",0)])
+
+    # At page 30 the remaining root cursor is never followed. Already
+    # observed parents can still be read, and the result remains partial.
+    many=[[dict(cid=str(i),aweme_id="work")] for i in range(29)]+[[early],[third]]
+    ids,error,calls=read(root_pages=many,detail_pages={("first",0):page(p1)})
+    assert error=="page_limit" and ids=={str(i) for i in range(29)}|{"first","first-reply","p1"}
+    assert calls==[("root",20*i) for i in range(30)]+[("detail","first",0)]
+    deep={("first",i):page(dict(child,cid=f"d{i}"),more=True,cursor=i+1) for i in range(12)}
+    ids,error,calls=read(root_pages=[[early]],detail_pages=deep)
+    assert error=="page_limit" and len(ids)==14 and len(calls)==13
 
 def main(root):
     check_douyin_root_lookahead()
@@ -302,7 +369,7 @@ def main(root):
     native_ns={}
     exec("from __future__ import annotations\n"+ast.unparse(native),native_ns)
 
-    async def exercise(mode,api_error,raw,*,reply_error="",known=(),status=0,detail=None):
+    async def exercise(mode,api_error,raw,*,reply_error="",known=(),status=0,detail=None,first_parent=0):
         replies=[]
         class Client:
             fetch_all_comments=native_ns["fetch_all_comments"]
@@ -332,7 +399,8 @@ def main(root):
         service=SimpleNamespace(browser=object(),cfg=SimpleNamespace(engine=SimpleNamespace(
             request_timeout_seconds=5,comment_max_scrolls=1,block_media_resources=True)))
         pacing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=AsyncMock()),jittered_sleep=AsyncMock())
-        with patch.dict(sys.modules,{"app.pacing":pacing}):
+        with patch.dict(sys.modules,{"app.pacing":pacing}),patch(
+                "mediahub.douyin_comment_read.randrange",return_value=first_parent):
             result=await ns["run"](service,{"configured_mode":mode,"effective_mode":mode},"state","ua","",{},"work",None,set(known))
         return result,browser.await_count,replies
 
@@ -371,9 +439,8 @@ def main(root):
         incomplete=dict(complete,reply_comment_total=expected)
         pair=[incomplete,roots[1]]
         for offset,order in ((0,["one"]),(1,["two","one"])):
-            with patch("mediahub.douyin_comment_read.randrange",return_value=offset) as choose:
-                result,opened,replies=asyncio.run(exercise("hybrid","",pair,reply_error={"one":"empty_body"}))
-            choose.assert_called_once_with(2)
+            result,opened,replies=asyncio.run(exercise("hybrid","",pair,reply_error={"one":"empty_body"},
+                                                        first_parent=offset))
             ids=[c["comment_id"] for c in result[0]]
             assert ids==["one","two","embedded"]+(["reply"] if offset else []),ids
             assert result[2:]==(True,"douyin_api_comments:risk_empty_body") and replies==order and not opened
@@ -467,11 +534,15 @@ def main(root):
     from sqlmodel import Field, SQLModel, Session, create_engine, select
     from check_ks_work_feed import load_funcs, HttpError
     from types import ModuleType
-    from mediahub.xhs_stats_patch import all_edits, DY_REPAIR_EDITS
+    from mediahub.xhs_stats_patch import all_edits, DY_REPAIR_EDITS, CHANNELS_REPAIR_EDITS
     from mediahub.douyin_comment_read import fill_missing_comment
     path="app/engine/work_sync.py"
     old=(root/path).read_bytes().replace(b"\r\n",b"\n")
-    for before,after in all_edits(path)[:-len(DY_REPAIR_EDITS[path])]:
+    for before,after in all_edits(path)[:-len(CHANNELS_REPAIR_EDITS[path])-len(DY_REPAIR_EDITS[path])]:
+        assert old.count(before.encode())==1
+        old=old.replace(before.encode(),after.encode(),1)
+    assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
+    for before,after in DY_REPAIR_EDITS[path]:
         assert old.count(before.encode())==1
         old=old.replace(before.encode(),after.encode(),1)
     assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
@@ -499,6 +570,7 @@ def main(root):
         reply_to:str=""
         text:str=""
         user_sec_uid:str=""
+        user_nickname:str=""
         create_time:int=0
     engine=create_engine("sqlite://")
     SQLModel.metadata.create_all(engine,tables=[m.__table__ for m in (FixtureAccount,FixtureWork,FixtureComment)])
@@ -568,6 +640,41 @@ def main(root):
     with Session(engine) as s:
         assert s.get(FixtureComment,19).text=="inline" and s.get(FixtureComment,20).text==""
         assert sorted(v.comment_id for v in s.exec(select(FixtureComment)).all())==["embedded","embedded","one","second"]
+        s.add_all([FixtureAccount(id=3,platform="shipinhao"),
+                   FixtureWork(id=11,platform="shipinhao",account_id=3),
+                   FixtureComment(id=40,platform="shipinhao",comment_id="same",text="原文"),
+                   FixtureComment(id=41,platform="shipinhao",comment_id="same",text="原文",watch_id=7)])
+        s.commit()
+    service.cfg.engine.channels_read_mode="browser"
+    service.cfg.engine.comment_max_scrolls=1
+    service.cfg.engine.block_media_resources=True
+    service.browser.identity_for=lambda acc:SimpleNamespace(account_id=acc.id)
+    async def channel_page(browser,identity,item_id,known,**kwargs):
+        assert identity.account_id==3 and item_id=="work"
+        if transition:
+            with Session(engine) as s:
+                s.get(FixtureAccount,3).login_revision+=1
+                s.commit()
+        if "same" in known:
+            return [],""
+        return [dict(comment_id="same",text="原文",user_nickname="新名字",create_time=1704067201)],""
+    native.update(fetch_channels_comments=channel_page,flatten_channels_comments=lambda rows:rows,
+                  parse_channels_comment=lambda row:row)
+    with patch.dict(sys.modules,{"app.models":storage}):
+        transition="login"
+        try:
+            asyncio.run(native["sync_work_comments"](11))
+        except HttpError as exc:
+            assert "channels_comments_scope" in exc.detail
+        else:
+            raise AssertionError("Channels account change during read was ignored")
+        transition=None
+        for i in range(2):
+            receipt=asyncio.run(native["sync_work_comments"](11))
+            assert receipt["ok"] and receipt["added"]==0 and receipt.get("repaired",0)==1-i,receipt
+    with Session(engine) as s:
+        assert s.get(FixtureComment,40).user_nickname=="新名字" and s.get(FixtureComment,40).create_time==1704067201
+        assert not s.get(FixtureComment,41).user_nickname and not s.get(FixtureComment,41).create_time
     engine.dispose()
 
     with tempfile.TemporaryDirectory() as tmp:

@@ -27,7 +27,8 @@ class CreatorComments(unittest.TestCase):
             self.assertFalse(reader.parse_page(wrong,{"abc"},IDS,2)[0])
         for invalid in (dict(ROOT,commentId=False),dict(ROOT,content=" "),dict(ROOT,timestamp=0)):
             self.assertFalse(reader.parse_page(dict(code=0,comments=[invalid]),IDS,IDS,1)[0])
-        for change in ({"hasMore":True},{"total":9},{"list":[dict(row,replyCount=3)]}):
+        for change in ({"hasMore":True},{"total":9},{"list":[dict(row,replyCount=3)]},
+                       {"hasMore":False,"nextCursor":"more"}):
             small=dict(page,data=dict(page["data"],**change))
             self.assertEqual(reader.parse_page(small,{"123"},IDS,2)[1],"ks_comments_partial")
 
@@ -129,9 +130,22 @@ class CreatorComments(unittest.TestCase):
                 payload=dict(result=1,comments=[comment if photo==selected else CHILD])
                 if batch and photo==selected:
                     import json
+                    if batch=="filtered":
+                        request.post_data_json["status"]="hidden"
                     request.post_data=json.dumps(request.post_data_json)
                     if batch!="stale":
                         started=next(c.args[1] for c in page.on.call_args_list if c.args[0]=="request")
+                        if batch in ("counts","picker_metadata","mixed","foreign_count"):
+                            aux=SimpleNamespace(**vars(request))
+                            started(aux)
+                            metadata=(dict(commentCount=3,photoId=selected) if batch in ("counts","foreign_count") else
+                                      dict(photoList=[dict(photoId=selected,caption="完整测试标题")]))
+                            if batch=="mixed":
+                                metadata["comments"]=[dict(ROOT,photoId=123456789013)]
+                            if batch=="foreign_count":
+                                metadata["photoId"]="foreign"
+                            page.on.call_args.args[1](SimpleNamespace(request=aux,url=url,status=200,
+                                json=AsyncMock(return_value=dict(result=1,data=metadata))))
                         started(request)
                         if batch=="overlap":
                             started(SimpleNamespace(**vars(request)))
@@ -140,6 +154,10 @@ class CreatorComments(unittest.TestCase):
                         dict(comment,commentId="c",content="第三条",user={"name":"丙"},timestamp=1704153679,**(edits or {}))])
                     if batch=="open":
                         payload.pop("hasMore")
+                    if batch=="restricted_envelope":
+                        payload["isVisible"]=False
+                    if batch=="next":
+                        payload.update(comments=payload["comments"][:2],nextCursor="another")
                 page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=status,
                     json=AsyncMock(return_value=payload)))
             async def navigate(url,**kwargs):
@@ -182,12 +200,19 @@ class CreatorComments(unittest.TestCase):
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
                     caption="完整测试标题",published=1704153600,minute=True,account_id=3)
             if batch:
-                if batch=="ok":
+                if batch in ("ok","counts","picker_metadata"):
                     lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
                     self.assertIn("'localProof': 'matched'",captured.output[-1])
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
+                    if batch!="ok":
+                        self.assertIn("'metadataResponses': 1",captured.output[-1])
+                elif batch in ("mixed","foreign_count"):
+                    self.assertFalse(records)
+                    lookup.assert_not_called()
                 else:
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b"],"ks_comments_partial"))
+                    if batch=="next":
+                        self.assertIn("'replyState': 'more_root_pages'",captured.output[-1])
                 self.assertNotIn("第三条",captured.output[-1])
                 self.assertNotIn(selected,captured.output[-1])
                 return
@@ -219,8 +244,9 @@ class CreatorComments(unittest.TestCase):
         partial=dict(matched=2,issue="body",repeated=0,positions=[0,1],corroborated=[0,1],missingWithId=0)
         def attempt(kind,known=history,visible=partial,**edits):
             asyncio.run(run(chooser="exact",expected=3,visible=visible,batch=kind,prior=known,edits=edits))
-        for kind in ("ok","overlap","stale","open"):
+        for kind in ("ok","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope","mixed","foreign_count"):
             attempt(kind)
+        attempt("next",visible=dict(matched=2,issue="",positions=[0,1]))
         attempt("ok",known=history+[(key,"c","第三条","丙",1704153679,"")])
         for wrong in (None,history[:1],[history[0]]*2,history+[(key,"c","冲突内容","丙",1704153679,"")]):
             attempt("wrong",known=wrong)
@@ -324,6 +350,22 @@ class CreatorComments(unittest.TestCase):
         for bad in (dict(CHILD,photoId="foreign"),dict(CHILD,rootCommentId="foreign")):
             self.assertEqual(parse(dict(result=1,replyList=[dict(photoId=key,rootCommentId=root,comment=bad)])),([],False))
         self.assertFalse(parse(dict(result=1,data=dict(replyList=[child],hasMore=False,total=2)))[1])
+        self.assertFalse(parse(dict(result=1,data=dict(replyList=[child],hasMore=False,nextCursor="more")))[1])
+        for restricted in (dict(child,hidden=True),dict(comment=dict(child,isDeleted=True)),
+                           dict(child,status="moderated")):
+            self.assertEqual(parse(dict(result=1,replyList=[restricted])),([],False))
+        bare=dict(CHILD,rootCommentId=root)
+        for key_name in ("replyList","replies","subComment"):
+            needed=set()
+            rows2,_=reader._native_replies(dict(result=1,**{key_name:[bare]}),req,root,{key},{number},
+                                            1699990000,require_dom_ids=needed)
+            self.assertEqual(([r["comment_id"] for r in rows2],needed),(["b"],{"b"}))
+        for bad in (dict(result=1,list=[bare]),dict(result=1,replyList=[dict(bare,photoId=number)]),
+                    dict(result=1,replyList=[dict(bare,photoId=None)]),
+                    dict(result=1,replyList=[dict(bare,rootCommentId="other")]),dict(result=1,hidden=True,replyList=[bare])):
+            needed=set()
+            self.assertEqual(reader._native_replies(bad,req,root,{key},{number},1699990000,require_dom_ids=needed),([],False))
+            self.assertEqual(needed,set())
         self.assertTrue(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=0)],rows))
         self.assertFalse(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=1)],rows))
         self.assertFalse(reader._all_replies_accounted([ROOT,CHILD],rows))
@@ -347,7 +389,7 @@ class CreatorComments(unittest.TestCase):
         key="3x0000000000001"
         root="a"
         proof=dict(root=root,id="kr1")
-        async def run(visible,noise=False,hold=0,delayed=False):
+        async def run(visible,noise=False,hold=0,delayed=False,unlabelled=False):
             events={}
             stats={}
             page=Mock(url=reader._MANAGE)
@@ -358,6 +400,8 @@ class CreatorComments(unittest.TestCase):
             url="https://cp.kuaishou.com/rest/creator/"+("reply/list" if noise or hold else "comment/reply/list")+"?photoId="+key+"&rootCommentId="+root
             req=SimpleNamespace(url=url,resource_type="xhr",method="GET")
             payload=dict(result=1,data=dict(replyList=[dict(CHILD,photoId=key,rootCommentId=root)],hasMore=False))
+            if unlabelled:
+                del payload["data"]["replyList"][0]["photoId"]
             async def click(**kw):
                 def emit(request,status,body):
                     events["request"](request)
@@ -386,6 +430,7 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual(stats["replyStop"],"login" if hold==401 else "hold")
             else:
                 self.assertEqual(page.evaluate.await_args.args[1]["replyPanel"],proof)
+                self.assertEqual(bool(page.evaluate.await_args.args[1]["items"][0].get("requireId")),unlabelled)
             if noise:
                 self.assertEqual([stats[k] for k in ("replyRequests","replyResponses","replyHttp","replyInvalidJson","replyRejected")],[4,4,1,1,1])
                 self.assertEqual(stats["replyState"],"verified")
@@ -395,6 +440,8 @@ class CreatorComments(unittest.TestCase):
         self.assertEqual(asyncio.run(run(dict(issue="body",matched=0,positions=[]))),([],False))
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),noise=True)),(["b"],True))
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),delayed=True)),(["b"],True))
+        self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),unlabelled=True)),(["b"],True))
+        self.assertEqual(asyncio.run(run(dict(issue="metadata",matched=0,positions=[]),unlabelled=True)),([],False))
         for code in (401,403,429,461,471):
             self.assertEqual(asyncio.run(run(None,hold=code)),([],False))
         req=SimpleNamespace(method="GET",resource_type="xhr")
@@ -417,7 +464,8 @@ class CreatorComments(unittest.TestCase):
                 self.assertFalse(reader._response(SimpleNamespace(url=u,request=request)))
             async def click(timeout):
                 if multi:
-                    response.json=AsyncMock(side_effect=[dict(result=1,comments=[ROOT],hasMore=True),
+                    paging=dict(nextCursor="next",hasMore=False) if multi=="cursor" else dict(hasMore=True)
+                    response.json=AsyncMock(side_effect=[dict(result=1,comments=[ROOT],**paging),
                                                          dict(result=1,comments=[CHILD],hasMore=False)])
                     page.on.call_args.args[1](response)
                 page.on.call_args.args[1](response)
@@ -451,9 +499,10 @@ class CreatorComments(unittest.TestCase):
             return result
         self.assertEqual(asyncio.run(run("7"))[0][0]["comment_id"],"a")
         self.assertEqual(asyncio.run(run("7",lazy=True))[0][0]["comment_id"],"a")
-        all_rows,reason=asyncio.run(run("7",multi=True))
-        self.assertFalse(reason)
-        self.assertEqual([r["comment_id"] for r in all_rows],["a","b"])
+        for paging in (True,"cursor"):
+            all_rows,reason=asyncio.run(run("7",multi=paging))
+            self.assertFalse(reason)
+            self.assertEqual([r["comment_id"] for r in all_rows],["a","b"])
         self.assertEqual(asyncio.run(run("8")),([],"ks_comments_login"))
         self.assertEqual(asyncio.run(run("7",429)),([],"ks_comments_hold"))
         self.assertEqual(asyncio.run(run("7",entry=False)),([],"ks_comments_entry"))

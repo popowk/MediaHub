@@ -115,6 +115,8 @@ class CommentInbox:
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,item_id TEXT NOT NULL,
                 due REAL NOT NULL,seen_count INTEGER,state TEXT NOT NULL,
                 PRIMARY KEY(platform,account_id,item_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS channel_metadata_review(
+                account_id INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(account_id,item_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
                 PRIMARY KEY(platform,account_id))""")
@@ -254,6 +256,17 @@ class CommentInbox:
             status="w.status" if "status" in columns else "NULL"
             fetched="w.fetched_at" if "fetched_at" in columns else "NULL"
             db.create_function("publication_state",3,lambda t,s,f:publication_state(t,s,f,now=now))
+            # Revisit legacy rows once through the normal queue. A successful
+            # read records the visit even when the platform omitted the time.
+            # Preserve work/account deadlines and prioritize new activity.
+            review="0"
+            if {"watch_id","platform","aweme_id","comment_id","text","user_nickname","create_time"}<={
+                    r[1] for r in db.execute("PRAGMA main.table_info(commentrecord)")}:
+                review="""(w.platform='shipinhao' AND s.state='collected' AND NOT EXISTS(
+                    SELECT 1 FROM mh.channel_metadata_review v WHERE v.account_id=w.account_id AND v.item_id=w.item_id)
+                    AND EXISTS(SELECT 1 FROM main.commentrecord c WHERE c.watch_id=0 AND c.platform=w.platform
+                        AND c.aweme_id=w.item_id AND c.comment_id<>'' AND trim(c.text)<>''
+                        AND (c.create_time=0 OR c.user_nickname='')))"""
             row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
                 AND (w.platform<>'kuaishou' OR publication_state(w.create_time,"""+status+","+fetched+""")
                     IN ('published','undated'))) w
@@ -269,7 +282,7 @@ class CommentInbox:
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
                   AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0))
                        OR s.seen_count<>w.comment_count
-                       OR (w.create_time>=? AND s.due<=?))
+                       OR (w.create_time>=? AND s.due<=?) OR """+review+""")
                 ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
@@ -718,6 +731,8 @@ class CommentInbox:
                     if state=="partial":
                         pause=max(pause,retry)
                 due=finished+wait
+                if state=="collected" and w["platform"]=="shipinhao" and metrics.get("source") in ("browser","browser_fallback"):
+                    db.execute("INSERT OR IGNORE INTO channel_metadata_review VALUES(?,?)",key[1:])
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,saved_state,*key))
                 if interrupted or state=="partial" and w["platform"] in ("douyin","kuaishou"):
@@ -725,10 +740,11 @@ class CommentInbox:
                                "ON CONFLICT(platform,account_id) DO UPDATE SET due=max(due,excluded.due)",
                                (w["platform"],w["account_id"],finished+pause))
             wake=getattr(wb,"comment_notify_wake",None)
-            if type(added) is int and added>0:
+            inserts=type(added) is int and added>0
+            if inserts or (type(metrics.get("repaired")) is int and metrics["repaired"]>0):
                 wb.creator_report_version=str(time.time_ns())
-                if wake is not None and w["platform"]!="kuaishou":
-                    wake.set()
+            if inserts and wake is not None and w["platform"]!="kuaishou":
+                wake.set()
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due),comment_reason=cause or None)
             return {"state":state,"next_due":due}
         finally:

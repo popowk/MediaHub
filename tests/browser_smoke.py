@@ -1667,6 +1667,16 @@ async def creator_report_smoke():
             await page.locator("#kr1").evaluate("p=>p.parentElement.setAttribute('data-commentid','other')")
             assert await page.evaluate(_VISIBLE_COMMENTS,panelProof)==-1
             expanded='<li data-comment-id="rootA"><div id="kr1">'+rows+'</div></li>'
+            # If the reply request omitted the work number, the pinned panel
+            # must corroborate every exact child ID, including duplicate bodies.
+            strict=dict(panelProof,items=[dict(item,body="相同回复",requireId=True) for item in proof["items"]])
+            replies='<div data-comment-id="r1"><span>作者甲</span><p>相同回复</p></div><div data-comment-id="r2"><span>作者乙</span><p>相同回复</p></div>'
+            for body,ok in ((replies,True),(replies.replace('data-comment-id="r1"',''),False),
+                            (replies.replace("r1","r2"),False),(replies.replace("相同回复","另一条",1),False),
+                            (replies.replace("r2","missing"),False)):
+                await page.set_content(selected+expanded.replace(rows,body))
+                detail=await page.evaluate(_VISIBLE_COMMENTS,strict)
+                assert (detail["matched"]==2 and not detail["issue"])==ok,(body,detail)
             for html,ok in ((expanded,True),(expanded.replace("rootA","rootB"),False),
                             (expanded.replace('id="kr1"','id="kr1" hidden'),False),
                             (expanded.replace(rows,"")+rows,False)):

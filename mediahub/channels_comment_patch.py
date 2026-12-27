@@ -31,39 +31,99 @@ def ids(value):
         return set()
     return {v for key in OBJECT_KEYS if (v:=scalar(value.get(key)))}
 
+_CANONICAL_TIME=("createtime","createTime","create_time","create_time_raw")
+# Compare complete field names after normalizing lowerCamelCase and snake_case.
+# Exclude work, moderation, relative, last-update and parent timestamps.
+_TIME_KEYS=frozenset(("createtime","createtimeraw","createtimestamp","createdat","commenttime",
+    "commenttimestamp","commentcreatetime","commentcreatetimestamp","commentcreatedat",
+    "createtimems","createtimesec","commenttimems","commenttimesec","commentcreatetimems",
+    "commentcreatetimesec","commenttimeus","createtimeus","commentdate","commentdatetime",
+    "createtimestr","commenttimestr","commentcreatetimestr","createtimedesc","commenttimedesc",
+    "createtimefmt","commenttimefmt","createtimeformat","commenttimeformat"))
+
 def _comment_seconds(raw):
     """Only native absolute comment times. Never use collection or work time."""
+    if isinstance(raw,dict) and set(raw)<= {"seconds","nanos"}:
+        if type(raw.get("nanos",0)) is not int or not 0<=raw.get("nanos",0)<10**9:
+            return 0
+        raw=raw.get("seconds")
+    if type(raw) is float and raw.is_integer():
+        raw=int(raw)
     if type(raw) not in (int,str):
         return 0
     s=str(raw).strip()
-    if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",s):
+    if re.fullmatch(r"[0-9]{10}(?:(?:[0-9]{3}){1,3}|\.[0-9]{1,9})?",s):
         stamp=int(s[:10])
-    elif re.fullmatch(r"20[0-9]{2}[-/][0-9]{2}[-/][0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?",s):
-        from datetime import datetime,timedelta,timezone
+    else:
+        match=re.fullmatch(r"(20[0-9]{2})([-/.年])([0-9]{1,2})([-/.月])([0-9]{1,2})(日?)([T ])"
+                           r"([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?",s)
+        if not match:
+            return 0
+        year,sep,month,sep2,day,suffix,join,hour,minute,second,zone=match.groups()
+        if (sep=="年" and (sep2!="月" or suffix!="日")) or (sep!="年" and (sep!=sep2 or suffix)):
+            return 0
+        if join=="T" and not zone:
+            return 0
+        from datetime import datetime
         try:
-            d=datetime.fromisoformat(s.replace("/","-").replace("Z","+00:00"))
-            if d.tzinfo is None:
-                if "T" in s:
-                    return 0
-                # The assistant renders its absolute wall times in Beijing.
-                d=d.replace(tzinfo=timezone(timedelta(hours=8)))
-            stamp=int(d.timestamp())
+            absolute=f"{year}-{int(month):02d}-{int(day):02d}T{int(hour):02d}:{minute}:{second or '00'}"
+            zone="+00:00" if zone=="Z" else zone or "+08:00"
+            if int(zone[4:])>=60:
+                return 0
+            stamp=int(datetime.fromisoformat(absolute+zone).timestamp())
         except (ValueError,OverflowError):
             return 0
-    else:
-        return 0
     return stamp if 1577836800<=stamp<=time.time()+300 else 0
 
 
-def _comment_fields(row):
+def _row_times(row, shapes=None):
+    stamps=set()
+    minutes=set()
+    found=False
+    for key,value in row.items():
+        if not isinstance(key,str):
+            continue
+        name=key.lower().replace("_","")
+        if name not in _TIME_KEYS:
+            if shapes is not None and ("time" in name or "date" in name or name.endswith("at")):
+                family=name if name in ("time","timestamp","ctime","date","datetime","publishtime","addtime") else "other_time_field"
+                _bump(shapes,family)
+            continue
+        found=True
+        stamp=_comment_seconds(value)
+        if stamp:
+            if isinstance(value,str) and re.search(r"[T ][0-9]{1,2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})?$",value.strip()):
+                minutes.add(stamp)
+            else:
+                stamps.add(stamp)
+        elif shapes is not None:
+            # Report only a bounded field family and type. Never copy keys,
+            # calendar values, identities or response bodies into diagnostics.
+            kind=("absent" if value in (None,"",0,"0") else "object" if isinstance(value,dict) else
+                  "number" if type(value) in (int,float) or str(value).isdigit() else
+                  "day_only" if re.fullmatch(r"20\d\d[-/.年]\d{1,2}[-/.月]\d{1,2}日?",str(value)) else
+                  "short_date" if re.match(r"\d{1,2}[-/.月]\d{1,2}",str(value)) else "text")
+            _bump(shapes,name+"_"+kind)
+    if len(stamps)!=1 or minutes!={next(iter(stamps))//60*60}:
+        stamps.update(minutes)
+    if shapes is not None:
+        if not found:
+            _bump(shapes,"no_field")
+        if len(stamps)>1:
+            _bump(shapes,"conflict")
+    return stamps
+
+
+def _comment_fields(row,shapes=None):
     """Normalize one already-scoped comment. Never borrow from the parent."""
     clean=dict(row)
-    canonical=("createtime","createTime","create_time","create_time_raw")
-    times={stamp for key in (*canonical,"commentTime","comment_time","commentTimestamp","commentCreateTime",
-           "createTimestamp","createTimeMs","create_time_ms","commentTimeMs","createTimeStr","commentTimeStr")
-           if (stamp:=_comment_seconds(row.get(key)))}
-    native=next((row.get(k) for k in canonical if row.get(k) not in (None,"")),None)
-    if len(times)==1 and not re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?",str(native)):
+    times=_row_times(row,shapes)
+    # The upstream parser takes the first nonempty field even on conflict.
+    # Hand it one validated value or none, including when it would coerce
+    # an invalid calendar date or a future timestamp to a positive number.
+    for key in _CANONICAL_TIME:
+        clean.pop(key,None)
+    if len(times)==1:
         clean["createtime"]=next(iter(times))
     author=row.get("authorContact")
     if (not any(row.get(k) for k in ("nickname","userName","author_name"))
@@ -82,6 +142,31 @@ def _comment_fields(row):
         if len(actors)<=1 and len(values)==1:
             clean["nickname"]=next(iter(values))
     return clean
+
+
+def fill_channel_metadata(existing, incoming):
+    """Only fill gaps in the same owned browser comment inside the write transaction."""
+    if (existing.platform!="shipinhao" or existing.watch_id!=0 or
+            existing.comment_id!=incoming.get("comment_id") or not existing.comment_id or
+            not (existing.text or "").strip() or existing.text!=incoming.get("text") or
+            (existing.reply_to or "")!=(incoming.get("reply_to") or "")):
+        return False
+    uid=existing.user_sec_uid or ""
+    name=(existing.user_nickname or "").strip()
+    candidate=incoming.get("user_nickname")
+    candidate=candidate.strip() if isinstance(candidate,str) and len(candidate)<=128 else ""
+    stamp=_comment_seconds(incoming.get("create_time"))
+    if ((uid and uid!=incoming.get("user_sec_uid")) or (name and candidate and name!=candidate) or
+            (existing.create_time and stamp and existing.create_time!=stamp)):
+        return False
+    changed=False
+    if not name and candidate:
+        existing.user_nickname=candidate
+        changed=True
+    if not existing.create_time and stamp:
+        existing.create_time=stamp
+        changed=True
+    return changed
 
 
 def request_ids(url, body):
@@ -1111,6 +1196,7 @@ class CommentCapture:
         self.post_sidebar_opens=0
         self.post_row_peak=0
         self.rows={}
+        self.time_shapes={}
         self.seen=0
         self.verified=0
         self.unscoped=0
@@ -1431,7 +1517,7 @@ class CommentCapture:
                 continue
             # Replies inherit only the verified parent scope; explicit
             # conflicting work IDs are never admitted.
-            clean=_comment_fields(row)
+            clean=_comment_fields(row,self.time_shapes)
             for key in CHILD_KEYS:
                 children=clean.get(key)
                 if isinstance(children,list):
@@ -1489,6 +1575,7 @@ class CommentCapture:
     def summary(self):
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
+                "timeShapes":dict(self.time_shapes),
                 "timedRows":sum(any(_comment_seconds(r.get(k)) for k in ("createtime","createTime","create_time","create_time_raw"))
                                 for r in self.rows.values()),
                 "namedRows":sum(bool(r.get("nickname") or r.get("userName") or r.get("author_name") or
