@@ -15,6 +15,8 @@ from .xhs_traffic_status import LIST_STATUS, DETAIL_STATUS
 
 HOURS=(1,3,6,12,24)
 DEFAULT_HOURS=1
+FOLLOW_SECONDS=90
+PROGRESS_SECONDS=4
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
@@ -314,6 +316,18 @@ class AccountSync:
         if self._following and self._following[0]==ident:
             self._following=None
 
+    def _work_write_hint(self):
+        # A WAL write is only a hint. Another account or a message can
+        # cause it, so only the pinned task's terminal state may finish it.
+        if not self.source:
+            return None
+        try:
+            wal=Path(str(self.source)+"-wal")
+            stat=wal.stat()
+            return stat.st_mtime_ns,stat.st_size
+        except (OSError,ValueError):
+            return None
+
     def wait_for_progress(self,wb,interval):
         """Use only the local progress service between regular scheduler ticks.
 
@@ -321,6 +335,7 @@ class AccountSync:
         account scan, or background thread. An idle workbench waits as before.
         """
         deadline=time.monotonic()+interval
+        advanced=False
         while True:
             self.progress_wake.clear()
             now=time.monotonic()
@@ -329,9 +344,30 @@ class AccountSync:
                 return
             observed=self._following
             retry=self._snapshot_retry
-            watching=observed and now+4<min(deadline,observed[2])
-            retry_ready=retry and now+4<deadline
-            if self.progress_wake.wait(4 if watching or retry_ready else remaining):
+            watching=observed and now+PROGRESS_SECONDS<min(deadline,observed[2])
+            retry_ready=retry and now+PROGRESS_SECONDS<deadline
+            timeout=PROGRESS_SECONDS if watching or retry_ready else remaining
+            # Skip submission-time writes. During longer work reads advance
+            # at most one local check per scheduler tick. Idle, busy-snapshot
+            # and non-WAL waits use the original cadence.
+            if watching and not retry_ready and not advanced and now>=observed[2]-FOLLOW_SECONDS+PROGRESS_SECONDS:
+                baseline=self._work_write_hint()
+                if baseline is not None:
+                    for _ in range(PROGRESS_SECONDS*2-1):
+                        if self.progress_wake.wait(.5) or wb.stop_event.is_set():
+                            break
+                        timeout-=.5
+                        hint=self._work_write_hint()
+                        if hint is not None and hint!=baseline:
+                            # Let the task publish its final result after commit.
+                            timeout=.1
+                            advanced=True
+                            break
+                    if wb.stop_event.is_set():
+                        return
+                    if self.progress_wake.is_set():
+                        continue
+            if self.progress_wake.wait(timeout):
                 # A manual submission can wake an otherwise idle scheduler.
                 continue
             if wb.stop_event.is_set() or time.monotonic()>=deadline:
@@ -540,7 +576,7 @@ class AccountSync:
                     db.execute("UPDATE account_sync_run SET status='running',detail='已提交上游，等待实际完成' WHERE id=?",(ident,))
                 # Follow only a successfully submitted run, briefly. Long or
                 # blocked jobs fall back to the regular scheduler automatically.
-                self._following=(ident,f"works_sync:{account_id}",time.monotonic()+90)
+                self._following=(ident,f"works_sync:{account_id}",time.monotonic()+FOLLOW_SECONDS)
                 self.progress_wake.set()
                 return {"accepted":True,"status":"running","run_id":ident}
             except Exception as exc:
