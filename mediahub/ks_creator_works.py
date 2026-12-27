@@ -1282,7 +1282,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             counts=[target.get(k) for k in ("play_count","like_count","comment_count")]
             counters=[str(n) for n in counts] if all(type(n) is int for n in counts) and counts[0]>0 else []
             return await read_manager_comments(page,binding,aliases,target.get("comment_count"),
-                                               reserved=reserved,counters=counters,
+                                               reserved=reserved,counters=counters,account_id=identity.account_id,
                                                cover=cover,title=title,caption=caption,
                                                published=target.get("create_time") or known_times.get(comment_item,0),
                                                minute=(comment_item,caption) in releases or

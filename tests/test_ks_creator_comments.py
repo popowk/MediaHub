@@ -104,7 +104,7 @@ class CreatorComments(unittest.TestCase):
         self.assertIsNone(reader._picker_stamp(dict(code=0,photos=[row],items=[row]),params))
 
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False,chooser=False,visible=None,expected=1):
+        async def run(held=False,chooser=False,visible=None,expected=1,*,batch="",edits=None,prior=None):
             selected="123" if visible is None else "3x0000000000001"
             aliases=IDS if visible is None else {selected}
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
@@ -126,8 +126,22 @@ class CreatorComments(unittest.TestCase):
                 request=SimpleNamespace(url=url,resource_type="xhr",method="POST",post_data="{}",
                                         post_data_json={"photoId":photo})
                 comment=ROOT if visible is None else dict(ROOT,photoId=123456789012,timestamp=1704153677)
+                payload=dict(result=1,comments=[comment if photo==selected else CHILD])
+                if batch and photo==selected:
+                    import json
+                    request.post_data=json.dumps(request.post_data_json)
+                    if batch!="stale":
+                        started=next(c.args[1] for c in page.on.call_args_list if c.args[0]=="request")
+                        started(request)
+                        if batch=="overlap":
+                            started(SimpleNamespace(**vars(request)))
+                    payload.update(hasMore=False,comments=[comment,
+                        dict(comment,commentId="b",content="第二条",user={"name":"乙"},timestamp=1704153678),
+                        dict(comment,commentId="c",content="第三条",user={"name":"丙"},timestamp=1704153679,**(edits or {}))])
+                    if batch=="open":
+                        payload.pop("hasMore")
                 page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=status,
-                    json=AsyncMock(return_value=dict(result=1,comments=[comment if photo==selected else CHILD]))))
+                    json=AsyncMock(return_value=payload)))
             async def navigate(url,**kwargs):
                 self.assertEqual(url,"https://cp.kuaishou.com/article/comment")
                 page.url=url
@@ -163,9 +177,20 @@ class CreatorComments(unittest.TestCase):
                 handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
                 return handle
             page.evaluate_handle=AsyncMock(side_effect=find)
-            with self.assertLogs(reader.__name__,level="INFO") as captured, patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
+            with self.assertLogs(reader.__name__,level="INFO") as captured, patch.object(reader,"_live_number",new=AsyncMock(return_value="7")), \
+                    patch.object(reader,"_prior_roots",return_value=prior) as lookup:
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
-                    caption="完整测试标题",published=1704153600,minute=True)
+                    caption="完整测试标题",published=1704153600,minute=True,account_id=3)
+            if batch:
+                if batch=="ok":
+                    lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
+                    self.assertIn("'localProof': 'matched'",captured.output[-1])
+                    self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
+                else:
+                    self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b"],"ks_comments_partial"))
+                self.assertNotIn("第三条",captured.output[-1])
+                self.assertNotIn(selected,captured.output[-1])
+                return
             if expected>1:
                 self.assertIn("'replyState': 'no_control'",captured.output[-1])
                 self.assertIn("'replyBudgetMs':",captured.output[-1])
@@ -189,6 +214,24 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(chooser="minute",visible=0))
         asyncio.run(run(chooser="deep",visible=1))
         asyncio.run(run(chooser="deep",visible={"matched":1,"issue":""},expected=2))
+        key="3x0000000000001"
+        history=[(key,"a","正文","甲",1704153677,""),(key,"b","第二条","乙",1704153678,"")]
+        partial=dict(matched=2,issue="body",repeated=0,positions=[0,1],corroborated=[0,1],missingWithId=0)
+        def attempt(kind,known=history,visible=partial,**edits):
+            asyncio.run(run(chooser="exact",expected=3,visible=visible,batch=kind,prior=known,edits=edits))
+        for kind in ("ok","overlap","stale","open"):
+            attempt(kind)
+        attempt("ok",known=history+[(key,"c","第三条","丙",1704153679,"")])
+        for wrong in (None,history[:1],[history[0]]*2,history+[(key,"c","冲突内容","丙",1704153679,"")]):
+            attempt("wrong",known=wrong)
+        for index,value in enumerate(("other","x","别的正文","乙",1704153680,"reply")):
+            first=list(history[0])
+            first[index]=value
+            attempt("changed",known=[tuple(first),history[1]])
+        for edits in (dict(hidden=True),dict(isDeleted=True),dict(status="blocked"),dict(isVisible=False)):
+            attempt("restricted",**edits)
+        for state in (dict(corroborated=[0]),dict(missingWithId=1)):
+            attempt("unverified",visible={**partial,**state})
 
     def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
         key="3x0000000000001"

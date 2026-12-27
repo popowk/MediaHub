@@ -886,6 +886,36 @@ async def check_entry():
         probe=preview_probe()
         probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"A","commentCount":5,"countInfo":{"commentCount":4}}]}})
         assert probe.target_count() is None
+        # Reordering in the list after the full scan must not re-target
+        # the click. A replaced or repurposed icon still cancels the read.
+        loc_type=type(page.locator("body"))
+        evaluate_all=loc_type.evaluate_all
+        for mutation,expected in (("prepend","opened"),("replace","changed"),("switch","changed"),("count","changed")):
+            await component([native])
+            probe=preview_probe()
+            probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"A","commentCount":5}]}})
+            modified=[]
+            async def shift(loc,expression,arg=None):
+                result=await evaluate_all(loc,expression,arg)
+                if isinstance(result,dict) and result.get("glyphGate")=="matched_count" and result.get("indexes") and not modified:
+                    modified.append(True)
+                    await page.locator("#standalone").evaluate("""(n,how)=>{
+                        if(how==='prepend'){
+                            const b=document.createElement('button');
+                            b.id='unrelated'; b.textContent='其他'; b.style.position='absolute';
+                            n.getRootNode().prepend(b);
+                        }else if(how==='replace')n.replaceWith(n.cloneNode(true));
+                        else if(how==='switch')n.setAttribute('aria-pressed','true');
+                        else n.getRootNode().querySelector('.stat-comment').nextElementSibling.innerText='6';
+                    }""",mutation)
+                return result
+            before=len(clicked)
+            with patch.object(loc_type,"evaluate_all",shift):
+                status=await open_scoped_entry(page,"A",click,probe)
+            assert modified and status==expected,(mutation,status,probe.entry_scans)
+            assert clicked[before:]==(["standalone"] if expected=="opened" else [])
+            if expected=="opened":
+                assert probe.entry_scans["video"]["recheck"]=="pinned"
         # A unique glyph can be separate from all numeric counters. A
         # global, unlinked, hidden or unsafe tooltip cannot authorize a click.
         tooltip=('<span class="weui-desktop-tooltip__wrp" hidden>'

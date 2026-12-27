@@ -162,6 +162,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     // Only read compact groups after the active tab, never the document or
     // the entire app. A second active view or a comparison disqualifies it.
     const flat=[];
+    let flatTable;
     if(!activePane && activeTab && apps.length===1 && root===apps[0] &&
        ![...root.querySelectorAll('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane')].some(visible)){
         const marked=[...root.querySelectorAll('[role=tab][aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')].filter(visible);
@@ -175,7 +176,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             for(const [el] of metrics){
                 for(let p=el,d=0;p && p!==root && d<9;p=p.parentElement,d++){
                     if(!after(p) || p.innerText.length>2500 || otherScope.test(p.innerText) ||
-                       p.querySelector('[role=tab],form,[role=dialog]'))break;
+                       p.querySelector('[role=tab],form,[role=dialog],table,[role=table]'))break;
                     if(new Set(metrics.filter(([n])=>p.contains(n)).map(([,k])=>k)).size>=2){
                         groups.add(p);break;
                     }
@@ -184,12 +185,50 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             if(groups.size===1){
                 const group=[...groups][0];
                 flat.push(group);
+                // A flat work view has no pane to search. Its source table
+                // must neighbour the quality group in the same local tab widget.
+                const bar=activeTab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
+                const host=group.parentElement;
+                if(bar && host && host.children.length<=32 &&
+                   (bar.parentElement===host || bar.nextElementSibling===host)){
+                    const siblings=[...host.children].filter(visible);
+                    const withTables=siblings.filter(e=>e!==group && after(e) && (e.matches('table') || e.querySelector('table')));
+                    const block=withTables[0];
+                    if(withTables.length===1 && siblings.includes(group) &&
+                       Math.abs(siblings.indexOf(block)-siblings.indexOf(group))===1 &&
+                       block.innerText.length<=2500 && block.querySelectorAll('*').length<=300){
+                        const tables=block.matches('table')?[block]:[...block.querySelectorAll('table')];
+                        const table=tables.length===1 && tables[0];
+                        const foreign='[inert],[data-state=inactive],[aria-selected=false],'+
+                            '[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],'+
+                            '[role=tabpanel],[role=tablist],[aria-labelledby],aside,nav,figure,form,dialog,a';
+                        const headings=[...block.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')]
+                            .filter(e=>visible(e) && !e.closest('table'));
+                        const titles=headings.map(e=>e.innerText);
+                        if(table && table.caption && visible(table.caption))titles.push(table.caption.innerText);
+                        for(const e of new Set([block,table].filter(Boolean))){
+                            if(e.hasAttribute('aria-label'))titles.push(e.getAttribute('aria-label'));
+                        }
+                        const notThisWork=/对比|比较|对照|同类|同行|行业|推荐作品|热门作品|其他作品|其他视频|其他账号|作品列表|作品排行|历史作品|上周|本周|上月|本月/;
+                        let local=true;
+                        for(let e=table;e && e!==root;e=e.parentElement){
+                            if(notThisWork.test(e.getAttribute('aria-label')||'')){local=false;break;}
+                        }
+                        if(table && local && visible(table) && !table.closest('[hidden],[aria-hidden=true],'+foreign) &&
+                           !block.querySelector(foreign) && !block.querySelector('section,article,[role=region]') &&
+                           headings.length<=1 && table.querySelectorAll(':scope > caption').length<=1 && titles.length &&
+                           titles.every(s=>sourceName.test(tidy(s))) &&
+                           !otherScope.test(block.innerText) && !notThisWork.test(block.innerText)){
+                            flatTable=table;
+                        }
+                    }
+                }
                 for(const e of [...root.querySelectorAll('h2,h3,h4,[role=heading],span,div,p')].slice(0,2400)){
                     if(e.textContent.length>20 || !sourceName.test(tidy(e.textContent)) || !visible(e) ||
-                       !after(e) || group.contains(e))continue;
+                       !after(e) || group.contains(e) || e.closest('table,[role=table]'))continue;
                     for(let p=e.parentElement,d=0;p && p!==root && d<5;p=p.parentElement,d++){
                         if(!after(p) || p.contains(group) || p.innerText.length>2500 ||
-                           p.querySelector('[role=tab],form,[role=dialog]') || otherScope.test(p.innerText))break;
+                           p.querySelector('[role=tab],form,[role=dialog],table,[role=table]') || otherScope.test(p.innerText))break;
                         if(/DOU\s*[+＋]/i.test(p.innerText)){sources.add(p);break;}
                     }
                 }
@@ -200,7 +239,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(!sources.size){
                     const candidates=new Set();
                     for(const e of [...root.querySelectorAll('b,em,span,div,p,section,li')].slice(0,3000)){
-                        if(e.textContent.length>96 || !visible(e) || !after(e) || group.contains(e) ||
+                        if(e.textContent.length>96 || !visible(e) || !after(e) || group.contains(e) || e.closest('table,[role=table]') ||
                             !/^dou\+投放/.test(tidy(e.textContent)))continue;
                         const line=tidy(e.innerText);
                         if(!/^dou\+投放:?(?:(?:带来|贡献|新增|获得)?[\d,]+次播放(?:量)?|播放(?:量|次数):?[\d,]+次?)$/.test(line))continue;
@@ -216,15 +255,17 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                         if(safe)candidates.add(e);
                     }
                     const leaves=[...candidates].filter(e=>![...candidates].some(child=>child!==e && e.contains(child)));
-                    if(leaves.length===1 && !/dou\+/i.test(tidy(group.innerText))){
+                    if(flatTable && leaves.length)flatTable=null;
+                    else if(leaves.length===1 && !/dou\+/i.test(tidy(group.innerText))){
                         result.cards.push(['DOU+投放',leaves[0].innerText]);
                         result.paidRow=true;
                     }
                 }
-                if(sources.size===1)flat.push(...sources);
+                if(flatTable && sources.size)flatTable=null;
+                else if(sources.size===1)flat.push(...sources);
                 result.flatTraffic=true;
                 result.activePane=true;
-                result.sourceVisible=flat.length>1;
+                result.sourceVisible=flat.length>1 || !!flatTable;
                 result.panel=flat.map(e=>e.innerText).join('\n');
                 result.labels=[...new Set(hits.filter(([e])=>flat.some(p=>p.contains(e))).map(([,k])=>k))];
             }
@@ -236,18 +277,25 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         if(adjacentSource)result.adjacentSource=true;
         if(paneId)result.paneId=paneId;
         if(paneLabel)result.paneLabel=paneLabel;
+    }
+    if(activePane || flatTable){
         // Counts without a unit are admissible only at the intersection
         // of one paid row and one explicit play-count column.
-        for(const table of [...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8)){
-            const scope=table.closest('section,article,[role=region],[role=tabpanel]')||root;
-            const context=scope.innerText+' '+(scope.getAttribute('aria-label')||'');
-            if(!root.contains(scope) || !/(?:流量来源|额外流量|来源分布|播放来源)/.test(context) ||
-                otherScope.test(context))continue;
+        const tables=flatTable?[flatTable]:[...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8);
+        for(const table of tables){
+            if(!flatTable){
+                const scope=table.closest('section,article,[role=region],[role=tabpanel]')||root;
+                const context=scope.innerText+' '+(scope.getAttribute('aria-label')||'');
+                if(!root.contains(scope) || !/(?:流量来源|额外流量|来源分布|播放来源)/.test(context) ||
+                    otherScope.test(context))continue;
+            }
             const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
             if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
+            if(flatTable && rows.some(r=>[...r.children].some(c=>!visible(c) || !c.matches('th,td') || c.colSpan!==1 || c.rowSpan!==1)))continue;
             const cells=row=>[...row.children].filter(visible);
             const heads=cells(rows[0]);
             if(!heads.length || heads.some(e=>!e.matches('th,[role=columnheader]')))continue;
+            if(flatTable && rows.some(r=>r.children.length!==heads.length))continue;
             const column=re=>heads.map((h,i)=>re.test(tidy(h.innerText))?i:-1).filter(i=>i>=0);
             const sources=column(/^(流量)?来源(?:类型)?$/), plays=column(/^播放(?:量|次数)(?:\(次\))?$/);
             if(sources.length!==1)continue;
