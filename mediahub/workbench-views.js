@@ -46,7 +46,8 @@ async function commentsLoad(){
   $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
   $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
   for(const c of rows){
-   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),commentTime(c.comment_time),(c.event_id?"互动通知 · ":"")+(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
+   const when=c.platform==="shipinhao"&&!c.comment_time?"时间未核实":commentTime(c.comment_time);
+   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),when,(c.event_id?"互动通知 · ":"")+(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
    styleMessageRow(row,["content","author","account","work","time","status-cell","actions"]);
    const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin&&c.comment_id&&c.platform!=="kuaishou")row.lastElementChild.append(reply);
    row.lastElementChild.append(mark);
@@ -66,6 +67,7 @@ async function commentsLoad(){
   $("comment-status").textContent=data.available?"本页 "+rows.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
   const expired=(data.accounts||[]).filter(a=>a.status==="invalid"&&(!account||String(a.id)===account));
   if(expired.length)$("comment-status").textContent+=" · "+expired.map(a=>(platforms[a.platform]||a.platform)+"「"+a.name+"」").join("、")+"登录失效，请在账号管理重新登录。已有评论保留。";
+  if(rows.some(c=>c.platform==="shipinhao"&&!c.comment_time))$("comment-status").textContent+=" · 缺少发布时间的视频号评论归入历史，不计入新消息。";
   if(platform==="kuaishou")$("comment-status").textContent+=" · 作品评论数来自创作者平台，列表仅显示已核实的本地评论正文。";
  }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
  finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
