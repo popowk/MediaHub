@@ -244,6 +244,11 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual(await confirm(**{**short,**change}),[],change)
             third=dict(first,commentId="c",content="第三行")
             visible={"matched":2,"issue":"body","positions":[1,2],"repeated":0}
+            summary={}
+            await confirm(listed=True,expected=3,rows=[first,second,third],report=summary,
+                          seen=dict(visible,inlineActions=1,missingWithId=1,missingWithToken=0,debug="正文"))
+            self.assertEqual([summary.get(k) for k in ("inlineActions","missingWithId","missingWithToken")],[1,1,0])
+            self.assertNotIn("debug",summary)
             async def subset(**edits):
                 return await confirm(listed=True,expected=3,rows=[first,second,third],seen={**visible,**edits})
             self.assertEqual([r["comment_id"] for r in await subset()],["b","c"])

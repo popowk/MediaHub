@@ -1493,6 +1493,26 @@ async def creator_report_smoke():
                 if expected is not None:
                     assert all(probe.get(k) for k in ("activePane","sourceVisible","playColumn","paidRow","paidShare")),probe
                 assert traffic_cards(probe.get("panel",""),probe.get("cards",[])).get("dou_plus")==expected,probe
+            # A selected traffic view can be a flat set of metric cards
+            # and a separate paid-source section with no tabpanel at all.
+            metrics=('<section><div><b>平均播放时长</b><div>10秒</div></div>'
+                     '<div><b>完播率</b><div>12%</div></div>'
+                     '<div><b>2s跳出率</b><div>30%</div></div></section>')
+            paid='<section><h3>额外流量</h3><div>DOU+投放 321次播放</div></section>'
+            for content,seconds,boost in ((tabs+metrics+paid,10,321),
+                                           (tabs+metrics+paid.replace("321次播放","7%"),10,None),
+                                           (tabs+metrics+paid+paid,10,None),
+                                           (tabs+metrics+paid.replace("额外流量","同类作品额外流量"),10,None),
+                                           (tabs+metrics+'<aside>DOU+投放 999次播放</aside>',10,None),
+                                           (tabs+metrics+metrics+paid,None,None),
+                                           (tabs.replace("true","false")+metrics+paid,None,None),
+                                           (tabs+'<div role="tabpanel" aria-labelledby="other">'+metrics+paid+'</div>',None,None)):
+                await page.set_content(shell+content+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert bool(probe.get("flatTraffic"))==(seconds is not None),probe
+                if seconds:
+                    parsed=traffic_cards(probe["panel"],probe["cards"])
+                    assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
             from mediahub.ks_creator_works import _RELEASE_ROWS
             target=dict(key="abc",title="完整测试标题#场景",plays="1234",pair="13/2",ids=["abc","456"])
             published=('<div><div>00:31</div><span>完整测试标题&nbsp;<span>#场景</span></span>'
@@ -1609,6 +1629,11 @@ async def creator_report_smoke():
                             (selected+rows+'<section>作品列表 共30个作品</section>',False)):
                 await page.set_content(html)
                 assert (await page.evaluate(_VISIBLE_COMMENTS,proof)==2)==ok,html
+            for suffix,ok in (('<button>回复</button>',True),('<span role="button">展开全文</span>',True),
+                              ('回复',False),('<button>未知</button>',False),('<span>额外正文</span><button>回复</button>',False)):
+                await page.set_content(selected+rows.replace("第一条内容","第一条内容"+suffix))
+                detail=await page.evaluate(_VISIBLE_COMMENTS,dict(proof,measure=True))
+                assert (detail["matched"]==2)==ok and detail["inlineActions"]==int(ok),(detail,suffix)
             # A larger work-level counter must not supply a missing row.
             # Emit a count only for a verified body on this selected card.
             partial=dict(proof,measure=True)

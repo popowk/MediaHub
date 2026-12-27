@@ -404,6 +404,12 @@ class LocalReportTests(unittest.TestCase):
                                                  "bounce_pct":30,"dou_plus":10})
         more.click.assert_awaited_once()
         tab.click.assert_awaited_once()
+        page.evaluate=AsyncMock(side_effect=[{},{},{},
+            {"tabActive":True,"flatTraffic":True,"activePane":True,"sourceVisible":True,
+             "panel":"平均播放时长 9秒\n完播率 12%\n2s跳出率 30%\n额外流量\nDOU+投放 321次播放"}])
+        shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","播放量 70","其他面板 DOU+投放 999次播放"])
+        self.assertEqual(read()["details"][item],{"plays":70,"average_seconds":9,"completion_pct":12,
+                                                 "bounce_pct":30,"dou_plus":321})
         page.locator=prior_locator
         for evidence,expected in (({"paneId":"active","panel":"流量来源\nDOU+投放\n占比20%"},"unparsed"),
                                   ({"paneId":"active","panel":"流量来源\n自然流量"},"no_label"),

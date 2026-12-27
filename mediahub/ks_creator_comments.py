@@ -593,7 +593,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     const nodes=scope.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
     if(nodes.length>9000)return -2;
     const texts=new Map(), used=new Set(), leaves=new Map();
-    const counts={repeated:0,emojiRows:0};
+    const counts={repeated:0,emojiRows:0,inlineActions:0,missingWithId:0,missingWithToken:0};
     // Positions stay in this one evaluation. Never log comment IDs or text.
     const positions=[];
     let absent=false;
@@ -622,9 +622,26 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         counts.emojiRows++;
         return clean(out.join(''));
     };
+    // A compact row may put the reply/action buttons immediately
+    // after a bare text node. Do not strip literal words from a body.
+    const isolated=n=>{
+        const children=[...n.childNodes].filter(k=>k.nodeType!==Node.COMMENT_NODE &&
+            (k.nodeType!==Node.TEXT_NODE || clean(k.data)));
+        if(children.length<2 || children.length>5 || children[0].nodeType!==Node.TEXT_NODE ||
+           !children.slice(1).every(k=>k.nodeType===Node.ELEMENT_NODE &&
+              k.matches('button,[role=button]') && k.getClientRects().length &&
+              /^(?:回复|复制|收起|展开|展开全文)$/.test(clean(k.innerText)) &&
+              !k.querySelector('a,img,input,textarea,[data-comment-id],[data-commentid]')))return null;
+        const range=n.ownerDocument.createRange();
+        range.selectNodeContents(children[0]);
+        if(!range.getClientRects().length || !clean(n.innerText).startsWith(clean(children[0].data)))return null;
+        counts.inlineActions++;
+        return clean(children[0].data);
+    };
     for(const n of nodes){
         if(!visible(n) || n.contains(selected) || n.textContent.length>2600)continue;
-        const t=n.querySelector('img')?inline(n):clean(n.innerText);
+        const t=n.querySelector('img')?inline(n):
+            (n.querySelector(':scope > button,:scope > [role=button]') && isolated(n))||clean(n.innerText);
         if(t)texts.set(n,t);
     }
     const bodies=new Set(items.map(x=>clean(x.body)));
@@ -668,6 +685,10 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
             }
         }
         if(!hits.size && !bodiesSeen && measure){
+            // Classify the gap without logging comment IDs, bodies or names.
+            if([...nodes].some(n=>visible(n) && id && (n.dataset.commentId===id || n.dataset.commentid===id)))
+                counts.missingWithId++;
+            if(/\[[^\s[\]]{1,18}\]|\p{Extended_Pictographic}/u.test(message))counts.missingWithToken++;
             absent=true;
             continue;
         }
@@ -942,7 +963,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
                 stats["rowIssue"]=issue
             else:
                 stats.pop("rowIssue",None)
-            for key in ("repeated","emojiRows"):
+            for key in ("repeated","emojiRows","inlineActions","missingWithId","missingWithToken"):
                 if type(seen.get(key)) is int and 0<=seen[key]<=9000:
                     stats[key]=seen[key]
             # A missing body is not a conflicting identity. Only the

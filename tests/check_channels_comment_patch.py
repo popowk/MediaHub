@@ -230,6 +230,20 @@ async def reject_unsafe_work_pagers(page):
                        (previous+forward.replace("<span ","<span data-action='send' "),False)):
         step,p=await numbered('<input value="1">',control=control)
         assert bool(step)==ok,(control,p.pager_results)
+    inert='<a href="javascript:void(0);" style="cursor:pointer">下一页</a>'
+    pages='<span class="current">1</span>'+inert.replace('下一页','2')
+    arrows=('<a href="javascript:;" class="disabled"><i class="weui-desktop-icon_arrow-left">‹</i></a>'+
+            inert.replace("下一页",'<i class="weui-desktop-icon_arrow-right">›</i>'))
+    for control,ok in ((inert,True),(inert.replace("javascript:void(0);","#"),True),
+                       (pages,True),(arrows,True),(arrows.replace("disabled",""),False),
+                       (pages.replace("current","other"),False),(pages.replace(">2<",">3<"),False),
+                       (inert+inert,False),(inert.replace("下一页","上一页"),False),
+                       (inert.replace("void(0);","void(0);alert(1)"),False),
+                       (inert.replace("javascript:void(0);","/platform/publish"),False),
+                       (inert.replace("<a ","<a target='_blank' "),False),
+                       (inert.replace("<a ","<a onclick='return false' "),False)):
+        step,p=await numbered('<input value="1">',control=control)
+        assert bool(step)==ok,(control,p.pager_results)
     for args in (("",None),("<span>第3页</span>",),(active.replace(">1",">2"),),(active,None),(active,'{"currentPage":1,"pageSize":20}'),
                  (active,'{"currentPage":1,"pageSize":2}',2),(active+head.replace("3","5"),)):
         step,p=await numbered(*args)
