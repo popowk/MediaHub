@@ -218,10 +218,11 @@ def _origin(url):
         return None
 
 
-def _response(response):
+def _response(response,*,replies=False):
     u=_origin(response.url)
     return bool(u and u.path.startswith(("/rest/","/api/")) and
-                re.search("comment",u.path,re.I) and
+                (re.search("comment",u.path,re.I) or replies and
+                 re.search(r"/repl(?:y|ies)[/_-]?(?:list|query|page|feed)/?$",u.path,re.I)) and
                 re.search(r"(list|query|page|feed|/comments?/?$)",u.path,re.I) and
                 not re.search(r"(send|delete|remove|publish|create|like|block|report|search|recommend)",u.path,re.I)
                 and response.request.method in ("GET","POST") and response.request.resource_type in ("xhr","fetch"))
@@ -735,9 +736,12 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers})=>{
 }"""
 
 
+_REPLY_PARENTS=("rootCommentId","parentCommentId","replyToCommentId","parent_id","reply_to")
+
+
 def _native_replies(payload,request,root,aliases,numbers,published):
     """Require both the exact requested work and a matching native parent."""
-    parents=("rootCommentId","parentCommentId","replyToCommentId","parent_id","reply_to")
+    parents=_REPLY_PARENTS
     if (_ids(request)!=aliases or
             _one(request,parents)!=root or
             not isinstance(payload,dict)):
@@ -760,14 +764,18 @@ def _native_replies(payload,request,root,aliases,numbers,published):
     for entry in lists[0]:
         if not isinstance(entry,dict):
             return [],False
-        row_work=work|_ids(entry,response=True)
+        native=entry.get("comment",entry)
+        if not isinstance(native,dict):
+            return [],False
+        row_work=work|_ids(entry,response=True)|_ids(native,response=True)
         if row_work-accepted or not row_work & aliases:
             return [],False
-        parent=_one(entry,parents)
-        if parent!=root and not (parent=="" and root in envelopes):
+        parent_ids=envelopes|({_one(entry,parents),_one(native,parents)}-{""})
+        if parent_ids!={root}:
             return [],False
-        row=_record(entry,root)
-        if not row or row["create_time"]<published or row["comment_id"] in rows:
+        row=_record(native,root)
+        if (not row or row["create_time"]<published or row["comment_id"] in rows or
+                native is not entry and _one(entry,("id","comment_id","commentId","commentIdStr")) not in ("",row["comment_id"])):
             return [],False
         rows[row["comment_id"]]=row
     flags=[str(n[k]).lower() for n in (data,payload) for k in ("hasMore","has_more","hasNext") if k in n]
@@ -808,8 +816,18 @@ def _reply_fields(request):
             if len(request.post_data)>16384:
                 return {}
             body=json.loads(request.post_data,object_pairs_hook=unique)
-            if (not isinstance(body,dict) or fields.keys() & body.keys() or
-                    any(isinstance(v,(dict,list)) for v in body.values())):
+            if not isinstance(body,dict):
+                return {}
+            nested=[k for k,v in body.items() if isinstance(v,(dict,list))]
+            if nested:
+                if len(nested)!=1 or nested[0] not in ("params","data","filter"):
+                    return {}
+                inner=body.pop(nested[0])
+                if (not isinstance(inner,dict) or any(isinstance(v,(dict,list)) for v in inner.values()) or
+                        not _ids(inner) or not _one(inner,_REPLY_PARENTS) or body.keys() & inner.keys()):
+                    return {}
+                body.update(inner)
+            if fields.keys() & body.keys():
                 return {}
             fields.update(body)
         return fields
@@ -817,39 +835,72 @@ def _reply_fields(request):
         return {}
 
 
-async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published):
+async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,stats=None):
+    stats=stats if stats is not None else {}
+    stats["replyState"]="control"
     arguments=dict(params=params,roots=[r["comment_id"] for r in roots],numbers=sorted(numbers))
     handle=await page.evaluate_handle(_REPLY_DISCLOSURE,arguments)
     button=handle.as_element()
     if button is None:
+        stats["replyState"]="no_control"
         return [],False
     proof=await button.evaluate("(b,args)=>{if(("+_REPLY_DISCLOSURE+")(args)!==b)return null;"
                                "const r=b.closest('[data-comment-id],[data-commentid]');"
                                "return {root:r.dataset.commentId||r.dataset.commentid,id:b.getAttribute('aria-controls')};}",arguments)
     if not isinstance(proof,dict) or proof.get("root") not in arguments["roots"] or not proof.get("id"):
+        stats["replyState"]="control_changed"
         return [],False
     root=proof["root"]
     pending={}
     results=asyncio.Queue(maxsize=4)
     def started(request):
-        if len(pending)<16 and _origin(request.url) and request.resource_type in ("xhr","fetch"):
-            pending[id(request)]=request
+        if not _origin(request.url) or request.resource_type not in ("xhr","fetch"):
+            return
+        fields=_reply_fields(request)
+        if len(pending)<16 and _ids(fields)==aliases and _one(fields,_REPLY_PARENTS)==root:
+            pending[id(request)]=(request,fields)
+            stats["replyRequests"]=stats.get("replyRequests",0)+1
     def finished(response):
-        if pending.pop(id(response.request),None) is not None and _response(response) and not results.full():
-            results.put_nowait(response)
+        match=pending.pop(id(response.request),None)
+        readable=_response(response,replies=True)
+        if (readable or match and _origin(response.url)) and response.status in (401,403,429,461,471):
+            stats["replyStop"]="login" if response.status==401 else "hold"
+            if not results.full():
+                results.put_nowait(None)
+            return
+        if not readable:
+            if match:
+                stats["replyOtherPath"]=stats.get("replyOtherPath",0)+1
+            return
+        if match:
+            stats["replyResponses"]=stats.get("replyResponses",0)+1
+            if response.status!=200:
+                stats["replyHttp"]=stats.get("replyHttp",0)+1
+            elif not results.full():
+                results.put_nowait((response,match[1]))
+            else:
+                stats["replyDropped"]=stats.get("replyDropped",0)+1
     page.on("request",started)
     page.on("response",finished)
     try:
+        stats["replyState"]="click"
         await button.click(timeout=650)
+        stats["replyState"]="waiting"
         for _ in range(4):
-            response=await asyncio.wait_for(results.get(),.65)
-            if response.status!=200:
+            # The caller bounds this whole expansion, including rendering.
+            # An unrelated request must never consume its queue or shorten it.
+            result=await results.get() if not stats.get("replyStop") else None
+            if result is None or stats.get("replyStop"):
                 return [],False
-            fields=_reply_fields(response.request)
-            if not fields:
+            response,fields=result
+            try:
+                payload=await response.json()
+            except Exception:
+                stats["replyInvalidJson"]=stats.get("replyInvalidJson",0)+1
                 continue
-            rows,terminal=_native_replies(await response.json(),fields,root,aliases,numbers,published)
+            rows,terminal=_native_replies(payload,fields,root,aliases,numbers,published)
             if rows:
+                stats["replyState"]="render"
                 args=dict(params=params,items=_visible_items(rows),number=next(iter(numbers)),measure=True,replyPanel=proof)
                 for delay in (0,120):
                     if delay:
@@ -859,9 +910,12 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published)
                         return [],False
                     visible=await page.evaluate(_VISIBLE_COMMENTS,args)
                     if (isinstance(visible,dict) and visible.get("issue")=="" and visible.get("matched")==len(rows)
-                            and visible.get("positions")==list(range(len(rows)))):
+                            and visible.get("positions")==list(range(len(rows))) and not stats.get("replyStop")):
+                        stats["replyState"]="verified"
                         return rows,terminal
                 return [],False
+            stats["replyRejected"]=stats.get("replyRejected",0)+1
+        stats["replyState"]="response_limit"
         return [],False
     finally:
         page.remove_listener("request",started)
@@ -1101,6 +1155,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                 chooser.append(response)
 
     async def check():
+        if stats.get("replyStop"):
+            return "ks_comments_login" if stats["replyStop"]=="login" else "ks_comments_hold"
         if blocked:
             return blocked
         u=_origin(page.url)
@@ -1228,9 +1284,17 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     stats.pop("rejected",None)
                     partial=(type(expected) is not int or len(confirmed)<expected)
                     remaining=deadline-asyncio.get_running_loop().time()-.45
-                    if (partial and remaining>1 and stats.get("proof")=="visible_partial"
-                            and stats.get("rendered")==stats.get("listRows")==len(confirmed)
-                            and stats.get("scoped")==stats.get("afterSelect")==1):
+                    if partial:
+                        stats["replyBudgetMs"]=max(0,int(1000*remaining))
+                        if remaining<=1:
+                            stats["replyState"]="budget"
+                        elif stats.get("proof")!="visible_partial" or stats.get("rendered")!=stats.get("listRows") or stats.get("rendered")!=len(confirmed):
+                            stats["replyState"]="root_proof"
+                        elif stats.get("scoped")!=1 or stats.get("afterSelect")!=1:
+                            stats["replyState"]="selection"
+                        else:
+                            stats["replyState"]="work_scope"
+                    if partial and stats["replyState"]=="work_scope":
                         data=payload.get("data",payload)
                         lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
                         numbers=set()
@@ -1242,9 +1306,20 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                         if len(numbers)==1 and not numbers & reserved:
                             try:
                                 replies,terminal=await asyncio.wait_for(
-                                    _expand_confirmed_replies(page,params,confirmed,numbers,aliases,published),
+                                    _expand_confirmed_replies(page,params,confirmed,numbers,aliases,published,stats),
                                     timeout=min(remaining,1.65))
+                            except asyncio.TimeoutError:
+                                stats["replyTimeout"]=1
+                                if stats.get("replyState")=="waiting":
+                                    if not stats.get("replyRequests"):
+                                        stats["replyState"]="no_matching_request"
+                                    elif stats.get("replyResponses"):
+                                        stats["replyState"]="no_usable_response"
+                                    else:
+                                        stats["replyState"]="other_path" if stats.get("replyOtherPath") else "no_matching_response"
+                                replies,terminal=[],False
                             except Exception:
+                                stats["replyError"]=1
                                 replies,terminal=[],False
                             if error:=await check():
                                 return [],error
@@ -1293,6 +1368,8 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             await button.click(timeout=2000)
         if error:=await check():
             return [],error
+        if combined:
+            stats.setdefault("replyState","no_rendered_root_proof")
         return (list(combined.values()),"ks_comments_partial") if combined else ([],reason)
 
     reason="ks_comments_response"

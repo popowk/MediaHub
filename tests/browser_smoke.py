@@ -1615,6 +1615,22 @@ async def creator_report_smoke():
                 dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
             rows=('<div><div><a href="/user">作者甲</a><p>第一条内容</p></div>'
                   '<div><span>作者乙</span><p>第二条内容</p></div></div>')
+            # Exercise the entire disclosure and visible-panel proof on a
+            # local fixture. A reparented panel cannot attest the reply.
+            await page.set_content(selected+disclosure)
+            await page.evaluate("""rows=>document.querySelector('[aria-controls=kr1]').addEventListener('click',e=>{
+                const panel=document.getElementById('kr1');
+                e.currentTarget.setAttribute('aria-expanded','true');
+                panel.innerHTML=rows; panel.hidden=false;
+            })""",rows)
+            handle=await page.evaluate_handle(_REPLY_DISCLOSURE,dict(params=choice,roots=["rootA"],numbers=[]))
+            panelProof=dict(proof,measure=True,replyPanel=dict(root="rootA",id="kr1"))
+            assert await page.evaluate(_VISIBLE_COMMENTS,panelProof)==-1
+            await handle.as_element().click(timeout=1500)
+            detail=await page.evaluate(_VISIBLE_COMMENTS,panelProof)
+            assert detail["matched"]==2 and not detail["issue"],detail
+            await page.locator("#kr1").evaluate("p=>p.parentElement.setAttribute('data-commentid','other')")
+            assert await page.evaluate(_VISIBLE_COMMENTS,panelProof)==-1
             expanded='<li data-comment-id="rootA"><div id="kr1">'+rows+'</div></li>'
             for html,ok in ((expanded,True),(expanded.replace("rootA","rootB"),False),
                             (expanded.replace('id="kr1"','id="kr1" hidden'),False),
