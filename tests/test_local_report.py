@@ -424,6 +424,10 @@ class LocalReportTests(unittest.TestCase):
                 self.assertTrue(any("tab_active=True play_column=False paid_share=True" in msg for msg in logs.output))
             page.locator=prior_locator
         page.evaluate=AsyncMock(return_value={})
+        tab.click.reset_mock()
+        shell.inner_text=AsyncMock(side_effect=[header,"平均播放时长 8秒\n完播率 12%\n2s跳出率 30%\nDOU+投放 2,409次播放"])
+        self.assertEqual(read()["details"][item],{"average_seconds":8,"completion_pct":12,"bounce_pct":30,"dou_plus":2409})
+        tab.click.assert_not_awaited()
         tab.click.side_effect=TimeoutError()
         for overlay,expected in (("安全验证","verification"),("请先登录","login"),("访问频繁","limited"),
                                  ("抖音号：other","identity"),("播放量 70","interrupted")):

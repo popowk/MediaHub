@@ -1133,12 +1133,21 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         continue
                     more=scope.get_by_text("展开更多",exact=True).filter(visible=True)
                     if (await more.count()==1 and await more.is_visible()
-                            and await more.evaluate("""e=>{
+                            and await more.evaluate("""(e,adjacent)=>{
+                                if(adjacent){
+                                    let block=e,bar;
+                                    while(block && !(bar=block.previousElementSibling)?.matches('[role=tablist]'))block=block.parentElement;
+                                    if(!block || !bar || !block.closest('div[id^="garfish_app_for_creator_mono_pc"]'))return false;
+                                    const active=[...bar.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>t.getClientRects().length);
+                                    if(active.length!==1 || active[0].innerText.trim()!=='流量分析' ||
+                                       !/流量来源|额外流量|来源分布|播放来源/.test(block.innerText+' '+(block.getAttribute('aria-label')||'')) ||
+                                       /其他作品|同类作品|同行|对标|作品对比/.test(block.innerText))return false;
+                                }
                                 const box=e.closest('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane,div[id^="garfish_app_for_creator_mono_pc"]');
                                 return !!box && /流量来源|额外流量|来源分布|完播率|平均播放时长/.test(box.innerText)
                                     && !e.closest('a,form,dialog,[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true]')
                                     && !e.querySelector('a,button,input,form');
-                            }""") and allowed() and not _page_state(page.url,path,"")):
+                            }""",evidence.get("adjacentSource") is True) and allowed() and not _page_state(page.url,path,"")):
                         await more.click(timeout=1500)
                         expanded=True
             return "",("expanded_"+phase if expanded else phase)
