@@ -11,6 +11,39 @@ from unittest.mock import Mock,patch
 from mediahub.account_sync import AccountSync
 
 class AccountSyncTest(unittest.TestCase):
+    def test_work_commit_hint_only_advances_one_local_status_check(self):
+        for changed in (False,True):
+            with self.subTest(changed=changed),tempfile.TemporaryDirectory() as tmp:
+                source=Path(tmp)/"source.db"
+                wal=Path(str(source)+"-wal")
+                wal.write_bytes(b"start")
+                service=AccountSync(Path(tmp)/"state.db",source=source)
+                wb=SimpleNamespace(upstream_port=8000,logger=Mock(),refresh=Mock(),stop_event=threading.Event())
+                service._following=(1,"works_sync:3",180)
+                checks=[]
+                def progress(port,timeout):
+                    checks.append(round(clock.return_value-100,2))
+                    # A write by another account cannot complete our task.
+                    if len(checks)==1:
+                        return {"works_sync:4":{"status":"completed"}}
+                    return {"works_sync:3":{"status":"completed"}}
+                def wait(seconds):
+                    clock.return_value+=seconds
+                    if changed:
+                        with wal.open("ab") as file:
+                            file.write(b"x")
+                    return False
+                def finish(*args,**kwargs):
+                    service._following=None
+                with patch("mediahub.account_sync.time.monotonic",return_value=100) as clock, \
+                     patch.object(service.progress_wake,"wait",side_effect=wait), \
+                     patch("mediahub.account_sync.tasks",side_effect=progress), \
+                     patch.object(service,"reconcile",side_effect=finish) as reconcile:
+                    service.wait_for_progress(wb,12)
+                self.assertEqual(checks,[.6,4.6] if changed else [4,8])
+                reconcile.assert_called_once()
+                self.assertEqual(clock.return_value,112)
+
     def test_shared_cooldown_defers_only_due_plans_and_rechecks_before_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.db"
