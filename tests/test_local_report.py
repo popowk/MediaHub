@@ -45,6 +45,9 @@ class LocalReportTests(unittest.TestCase):
                 missing=generate(report,SimpleNamespace(source=path))
             self.assertIn("DOU+ 播放 未核实（未识别到流量来源区）",missing)
             self.assertNotIn("DOU+ 播放 0 次",missing)
+            with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"dou_plus":2409,"dou_plus_cached":True}},"")):
+                prior=generate(report,SimpleNamespace(source=path))
+            self.assertIn("DOU+ 播放 2,409 次（上次核实，本次未读取到）",prior)
             for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
                 self.assertNotIn(wrong,out)
             with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"comments":0}},"")):
@@ -129,7 +132,11 @@ class LocalReportTests(unittest.TestCase):
         self.assertEqual(_paid_status("parsed",{"dou+投放"},{"dou_plus"}),"conflict")
         from mediahub.report_insights import _merge_detail
         prior={"dou_plus":2409,"plays":2562}
-        self.assertEqual(_merge_detail(prior,{"dou_plus_status":"no_label"}),prior)
+        cached=_merge_detail(prior,{"dou_plus_status":"no_label"})
+        self.assertEqual(cached,{**prior,"dou_plus_cached":True})
+        self.assertEqual(_merge_detail(cached,{"dou_plus":0}),{**prior,"dou_plus":0})
+        self.assertEqual(_merge_detail(cached,{"dou_plus":2409}),prior)
+        self.assertNotIn("dou_plus_cached",_merge_detail(cached,{"dou_plus_status":"conflict"}))
         conflict=_merge_detail(prior,{"dou_plus_status":"conflict"})
         self.assertEqual(conflict,{"previous_dou_plus":2409,"dou_plus_status":"conflict","plays":2562})
         self.assertEqual(_merge_detail(conflict,{"dou_plus":2409}),prior)
@@ -532,6 +539,16 @@ class LocalReportTests(unittest.TestCase):
         shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","播放量 70","其他面板 DOU+投放 999次播放"])
         self.assertEqual(read()["details"][item],{"plays":70,"average_seconds":9,"completion_pct":12,
                                                  "bounce_pct":30,"dou_plus":321})
+        # The authorized view can have a separate labelled paid metric,
+        # while the work panel contains only the retention fields.
+        page.evaluate=AsyncMock(side_effect=[{},{},{},
+            {"tabActive":True,"flatTraffic":True,"activePane":True,"paidMarker":True,
+             "paidBinding":"paired","paidRow":True,"cards":[["dou+投放","dou+投放2,409次播放"]],
+             "panel":"平均播放时长 9秒\n完播率 12%\n2s跳出率 30%"}])
+        shell.inner_text=AsyncMock(side_effect=[header,"播放量 3000","播放量 3000","其他面板 DOU+投放 999次播放"])
+        with self.assertLogs("mediahub.report_insights",level="INFO") as logs:
+            self.assertEqual(read()["details"][item]["dou_plus"],2409)
+        self.assertTrue(any("paid=True" in msg and "binding=paired" in msg for msg in logs.output))
         page.locator=prior_locator
         for evidence,expected in (({"paneId":"active","panel":"流量来源\nDOU+投放\n占比20%"},"unparsed"),
                                   ({"paneId":"active","panel":"流量来源\n自然流量"},"no_label"),
