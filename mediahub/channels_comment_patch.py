@@ -2519,8 +2519,29 @@ RESPONSE_STATUS_EDITS=(
 )
 
 
+# The comment pane's scroll budget is independent of the native work
+# directory. Permit deeper numbered navigation only if every previous step
+# was a confirmed, advancing page. Keep short caller budgets and timeouts.
+DEEP_INDEX_EDITS=(
+    ("""                pager_finished=False
+                for step in range(min(max_scrolls,6)):""",
+     """                pager_finished=False
+                for step in range(12 if max_scrolls>=6 else max_scrolls):
+                    deep=step>=6
+                    if deep and (not pager_origin or pager_finished or pager_origin[3] or not pager_origin[5]
+                                 or pager_origin[1]!=step or pager_origin[1]+1>=pager_origin[2]
+                                 or capture.page_advances!=step or capture.route_target
+                                 or capture.route_receipts<=pager_origin[6] or len(capture._entry_owners)<=pager_origin[4]):
+                        break"""),
+    ("""                    moved=await advance_post_rows(page,route)
+                    if not moved and not pager_finished:""",
+     """                    moved=False if deep else await advance_post_rows(page,route)
+                    if not moved and not pager_finished:"""),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

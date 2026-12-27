@@ -94,7 +94,9 @@ released_wait,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,M
 released783,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS),PATH)
 from mediahub.channels_comment_patch import INDEXED_PAGE_EDITS
 released784,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS),PATH)
-for source in (released784,released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+from mediahub.channels_comment_patch import RESPONSE_STATUS_EDITS
+released831,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS),PATH)
+for source in (released831,released784,released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -109,7 +111,7 @@ with TemporaryDirectory() as directory:
     assert target.read_bytes()==fixed
     assert repair(directory)=="already_fixed"
 
-PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return","pager_micro","pager_weui")
+PAGER_CASES=("pager_next","pager_wrong","pager_return","pager_virtual","pager_no_return","pager_micro","pager_weui","pager_deep","pager_shallow")
 
 
 def native_pager_fixture(case):
@@ -126,7 +128,8 @@ def native_pager_fixture(case):
       pager.innerHTML='<div class="weui-desktop-pagination"><button type="button" id="prev">上一页</button><span>1 / 3</span><button type="button" id="next">下一页</button></div>';
       const previous=pager.querySelector('#prev'),next=pager.querySelector('#next');
       previous.disabled=true;
-      const weui=pagerCase==='pager_weui';
+      const deep=pagerCase==='pager_deep'||pagerCase==='pager_shallow';
+      const weui=pagerCase==='pager_weui'||deep;
       if(weui){
         for(const btn of [previous,next]){
           btn.textContent='';
@@ -146,7 +149,7 @@ def native_pager_fixture(case):
         previous.disabled=n===1;
         const prefix=pagerCase==='pager_micro'||weui?'/micro/content':'';
         await w.fetch(prefix+'/cgi-bin/mmfinderassistant-bin/post/post_list?page='+n).then(r=>r.json());
-        if((pagerCase==='pager_micro' && n<3) || (weui && n<4)){
+        if((pagerCase==='pager_micro' && n<3) || (weui && n<(deep?11:4))){
           cards.innerHTML='<div class="post-item" data-object-id="old-'+n+'">其他作品</div>';
           return;
         }
@@ -157,7 +160,7 @@ def native_pager_fixture(case):
           w.addEventListener('scroll',targetCard,{once:true});
         }else targetCard();
       }
-      next.onclick=()=>move(pagerCase==='pager_micro'||weui?Number(pager.querySelector('span').textContent[0])+1:2);
+      next.onclick=()=>move(pagerCase==='pager_micro'||weui?parseInt(pager.querySelector('span').textContent,10)+1:2);
       if(pagerCase==='pager_micro'||weui)move(1);
       previous.onclick=()=>move(1);
     };
@@ -380,10 +383,10 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             owner="older" if older else obj
             if late_post=="pager_micro" and req.request.url.endswith(("?page=1","?page=2")):
                 owner="old-"+req.request.url[-1]
-            if late_post=="pager_weui":
+            if late_post in ("pager_weui","pager_deep","pager_shallow"):
                 number=int(req.request.url.split("?page=")[1])
                 works=[{"exportId":f"p-{number}-{i}"} for i in range(20)]
-                if number==4:
+                if number==(4 if late_post=="pager_weui" else 11):
                     works[4]={"exportId":obj}
                 await req.fulfill(status=201,json={"errCode":0,"data":{"list":works}})
             elif late_index=="created":
@@ -520,11 +523,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     if late_post in PAGER_CASES:
         pages=[url.split("?page=")[-1] for url in calls if "/post/post_list?" in url]
         expected_pages={"pager_weui":["1","2","3","4"],"pager_micro":["1","2","3"],"pager_return":["2","1"]}.get(late_post,["2"])
+        if late_post in ("pager_deep","pager_shallow"):
+            expected_pages=[str(n) for n in range(1,12 if late_post=="pager_deep" else 4)]
+            assert logged.call_args.args[1]["page_advances"]==len(expected_pages)-1
         assert pages==expected_pages,(late_post,pages,err,logged.call_args.args[1])
         if late_post=="pager_weui":
             summary=logged.call_args.args[1]
             assert summary["page_advances"]==3 and summary["post_peak"]==20,summary
-        assert clicks==([] if late_post=="pager_no_return" else ["评论管理"]),(late_post,clicks)
+        assert clicks==([] if late_post in ("pager_no_return","pager_shallow") else ["评论管理"]),(late_post,clicks)
         assert sum("/comment/list?" in url for url in calls)==len(clicks)
         assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)
         return
@@ -778,7 +784,8 @@ async def check_entry():
             await exercise_patched_entry(browser,fixed,expect_rows=case not in ("wait_wrong","deadline"),late_post=case)
         await reject_unsafe_work_pagers(page)
         for case in PAGER_CASES:
-            await exercise_patched_entry(browser,fixed,expect_rows=case not in ("pager_wrong","pager_no_return"),late_post=case,appear_after=3)
+            await exercise_patched_entry(browser,fixed,expect_rows=case not in ("pager_wrong","pager_no_return","pager_shallow"),
+                                         late_post=case,appear_after={"pager_deep":6,"pager_shallow":2}.get(case,3))
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="dom_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post="indexed_pages",appear_after=3)
         await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=True)
