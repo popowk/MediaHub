@@ -198,6 +198,24 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                     '[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],'+
                     '[role=tabpanel],[role=tablist],[aria-labelledby],aside,nav,figure,form,dialog,a';
                 const notThisWork=/对比|比较|对照|同类|同行|行业|推荐作品|热门作品|其他作品|其他视频|其他账号|作品列表|作品排行|历史作品|上周|本周|上月|本月/;
+                // The nearest common wrapper can contain more than one
+                // work section. Do not jump across an intervening title,
+                // another tab or a sibling with an independent work ID.
+                const sameSection=e=>{
+                    let branch=e;
+                    while(branch.parentElement && !branch.parentElement.contains(group))branch=branch.parentElement;
+                    const owner=branch.parentElement;
+                    if(!owner || !root.contains(owner) || owner.children.length>48)return false;
+                    const siblings=[...owner.children].filter(visible);
+                    const a=siblings.findIndex(n=>n.contains(group)),b=siblings.indexOf(branch);
+                    if(a<0 || b<0 || a===b)return false;
+                    return siblings.slice(Math.min(a,b)+1,Math.max(a,b)).every(n=>{
+                        const t=n.innerText+' '+(n.getAttribute('aria-label')||'');
+                        const boundary='h1,h2,h3,h4,h5,h6,[role=heading],[role=tab],'+foreign;
+                        return sourceName.test(tidy(t)) || (!notThisWork.test(t) && !otherScope.test(t) &&
+                            !n.matches(boundary) && !n.querySelector(boundary));
+                    });
+                };
                 const host=group.parentElement;
                 if(bar && host && host.children.length<=32 &&
                    (bar.parentElement===host || bar.nextElementSibling===host)){
@@ -313,13 +331,13 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                     }
                     const leaves=[...candidates].filter(e=>![...candidates].some(child=>child!==e && e.contains(child)));
                     if(flatTable && leaves.length)flatTable=null;
-                    else if(leaves.length===1 && !/dou\+/i.test(tidy(group.innerText))){
+                    else if(leaves.length===1 && sameSection(leaves[0]) && !/dou\+/i.test(tidy(group.innerText))){
                         result.cards.push(['DOU+投放',leaves[0].innerText]);
                         result.paidRow=true;
                     }
                 }
                 if(flatTable && sources.size)flatTable=null;
-                else if(sources.size===1){
+                else if(sources.size===1 && sameSection([...sources][0])){
                     const source=[...sources][0];
                     flat.push(source);
                     // Some source lists label the row "DOU+" without 投放.
@@ -334,6 +352,50 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                             if(match){
                                 result.cards.push(['DOU+投放','DOU+投放'+(match[1]||match[2])+'次播放']);
                                 result.paidRow=true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Some traffic widgets put the promotion label and its value
+                // in a definition list, or beside a sibling help button. Bind
+                // the smallest non-interactive row, never the whole view.
+                if(!sources.size && !flatTable && !result.paidRow && result.paidMarker){
+                    const labels=hits.filter(([,name])=>name.startsWith('dou+'));
+                    const leaves=labels.filter(([e])=>!labels.some(([n])=>n!==e && e.contains(n)));
+                    result.paidBinding=!leaves.length?'marker':leaves.length!==1 ||
+                        root.innerText.length>60000 || (surface.match(/dou\+/g)||[]).length!==1?'ambiguous':'scope';
+                    if(result.paidBinding==='scope'){
+                        const [label,name]=leaves[0];
+                        let safe=after(label) && !group.contains(label) && sameSection(label) && !label.closest(
+                            foreign+',header,footer,table,[role=table],button,[role=button],[role=dialog]');
+                        for(let n=label;safe && n && n!==root && !n.contains(group);n=n.parentElement){
+                            const context=n.innerText+' '+(n.getAttribute('aria-label')||'');
+                            if(!after(n) || !visible(n) || otherScope.test(context) || notThisWork.test(context) ||
+                               n.querySelector('[role=tab],[role=tabpanel],[data-aweme-id],[data-item-id],[data-work-id],[data-video-id]') ||
+                               /累计消费|订单金额|广告花费|单次成本|相似作品|示例|投放建议/.test(context))safe=false;
+                        }
+                        if(!safe)result.paidBinding=!after(label)?'position':'boundary';
+                        if(safe){
+                            result.paidBinding='unit';
+                            result.paidRow=true;
+                            const blocked=foreign+',button,input,textarea,[role=button],table,[role=table],[hidden],[aria-hidden=true],[role=dialog],'+
+                                'section,article,li,[role=listitem],[role=row],header,footer';
+                            for(let n=label.parentElement,depth=0;n && n!==root && !n.contains(group) && depth<5;n=n.parentElement,depth++){
+                                const line=n.innerText.normalize('NFKC').trim();
+                                if(line.length>120 || n.querySelector(blocked) || n.querySelectorAll('*').length>30)break;
+                                if(!/\d/.test(line))continue;
+                                // A malformed thousands separator must not
+                                // turn into an integer during card compaction.
+                                if(/\d\s+\d/.test(line))break;
+                                const row=tidy(line).replace(/^额外流量:?/,'');
+                                const value=row.startsWith(name)?row.slice(name.length).replace(/^:/,''):
+                                    row.endsWith(name)?row.slice(0,-name.length):'';
+                                if(name==='dou+投放' ?
+                                   !/^(?:(?:带来|贡献|新增|获得)?[\d,]+次播放(?:量)?|播放(?:量|次数):?[\d,]+次?)$/.test(value):
+                                   !/^[\d,]+(?:次(?:播放(?:量)?)?)?$/.test(value))continue;
+                                result.cards.push([name,row]);
+                                result.paidBinding='paired';
                                 break;
                             }
                         }
@@ -903,11 +965,17 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
 def _merge_detail(previous,fields):
     merged={**previous,**fields}
     if fields.get("dou_plus_status")=="conflict":
+        merged.pop("dou_plus_cached",None)
         # Retain the old observation for audit without presenting it as
         # current when the new page has incompatible counts.
         if "dou_plus" in merged:
             merged["previous_dou_plus"]=merged.pop("dou_plus")
     elif "dou_plus" in merged:
+        if "dou_plus" in fields:
+            merged.pop("dou_plus_cached",None)
+        elif fields.get("dou_plus_status"):
+            # A fresh quality reading does not refresh a prior paid count.
+            merged["dou_plus_cached"]=True
         merged.pop("dou_plus_status",None)
         merged.pop("previous_dou_plus",None)
     return merged
@@ -1298,6 +1366,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 for marker in ("sourceMarker","paidMarker","sourceRevealed"):
                     if evidence.get(marker) is True:
                         observed.add(marker)
+                binding=evidence.get("paidBinding")
+                if binding in ("marker","ambiguous","position","boundary","unit","paired"):
+                    observed.add("binding_"+binding)
                 if evidence.get("tabActive") is True:
                     observed.add("tab_active")
                 if evidence.get("flatTraffic") is True:
@@ -1423,15 +1494,16 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s source_marker=%s paid_marker=%s revealed=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s source_marker=%s paid_marker=%s revealed=%s binding=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown","sourceMarker","paidMarker","sourceRevealed"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len({k for k in observed if not k.startswith("binding_")}-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown","sourceMarker","paidMarker","sourceRevealed"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
                         "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
                         "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed,
                         "source_heading" in observed,"source_breakdown" in observed,
-                        "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed)
+                        "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed,
+                        next((k for k in ("paired","unit","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
@@ -1514,6 +1586,9 @@ def snapshot(wb,key,start,last):
         if data:
             counts=[str(sum(k in fields for fields in data.values())) for k in QUALITY]
             note+=f" · 有观看质量指标 {quality} 条（平均时长、完播率、2 秒跳出率分别覆盖 {'、'.join(counts)} 条） · 有 DOU+ 播放数据 {paid} 条"
+            cached_paid=sum("dou_plus" in v and v.get("dou_plus_cached") is True for v in data.values())
+            if cached_paid:
+                note+=f"（其中 {cached_paid} 条沿用上次核实值）"
         if not payload.get("home"):
             reference=rolling_note(payload.get("rolling"))
             if reference:

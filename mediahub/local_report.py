@@ -456,6 +456,8 @@ def generate(report,wb):
                 for field,name,unit in (("followers","涨粉"," 人"),("dou_plus","DOU+ 播放"," 次")):
                     if field in w or field=="dou_plus":
                         value=num(w.get(field),unit)
+                        if field=="dou_plus" and w.get("dou_plus_cached") is True and w.get(field) is not None:
+                            value+="（上次核实，本次未读取到）"
                         if field=="dou_plus" and w.get(field) is None:
                             reason={"no_label":"流量来源未显示 DOU+ 标签","unparsed":"未显示明确的投放播放次数",
                                     "conflict":"页面数值不一致","unavailable":"流量分析未能加载",

@@ -1528,6 +1528,35 @@ async def creator_report_smoke():
                 if seconds:
                     parsed=traffic_cards(probe["panel"],probe["cards"])
                     assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
+            paid_list='<dl><dt>DOU+投放</dt><dd>2,409 次播放</dd></dl>'
+            paid_metric='<div><span>DOU+带来的播放量</span><b>2,409</b></div>'
+            for block,expected in ((paid_list,2409),(paid_metric,2409),
+                                   ('<article>'+paid_list+'<button>了解详情</button></article>',2409),
+                                   ('<article><b>2,409次播放</b><span>DOU+投放</span></article>',2409),
+                                   (paid_list.replace("2,409","0"),0),
+                                   (paid_list.replace("2,409","2 409"),None),
+                                   (paid_metric.replace("2,409","2 409"),None),
+                                   (paid_metric.replace("2,409","20%"),None),
+                                   (paid_list.replace("次播放","元"),None),
+                                   (paid_list.replace("次播放",""),None),(paid_list*2,None),
+                                   (paid_list.replace("<dd>","<dd hidden>"),None),
+                                   ('<section data-work-id="other">'+paid_metric+'</section>',None),
+                                   ('<section>同类作品'+paid_metric+'</section>',None),
+                                   ('<div>其他作品</div>'+paid_metric,None),
+                                   ('<h3>其他作品</h3>'+compact,None),
+                                   ('<div>同类作品</div>'+paid,None),
+                                   ('<h3>其他作品</h3>'+paid_list,None),
+                                   ('<section aria-label="对标">'+paid_list+'</section>',None),
+                                   ('<button>'+paid_list+'</button>',None),
+                                   ('<div><section>DOU+播放量</section><section>2,409</section></div>',None),
+                                   (paid_list.replace("次播放","次播放<button>投放</button>"),None),
+                                   ('<section><div role="tab">别的作品</div>'+paid_list+'</section>',None),
+                                   ('<aside>'+paid_list+'</aside>',None)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,(block,probe)
+                if expected is not None:
+                    assert probe.get("paidBinding")=="paired" and probe.get("paidRow"),probe
             inline='<section>额外流量：DOU+投放 2,409 次播放</section>'
             for block,expected in ((inline,2409),(inline.replace("2,409","0"),0),
                                    (inline.replace("2,409","2 409"),None),(inline.replace("次播放","元"),None),
