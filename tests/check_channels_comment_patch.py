@@ -890,7 +890,8 @@ async def check_entry():
         # the click. A replaced or repurposed icon still cancels the read.
         loc_type=type(page.locator("body"))
         evaluate_all=loc_type.evaluate_all
-        for mutation,expected in (("prepend","opened"),("replace","changed"),("switch","changed"),("count","changed")):
+        for mutation,expected in (("prepend","opened"),("replace","changed"),("switch","changed"),("count","changed"),
+                                  ("competing","changed")):
             await component([native])
             probe=preview_probe()
             probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"A","commentCount":5}]}})
@@ -906,7 +907,11 @@ async def check_entry():
                             n.getRootNode().prepend(b);
                         }else if(how==='replace')n.replaceWith(n.cloneNode(true));
                         else if(how==='switch')n.setAttribute('aria-pressed','true');
-                        else n.getRootNode().querySelector('.stat-comment').nextElementSibling.innerText='6';
+                        else if(how==='competing'){
+                            const b=document.createElement('button');
+                            b.textContent='查看评论'; b.id='extra'; b.setAttribute('data-object-id','A');
+                            n.getRootNode().appendChild(b);
+                        }else n.getRootNode().querySelector('.stat-comment').nextElementSibling.innerText='6';
                     }""",mutation)
                 return result
             before=len(clicked)
@@ -916,6 +921,9 @@ async def check_entry():
             assert clicked[before:]==(["standalone"] if expected=="opened" else [])
             if expected=="opened":
                 assert probe.entry_scans["video"]["recheck"]=="pinned"
+                assert probe.entry_scans["video"]["finalMatches"]==1
+            elif mutation=="competing":
+                assert probe.entry_scans["video"]["finalMatches"]==2,probe.entry_scans
         # A unique glyph can be separate from all numeric counters. A
         # global, unlinked, hidden or unsafe tooltip cannot authorize a click.
         tooltip=('<span class="weui-desktop-tooltip__wrp" hidden>'
