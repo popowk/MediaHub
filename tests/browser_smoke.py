@@ -1528,8 +1528,34 @@ async def creator_report_smoke():
                 if seconds:
                     parsed=traffic_cards(probe["panel"],probe["cards"])
                     assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
+            inline='<section>额外流量：DOU+投放 2,409 次播放</section>'
+            for block,expected in ((inline,2409),(inline.replace("2,409","0"),0),
+                                   (inline.replace("2,409","2 409"),None),(inline.replace("次播放","元"),None),
+                                   (inline.replace("次播放","%"),None),(inline*2,None),
+                                   (inline.replace("额外流量","同类作品额外流量"),None),
+                                   (inline.replace("<section>",'<section data-work-id="other">'),None),
+                                   ('<div>其他作品</div>'+inline,None)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert probe["sourceMarker"] and probe["paidMarker"],probe
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
+            # A delayed card becomes visible only inside the selected work
+            # and only when the reader explicitly requests a single reveal.
+            for attrs,allowed in (('',True),('data-work-id="other"',False),('aria-label="同类作品"',False)):
+                lazy='<section style="margin-top:150vh;height:120px" '+attrs+'>额外流量</section>'
+                await page.set_content(shell+tabs+metrics+lazy+'</div></div>')
+                await page.evaluate("window.scrollTo(0,0)")
+                options=dict(home=False,traffic=True,labels=panel_labels(False))
+                before=await page.evaluate(_CARD_PROBE,options)
+                assert not before.get("sourceRevealed") and not await page.evaluate("window.scrollY")
+                probe=await page.evaluate(_CARD_PROBE,dict(options,reveal=True))
+                assert bool(probe.get("sourceRevealed"))==bool(await page.evaluate("window.scrollY"))==allowed,probe
+                if allowed:
+                    await page.evaluate("s=>document.querySelector('section:last-child').outerHTML=s",inline)
+                    final=await page.evaluate(_CARD_PROBE,options)
+                    assert traffic_cards(final["panel"],final["cards"]).get("dou_plus")==2409,final
             shares=('<section><h3>流量来源分析</h3><div>推荐页 75%</div><div>搜索 25%</div></section>')
-            for block,confirmed in ((shares,True),(shares.replace("搜索","推荐"),False),
+            for block,confirmed in ((shares,True),(shares.replace('h3','div'),True),(shares.replace("搜索","推荐"),False),
                                     (shares.replace("25%","120%"),False),(shares.replace("25%","25% 展开更多"),False),
                                     (shares.replace("流量来源分析","同类作品流量来源分析"),False),
                                     (shares.replace("<section>",'<section data-work-id="other">'),False)):

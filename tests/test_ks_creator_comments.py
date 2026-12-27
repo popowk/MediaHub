@@ -32,6 +32,26 @@ class CreatorComments(unittest.TestCase):
             small=dict(page,data=dict(page["data"],**change))
             self.assertEqual(reader.parse_page(small,{"123"},IDS,2)[1],"ks_comments_partial")
 
+    def test_embedded_sub_comment_list_requires_bound_visible_parent_and_work(self):
+        child=dict(CHILD,photoId=123,rootCommentId="a")
+        root=dict(ROOT,photoId=123)
+        def read(reply=child,total=1,**extras):
+            entry=dict(comment=root,replyCount=total,subCommentList=[reply],**extras)
+            return reader.parse_page(dict(result=1,comments=[entry]),{"123"},IDS,2)
+        rows,error=read()
+        self.assertEqual(([(r["comment_id"],r["reply_to"]) for r in rows],error),([("a",""),("b","a")],""))
+        for edits in (dict(photoId=456),dict(photoId=None),dict(rootCommentId="wrong"),dict(parentCommentId="b"),
+                      dict(rootCommentId=None),dict(hidden=True),dict(createTime=1699999999)):
+            rows,error=read(dict(child,**edits))
+            self.assertEqual(([r["comment_id"] for r in rows],error),(["a"],"ks_comments_partial"))
+        for opts in (dict(total=0),dict(subComments=[]),dict(subComments=[dict(child,content="冲突")])):
+            rows,error=read(**opts)
+            self.assertEqual(([r["comment_id"] for r in rows],error),(["a"],"ks_comments_partial"))
+        for opts in (dict(commentId="another"),dict(parentCommentId="b"),dict(hidden=True),dict(isDeleted=True)):
+            self.assertFalse(read(**opts)[0])
+        self.assertEqual(read(total=2)[1],"ks_comments_partial")
+        self.assertEqual(read(replies=[child])[1],"")
+
     def test_scoped_manager_pairs_require_a_same_object_witness(self):
         key="3x0000000000001"
         num="123456789012"
@@ -308,6 +328,23 @@ class CreatorComments(unittest.TestCase):
             proof={"matched":2,"issue":""}
             short=dict(listed=True,expected=3,seen=proof)
             self.assertEqual(len(await confirm(**short,totalCount=3)),2)
+            thread=dict(first,subCommentList=[dict(CHILD,photoId=number,rootCommentId="a")])
+            proof3={"matched":3,"issue":""}
+            roots=[thread,dict(second,commentId="c",content="第三条")]
+            case={}
+            accepted=await confirm(listed=True,expected=3,rows=roots,seen=proof3,report=case)
+            self.assertEqual([r["reply_to"] for r in accepted],["","a",""])
+            self.assertEqual(case["childListRows"],1)
+            folded=dict(matched=2,issue="body",positions=[0,2],repeated=0,missingWithId=0)
+            case={}
+            accepted=await confirm(listed=True,expected=3,rows=roots,seen=folded,report=case)
+            self.assertEqual([r["comment_id"] for r in accepted],["a","c"])
+            self.assertEqual((case["proof"],case["counterGap"]),("roots_only",1))
+            for invalid in (dict(positions=[0,1]),dict(missingWithId=1),dict(issue="metadata")):
+                self.assertFalse(await confirm(listed=True,expected=3,rows=roots,seen={**folded,**invalid}))
+            case={}
+            self.assertEqual(len(await confirm(**short,rows=[dict(first,replyCount=1),second],report=case)),2)
+            self.assertEqual(case["childHint"],"positive")
             self.assertEqual(len(await confirm(listed=True,expected=100,seen=proof)),2)
             for change in (dict(listed=False),dict(state="current"),dict(hasMore=True),
                            dict(seen={"matched":1,"issue":"body"}),dict(seen={"matched":2,"issue":"reuse"}),
