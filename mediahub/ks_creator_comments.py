@@ -696,7 +696,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     }
     counts.repeated=items.length-bodies.size;
     for(const [index,{id,body,name,minute}] of items.entries()){
-        const message=clean(body), author=clean(name), hits=new Set();
+        const message=clean(body), author=clean(name), hits=new Set(), supported=new Set();
         let anchor=null;
         if(items[index].requireId){
             if(!replyPanel)return finish('metadata');
@@ -712,23 +712,31 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         for(const [el,t] of leaves){
             if(t!==message)continue;
             if(++bodiesSeen>60)return finish('overflow');
+            const key='[data-comment-id],[data-commentid]';
+            const owner=el.closest(key);
+            let seekOwner=false;
             for(let n=el,d=0;n && n!==document.body && (!replyPanel || scope.contains(n)) && d<8;n=n.parentElement,d++){
+                if(seekOwner && !owner.contains(n))break;
                 if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
                     workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
-                const key='[data-comment-id],[data-commentid]';
                 const tags=[n,...n.querySelectorAll(key),n.closest(key)].filter(e=>e && (!replyPanel || scope.contains(e)));
                 const refs=tags.flatMap(e=>[e.getAttribute('data-comment-id'),e.getAttribute('data-commentid')]).filter(Boolean);
                 if(refs.some(v=>v!==id))break;
-                if(n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]').length>1)break;
+                const subrows=n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]');
+                if(subrows.length>1 || (seekOwner && [...subrows].some(r=>!r.contains(el))))break;
+                if(seekOwner && n!==owner)continue;
                 const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid]')];
                 if(parts.length>70)break;
                 // One visible message per proof. Two identical bodies may
                 // occur in distinct rows, never borrow a sibling's author.
                 if(parts.some(k=>k!==el && !k.contains(el) && leaves.has(k)))break;
-                const named=author && author!==message && parts.some(k=>k!==el && !k.contains(el) &&
+                const inRow=k=>!seekOwner || (typeof k.checkVisibility==='function' &&
+                    !k.closest('button,[role=button],form,[inert],[aria-hidden=true],[hidden]') &&
+                    k.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
+                const named=author && author!==message && parts.some(k=>k!==el && !k.contains(el) && inRow(k) &&
                     !el.contains(k) && clean(k.innerText)===author && k.getClientRects().length &&
                     getComputedStyle(k).visibility==='visible' && !k.closest('[hidden],[aria-hidden=true]'));
-                const dated=parts.some(k=>k!==el && !k.contains(el) && !el.contains(k) && visible(k) &&
+                const dated=parts.some(k=>k!==el && !k.contains(el) && !el.contains(k) && visible(k) && inRow(k) &&
                     clean(k.innerText).replace(/\//g,'-').replace(/(\d{2}:\d{2}):\d{2}$/, '$1')===minute);
                 const exact=refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id));
                 // A reused phrase requires independent metadata that uniquely
@@ -736,8 +744,16 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 const metadata=(named && !same.some(x=>clean(x.name)===author)) ||
                     (dated && !same.some(x=>x.minute===minute));
                 if(anchor ? exact && anchor.contains(el) : exact || metadata){
-                    if(metadata)corroborated.push(index);
                     hits.add(el);
+                    if(metadata)supported.add(el);
+                    // The body may inherit its exact ID before the author or time
+                    // is in scope. Inspect only that same, unambiguous row.
+                    if(exact && !metadata && !seekOwner && owner && n!==owner && owner.contains(n) &&
+                       (!replyPanel || scope.contains(owner)) && !owner.querySelector(key) &&
+                       ['data-comment-id','data-commentid'].every(k=>!owner.hasAttribute(k) || owner.getAttribute(k)===id)){
+                        seekOwner=true;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -755,6 +771,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         if(used.has(hit))return finish('reuse');
         used.add(hit);
         positions.push(index);
+        if(supported.has(hit))corroborated.push(index);
     }
     return finish(absent?'body':'');
 }"""
@@ -764,8 +781,19 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
     if(!("""+_PICK+r""")({...params,mode:'active'}))return measure?'selection':null;
     const refsFor="""+_ROW_REFS+r""";
     const key='[data-comment-id],[data-commentid]',hits=[];
-    const labelled=n=>/^(?:展开|查看更多|查看全部|查看)(?:\d+条)?回复$/.test(
-        (n.innerText||'').replace(/[\s\u200b\ufeff]+/g,''));
+    const clean=v=>(v||'').replace(/[\s\u200b\ufeff]+/g,'');
+    const labelled=n=>{
+        const text=clean(n.innerText),aria=clean(n.getAttribute('aria-label')),title=clean(n.title),label=text||aria;
+        if(!/^(?:展开|查看更多|查看全部|查看)(?:\d+条)?回复$/.test(label) || n.hasAttribute('aria-labelledby') ||
+           (aria && aria!==label) || (title && title!==label))return false;
+        for(const child of n.querySelectorAll('[aria-label],[aria-labelledby],[title],img[alt],svg title')){
+            if(child.hasAttribute('aria-labelledby'))return false;
+            const labels=[child.getAttribute('aria-label'),child.getAttribute('title'),child.getAttribute('alt')];
+            if(child.matches('svg title'))labels.push(child.textContent);
+            if(labels.map(clean).some(v=>v && v!==label))return false;
+        }
+        return true;
+    };
     const controls=document.querySelectorAll('button[type=button][aria-expanded=false][aria-controls]');
     for(const b of controls){
         const unsafe=/发送|举报|删除|屏蔽|发布|管理|拉黑|赞|置顶|表单|send|publish|submit|delete|remove|block|report|like|edit|pin|compose/i;
@@ -1022,6 +1050,11 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
             kind=await page.evaluate(_REPLY_DISCLOSURE,dict(arguments,measure=True))
             if kind in ("selection","late","multiple","unverified","row_label","loose_label","absent"):
                 stats["replyControl"]=kind
+            if kind=="late":
+                handle=await page.evaluate_handle(_REPLY_DISCLOSURE,arguments)
+                button=handle.as_element()
+                if button is None:
+                    await handle.dispose()
     if button is None:
         stats["replyState"]="no_control"
         return [],False

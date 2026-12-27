@@ -726,6 +726,28 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT seen_count,state FROM comment_inbox_scan").fetchone(),(1,"partial"))
             self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],10900)
 
+    def test_channels_old_count_gap_is_reconciled_once_after_deferred_deadlines(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>3")
+            db.execute("UPDATE accountwork SET comment_count=2")
+            db.execute("INSERT INTO commentrecord VALUES(8,'shipinhao',1,'c','external','其他','作者',1002,'')")
+            db.execute("INSERT INTO commentrecord VALUES(9,'shipinhao',0,'c','m3','重复','作者',1002,'')")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,'c',?,2,'collected')",(now,))
+            db.execute("INSERT INTO channel_metadata_review VALUES(3,'c')")
+            db.execute("INSERT INTO comment_account_pause VALUES('shipinhao',3,?)",(now+10,))
+        self.assertIsNone(self.inbox.next_work(self.source,now-1))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+10)["work_id"],3)
+        with patch("mediahub.comment_inbox.time.time",return_value=now+10),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0,"source":"browser"}):
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"collected")
+        self.assertIsNone(CommentInbox(self.path).next_work(self.source,now+86400))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=3")
+        self.assertEqual(self.inbox.next_work(self.source,now+86400)["work_id"],3)
+
     def test_old_channels_gaps_use_one_due_read_without_notifying(self):
         now=2_000_000
         with closing(sqlite3.connect(self.source)) as db,db:

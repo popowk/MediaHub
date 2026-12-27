@@ -86,6 +86,26 @@ def _conflicting_rows(previous,current,*,check_text=True):
     return bool(left and right and left!=right)
 
 
+def _same_preview(left,right):
+    if left==right:
+        return True
+    # Only the mutable like count may differ between these two copies.
+    return (isinstance(left,dict) and isinstance(right,dict) and
+            _convertible(left) and _convertible(right) and
+            dict(left,digg_count=0)==dict(right,digg_count=0))
+
+
+def _identifier_only_reply(row):
+    fields={key for key,value in row.items() if value}
+    if row.get("create_time")=="0":
+        fields.discard("create_time")
+    if isinstance(row.get("text"),str) and not row["text"].strip():
+        fields.discard("text")
+    if isinstance(row.get("user"),dict) and not any(row["user"].values()):
+        fields.discard("user")
+    return fields<={"cid","aweme_id","item_id","reply_id","root_comment_id","parent_comment_id","digg_count"}
+
+
 def fill_missing_comment(existing,observed):
     """Repair only an empty field of a re-observed, identical native comment."""
     if (existing.platform!="douyin" or existing.watch_id!=0 or existing.comment_id!=observed.get("comment_id") or
@@ -182,7 +202,8 @@ class OwnWorkPages:
             if not variants or any(not isinstance(v,list) or len(v)>100 for v in variants):
                 continue
             inline=variants[0]
-            same_lists=all(v==inline for v in variants[1:])
+            same_lists=all(len(v)==len(inline) and all(_same_preview(a,b) for a,b in zip(inline,v))
+                           for v in variants[1:])
             # Different native preview fields can overlap. Preserve identical
             # observations across fields and reject internally duplicated or
             # contradictory IDs before validating each remaining reply.
@@ -193,7 +214,7 @@ class OwnWorkPages:
                     if not isinstance(child,dict):
                         continue
                     cid=str(child.get("cid") or "")
-                    if cid in in_list or (cid in unique and unique[cid]!=child):
+                    if cid in in_list or (cid in unique and not _same_preview(unique[cid],child)):
                         unique[cid]=None
                     else:
                         unique[cid]=child
@@ -251,10 +272,16 @@ class OwnWorkPages:
                     self._preview_peak.get(str(comment_id),0),self._root_pages)
             raise _PageRejected(self.last_error)
         rows=_rows(page,aweme_id,comment_id)
+        observed=[]
         for row in rows:
             cid=str(row["cid"])
             if not self._claim(cid,str(comment_id)):
                 raise _PageRejected("scope_mismatch")
+            if _convertible(row) and _identifier_only_reply(row):
+                if cid not in self._confirmed:
+                    self._uncertain.setdefault(str(comment_id),set()).add(cid)
+                continue
+            observed.append(row)
             if cid in self._preview_ids:
                 if _convertible(row) and _usable_preview(row,aweme_id):
                     if _conflicting_rows(self._confirmed[cid],row,check_text=False):
@@ -262,16 +289,23 @@ class OwnWorkPages:
                         raise _PageRejected("scope_mismatch")
                     self._confirmed[cid]=row
                     self._preview_ids.discard(cid)
-        result=self._page(page,rows,cursor,comment_id)
+        result=self._page(page,observed,cursor,comment_id)
         # Check distinct coverage at the end of this read. A short thread
         # must not prevent other parents from being read at native pacing.
         unconfirmed=self._uncertain.get(str(comment_id))
         if unconfirmed is not None:
-            unconfirmed.difference_update(str(row["cid"]) for row in rows if _convertible(row))
+            unconfirmed.difference_update(str(row["cid"]) for row in observed if _convertible(row))
             if not result["has_more"] and not unconfirmed:
                 del self._uncertain[str(comment_id)]
         if not result["has_more"] and not cursor and not rows and page.get("total") in (0,"0"):
-            self._expected.pop(str(comment_id),None)
+            parent=str(comment_id)
+            previews={cid for cid in self._preview_ids if cid in self._confirmed and self._parents.get(cid)==parent}
+            if previews:
+                # Keep both pieces of evidence from this read. An explicit
+                # zero cannot resolve the discrepancy with a verified reply.
+                self._uncertain.setdefault(parent,set()).update(previews)
+            else:
+                self._expected.pop(parent,None)
         return result
 
     def _claim(self,cid,parent):

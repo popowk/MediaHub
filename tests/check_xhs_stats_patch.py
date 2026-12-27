@@ -52,6 +52,7 @@ def check_douyin_root_lookahead():
         assert len(calls)==len(set(calls)),calls
         assert pace.await_count==sum(call[0]=="root" for call in calls)
         assert delay.await_count==sum(call[0]=="detail" for call in calls)
+        assert len(rows)==len({r["cid"] for r in rows})
         return {r["cid"] for r in rows},reason,calls
 
     requests=[("root",0),("root",20),("detail","first",0)]
@@ -85,6 +86,38 @@ def check_douyin_root_lookahead():
 
     def page(*rows,more=False,cursor=0):
         return dict(status_code=0,comments=list(rows),has_more=int(more),cursor=cursor)
+
+    only_root=[("root",0)]
+    one_detail=only_root+[("detail","first",0)]
+    liked=dict(child,digg_count=1)
+    aliases=dict(first,reply_comment_total=1,reply_comment=[liked],reply_comments=[dict(liked,digg_count=2)])
+    assert read(root_pages=[[aliases]],detail_pages={})==({"first","first-reply"},"",only_root)
+    partial_aliases=dict(aliases,reply_comment_total=2)
+    assert read(root_pages=[[partial_aliases]],detail_pages={("first",0):"empty_body"})==(
+        {"first","first-reply"},"risk_empty_body",one_detail)
+    for conflict in (dict(liked,reply_id="other"),dict(liked,text="changed"),dict(liked,aweme_id="other"),
+                     dict(liked,user={"nickname":"another"})):
+        rows=[[dict(aliases,reply_comments=[dict(conflict,digg_count=2)])]]
+        assert read(root_pages=rows,detail_pages={("first",0):"empty_body"})==({"first"},"risk_empty_body",one_detail)
+
+    no_preview=dict(first,reply_comment=[],reply_comment_total=1)
+    shell=dict(cid="shell",aweme_id="work",reply_id="first")
+    empty_fields=dict(shell,text=" ",create_time="0",user={"nickname":""},digg_count=1)
+    for placeholder in (shell,empty_fields):
+        assert read(root_pages=[[no_preview]],detail_pages={("first",0):page(placeholder)})==(
+            {"first"},"reply_incomplete",one_detail)
+    # A good sibling survives. A placeholder cannot certify coverage even
+    # when the number of other valid records already matches the root count.
+    assert read(root_pages=[[no_preview]],detail_pages={("first",0):page(child,shell)})==(
+        {"first","first-reply"},"reply_incomplete",one_detail)
+    assert read(root_pages=[[no_preview]],detail_pages={
+        ("first",0):page(shell,more=True,cursor=7),("first",7):page(dict(child,cid="shell"))})==(
+            {"first","shell"},"",one_detail+[("detail","first",7)])
+    explicit_zero=dict(page(),total=0)
+    for root in (dict(first,reply_comment_total=4),dict(aliases,reply_comment_has_more=1)):
+        assert read(root_pages=[[root]],detail_pages={("first",0):explicit_zero})==(
+            {"first","first-reply"},"reply_incomplete",one_detail)
+    assert read(root_pages=[[no_preview]],detail_pages={("first",0):explicit_zero})==({"first"},"",one_detail)
 
     # Old two-page windows stopped on "first" before seeing pages 3 and 4.
     # Three parents need details. The third page already covers its own root.
@@ -401,7 +434,8 @@ def main(root):
                     raise TimeoutError()
                 self.last_error=issue
                 return {} if issue else dict(status_code=0,has_more=0,
-                    comments=[detail or dict(cid="reply",reply_id=parent,aweme_id=work)])
+                    comments=[detail or dict(cid="reply",reply_id=parent,aweme_id=work,text="fixture reply",
+                                             create_time=1700000000,user={"nickname":"fixture"})])
         browser=AsyncMock(return_value=([{"cid":"browser"}],""))
         ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie","repairable":set(),
             "fetch_comments":browser,"parse_comment":(parser_ns["parse_comment"] if detail else lambda c:{"comment_id":c["cid"]})}

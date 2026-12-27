@@ -117,6 +117,8 @@ class CommentInbox:
                 PRIMARY KEY(platform,account_id,item_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS channel_metadata_review(
                 account_id INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(account_id,item_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS channel_count_review(
+                account_id INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(account_id,item_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
                 PRIMARY KEY(platform,account_id))""")
@@ -277,6 +279,17 @@ class CommentInbox:
                     AND EXISTS(SELECT 1 FROM main.commentrecord c WHERE c.watch_id=0 AND c.platform=w.platform
                         AND c.aweme_id=w.item_id AND c.comment_id<>'' AND trim(c.text)<>''
                         AND (c.create_time=0 OR c.user_nickname='')))"""
+                # Old reads could skip all replies to already known roots.
+                # Reconcile a short local count once, even on older works.
+                # A counter may include unavailable comments, so never loop.
+                review+=""" OR (w.platform='shipinhao' AND s.state='collected'
+                    AND s.seen_count=w.comment_count AND w.comment_count>0
+                    AND NOT EXISTS(SELECT 1 FROM mh.channel_count_review v
+                        WHERE v.account_id=w.account_id AND v.item_id=w.item_id)
+                    AND w.comment_count>(SELECT COUNT(DISTINCT c.comment_id) FROM main.commentrecord c
+                        WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
+                        AND trim(c.comment_id)<>'' AND (c.create_time>0 OR
+                            (coalesce(c.create_time,0)=0 AND length(trim(coalesce(c.text,''),char(9,10,13,32,12288)))>0))))"""
             # Interleaved historical empty bodies can otherwise put one
             # account back into recovery every hour. Limit only automatic
             # retries on unchanged, repeatedly empty works. A real new
@@ -771,6 +784,7 @@ class CommentInbox:
                 due=finished+wait
                 if state=="collected" and w["platform"]=="shipinhao" and metrics.get("source") in ("browser","browser_fallback"):
                     db.execute("INSERT OR IGNORE INTO channel_metadata_review VALUES(?,?)",key[1:])
+                    db.execute("INSERT OR IGNORE INTO channel_count_review VALUES(?,?)",key[1:])
                 db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=?,state=? WHERE platform=? AND account_id=? AND item_id=?",
                            (due,w["comment_count"] if state=="collected" else row[1] if row else None,saved_state,*key))
                 if interrupted or state=="partial" and w["platform"] in ("douyin","kuaishou"):

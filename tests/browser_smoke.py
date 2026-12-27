@@ -1649,8 +1649,10 @@ async def creator_report_smoke():
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
             # A delayed card becomes visible only inside the selected work
             # and only when the reader explicitly requests a single reveal.
-            for attrs,allowed in (('',True),('data-work-id="other"',False),('aria-label="同类作品"',False)):
-                lazy='<section style="margin-top:150vh;height:120px" '+attrs+'>额外流量</section>'
+            for attrs,label,allowed in (('',"额外流量",True),('',"额外流量 加载中…",True),
+                                        ('',"其他作品 加载中",False),('data-work-id="other"',"额外流量",False),
+                                        ('aria-label="同类作品"',"额外流量",False)):
+                lazy='<section style="margin-top:150vh;height:120px" '+attrs+'>'+label+'</section>'
                 await page.set_content(shell+tabs+metrics+lazy+'</div></div>')
                 await page.evaluate("window.scrollTo(0,0)")
                 options=dict(home=False,traffic=True,labels=panel_labels(False))
@@ -1664,6 +1666,8 @@ async def creator_report_smoke():
                     assert traffic_cards(final["panel"],final["cards"]).get("dou_plus")==2409,final
             shares=('<section><h3>流量来源分析</h3><div>推荐页 75%</div><div>搜索 25%</div></section>')
             for block,confirmed in ((shares,True),(shares.replace('h3','div'),True),(shares.replace("搜索","推荐"),False),
+                                    (shares.replace("<h3>流量来源分析</h3>","<header><span>流量来源</span></header>"),True),
+                                    (shares.replace("<h3>流量来源分析</h3>","<header>同类作品流量来源</header>"),False),
                                     (shares.replace("25%","120%"),False),(shares.replace("25%","25% 展开更多"),False),
                                     (shares.replace("流量来源分析","同类作品流量来源分析"),False),
                                     (shares.replace("<section>",'<section data-work-id="other">'),False)):
@@ -1802,6 +1806,10 @@ async def creator_report_smoke():
                         '<button type="button" aria-expanded="false" aria-controls="kr1">展开1条回复</button>'
                         '<div id="kr1" hidden></div></li>')
             for markup,ok in ((disclosure,True),(disclosure*2,False),(disclosure.replace('rootA','other'),False),
+                              (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复"><'),True),
+                              (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复">回复<'),False),
+                              (disclosure.replace('>展开1条回复<',' aria-label="回复">展开1条回复<'),False),
+                              (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复" aria-labelledby="other"><'),False),
                               (disclosure.replace("展开1条回复","展开 <span>1 条</span> 回复"),True),
                               (disclosure.replace("展开1条回复","回复"),False),
                               (disclosure.replace("<li ","<li data-photo-id='other' "),False),
@@ -1890,6 +1898,15 @@ async def creator_report_smoke():
             result=await page.evaluate(_VISIBLE_COMMENTS,missing)
             assert (result["matched"],result["positions"],result["issue"])==(2,[1,2],"body"),result
             assert result["corroborated"]==[1,2]
+            keyed=('<li data-comment-id="r1"><span>第一条内容</span><span>作者甲</span></li>'
+                   '<li data-comment-id="r2"><span>第二条内容</span><time>2025-01-04 08:11</time></li>')
+            await page.set_content(selected+keyed)
+            result=await page.evaluate(_VISIBLE_COMMENTS,missing)
+            assert result["positions"]==result["corroborated"]==[1,2],result
+            await page.set_content(selected+keyed.replace("<span>作者甲","</li><li><span>作者甲"))
+            result=await page.evaluate(_VISIBLE_COMMENTS,missing)
+            assert 1 not in result["corroborated"],result
+            await page.set_content(selected+rows)
             # Reconciliation uses indexes within one captured page, even
             # when the missing root moves between the two rendered anchors.
             for index,anchors in ((1,[0,2]),(2,[0,1])):
