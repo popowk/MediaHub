@@ -31,6 +31,25 @@ class CommentInboxTests(unittest.TestCase):
                                 stop_event=threading.Event(),logger=Mock())
         self.wb.upstream_status.status.return_value={"ready":True}
 
+    def test_local_work_counts_ignore_filters_duplicates_and_external_watches(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                INSERT INTO douyinaccount VALUES(5,'kuaishou','','快手','active');
+                INSERT INTO accountwork VALUES(6,'kuaishou',5,'c','作品',3,350),(7,'shipinhao',3,'new','待核对',1,120);
+                INSERT INTO commentrecord VALUES
+                    (30,'shipinhao',0,'c','m3','重复','',1002,''),
+                    (31,'shipinhao',0,'c','old','未提供时间','',0,''),
+                    (32,'shipinhao',1,'new','ext','外部','',1010,''),
+                    (33,'shipinhao',0,'new','blank','   ','',0,''),
+                    (34,'kuaishou',0,'c','m3','快手','',1011,''),
+                    (35,'kuaishou',0,'c','','无编号','',1012,'');
+            """)
+        view=self.inbox.list(self.source,status="pending",search="不存在的关键词")
+        self.assertEqual(view["comments"],[])
+        self.assertEqual({w["work_id"]:w["local_comment_count"] for w in view["works"]
+                          if "local_comment_count" in w},{3:2,6:1,7:0})
+        self.assertEqual(self.inbox.list(self.source,"shipinhao","3")["works"][0]["local_comment_count"],2)
+
     def test_channels_body_without_time_stays_visible_as_history_only(self):
         baseline=self.inbox.summary(self.source)
         with closing(sqlite3.connect(self.source)) as db,db:
