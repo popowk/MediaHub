@@ -240,7 +240,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                        !next.querySelector(foreign+',button,input,[role=button],[role=tab]') &&
                        next.getBoundingClientRect().top>=innerHeight && next.innerText.length<=2500 &&
                        !otherScope.test(next.innerText) && !notThisWork.test(next.innerText+' '+(next.getAttribute('aria-label')||'')) &&
-                       (sourceName.test(tidy(next.innerText)) ||
+                       (sourceName.test(tidy(next.innerText).replace(/(?:加载中|正在加载)(?:\.{3})?$/,'')) ||
                         (!tidy(next.innerText) && sourceName.test(tidy(next.getAttribute('aria-label')||''))))){
                         next.scrollIntoView({block:'nearest',behavior:'instant'});
                         result.sourceRevealed=true;
@@ -260,8 +260,9 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                             result.sourceHeading=true;
                             result.cards.push(['DOU+投放',inline]);
                         }
-                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],:scope > div,:scope > span,:scope > p')]
+                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],:scope > div,:scope > span,:scope > p,:scope > header:first-child')]
                             .filter(e=>visible(e) && (e.matches('h1,h2,h3,h4,h5,h6,[role=heading]') ||
+                                (e.matches('header') && sourceName.test(tidy(e.innerText))) ||
                                 (!e.children.length && sourceName.test(tidy(e.innerText)))));
                         if(headings.length===1 && sourceName.test(tidy(headings[0].innerText))){
                             result.sourceHeading=true;
@@ -1477,7 +1478,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 traffic,state=await panel(path)
                 if state:
                     return state,"stopped"
-                evidence=await probe(path,traffic=True,reveal=expanded and delay==1000 and "dou_plus" not in data)
+                # Lazy sources can exist without an expand control. The probe
+                # checks the active tab and the adjacent work section itself.
+                evidence=await probe(path,traffic=True,reveal=delay==1000 and "dou_plus" not in data)
                 for marker in ("sourceMarker","paidMarker","sourceRevealed"):
                     if evidence.get(marker) is True:
                         observed.add(marker)
@@ -1748,6 +1751,18 @@ def _table_recheck_items(payload):
             and "previous_dou_plus" not in fields and all(type(fields.get(k)) in (int,float) for k in QUALITY)]
 
 
+def _viewport_items(payload):
+    """One bounded upgrade for previously checked but unconfirmed source panels."""
+    previous=payload.get("paid_table_checked")
+    paid=payload.get("paid_checked")
+    if not previous or any(not isinstance(ids,list) or len(ids)>30 or any(
+            not isinstance(i,str) or not re.fullmatch("[0-9]{12,24}",i) for i in ids)
+            for ids in (previous,paid)):
+        return []
+    return _table_recheck_items(dict(payload,paid_checked=[i for i in previous if i in paid],
+        paid_table_checked=payload.get("paid_view_checked",[])))
+
+
 def _latest_table_period(db,account,first,last,now):
     # Reopening an older report may give it a newer checked timestamp.
     row=db.execute("""SELECT first,last FROM creator_reports WHERE account=? AND last<=?
@@ -1818,7 +1833,7 @@ def resume_recent(wb):
                 blocked.add(account)
             table_gap=(account not in blocked and _PAID_RECHECK_AGE<=now-checked<=7*86400
                        and payload.get("state") in ("period","verified") and "retry_at" not in payload
-                       and bool(_table_recheck_items(payload)))
+                       and bool(_table_recheck_items(payload) or _viewport_items(payload)))
             table_pending=payload.get("paid_table_retry") is True
             recent.add(account)
             other_upgrade=legacy or stranded or basic_only or incomplete or missing_summary or paid_gap
@@ -1904,6 +1919,12 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                     paid_checked=previous.get("paid_checked",[])
                     table_checked=previous.get("paid_table_checked",[])
                     table_retry=resume is not None and key in table_upgrades
+                    view_retry=table_retry and (previous.get("paid_view_retry") is True or
+                        (previous.get("state") in ("period","verified") and not _table_recheck_items(previous)
+                         and bool(_viewport_items(previous))))
+                    reservation="paid_view_checked" if view_retry else "paid_table_checked"
+                    if view_retry:
+                        table_checked=previous.get(reservation,[])
                     if table_retry and not _latest_table_period(db,*args,now):
                         continue
                     if table_retry:
@@ -1925,7 +1946,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
                         if paid_retry:
-                            wanted=_table_recheck_items(previous) if table_retry else _missing_paid(previous)
+                            wanted=(_viewport_items(previous) if view_retry else
+                                    _table_recheck_items(previous) if table_retry else _missing_paid(previous))
                             checked=table_checked if table_retry else paid_checked
                             if table_retry:
                                 # Retire local catalog mismatches without counting them as platform reads.
@@ -1937,7 +1959,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                                 # The original report may contain a work that was removed or reassigned.
                                 # Retire the local lookup without opening an unrelated account or work.
                                 with db:
-                                    previous["paid_table_checked" if table_retry else "paid_checked"]=(checked+wanted)[:30]
+                                    previous[reservation if table_retry else "paid_checked"]=(checked+wanted)[:30]
+                                    previous.pop("paid_view_retry",None)
                                     previous.pop("paid_retry",None)
                                     previous.pop("paid_table_retry",None)
                                     if previous.get("state") in ("reading","batch","waiting","guarded","interrupted"):
@@ -1953,7 +1976,10 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                     reading={**previous,"reader":_READER,"state":"reading","summary_only":summary_only,"paid_retry":paid_retry}
                     if table_retry:
                         # Reserve before dispatch: a process exit or transport timeout must not replay a work.
-                        reading.update(paid_table_retry=True,paid_table_checked=table_checked+items[:3])
+                        reading["paid_table_retry"]=True
+                        reading[reservation]=table_checked+items[:3]
+                        if view_retry:
+                            reading["paid_view_retry"]=True
                     reading_raw=json.dumps(reading)
                     with db:
                         if table_retry:
@@ -1988,7 +2014,7 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                     _next_attempt(payload,result,previous if resume is not None else {},finished)
                     if table_retry:
                         if not (state in ("guarded","pacing") and "retry_at" in payload and not incoming):
-                            table_checked=reading["paid_table_checked"]
+                            table_checked=reading[reservation]
                     elif paid_retry and state in ("period","verified"):
                         # A completed visit with no explicit play count is still a completed attempt.
                         paid_checked=(paid_checked+items[:3])[:30]
@@ -1997,8 +2023,14 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                         table_checked=list(dict.fromkeys(table_checked+[i for i in items[:3] if i in paid_checked and incoming.get(i)]))[:30]
                     if paid_checked:
                         payload["paid_checked"]=paid_checked
-                    if table_checked:
+                    if view_retry:
+                        payload["paid_table_checked"]=previous["paid_table_checked"]
+                        payload["paid_view_checked"]=table_checked
+                    elif table_checked:
                         payload["paid_table_checked"]=table_checked
+                        # This build already probes the viewport during any
+                        # normal paid retry. Do not schedule the upgrade too.
+                        payload["paid_view_checked"]=table_checked
                     # Keep the three-work limit per visit. Only continue after
                     # verified progress, once per work and at most 30 per cycle.
                     if state in ("verified","period") and (paid_retry or any(incoming.get(i) for i in items[:3])):
@@ -2016,6 +2048,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                         payload["paid_retry"]=True
                         if table_retry:
                             payload["paid_table_retry"]=True
+                            if view_retry:
+                                payload["paid_view_retry"]=True
                     with db:
                         sql="UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?"
                         params=(finished,json.dumps(payload),*args)

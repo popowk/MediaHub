@@ -292,7 +292,7 @@ class CreatorComments(unittest.TestCase):
             attempt("changed",known=[tuple(first),history[1]])
         for edits in (dict(hidden=True),dict(isDeleted=True),dict(status="blocked"),dict(isVisible=False)):
             attempt("restricted",**edits)
-        for state in (dict(corroborated=[0]),dict(missingWithId=1)):
+        for state in (dict(corroborated=[0]),dict(corroborated=[0,0]),dict(corroborated=[1,0]),dict(missingWithId=1)):
             attempt("unverified",visible={**partial,**state})
 
     def test_picker_root_routes_only_admit_cp_comment_lists(self):
@@ -457,22 +457,26 @@ class CreatorComments(unittest.TestCase):
             self.assertEqual(fields(query,body),{})
 
     def test_disclosure_waits_only_for_reported_children_without_retrying_clicks(self):
-        async def run(hint,late,kind):
+        async def run(hint,late,kind,*,final_control=False):
             stats={"childHint":hint}
             empty=Mock(as_element=Mock(return_value=None),dispose=AsyncMock())
             changed=Mock(evaluate=AsyncMock(return_value=None),click=AsyncMock())
             second=Mock(as_element=Mock(return_value=changed)) if late else empty
-            page=Mock(evaluate_handle=AsyncMock(side_effect=[empty,second]),wait_for_timeout=AsyncMock(),
+            final=Mock(as_element=Mock(return_value=changed)) if final_control else empty
+            page=Mock(evaluate_handle=AsyncMock(side_effect=[empty,second,final]),wait_for_timeout=AsyncMock(),
                       evaluate=AsyncMock(return_value=kind))
             self.assertEqual(await reader._expand_confirmed_replies(page,{},[dict(comment_id="a")],
                        {"123456789012"},{"key"},1699990000,stats),([],False))
             changed.click.assert_not_awaited()
-            self.assertEqual(page.evaluate_handle.await_count,2 if hint=="positive" else 1)
+            self.assertEqual(page.evaluate_handle.await_count,1+int(hint=="positive")+int(kind=="late"))
             self.assertEqual(page.wait_for_timeout.await_count,int(hint=="positive"))
-            self.assertEqual(stats["replyState"],"control_changed" if late else "no_control")
-            self.assertEqual(stats.get("replyControl"),"row_label" if kind=="row_label" else None)
+            self.assertEqual(stats["replyState"],"control_changed" if late or final_control else "no_control")
+            self.assertEqual(stats.get("replyControl"),kind if kind in ("row_label","late","multiple") else None)
         asyncio.run(run("positive",True,None))
         asyncio.run(run("positive",False,"row_label"))
+        asyncio.run(run("positive",False,"multiple"))
+        asyncio.run(run("positive",False,"late"))
+        asyncio.run(run("positive",False,"late",final_control=True))
         asyncio.run(run("positive",False,"private"))
         asyncio.run(run("none",False,None))
 
@@ -480,14 +484,15 @@ class CreatorComments(unittest.TestCase):
         key="3x0000000000001"
         root="a"
         proof=dict(root=root,id="kr1")
-        async def run(visible,noise=False,hold=0,delayed=False,unlabelled=False):
+        async def run(visible,noise=False,hold=0,delayed=False,unlabelled=False,last_moment=False):
             events={}
             stats={}
             page=Mock(url=reader._MANAGE)
             page.on=events.__setitem__
             page.remove_listener=lambda event,listener: events.pop(event)
             page.wait_for_timeout=AsyncMock()
-            page.evaluate=AsyncMock(return_value=visible)
+            page.evaluate=AsyncMock(side_effect=lambda script,arg:
+                                    "late" if script==reader._REPLY_DISCLOSURE and arg.get("measure") else visible)
             url="https://cp.kuaishou.com/rest/creator/"+("reply/list" if noise or hold else "comment/reply/list")+"?photoId="+key+"&rootCommentId="+root
             req=SimpleNamespace(url=url,resource_type="xhr",method="GET")
             payload=dict(result=1,data=dict(replyList=[dict(CHILD,photoId=key,rootCommentId=root)],hasMore=False))
@@ -514,11 +519,17 @@ class CreatorComments(unittest.TestCase):
             button=Mock(click=AsyncMock(side_effect=click),evaluate=AsyncMock(return_value=proof))
             missing=Mock(as_element=Mock(return_value=None),dispose=AsyncMock())
             stats["childHint"]="positive"
-            page.evaluate_handle=AsyncMock(side_effect=[missing,Mock(as_element=Mock(return_value=button))])
+            snapshots=[missing,missing] if last_moment else [missing]
+            page.evaluate_handle=AsyncMock(side_effect=[*snapshots,Mock(as_element=Mock(return_value=button))])
             rows,end=await asyncio.wait_for(reader._expand_confirmed_replies(page,{"ids":[key]},[dict(comment_id=root)],
                                                    {"123456789012"},{key},1699990000,stats),timeout=1.65)
             self.assertEqual(events,{})
+            button.evaluate.assert_awaited_once()
             button.click.assert_awaited_once()
+            if last_moment:
+                page.wait_for_timeout.assert_awaited_once_with(240)
+                self.assertEqual(stats["replyControl"],"late")
+                self.assertEqual(page.evaluate_handle.await_count,3)
             if hold:
                 page.evaluate.assert_not_awaited()
                 self.assertEqual(stats["replyStop"],"login" if hold==401 else "hold")
@@ -531,6 +542,7 @@ class CreatorComments(unittest.TestCase):
                 self.assertNotIn(key,str(stats))
             return [r["comment_id"] for r in rows],end
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]))),(["b"],True))
+        self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),last_moment=True)),(["b"],True))
         self.assertEqual(asyncio.run(run(dict(issue="body",matched=0,positions=[]))),([],False))
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),noise=True)),(["b"],True))
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),delayed=True)),(["b"],True))

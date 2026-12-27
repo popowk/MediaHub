@@ -56,6 +56,19 @@ check_channel_metadata()
 
 def check_reply_delta():
     from mediahub.channels_comment_patch import fresh_channel_rows
+    capture=CommentCapture("work")
+    endpoint="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list?objectId=work"
+    def ingest(**fields):
+        capture.ingest(endpoint,201,None,dict(errCode=0,data=dict(commentList=[dict(commentId="root",content="根",**fields)])))
+    ingest(replyList=[dict(commentId="one",content="一")],sub_comments=[
+        dict(commentId="two",content="二"),dict(commentId="wrong",objectId="other"),
+        dict(commentId="other",rootCommentId="unrelated")])
+    ingest(level_two_comment=[dict(commentId="three",content="三")])
+    assert {r["commentId"] for r in fresh_channel_rows(capture.rows,{"root"})}=={"one","two","three"}
+    assert capture.summary()["replyRows"]==3 and capture.summary()["listShapes"]=={"rows":2}
+    assert len(capture.rows["root"]["levelTwoComment"])==3
+    ingest(replyList=[dict(commentId="three",content="冲突")])
+    assert {r["commentId"] for r in fresh_channel_rows(capture.rows,{"root"})}=={"one","two"}
     known={"root","other","old"}
     for key in ("levelTwoComment","replyList","subComments","children"):
         child={"commentId":"new","content":"新增","children":[{"id":"unverified"}]}

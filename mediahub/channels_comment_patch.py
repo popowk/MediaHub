@@ -18,6 +18,7 @@ ROW_KEYS=("commentInfo","comment_info","comment","comments","commentList",
 OBJECT_KEYS=("objectId","exportId","object_id","export_id","finderObjectId","finder_object_id",
              "finderExportId","finder_export_id")
 CHILD_KEYS=("levelTwoComment","replyList","subComments","children")
+_REPLY_FIELDS=CHILD_KEYS+("level_two_comment","reply_list","sub_comments")
 
 def scalar(value):
     if type(value) is int and value>0:
@@ -142,6 +143,43 @@ def _comment_fields(row,shapes=None):
         if len(actors)<=1 and len(values)==1:
             clean["nickname"]=next(iter(values))
     return clean
+
+
+def _merge_reply_lists(row,previous,root,target):
+    """The native flattener consumes only its first populated child list."""
+    candidates=[row]
+    if previous and {k:v for k,v in previous.items() if k not in _REPLY_FIELDS}=={
+            k:v for k,v in row.items() if k not in _REPLY_FIELDS}:
+        candidates.append(previous)
+    keys=[k for k in _REPLY_FIELDS if isinstance(row.get(k),list)]
+    merged={}
+    rejected=set()
+    for candidate in candidates:
+        for k in _REPLY_FIELDS:
+            children=candidate.get(k)
+            if not isinstance(children,list):
+                continue
+            for child in children:
+                if not isinstance(child,dict) or (ids(child) and ids(child)!=target):
+                    continue
+                names={scalar(child[i]) for i in ("commentId","comment_id","id") if i in child}
+                if len(names)!=1 or (cid:=names.pop()) in ("","0",root):
+                    continue
+                owners={scalar(child[i]) for i in ("rootCommentId","root_comment_id") if i in child}
+                parents={scalar(child[i]) for i in ("replyCommentId","parent_comment_id","reply_to")
+                         if child.get(i) not in (None,"",0,"0")}
+                if (owners and owners!={root}) or cid in parents or len(parents)>1 or (
+                        not owners and parents and parents!={root}):
+                    rejected.add(cid)
+                    continue
+                clean=_comment_fields(child)
+                if merged.setdefault(cid,clean)!=clean:
+                    rejected.add(cid)
+    for k in keys:
+        row.pop(k)
+    if keys or merged:
+        dest=next((k for k in keys if k in CHILD_KEYS),"levelTwoComment")
+        row[dest]=[c for cid,c in merged.items() if cid not in rejected]
 
 
 def fresh_channel_rows(rows, known):
@@ -1238,6 +1276,7 @@ class CommentCapture:
         self.verified=0
         self.unscoped=0
         self.invalid=0
+        self.list_shapes={}
         self.rejected=0
         self.overflow=False
         self.hard_error=""
@@ -1526,6 +1565,7 @@ class CommentCapture:
         data=payload.get("data")
         envelope=data if isinstance(data,dict) else payload
         raw=next((envelope[k] for k in ROW_KEYS if isinstance(envelope.get(k),list)),None)
+        _bump(self.list_shapes,"absent" if raw is None else "empty" if not raw else "rows")
         if raw is None or any(not isinstance(row,dict) for row in raw):
             self.invalid+=1
             return
@@ -1555,11 +1595,7 @@ class CommentCapture:
             # Replies inherit only the verified parent scope; explicit
             # conflicting work IDs are never admitted.
             clean=_comment_fields(row,self.time_shapes)
-            for key in CHILD_KEYS:
-                children=clean.get(key)
-                if isinstance(children,list):
-                    clean[key]=[_comment_fields(child) for child in children if isinstance(child,dict)
-                                and (not ids(child) or ids(child)==target)]
+            _merge_reply_lists(clean,self.rows.get(cid),cid,target)
             if len(self.rows)>=1000 and cid not in self.rows:
                 self.overflow=True
                 continue
@@ -1612,6 +1648,8 @@ class CommentCapture:
     def summary(self):
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
+                "listShapes":dict(self.list_shapes),
+                "replyRows":sum(len(r[k]) for r in self.rows.values() for k in CHILD_KEYS if isinstance(r.get(k),list)),
                 "timeShapes":dict(self.time_shapes),
                 "timedRows":sum(any(_comment_seconds(r.get(k)) for k in ("createtime","createTime","create_time","create_time_raw"))
                                 for r in self.rows.values()),

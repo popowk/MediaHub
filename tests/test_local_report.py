@@ -293,6 +293,20 @@ class LocalReportTests(unittest.TestCase):
                 clock.return_value+=12*3600
                 self.assertIsNone(ri.resume_recent(wb))
                 self.assertEqual(call.call_count,3)
+                # A pre-upgrade table pass can leave a lazy source unmounted.
+                # One viewport visit may inspect only the remaining gaps.
+                legacy=saved()
+                legacy.pop("paid_view_checked")
+                with closing(wb.history.connect()) as db,db:
+                    db.execute("UPDATE creator_reports SET payload=? WHERE account='2/0' AND first=?",
+                               (ri.json.dumps(legacy),first))
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],ids[1:4])
+                self.assertEqual(saved()["paid_view_checked"],ids[13:]+ids[1:4])
+                self.assertEqual(saved()["paid_table_checked"],legacy["paid_table_checked"])
+                clock.return_value+=12*3600
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,4)
 
     def test_table_recheck_rejects_unknown_evidence_and_consumed_reservations(self):
         from mediahub import report_insights as ri
@@ -300,6 +314,13 @@ class LocalReportTests(unittest.TestCase):
         detail={**dict.fromkeys(ri.QUALITY,1),"dou_plus_status":"unconfirmed"}
         old=dict(reader=14,details={work:detail},paid_checked=[work])
         self.assertEqual(ri._table_recheck_items(old),[work])
+        self.assertFalse(ri._viewport_items(old))
+        checked=dict(old,paid_table_checked=[work])
+        self.assertEqual(ri._viewport_items(checked),[work])
+        for update in ({"paid_view_checked":[work]},{"paid_checked":[]},{"paid_table_checked":"invalid"},
+                       {"details":{work:dict(detail,dou_plus=0)}},{"details":{work:dict(detail,previous_dou_plus=1)}},
+                       {"details":{work:dict(detail,dou_plus_status="no_label")}}):
+            self.assertFalse(ri._viewport_items(dict(checked,**update)))
         for update in ({"reader":13},{"paid_checked":[]},{"paid_checked":"invalid"},
                        {"paid_table_checked":[work]},{"paid_table_checked":[work]*31},
                        {"details":{work:dict(detail,dou_plus=0)}},{"details":{work:dict(detail,bounce_pct=None)}}):
