@@ -21,6 +21,21 @@ CHANNELS_AUTO_INTERVAL=300
 LOCAL_RECONNECT_SECONDS=60
 
 
+def _channels_local_gap(raw):
+    """Only the exact no-read receipt from the local Channels scheduler."""
+    try:
+        entries=json.loads(raw,object_pairs_hook=list)
+        if not isinstance(entries,list) or len(entries)!=4:
+            return False
+        receipt=dict(entries)
+    except (TypeError,ValueError,UnicodeError):
+        return False
+    return (receipt.get("ok") is True and receipt.get("skipped") is True
+            and type(receipt.get("fetched")) is int and receipt["fetched"]==0
+            and receipt.get("reason") in ("kind_gap","operation_pacing",
+                                         "尚未达到该操作最小间隔","账号操作节奏等待中"))
+
+
 class InboxSync:
     def __init__(self,path=None):
         self.lock=threading.Lock()
@@ -370,6 +385,7 @@ class InboxSync:
             # Persist before dispatch so an interrupted request is not replayed.
             self.save(ident,platform,{"state":"syncing","started":now},now+max(3600 if preview else 900,delay))
             result={"state":"uncertain"}
+            local_gap=False
             conn=None
             local_refused=False
             try:
@@ -400,6 +416,8 @@ class InboxSync:
                         try:
                             raw=response.read(16385)
                             result=dm_sync_result(response.status,raw) if len(raw)<=16384 else {"state":"invalid_response","http_status":response.status}
+                            if channels_auto and response.status==200 and result["state"]=="deferred":
+                                local_gap=_channels_local_gap(raw)
                             # HTTP rate limits are authoritative even for non-JSON or oversized bodies.
                             # Video-channel adapters may expose the original status in remote_http.
                             if response.status==429 or result.get("remote_http")==429:
@@ -426,7 +444,10 @@ class InboxSync:
                 # The next scheduler turn still checks upstream readiness,
                 # account status, the admission gate and CreatorHub risk policy.
                 delay=LOCAL_RECONNECT_SECONDS
-            elif platform=="shipinhao" and result["state"] in ("collected","empty"):
+            elif platform=="shipinhao" and (result["state"] in ("collected","empty")
+                    or (local_gap and result["state"]=="deferred")):
+                # No platform read occurred for a local spacing decision.
+                # Recheck on the ordinary Channels turn with all guards intact.
                 delay=CHANNELS_AUTO_INTERVAL
             elif preview or result["state"] in ("login_required","verification_required","rate_limited","unsupported","upstream_error","uncertain","submitted"):
                 delay=max(delay,3600)
