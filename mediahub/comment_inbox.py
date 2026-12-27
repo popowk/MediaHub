@@ -267,7 +267,16 @@ class CommentInbox:
                     AND EXISTS(SELECT 1 FROM main.commentrecord c WHERE c.watch_id=0 AND c.platform=w.platform
                         AND c.aweme_id=w.item_id AND c.comment_id<>'' AND trim(c.text)<>''
                         AND (c.create_time=0 OR c.user_nickname='')))"""
-            row=db.execute("""WITH hints AS ("""+hints+""") SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
+            # Interleaved historical empty bodies can otherwise put one
+            # account back into recovery every hour. Limit only automatic
+            # retries on unchanged, repeatedly empty works. A real new
+            # comment signal or count change keeps the ordinary schedule.
+            row=db.execute("""WITH hints AS ("""+hints+"""), stalled AS (
+                SELECT account_id FROM mh.comment_read_retry
+                WHERE platform='douyin' AND scope='work' AND reason='empty_reply' AND level>=2
+                      AND attempted_at BETWEEN ? AND ?
+                GROUP BY account_id HAVING count(*)>=3 AND max(attempted_at)>?
+                ) SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
                 AND (w.platform<>'kuaishou' OR publication_state(w.create_time,"""+status+","+fetched+""")
                     IN ('published','undated'))) w
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
@@ -278,6 +287,10 @@ class CommentInbox:
                 WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
                     OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+"""
+                  AND NOT EXISTS (SELECT 1 FROM stalled h
+                      WHERE w.platform='douyin' AND w.account_id=h.account_id
+                        AND s.state='partial' AND f.reason='empty_reply' AND f.level>=2
+                        AND f.work_count=w.comment_count AND coalesce(n.latest,0)<=f.attempted_at)
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
                   AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0))
@@ -315,7 +328,8 @@ class CommentInbox:
                     ELSE 3 END,
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                ("","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,
+                (now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],
+                 "","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,
                  now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 

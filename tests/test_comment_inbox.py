@@ -939,6 +939,41 @@ class CommentInboxTests(unittest.TestCase):
             with closing(inbox.connect()) as db:
                 self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone()[0],now+600)
 
+    def test_alternating_empty_works_leave_new_comments_and_other_accounts_eligible(self):
+        from mediahub.interaction_probe import InteractionProbe
+        InteractionProbe(self.path)
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+            db.execute("INSERT INTO douyinaccount VALUES(9,'douyin','其他','','active')")
+            db.executemany("INSERT INTO accountwork VALUES(?,'douyin',?,?,'',?,100)",
+                           [(8,1,"other-a",2),(9,1,"other-b",2),(10,9,"separate",0),(11,1,"fresh",0)])
+        with closing(self.inbox.connect()) as db,db:
+            for idx,item in enumerate(("same","other-a","other-b")):
+                db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,?,0,2,'partial')",(item,))
+                db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work',?,'empty_reply',?,?,?,2)",
+                           (item,4 if idx<2 else 1,now-3600*(2-idx),item))
+        self.assertIsNotNone(self.inbox.next_work(self.source,now))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_read_retry SET level=2 WHERE identity='other-b'")
+        inbox=CommentInbox(self.path)
+        self.assertIsNone(inbox.next_work(self.source,now+14399))
+        self.assertIsNotNone(inbox.next_work(self.source,now+14400))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            for work in (10,11,1):
+                db.execute("UPDATE accountwork SET comment_count=comment_count+1 WHERE id=?",(work,))
+                db.commit()
+                self.assertEqual(inbox.next_work(self.source,now+3600)["work_id"],work)
+                db.execute("UPDATE accountwork SET comment_count=comment_count-1 WHERE id=?",(work,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("""INSERT INTO interaction_event(platform,account_id,event_id,category,event_time,actor,title,
+                body,note_id,note_title,comment_id) VALUES('douyin',1,'new','mentions',?,'','评论','新','same','','new')""",(now+2,))
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+20,))
+        self.assertIsNone(inbox.next_work(self.source,now+15))
+        self.assertEqual(inbox.next_work(self.source,now+20)["work_id"],1)
+        with closing(self.inbox.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM comment_inbox_scan WHERE state='partial' AND due=0").fetchone()[0],3)
+
     def test_stalled_replies_back_off_per_work_without_hiding_new_comments(self):
         from mediahub.interaction_probe import InteractionProbe
         now=2_000_000_000

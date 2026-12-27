@@ -25,13 +25,23 @@ def _rows(page, work_id, parent=None):
             raise _PageRejected("invalid_response")
         if any(str(record[key])!=str(work_id) for key in ("aweme_id","item_id") if key in record):
             raise _PageRejected("scope_mismatch")
+    accepted=[]
     for row in comments:
         if type(row.get("cid")) not in (int,str) or not str(row["cid"] or "").strip():
             raise _PageRejected("invalid_response")
+        # Some detail rows and root previews identify their thread only
+        # through root_comment_id. An explicit reply_id, including zero,
+        # cannot be overridden. Require independent work and body evidence.
+        if (parent is not None and "reply_id" not in row and
+                str(row.get("root_comment_id") or "")==str(parent) and
+                str(row.get("parent_comment_id",parent))==str(parent) and
+                _convertible(row) and _usable_preview(row,work_id)):
+            row=dict(row,reply_id=str(parent))
         if parent is not None and (str(row.get("reply_id") or "")!=str(parent) or
                 (row.get("root_comment_id") not in (None,"") and str(row["root_comment_id"])!=str(parent))):
             raise _PageRejected("scope_mismatch")
-    return comments
+        accepted.append(row)
+    return accepted
 
 
 def _convertible(row):
@@ -200,14 +210,6 @@ class OwnWorkPages:
                 # the child independently names this exact parent.
                 if str(child.get("root_comment_id",parent))!=parent:
                     continue
-                # Some previews name the root in root_comment_id only.
-                # Normalize the omitted reply_id only when the child itself
-                # identifies both the work and the root. Never infer them
-                # together from list position, or override an explicit 0.
-                if ("reply_id" not in child and str(child.get("root_comment_id") or "")==parent and
-                        str(child.get("parent_comment_id",parent))==parent and
-                        str(child.get("aweme_id",child.get("item_id")))==str(aweme_id)):
-                    child=dict(child,reply_id=parent)
                 if ("aweme_id" not in child and "item_id" not in child and
                         str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
                         str(child.get("reply_id",""))==parent and str(child.get("parent_comment_id",parent))==parent):
@@ -215,7 +217,7 @@ class OwnWorkPages:
                 if not _convertible(child) or not _usable_preview(child,aweme_id):
                     continue
                 try:
-                    _rows({"status_code":0,"comments":[child]},aweme_id,parent)
+                    child=_rows({"status_code":0,"comments":[child]},aweme_id,parent)[0]
                 except _PageRejected:
                     continue
                 if repeated and _conflicting_rows(prior,child):
