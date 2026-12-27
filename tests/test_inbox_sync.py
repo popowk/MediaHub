@@ -299,6 +299,43 @@ class InboxSyncTest(unittest.TestCase):
                 self.assertEqual(task.public()["accounts"][0]["manual_next_due"],10600)
                 self.assertEqual(task.sync_one(wb,a,experimental=True)["state"],"deferred")
 
+    def test_channels_automatic_spacing_stays_separate_from_protected_deferrals(self):
+        wb=Mock(upstream_port=53271)
+        wb.stop_event=threading.Event()
+        wb.upstream_status.status.return_value={"ready":True}
+        account={"id":5,"platform":"shipinhao","status":"active"}
+        for reason,extra,automatic,delay in (
+                ("尚未达到该操作最小间隔",{},True,300),("账号操作节奏等待中",{},True,300),
+                ("kind_gap",{},True,300),("operation_pacing",{},True,300),
+                ("probe_only",{},True,3600),("cooldown",{},True,3600),
+                ("manual_review_required",{},True,3600),("session_rest",{},True,3600),
+                ("kind_gap",{"retry_after_seconds":1800},True,3600),
+                ("kind_gap",{"fetched":1},True,3600),("kind_gap",{"ok":False},True,3600),
+                ("kind_gap",{"partial":True},True,3600),("kind_gap",{},False,3600),
+                ("kind_gap:other",{},True,3600),("operation_pacing",{"fetched":False},True,3600)):
+            with self.subTest(reason=reason,extra=extra,auto=automatic), tempfile.TemporaryDirectory() as tmp, patch(
+                    "mediahub.inbox_sync.time.time",return_value=10000) as clock,patch(
+                    "mediahub.inbox_sync.http.client.HTTPConnection") as connection:
+                path=Path(tmp)/"poll.sqlite"
+                task=InboxSync(path)
+                task.configure(True,5,True)
+                response=connection.return_value.getresponse.return_value
+                response.status=200
+                response.read.return_value=json.dumps(dict({"ok":True,"skipped":True,"reason":reason,
+                                                           "fetched":0},**extra)).encode()
+                result=task.sync_one(wb,account,automatic=automatic,experimental=not automatic)
+                self.assertEqual(result["state"],"deferred")
+                self.assertEqual(result["next_due"],10000+delay)
+                clock.return_value=10000+delay-1
+                again=InboxSync(path)
+                self.assertEqual(again.sync_one(wb,account,automatic=True)["next_due"],10000+delay)
+                self.assertEqual(connection.call_count,1)
+                if delay==300:
+                    clock.return_value+=1
+                    response.read.return_value=b'{"ok":true,"fetched":1,"messages":1}'
+                    self.assertEqual(again.sync_one(wb,account,automatic=True)["state"],"collected")
+                    self.assertEqual(connection.call_count,2)
+
     def test_video_channel_manual_refresh_respects_full_risk_cooldowns(self):
         for state,fields in (("deferred",{}),("uncertain",{}),("login_required",{}),
                              ("verification_required",{}),("rate_limited",{}),

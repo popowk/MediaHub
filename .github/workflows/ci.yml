@@ -100,7 +100,7 @@ jobs:
       matrix:
         # Targeted suites run on Windows and Linux.
         # The release still builds the native DMG on macOS.
-        os: ${{ fromJSON((contains(fromJSON('["ks","automation","sync","reports"]'), needs.scope.outputs.mode)) && '["windows-latest"]' || '["windows-latest","macos-15"]') }}
+        os: ${{ fromJSON((contains(fromJSON('["ks","automation","sync","reports"]'), needs.scope.outputs.mode)) && '["windows-latest"]' || '["windows-latest","macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
