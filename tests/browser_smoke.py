@@ -1535,6 +1535,9 @@ async def creator_report_smoke():
             section='<section><h3>流量来源</h3>'+table+'</section>'
             for block,expected in (
                 (section,1234),
+                (section.replace("1,234","2,409 次"),2409),
+                (section.replace("1,234","2,409 元"),None),
+                (section.replace("1,234","2.4%"),None),
                 ('<section aria-label="额外流量">'+table.replace('1,234','0')+'</section>',0),
                 (table.replace('<table>','<table><caption>来源分布</caption>'),1234),
                 (section.replace('流量来源','同类作品流量来源'),None),

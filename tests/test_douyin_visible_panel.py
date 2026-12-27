@@ -263,7 +263,12 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
                 now+=delay
                 self.assertEqual(worker.due[4],now)
                 self.assertEqual(worker.latest[4]["reason"],"bridge_failed")
-                self.assertEqual(call.call_args.kwargs["timeout"],50)
+                # The bridge includes the shared lease and the 32s panel read.
+                # A local timeout must not cut off an admitted read.
+                timeout=call.call_args.kwargs["timeout"]
+                self.assertEqual(timeout,auto.BRIDGE_SECONDS)
+                self.assertGreater(timeout,auto.QUEUE_SECONDS+32)
+                self.assertLess(timeout,auto.INTERVAL)
 
     def test_switches_and_three_account_rotation(self):
         from mediahub import xhs_auto_notifications as auto
