@@ -144,6 +144,43 @@ def _comment_fields(row,shapes=None):
     return clean
 
 
+def fresh_channel_rows(rows, known):
+    """Return new roots plus previously unseen replies on verified old roots."""
+    fresh=[row for cid,row in rows.items() if cid not in known]
+    seen=set(rows)
+    pending={}
+    for root,row in rows.items():
+        for field in CHILD_KEYS:
+            children=row.get(field)
+            if not isinstance(children,list):
+                continue
+            for child in children:
+                if not isinstance(child,dict):
+                    continue
+                keys={scalar(child[k]) for k in ("commentId","comment_id","id") if k in child}
+                if len(keys)!=1 or not (cid:=keys.pop()) or cid=="0" or cid in known:
+                    continue
+                if root not in known:
+                    # Native flattening will consume this thread directly.
+                    seen.add(cid)
+                    continue
+                roots={scalar(child[k]) for k in ("rootCommentId","root_comment_id") if k in child}
+                parents={scalar(child[k]) for k in ("replyCommentId","parent_comment_id","reply_to")
+                         if child.get(k) not in (None,"",0,"0")}
+                if (roots and roots!={root}) or len(parents)>1 or cid in parents or (
+                        not roots and parents and parents!={root}):
+                    seen.add(cid)
+                    continue
+                # Keep the native root linkage, but never expose a third
+                # level to a second round of flattening by the caller.
+                reply={k:v for k,v in child.items() if k not in CHILD_KEYS}
+                reply["rootCommentId"]=root
+                if pending.setdefault(cid,reply)!=reply:
+                    seen.add(cid)
+    fresh.extend(reply for cid,reply in pending.items() if cid not in seen)
+    return fresh
+
+
 def fill_channel_metadata(existing, incoming):
     """Only fill gaps in the same owned browser comment inside the write transaction."""
     if (existing.platform!="shipinhao" or existing.watch_id!=0 or
@@ -2540,8 +2577,16 @@ DEEP_INDEX_EDITS=(
 )
 
 
+# A known parent can receive new replies long after the original read.
+REPLY_DELTA_EDITS=(
+    ("    new = [c for cid, c in capture.rows.items() if cid not in known_cids]",
+     "    from mediahub.channels_comment_patch import fresh_channel_rows\n"
+     "    new = fresh_channel_rows(capture.rows, known_cids)"),
+)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS,REPLY_DELTA_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)
