@@ -53,6 +53,10 @@ def check_douyin_root_lookahead():
     assert (ids,error,calls)==({"first","second","later-reply"},"risk_empty_body",requests)
     ids,error,calls=read([dict(first,reply_comment=[dict(child,text="conflicting")]),second])
     assert (ids,error,calls)==({"first","second","later-reply"},"risk_empty_body",requests)
+    # A spurious preview on page two must not erase page one's root.
+    same_as_root=dict(later,cid="first")
+    ids,error,calls=read([dict(second,reply_comment=[same_as_root,later])])
+    assert (ids,error,calls)==({"first","first-reply","second","later-reply"},"risk_empty_body",requests)
     ids,error,calls=read([second],root_error="http_429")
     assert (ids,error,calls)==({"first","first-reply"},"risk_http_429",requests[:2])
 

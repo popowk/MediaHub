@@ -122,7 +122,8 @@ class OwnWorkPages:
         adjusted=[]
         previews=[]
         partial_preview=False
-        seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        root_ids={str(row["cid"]) for row in rows}
+        seen=root_ids | self._confirmed.keys()
         # Index every candidate before accepting any of them. A CID
         # claimed by two roots must never be attributed by list order.
         for root in rows:
@@ -133,6 +134,11 @@ class OwnWorkPages:
                     for c in items:
                         if isinstance(c,dict) and c.get("cid"):
                             cid=str(c["cid"])
+                            # A malformed preview can repeat a top-level CID.
+                            # Never let it invalidate a verified native root.
+                            if cid in root_ids or self._parents.get(cid)=="":
+                                seen.add(cid)
+                                continue
                             if not self._claim(cid,str(root["cid"])):
                                 seen.add(cid)
         for root in rows:
