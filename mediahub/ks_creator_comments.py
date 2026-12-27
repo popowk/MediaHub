@@ -936,12 +936,41 @@ def _root_route(request):
     for i,part in enumerate(parts):
         if "comment" not in part:
             continue
+        # A comment namespace can precede the operation name. Do not
+        # concatenate the two into e.g. "commentgetphotocommentlist".
+        if part in ("comment","comments") and len(parts)-i in (2,3):
+            operation=parts[i+1].replace("_","").replace("-","")
+            version=len(parts)-i==2 or re.fullmatch(r"v[1-9][0-9]?",parts[-1])
+            if version and re.fullmatch(
+                    r"(?:(?:get|query)(?:(?:photo|video|work|root)?comments?)?|(?:photo|video|work|root)comments?)"
+                    r"list(?:by(?:photo|video|work)(?:id)?)?",operation):
+                return True
         suffix="".join(parts[i:]).replace("_","").replace("-","")
         return bool(re.fullmatch(
             r"(?:get|query|list)?(?:photo|video|work|root)?comments?"
             r"(?:(?:photo|video|work|root)?(?:list|query|page|feed)(?:by(?:photo|video|work)(?:id)?)?)?"
             r"(?:v[1-9][0-9]?)?",suffix))
     return False
+
+
+def _root_form(request):
+    """Only emit a bounded vocabulary for unmatched CP requests."""
+    origin=_origin(request.url)
+    if not origin:
+        return "other"
+    parts=origin.path.lower().strip("/").split("/")
+    start=next((i for i,p in enumerate(parts) if "comment" in p),None)
+    if start is None:
+        return "other"
+    allowed={"comment","comments","photo","video","work","list","page","query","get","feed",
+             "root","manage","manager","by","id","all","reply","review","search","filter","detail"}
+    def category(p):
+        if p in allowed:
+            return p
+        if re.fullmatch("v[0-9]+",p):
+            return "version"
+        return "compound" if "comment" in p else "other"
+    return "/".join(category(part) for part in parts[start:start+5])
 
 
 def _ordinary_first_page(request,aliases):
@@ -1551,6 +1580,9 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                         "route" if not _root_route(request) else
                         "not_tracked" if not any(q is request for q in root_requests) else
                         "overlap" if len(root_requests)!=1 or stats.get("rootRequestOverflow") else "parameters")
+                    if stats["rootIssue"]=="route":
+                        stats["rootForm"]=_root_form(request)
+                        stats["rootFirst"]=int(_ordinary_first_page(request,aliases))
                 confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
                                                    account_id=account_id if bound else None,page_bound=bound)
                 if error:=await check():
