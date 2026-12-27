@@ -143,7 +143,10 @@ class CreatorComments(unittest.TestCase):
                 return visible if script==reader._VISIBLE_COMMENTS else dict(work=0,menu=0,expand=0)
             page.evaluate=AsyncMock(side_effect=evaluate)
             def emit(photo,status):
-                url="https://cp.kuaishou.com/rest/creator/comment/list"
+                path={"compound":"getCommentList","versioned":"photoComment/list/v2",
+                      "scoped":"comment/listByPhotoId","moderated":"review/comment/list",
+                      "id_conflict":"photoComment/list/v2"}.get(batch,"comment/list")
+                url="https://cp.kuaishou.com/rest/creator/"+path
                 request=SimpleNamespace(url=url,resource_type="xhr",method="POST",post_data="{}",
                                         post_data_json={"photoId":photo})
                 comment=ROOT if visible is None else dict(ROOT,photoId=123456789012,timestamp=1704153677)
@@ -152,6 +155,8 @@ class CreatorComments(unittest.TestCase):
                     import json
                     if batch=="filtered":
                         request.post_data_json["status"]="hidden"
+                    if batch=="id_conflict":
+                        request.post_data_json["page"]=2
                     request.post_data=json.dumps(request.post_data_json)
                     if batch!="stale":
                         started=next(c.args[1] for c in page.on.call_args_list if c.args[0]=="request")
@@ -220,11 +225,11 @@ class CreatorComments(unittest.TestCase):
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
                     caption="完整测试标题",published=1704153600,minute=True,account_id=3)
             if batch:
-                if batch in ("ok","counts","picker_metadata"):
+                if batch in ("ok","counts","picker_metadata","compound","versioned","scoped"):
                     lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
                     self.assertIn("'localProof': 'matched'",captured.output[-1])
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
-                    if batch!="ok":
+                    if batch in ("counts","picker_metadata"):
                         self.assertIn("'metadataResponses': 1",captured.output[-1])
                 elif batch in ("mixed","foreign_count"):
                     self.assertFalse(records)
@@ -233,6 +238,10 @@ class CreatorComments(unittest.TestCase):
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b"],"ks_comments_partial"))
                     if batch=="next":
                         self.assertIn("'replyState': 'more_root_pages'",captured.output[-1])
+                    if batch in ("stale","moderated","id_conflict","filtered","overlap"):
+                        lookup.assert_not_called()
+                        marker={"stale":"not_tracked","moderated":"route","overlap":"overlap"}.get(batch,"parameters")
+                        self.assertIn("'rootIssue': '"+marker+"'",captured.output[-1])
                 self.assertNotIn("第三条",captured.output[-1])
                 self.assertNotIn(selected,captured.output[-1])
                 return
@@ -264,7 +273,8 @@ class CreatorComments(unittest.TestCase):
         partial=dict(matched=2,issue="body",repeated=0,positions=[0,1],corroborated=[0,1],missingWithId=0)
         def attempt(kind,known=history,visible=partial,**edits):
             asyncio.run(run(chooser="exact",expected=3,visible=visible,batch=kind,prior=known,edits=edits))
-        for kind in ("ok","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope","mixed","foreign_count"):
+        for kind in ("ok","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope",
+                     "mixed","foreign_count","compound","versioned","scoped","moderated","id_conflict"):
             attempt(kind)
         attempt("next",visible=dict(matched=2,issue="",positions=[0,1]))
         attempt("ok",known=history+[(key,"c","第三条","丙",1704153679,"")])
@@ -278,6 +288,20 @@ class CreatorComments(unittest.TestCase):
             attempt("restricted",**edits)
         for state in (dict(corroborated=[0]),dict(missingWithId=1)):
             attempt("unverified",visible={**partial,**state})
+
+    def test_picker_root_routes_only_admit_cp_comment_lists(self):
+        def allowed(path,host="cp.kuaishou.com",method="POST",kind="xhr"):
+            return reader._root_route(SimpleNamespace(url="https://"+host+path,method=method,resource_type=kind))
+        for suffix in ("comment/list","photo/comment/root/list","getPhotoCommentList","work_comment_list",
+                       "comment/query/v2","comment/listByPhotoId","videoComment/page","comments/root/feed"):
+            self.assertTrue(allowed("/rest/creator/"+suffix),suffix)
+        for suffix in ("history/comment/list","reply/comment/list","comment/deleted/list","moderation/comment/list",
+                       "comment/reply/list","photo/list","reviewCommentList","subComment/list","search/comment/list",
+                       "comment/send","private/comment/list","comment/list/unknown","comment/../list","otherCommentList",
+                       "sub/comment/list","child/comment/list","pending/comment/list","nested/comment/list"):
+            self.assertFalse(allowed("/api/"+suffix),suffix)
+        for options in (dict(method="PUT"),dict(kind="document"),dict(host="cp.kuaishou.com.example.invalid")):
+            self.assertFalse(allowed("/api/comment/list",**options))
 
     def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
         key="3x0000000000001"

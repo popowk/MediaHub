@@ -1802,6 +1802,14 @@ async def creator_report_smoke():
             result=await page.evaluate(_VISIBLE_COMMENTS,missing)
             assert (result["matched"],result["positions"],result["issue"])==(2,[1,2],"body"),result
             assert result["corroborated"]==[1,2]
+            # Reconciliation uses indexes within one captured page, even
+            # when the missing root moves between the two rendered anchors.
+            for index,anchors in ((1,[0,2]),(2,[0,1])):
+                entries=list(proof["items"])
+                entries.insert(index,missing["items"][0])
+                sample=await page.evaluate(_VISIBLE_COMMENTS,dict(partial,items=entries))
+                assert sample["issue"]=="body" and sample["matched"]==2,sample
+                assert sample["positions"]==sample["corroborated"]==anchors and not sample["missingWithId"],sample
             await page.set_content(selected+rows.replace('<p>第一条','<p data-comment-id="r1">第一条').replace("作者甲","其他人"))
             id_only=await page.evaluate(_VISIBLE_COMMENTS,missing)
             assert id_only["positions"]==[1,2] and id_only["corroborated"]==[2],id_only

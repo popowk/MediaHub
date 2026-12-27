@@ -919,6 +919,31 @@ def _reply_fields(request,*,root_list=False):
         return {}
 
 
+def _root_route(request):
+    """Classify only requests already issued by the CP picker, never send one."""
+    origin=_origin(request.url)
+    if (not origin or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST")
+            or not re.fullmatch(r"/(?:rest|api)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+/?",origin.path)):
+        return False
+    path=origin.path.lower()
+    if re.search(r"history|delete|archive|block|trash|review|audit|repl[yi]|moderation|hidden|hide|filter|"
+                 r"removed|private|fold|reject|spam|search|recommend|send|publish|create|like|report|"
+                 r"sub[_/-]?comment|/(?:sub|child|children|nested|pending|restricted|flagged|invisible|mask)/",path):
+        return False
+    # The same read may be a single compound operation or several path
+    # segments. Match complete components, not a substring of an action.
+    parts=path.strip("/").split("/")
+    for i,part in enumerate(parts):
+        if "comment" not in part:
+            continue
+        suffix="".join(parts[i:]).replace("_","").replace("-","")
+        return bool(re.fullmatch(
+            r"(?:get|query|list)?(?:photo|video|work|root)?comments?"
+            r"(?:(?:photo|video|work|root)?(?:list|query|page|feed)(?:by(?:photo|video|work)(?:id)?)?)?"
+            r"(?:v[1-9][0-9]?)?",suffix))
+    return False
+
+
 def _ordinary_first_page(request,aliases):
     fields=_reply_fields(request,root_list=True)
     if _ids(fields)!=aliases:
@@ -1244,6 +1269,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         if len(root_positions)<len(rows):
             stats.update(proof="roots_only",counterGap=expected-seen)
             return [rows[i] for i in subset]
+        stats["allAnchorsVerified"]=int(subset==corroborated)
         if (account_id and subset==corroborated and stats.get("afterSelect")==1 and stats.get("exactTime")==1
                 and stats.get("missingWithId")==0 and not stats.get("countSource") and len(rows)==seen+1):
             stats["localProof"]=_scoped_roots(account_id,next(iter(target)),next(iter(numbers)),rows,subset,
@@ -1346,10 +1372,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     def started(request):
         if stats.get("picker") not in ("selecting","selected"):
             return
-        origin=_origin(request.url)
-        if (not origin or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST") or
-                not re.fullmatch(r"/(?:rest|api)/(?:[\w-]+/)*comments?/(?:root/)?(?:list|query|page|feed)(?:v2)?/?",origin.path,re.I)
-                or re.search(r"history|delete|archive|blocked|trash|review|audit|reply|moderation",origin.path,re.I)):
+        if not _root_route(request):
             return
         fields=_reply_fields(request,root_list=True)
         if _ids(fields)==aliases and _one(fields,_REPLY_PARENTS)=="":
@@ -1525,6 +1548,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     fields=_reply_fields(request,root_list=True)
                     stats["rootIssue"]=("redirect" if response.url!=request.url else
                         "fields" if _ids(fields)!=aliases else "parent" if _one(fields,_REPLY_PARENTS)!="" else
+                        "route" if not _root_route(request) else
                         "not_tracked" if not any(q is request for q in root_requests) else
                         "overlap" if len(root_requests)!=1 or stats.get("rootRequestOverflow") else "parameters")
                 confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
