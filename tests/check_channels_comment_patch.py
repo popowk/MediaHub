@@ -53,6 +53,26 @@ def check_channel_metadata():
 
 check_channel_metadata()
 
+
+def check_reply_delta():
+    from mediahub.channels_comment_patch import fresh_channel_rows
+    known={"root","other","old"}
+    for key in ("levelTwoComment","replyList","subComments","children"):
+        child={"commentId":"new","content":"新增","children":[{"id":"unverified"}]}
+        raw={"root":{"commentId":"root",key:[{"commentId":"old"},child,dict(child),
+            {"id":"cross","rootCommentId":"other"},{"id":"self","replyCommentId":"self"},
+            {"commentId":"left","id":"right"},{"commentId":"wrong","parent_comment_id":"other"}]}}
+        assert fresh_channel_rows(raw,known)==[{"commentId":"new","content":"新增","rootCommentId":"root"}]
+        assert not fresh_channel_rows(raw,known|{"new"})
+        assert "rootCommentId" not in child and child["children"]
+        assert not fresh_channel_rows({**raw,"other":{"commentId":"other",key:[child]}},known)
+        new={"commentId":"first",key:[child]}
+        assert fresh_channel_rows({**raw,"first":new},known)==[new]
+        assert fresh_channel_rows(raw,set())==list(raw.values())
+
+
+check_reply_delta()
+
 raw=(Path(sys.argv[1])/PATH).read_bytes()
 fixed,status=transform(raw)
 assert status=="applied",status
@@ -96,7 +116,9 @@ from mediahub.channels_comment_patch import INDEXED_PAGE_EDITS
 released784,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS),PATH)
 from mediahub.channels_comment_patch import RESPONSE_STATUS_EDITS
 released831,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS),PATH)
-for source in (released831,released784,released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
+from mediahub.channels_comment_patch import DEEP_INDEX_EDITS
+released834,_=transform_staged(raw,SHA,(EDITS,ENTRY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS),PATH)
+for source in (released834,released831,released784,released783,released_wait,released_menu,released_sidebar,released_previous,released764,legacy,early,prior,released704,released706,released730,released731,released745,released756):
     assert transform(source)==(fixed,"applied")
     assert transform(source.replace(b"\n",b"\r\n"))==(fixed.replace(b"\n",b"\r\n"),"applied")
 with TemporaryDirectory() as directory:
@@ -398,7 +420,12 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         elif late_index=="created" and '/cgi-bin/mmfinderassistant-bin/comment/list' in req.request.url:
             await req.fulfill(status=201,json={"errCode":0,"data":{"list":[{"commentId":"c1"}]}})
         elif '/cgi-bin/' in req.request.url:
-            await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
+            if late_post=="pager_deep":
+                await req.fulfill(json={"data":{"list":[{"commentId":"c1","levelTwoComment":[
+                    {"commentId":"old"},{"commentId":"fresh","commentTime":1704067202,"nickName":"新昵称"},
+                    {"commentId":"wrong","objectId":"foreign"}]}]}})
+            else:
+                await req.fulfill(status=200,content_type="application/json",body='{"data":{"list":[{"commentId":"c1"}]}}')
         else:
             show=direct is True and req.request.url.split("?")[0]==direct_route
             markup=body+("<script>loaded()</script>" if show else "")
@@ -519,7 +546,8 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     with patch.multiple("mediahub.channels_comment_patch",_POST_WINDOW=direct_budget,_MOUNT_WINDOW=.8,
                         _COMMENT_WINDOW=.8 if late_post=="wait_comment" else .1,
                         _READ_WINDOW=.1 if late_post=="deadline" else 60),patch.object(imports["_log"],"info") as logged:
-        rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,set(),max_scrolls=appear_after)
+        known={"c1","old"} if late_post=="pager_deep" else set()
+        rows,err=await imports["fetch_channels_comments"](SimpleNamespace(new_page=create),None,obj,known,max_scrolls=appear_after)
     if late_post in PAGER_CASES:
         pages=[url.split("?page=")[-1] for url in calls if "/post/post_list?" in url]
         expected_pages={"pager_weui":["1","2","3","4"],"pager_micro":["1","2","3"],"pager_return":["2","1"]}.get(late_post,["2"])
@@ -532,7 +560,11 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             assert summary["page_advances"]==3 and summary["post_peak"]==20,summary
         assert clicks==([] if late_post in ("pager_no_return","pager_shallow") else ["评论管理"]),(late_post,clicks)
         assert sum("/comment/list?" in url for url in calls)==len(clicks)
-        assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)
+        if late_post=="pager_deep":
+            assert not err and [r["commentId"] for r in rows]==["fresh"],(rows,err)
+            assert rows[0]["rootCommentId"]=="c1" and rows[0]["nickname"]=="新昵称" and rows[0]["createtime"]==1704067202
+        else:
+            assert rows==([{"commentId":"c1"}] if expect_rows else []) and bool(err)!=expect_rows,(late_post,rows,err)
         return
     if late_post in delayed_cases:
         summary=logged.call_args.args[1]
