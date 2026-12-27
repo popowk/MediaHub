@@ -862,6 +862,30 @@ async def check_entry():
             await component([card])
             assert await open_scoped_entry(page,"A",click,preview_probe())!="opened",card
         assert len(clicked)==count
+        # Native operation glyph plus a separate passive count. The
+        # server, DOM, title and cover must all still agree after hover.
+        native=separate.replace("weui-desktop-icon-btn__comment","weui-desktop-icon-operation__comment").replace(
+            metric,'<div><i class="stat-comment" style="display:inline-block;width:8px;height:8px"></i><span>5</span></div>')
+        for card,number,ok in ((native,5,True),(native.replace('id="standalone"','id="standalone" role="img"'),5,True),
+                               (native,4,False),(native,None,False),(native,"5万",False),
+                               (native.replace("stat-comment","stat-like"),5,False),
+                               (native.replace("operation__comment","delete-comment"),5,False),
+                               (native.replace("operation__comment","enable-comment"),5,False),
+                               (native.replace("operation__comment","write-comment"),5,False),
+                               (native.replace("operation__comment","operation__comment switch"),5,False),
+                               (native.replace('id="standalone"','id="standalone" aria-checked="false"'),5,False)):
+            await component([card])
+            probe=preview_probe()
+            probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"A","monotonicData":{
+                "countInfo":{"commentCount":number}}}]}})
+            before=len(clicked)
+            status=await open_scoped_entry(page,"A",click,probe)
+            assert (status=="opened")==ok and len(clicked)==before+int(ok),(status,probe.entry_scans,card)
+            if ok:
+                assert clicked[-1]=="standalone" and probe.entry_scans["video"]["glyphGate"]=="matched_count"
+        probe=preview_probe()
+        probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"A","commentCount":5,"countInfo":{"commentCount":4}}]}})
+        assert probe.target_count() is None
         # A unique glyph can be separate from all numeric counters. A
         # global, unlinked, hidden or unsafe tooltip cannot authorize a click.
         tooltip=('<span class="weui-desktop-tooltip__wrp" hidden>'

@@ -289,10 +289,11 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
         return out;
     };
     const indexes=[];
-    let controls=0, unscoped=0, conflicts=0;
+    let controls=0, unscoped=0, conflicts=0, glyphGate='';
     if(nodes.length>800)return {indexes,controls,unscoped,conflicts,overflow:true};
     for(let i=0;i<nodes.length;i++){
         const node=nodes[i], label=(node.innerText||'').trim();
+        if(node===evidence.hovered)glyphGate='scope';
         const classes=String(node.getAttribute('class')||'');
         if(node.closest('[hidden],[aria-hidden=true],:disabled,[aria-disabled=true],form,[contenteditable=true]')||
            !node.getClientRects().length || getComputedStyle(node).visibility!=='visible')continue;
@@ -376,10 +377,22 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                         node.matches('i,[class*="icon" i]') && !node.childElementCount &&
                         !node.matches('[role],[tabindex],[aria-label],[title],[data-tooltip],[data-title],[data-original-title]') &&
                         !/toggle|push|enable|silent|filter|input|limit|lock|save|notify|clear|sort|audit|review|mark[-_]|link|destroy/i.test(classes);
-                    if(changes.test(classes))continue;
+                    // On some native cards two separate pictograms denote
+                    // comments. Only trust the toolbar version when the
+                    // passive one independently matches the official count.
+                    const count=evidence.nativeCount;
+                    const family=/(?:^|\s)(?:[a-z0-9]+[-_]+)*(?:icon|iconfont|weui|wx|mp|finder|channels?)[-_]+(?:[a-z0-9]+[-_]+)*comments?$/i;
+                    const forbidden=/toggle|push|enable|silent|filter|input|limit|lock|save|notify|clear|sort|audit|review|mark[-_]|link|destroy|post[-_]new|[-_](?:new|off|on|set)[-_]|del[-_]|unpin|hide|deny|adjust|quick|permissions?|open|write|postreply/i;
+                    const pairedGlyph=Number.isInteger(count) && count>0 && !node.childElementCount &&
+                        node.matches('i,[class*="icon" i]') && /[-_]comments?$/i.test(classes) &&
+                        !node.matches('[role]:not([role=img]),[data-content],[aria-live],[aria-disabled]') &&
+                        !forbidden.test(classes) && !changes.test(classes.replace(/operation(?=[-_])/ig,'')) &&
+                        (family.test(classes) || /(?:^|\s)(?:weui|iconfont|icon)[\w-]*\s/i.test(classes));
+                    glyphGate=pairedGlyph?'counter_peer':terminal||symbol.test(classes)?'named_peer':'unrecognized';
+                    if(!pairedGlyph && changes.test(classes))continue;
                     described=explicit;
                     if(!described && origin.getRootNode().host && uniquePreview(origin) &&
-                       (symbol.test(classes) || terminal) && node.matches('i,svg,span,div') &&
+                       (symbol.test(classes) || terminal || pairedGlyph) && node.matches('i,svg,span,div,mp-icon,weui-icon') &&
                        getComputedStyle(node).cursor==='pointer' &&
                        !node.closest('[role=link],[aria-haspopup],[aria-expanded],[aria-controls],[disabled],'+
                            '[data-action],[data-route],[data-command],[data-event],form,[contenteditable]') &&
@@ -389,15 +402,30 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                             e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
                             !e.closest('[hidden],[aria-hidden=true],[inert]'));
                         const second=peers.find(e=>e!==node);
+                        let corroborated=false;
+                        if(pairedGlyph && peers.length===2 && second && !second.contains(node) && !node.contains(second) &&
+                           second.matches('i,svg,span,div,[class*="icon" i]') && !second.closest('a,button,form,[role=button]')){
+                            for(let el=second,d=0;el && d<3 && el!==origin && !el.contains(node);d++,el=el.parentElement){
+                                if(el.querySelector('a,button,input,textarea,[data-action],[role=button],[role=switch]') ||
+                                   el.closest('[hidden],[aria-hidden=true],[inert],[role=menu]'))break;
+                                const metric=/^(?:评论(?:数)?\s*)?([1-9]\d{0,7})\s*(?:条(?:评论)?|次)?$/.exec((el.innerText||'').trim());
+                                if(metric && Number(metric[1])===count && getComputedStyle(el).cursor!=='pointer'){
+                                    corroborated=true;break;
+                                }
+                            }
+                        }
+                        glyphGate=peers.length!==2?'ambiguous_peers':corroborated?'matched_count':'no_count_match';
                         const related=[node,wrap,second,...node.querySelectorAll('*')].filter(Boolean);
                         const clean=related.every(e=>{
                             const hint=[e.id,e.getAttribute('class'),e.getAttribute('title'),e.getAttribute('aria-label'),
                                 e.dataset.tooltip,e.dataset.content,e.getAttribute('href'),e.getAttribute('xlink:href')].join(' ');
-                            return !unsafe.test(hint) && !changes.test(hint) &&
+                            const checked=corroborated?hint.replace(/\boperations?\b|operation(?=[-_])/ig,''):hint;
+                            return !unsafe.test(hint) && !changes.test(checked) && (!corroborated || !forbidden.test(hint)) &&
                                 !e.matches('[data-action],[onclick],[aria-pressed],[aria-checked],[role=switch],[role=checkbox]');
                         });
-                        described=peers.length===2 && peers.includes(node) && second && clean &&
-                            (!terminal || (!node.matches('[data-content]') && !node.closest('[aria-live],[role=menu]') &&
+                        described=(corroborated || symbol.test(classes) || terminal) &&
+                            peers.length===2 && peers.includes(node) && second && clean &&
+                            (!(terminal || corroborated) || (!node.matches('[data-content]') && !node.closest('[aria-live],[role=menu]') &&
                                 !origin.querySelector('form,textarea,[contenteditable=true]') &&
                                 ![...origin.querySelectorAll('[class*="comment" i]')].some(e=>e!==node &&
                                     e.getClientRects().length && e.matches('button,a,[role=button],[aria-pressed],[aria-checked]')))) &&
@@ -528,7 +556,7 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
     }
     return {indexes:indexes.filter(i=>!indexes.some(j=>i!==j && nodes[j].contains(nodes[i]) &&
         nodes[j].matches('button,a,[role="button"]'))),controls,unscoped,conflicts,overflow:false,
-        visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size,
+        glyphGate,visible:visibleRows.size,linked:linkedRows.size,covers:coveredRows.size,titles:titledRows.size,
         paired:paired.size,shadow:shadow.size,duplicates,peerOverflow};
 }"""
 
@@ -546,6 +574,7 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
     selector=ENTRY_SELECTOR
     if evidence["indexed"] and probe.route_target and probe.post_route:
         evidence["indexedRoute"]=True
+        evidence["nativeCount"]=probe.target_count()
         evidence["rowSelector"]+=_INDEXED_ROWS
         selector+=_INDEXED_COUNTERS
     matches=[]
@@ -558,6 +587,10 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
             loc=frame.locator(selector)
             proof=dict(evidence,hovered=_tip[1]) if _tip and _tip[0]==frame else evidence
             found=await loc.evaluate_all(ENTRY_MATCH,proof)
+            if _tip and _tip[0]==frame and probe:
+                phase="video" if probe.post_route.endswith("/list") else "article"
+                probe.entry_scans.setdefault(phase,{}).update(
+                    glyphGate=found.get("glyphGate") or "not_in_scan",hasCount=bool(evidence.get("nativeCount")))
             controls+=found["controls"]
             unscoped+=found["unscoped"]
             conflicts+=found["conflicts"]
@@ -605,7 +638,9 @@ async def open_scoped_entry(page, target, click, probe=None, *, _tip=None):
                       or probe.entry_aliases()!=evidence["aliases"]):
             return "changed"
         if _tip:
-            if _tip[0]!=frame or not probe or not probe.route_target or not on_post_list(page.url,probe.post_route,allow_query=True):
+            if (_tip[0]!=frame or not probe or not probe.route_target or
+                    probe.target_count()!=evidence.get("nativeCount") or
+                    not on_post_list(page.url,probe.post_route,allow_query=True)):
                 return "changed"
             evidence=dict(evidence,hovered=_tip[1])
         if await candidate.evaluate("(node,arg)=>("+ENTRY_MATCH+")([node],arg).indexes",evidence)!=[0]:
@@ -933,11 +968,31 @@ _VISIBLE_POSTS=(":is(.post-item,.post-list-item,.finder-post-item,.feed-item,.vi
                 "tr[data-object-id],tr[data-row-key],[role=row][data-object-id],li[data-object-id],li[data-export-id]):visible")
 
 
+def _native_comment_counts(row):
+    """Unrounded comment counts from this exact work in the current list."""
+    result=set()
+    def mapping(value):
+        return value if isinstance(value,dict) else {}
+    groups=[row,mapping(row.get("monotonicData")),
+            mapping(mapping(row.get("objectExtend")).get("monotonicData"))]
+    groups.extend(mapping(base.get("countInfo")) for base in groups[:])
+    groups.extend((mapping(row.get("objectDesc")),mapping(row.get("counts_display"))))
+    for fields in groups:
+        for key in ("commentCount","comment_count","commentCountFmt"):
+            value=fields.get(key)
+            if isinstance(value,dict):
+                value=value.get("commentCount")
+            if type(value) in (int,str) and re.fullmatch(r"[0-9]{1,8}",str(value)):
+                result.add(int(value))
+    return result
+
+
 class CommentCapture:
     def __init__(self, object_id):
         self.object_id=scalar(object_id)
         self._post_keys={}
         self._target_keys=set()
+        self._comment_counts=set()
         self._entry_owners={}
         self._index_invalid=False
         self.started=time.monotonic()
@@ -990,6 +1045,11 @@ class CommentCapture:
         self.route_indexed=False
         self.route_receipts=0
         self.route_page=None
+        self._comment_counts.clear()
+
+    def target_count(self):
+        if self.indexed_target() and len(self._comment_counts)==1:
+            return next(iter(self._comment_counts))
 
     def post_requested(self,request):
         if post_list(request.url):
@@ -1187,7 +1247,9 @@ class CommentCapture:
                 # proves list progress, never a match to the requested work.
                 if self.post_route and (owner or (not object_ids and work in export_ids)):
                     self.route_indexed=True
-                target_here |= owner==self.object_id and identifier==owner
+                if owner==self.object_id and identifier==owner:
+                    target_here=True
+                    self._comment_counts.update(_native_comment_counts(row))
                 if self._entry_owners.setdefault(identifier,owner)!=owner:
                     self._entry_owners[identifier]=None
                 if identifier==self.object_id and self._entry_owners[identifier]!=self.object_id:

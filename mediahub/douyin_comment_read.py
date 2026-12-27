@@ -64,6 +64,16 @@ def _usable_preview(row,work_id):
             likes.isascii() and likes.isdecimal() and len(likes)<=18)
 
 
+def _conflicting_rows(previous,current,*,check_text=True):
+    for key in ("create_time","text") if check_text else ("create_time",):
+        left,right=previous.get(key),current.get(key)
+        if left and right and str(left)!=str(right):
+            return True
+    left=(previous.get("user") or {}).get("sec_uid")
+    right=(current.get("user") or {}).get("sec_uid")
+    return bool(left and right and left!=right)
+
+
 def fill_missing_comment(existing,observed):
     """Repair only an empty field of a re-observed, identical native comment."""
     if (existing.platform!="douyin" or existing.watch_id!=0 or existing.comment_id!=observed.get("comment_id") or
@@ -112,23 +122,29 @@ class OwnWorkPages:
         adjusted=[]
         previews=[]
         partial_preview=False
-        seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
+        root_ids={str(row["cid"]) for row in rows}
+        seen=root_ids | self._confirmed.keys()
         # Index every candidate before accepting any of them. A CID
         # claimed by two roots must never be attributed by list order.
-        parents={}
         for root in rows:
+            self._claim(str(root["cid"]),"")
             for key in ("reply_comment","reply_comments","reply_comment_list"):
                 items=root.get(key)
                 if isinstance(items,list) and len(items)<=100:
                     for c in items:
                         if isinstance(c,dict) and c.get("cid"):
                             cid=str(c["cid"])
-                            if parents.setdefault(cid,str(root["cid"]))!=str(root["cid"]):
+                            # A malformed preview can repeat a top-level CID.
+                            # Never let it invalidate a verified native root.
+                            if cid in root_ids or self._parents.get(cid)=="":
                                 seen.add(cid)
-                                self._bad_fields=True
+                                continue
+                            if not self._claim(cid,str(root["cid"])):
+                                seen.add(cid)
         for root in rows:
             adjusted.append(root)
             parent=str(root["cid"])
+            self._complete_previews.discard(parent)
             total=root.get("reply_comment_total")
             if (type(total) in (int,str) and str(total).isascii() and
                     str(total).isdecimal() and len(str(total))<=9):
@@ -163,7 +179,9 @@ class OwnWorkPages:
                     in_list.add(cid)
             accepted=[]
             for cid,child in unique.items():
-                if not child or cid in seen:
+                prior=self._confirmed.get(cid)
+                repeated=cid in self._preview_ids and self._parents.get(cid)==parent
+                if not child or (cid in seen and not repeated):
                     continue
                 # Some nested previews omit the redundant work ID. Only
                 # inherit it from an explicitly scoped native parent when
@@ -180,6 +198,9 @@ class OwnWorkPages:
                     _rows({"status_code":0,"comments":[child]},aweme_id,parent)
                 except _PageRejected:
                     continue
+                if repeated and _conflicting_rows(prior,child):
+                    self._reject_cid(cid)
+                    continue
                 accepted.append(child)
                 seen.add(cid)
             previews.extend(accepted)
@@ -187,6 +208,7 @@ class OwnWorkPages:
             if accepted and same_lists and len(accepted)==len(inline)==expected and all(root.get(key,0) in (0,"0") for key in
                     ("has_more_reply","reply_comment_has_more","reply_has_more")):
                 adjusted[-1]=dict(root,reply_comment_total=0)
+                self._complete_previews.add(parent)
             elif accepted:
                 partial_preview=partial_preview or expected>0
                 if len(accepted)>expected or not same_lists:
@@ -222,10 +244,13 @@ class OwnWorkPages:
         rows=_rows(page,aweme_id,comment_id)
         for row in rows:
             cid=str(row["cid"])
-            if cid in self._confirmed and str(self._confirmed[cid].get("reply_id"))!=str(comment_id):
+            if not self._claim(cid,str(comment_id)):
                 raise _PageRejected("scope_mismatch")
             if cid in self._preview_ids:
                 if _convertible(row) and _usable_preview(row,aweme_id):
+                    if _conflicting_rows(self._confirmed[cid],row,check_text=False):
+                        self._reject_cid(cid)
+                        raise _PageRejected("scope_mismatch")
                     self._confirmed[cid]=row
                     self._preview_ids.discard(cid)
         result=self._page(page,rows,cursor,comment_id)
@@ -240,40 +265,99 @@ class OwnWorkPages:
             self._expected.pop(str(comment_id),None)
         return result
 
+    def _claim(self,cid,parent):
+        if self._parents.setdefault(cid,parent)==parent:
+            return True
+        self._reject_cid(cid)
+        return False
+
+    def _reject_cid(self,cid):
+        self._parents[cid]=None
+        self._confirmed.pop(cid,None)
+        self._preview_ids.discard(cid)
+        self._bad_fields=True
+
+    def _accepted_rows(self):
+        # A later root page can invalidate a parent's identity, including
+        # descendants that an earlier page had already placed in the cache.
+        return [row for cid,row in self._confirmed.items()
+                if self._parents[cid]=="" or self._parents.get(self._parents[cid])==""]
+
     def _remember(self,rows):
         for row in rows:
+            if self._parents.get(str(row["cid"])) is None:
+                continue
             if not _convertible(row):
                 self._bad_fields=True
                 continue
-            self._confirmed.setdefault(str(row["cid"]),row)
+            cid=str(row["cid"])
+            if cid in self._confirmed and _conflicting_rows(self._confirmed[cid],row):
+                self._reject_cid(cid)
+            else:
+                self._confirmed.setdefault(cid,row)
+
+    async def _read_windows(self,item_id):
+        from app.pacing import PagePacer, jittered_sleep
+        pacer=PagePacer(0.55)
+        cursor=0
+        visited=set()
+        # One page of lookahead keeps the next page's independently scoped
+        # previews even if a detail request stops this read. _page validates
+        # every cursor and enforces the pinned 30-root / 12-reply page caps.
+        while True:
+            pending={}
+            for _ in range(2):
+                await pacer.step()
+                page=await self.fetch_comments_page(item_id,cursor)
+                for root in page["comments"]:
+                    if int(root.get("reply_comment_total") or 0)>0:
+                        pending[str(root["cid"])]=None
+                if not page["has_more"]:
+                    break
+                cursor=page["cursor"]
+            for parent in pending:
+                if parent in visited or parent in self._complete_previews or self._parents.get(parent)!="":
+                    continue
+                visited.add(parent)
+                reply_cursor=0
+                while True:
+                    await jittered_sleep(0.35,ratio=0.4,min_delay=0.12)
+                    detail=await self.fetch_replies_page(item_id,parent,reply_cursor)
+                    if not detail["has_more"]:
+                        break
+                    reply_cursor=detail["cursor"]
+            if not page["has_more"]:
+                return
 
     async def read_work(self,item_id):
         self._confirmed={}
+        self._parents={}
+        self._complete_previews=set()
         self._preview_ids=set()
         self._bad_fields=False
         self._expected={}
         self._uncertain={}
         self._pages={}
         try:
-            await super().fetch_all_comments(item_id)
+            await self._read_windows(item_id)
         except _PageRejected as exc:
             # The native loop would otherwise keep requesting replies and
             # overwrite last_error. Return only pages accepted before the gap.
             reason=str(exc)
             if reason in ("empty_body","http_403","http_406","http_429","http_461","http_471"):
                 reason="risk_"+reason
-            return list(self._confirmed.values()),reason
+            return self._accepted_rows(),reason
         except (TimeoutError,ConnectionError) as exc:
-            return list(self._confirmed.values()),"network:"+type(exc).__name__
+            return self._accepted_rows(),"network:"+type(exc).__name__
         except Exception:
             if not str(self.last_error).startswith("network:"):
                 raise
-            return list(self._confirmed.values()),self.last_error
+            return self._accepted_rows(),self.last_error
         counts={}
         for row in self._confirmed.values():
             key=str(row.get("reply_id") or "")
             counts[key]=counts.get(key,0)+1
         if self._bad_fields:
-            return list(self._confirmed.values()),"invalid_response"
+            return self._accepted_rows(),"invalid_response"
         incomplete=bool(self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
-        return list(self._confirmed.values()),"reply_incomplete" if incomplete else ""
+        return self._accepted_rows(),"reply_incomplete" if incomplete else ""

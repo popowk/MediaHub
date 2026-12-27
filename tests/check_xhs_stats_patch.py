@@ -5,7 +5,63 @@ import tempfile
 
 from mediahub.xhs_stats_patch import PATCHES, MANAGER_TRAFFIC_EDITS, transform, repair_xhs_stats
 
+def check_douyin_root_lookahead():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+    from mediahub.douyin_comment_read import OwnWorkPages
+
+    child=dict(cid="first-reply",aweme_id="work",reply_id="first",text="first",
+               user={"nickname":"fixture"},create_time=1700000000)
+    later=dict(child,cid="later-reply",reply_id="second",text="later")
+    first=dict(cid="first",aweme_id="work",reply_comment_total=3,reply_comment=[child])
+    second=dict(cid="second",aweme_id="work",reply_comment_total=1,reply_comment=[later])
+
+    def read(second_rows,*,root_error="",detail_error="empty_body"):
+        calls=[]
+        class Transport:
+            async def fetch_comments_page(self,work,cursor,count):
+                calls.append(("root",cursor))
+                self.last_error=root_error if cursor else ""
+                rows=second_rows if cursor else [first]
+                return dict(status_code=0,comments=rows,has_more=int(not cursor),cursor=20)
+            async def fetch_replies_page(self,work,parent,cursor,count):
+                calls.append(("detail",parent,cursor))
+                self.last_error=detail_error
+                return dict(status_code=0,comments=[child],has_more=0)
+        class Reader(OwnWorkPages,Transport):
+            pass
+        pace=AsyncMock()
+        delay=AsyncMock()
+        pacing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=pace),jittered_sleep=delay)
+        with patch.dict("sys.modules",{"app.pacing":pacing}):
+            rows,reason=asyncio.run(Reader().read_work("work"))
+        assert pace.await_count==2
+        assert delay.await_count==sum(call[0]=="detail" for call in calls)
+        return {r["cid"] for r in rows},reason,calls
+
+    requests=[("root",0),("root",20),("detail","first",0)]
+    ids,error,calls=read([second])
+    assert (ids,error,calls)==({"first","first-reply","second","later-reply"},"risk_empty_body",requests)
+    ids,error,calls=read([first,second],detail_error="")
+    assert (ids,error,calls)==({"first","first-reply","second","later-reply"},"reply_incomplete",requests)
+    full=dict(first,reply_comment=[child,dict(child,cid="another"),dict(child,cid="last")])
+    ids,error,calls=read([full,second])
+    assert (ids,error,calls)==({"first","first-reply","another","last","second","later-reply"},"",requests[:2])
+    wrong_child=dict(child,reply_id="second")
+    ids,error,calls=read([dict(second,reply_comment_total=2,reply_comment=[wrong_child,later])])
+    assert (ids,error,calls)==({"first","second","later-reply"},"risk_empty_body",requests)
+    ids,error,calls=read([dict(first,reply_comment=[dict(child,text="conflicting")]),second])
+    assert (ids,error,calls)==({"first","second","later-reply"},"risk_empty_body",requests)
+    # A spurious preview on page two must not erase page one's root.
+    same_as_root=dict(later,cid="first")
+    ids,error,calls=read([dict(second,reply_comment=[same_as_root,later])])
+    assert (ids,error,calls)==({"first","first-reply","second","later-reply"},"risk_empty_body",requests)
+    ids,error,calls=read([second],root_error="http_429")
+    assert (ids,error,calls)==({"first","first-reply"},"risk_http_429",requests[:2])
+
 def main(root):
+    check_douyin_root_lookahead()
     root=Path(root)
     for relative,(expected,edits) in PATCHES.items():
         raw=(root/relative).read_bytes()

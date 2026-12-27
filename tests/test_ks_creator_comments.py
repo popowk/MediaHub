@@ -163,9 +163,12 @@ class CreatorComments(unittest.TestCase):
                 handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
                 return handle
             page.evaluate_handle=AsyncMock(side_effect=find)
-            with patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
+            with self.assertLogs(reader.__name__,level="INFO") as captured, patch.object(reader,"_live_number",new=AsyncMock(return_value="7")):
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
                     caption="完整测试标题",published=1704153600,minute=True)
+            if expected>1:
+                self.assertIn("'replyState': 'no_control'",captured.output[-1])
+                self.assertIn("'replyBudgetMs':",captured.output[-1])
             if held:
                 button.click.assert_not_awaited()
                 self.assertEqual((records,reason),([],"ks_comments_hold"))
@@ -273,6 +276,10 @@ class CreatorComments(unittest.TestCase):
         self.assertTrue(terminal)
         self.assertEqual([(r["comment_id"],r["reply_to"],r["text"]) for r in rows],[("b","a","回复")])
         self.assertFalse(parse(dict(result=1,data=dict(replyList=[child])))[1])
+        wrapped=dict(result=1,replyList=[dict(photoId=key,rootCommentId=root,comment=CHILD)])
+        self.assertEqual(parse(wrapped)[0],rows)
+        for bad in (dict(CHILD,photoId="foreign"),dict(CHILD,rootCommentId="foreign")):
+            self.assertEqual(parse(dict(result=1,replyList=[dict(photoId=key,rootCommentId=root,comment=bad)])),([],False))
         self.assertFalse(parse(dict(result=1,data=dict(replyList=[child],hasMore=False,total=2)))[1])
         self.assertTrue(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=0)],rows))
         self.assertFalse(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=1)],rows))
@@ -288,6 +295,7 @@ class CreatorComments(unittest.TestCase):
         def fields(query,body):
             return reader._reply_fields(SimpleNamespace(method="POST",url=url+query,post_data=body))
         self.assertEqual(fields("?photoId=x",'{"rootCommentId":"a"}'),dict(photoId="x",rootCommentId="a"))
+        self.assertEqual(fields("",'{"data":{"photoId":"x","rootCommentId":"a"}}'),dict(photoId="x",rootCommentId="a"))
         for query,body in (("?photoId=x&photoId=x",""),("?photoId=x",'{"photoId":"y"}'),
                            ("",'{"photoId":"x","photoId":"y"}'),("",'{"params":{"photoId":"y"}}')):
             self.assertEqual(fields(query,body),{})
@@ -296,28 +304,59 @@ class CreatorComments(unittest.TestCase):
         key="3x0000000000001"
         root="a"
         proof=dict(root=root,id="kr1")
-        async def run(visible):
+        async def run(visible,noise=False,hold=0,delayed=False):
             events={}
+            stats={}
             page=Mock(url=reader._MANAGE)
             page.on=events.__setitem__
             page.remove_listener=lambda event,listener: events.pop(event)
             page.wait_for_timeout=AsyncMock()
             page.evaluate=AsyncMock(return_value=visible)
-            url="https://cp.kuaishou.com/rest/creator/comment/reply/list?photoId="+key+"&rootCommentId="+root
+            url="https://cp.kuaishou.com/rest/creator/"+("reply/list" if noise or hold else "comment/reply/list")+"?photoId="+key+"&rootCommentId="+root
             req=SimpleNamespace(url=url,resource_type="xhr",method="GET")
             payload=dict(result=1,data=dict(replyList=[dict(CHILD,photoId=key,rootCommentId=root)],hasMore=False))
             async def click(**kw):
+                def emit(request,status,body):
+                    events["request"](request)
+                    events["response"](SimpleNamespace(request=request,url=request.url,status=status,json=body))
+                if noise or hold:
+                    foreign=SimpleNamespace(url=url.replace("rootCommentId=a","rootCommentId=other"),resource_type="xhr",method="GET")
+                    for _ in range(5):
+                        emit(foreign,hold or 500,AsyncMock(side_effect=ValueError()))
+                    if not hold:
+                        emit(req,502,AsyncMock(side_effect=ValueError()))
+                        emit(req,200,AsyncMock(side_effect=ValueError()))
+                        emit(req,200,AsyncMock(return_value=dict(code=999)))
                 events["request"](req)
-                events["response"](SimpleNamespace(request=req,url=url,status=200,json=AsyncMock(return_value=payload)))
+                good=SimpleNamespace(request=req,url=url,status=200,json=AsyncMock(return_value=payload))
+                if delayed:
+                    asyncio.get_running_loop().call_later(.72,events["response"],good)
+                else:
+                    events["response"](good)
             button=Mock(click=AsyncMock(side_effect=click),evaluate=AsyncMock(return_value=proof))
             page.evaluate_handle=AsyncMock(return_value=Mock(as_element=Mock(return_value=button)))
-            rows,end=await reader._expand_confirmed_replies(page,{"ids":[key]},[dict(comment_id=root)],
-                                                            {"123456789012"},{key},1699990000)
+            rows,end=await asyncio.wait_for(reader._expand_confirmed_replies(page,{"ids":[key]},[dict(comment_id=root)],
+                                                   {"123456789012"},{key},1699990000,stats),timeout=1.65)
             self.assertEqual(events,{})
-            self.assertEqual(page.evaluate.await_args.args[1]["replyPanel"],proof)
+            if hold:
+                page.evaluate.assert_not_awaited()
+                self.assertEqual(stats["replyStop"],"login" if hold==401 else "hold")
+            else:
+                self.assertEqual(page.evaluate.await_args.args[1]["replyPanel"],proof)
+            if noise:
+                self.assertEqual([stats[k] for k in ("replyRequests","replyResponses","replyHttp","replyInvalidJson","replyRejected")],[4,4,1,1,1])
+                self.assertEqual(stats["replyState"],"verified")
+                self.assertNotIn(key,str(stats))
             return [r["comment_id"] for r in rows],end
         self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]))),(["b"],True))
         self.assertEqual(asyncio.run(run(dict(issue="body",matched=0,positions=[]))),([],False))
+        self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),noise=True)),(["b"],True))
+        self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]),delayed=True)),(["b"],True))
+        for code in (401,403,429,461,471):
+            self.assertEqual(asyncio.run(run(None,hold=code)),([],False))
+        req=SimpleNamespace(method="GET",resource_type="xhr")
+        for path in ("/rest/creator/reply/send","/api/reply/delete","/api/search/reply/list","/rest/creator/reply"):
+            self.assertFalse(reader._response(SimpleNamespace(url="https://cp.kuaishou.com"+path,request=req),replies=True))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):
