@@ -33,7 +33,9 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     const apps=[...document.querySelectorAll('div[id^="garfish_app_for_creator_mono_pc"]')].filter(visible);
     if(!home && apps.length>1)return {};
     let root=home ? document.body : (apps[0] || document.body);
-    let panel,paneId,paneLabel,activePane=false;
+    const sourceName=/^(?:流量来源|额外流量|来源分布|流量来源分布|播放来源)$/;
+    const otherScope=/同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|昨日|今日|近\s*\d+\s*[天日]|过去\s*\d+\s*[天日]/;
+    let panel,paneId,paneLabel,activePane=false,tabActive=false,adjacentSource=false;
     if(traffic){
         const tabs=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
             .filter(e=>visible(e) && tidy(e.innerText)==='流量分析');
@@ -45,6 +47,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             const tablist=t.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
             if(tablist && [...tablist.querySelectorAll('[role=tab][aria-selected=true]')].filter(visible).length>1)
                 return {inactive:true};
+            tabActive=t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active');
             // Some views declare only the reverse tab-panel relationship.
             // Require a unique visible panel, the exact active tab and a
             // stable id so expansion remains scoped to the same view.
@@ -92,6 +95,35 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                         panel=root.innerText.slice(0,60000);
                     }
                 }
+                // An unlinked source card is evidence only inside this work's
+                // micro-app, immediately after its own uniquely selected tab bar.
+                if(!activePane && apps.length===1 && tablist && apps[0].contains(tablist) &&
+                   tablist.parentElement && apps[0].contains(tablist.parentElement)){
+                    const siblings=[...tablist.parentElement.children].filter(visible);
+                    const block=tablist.nextElementSibling;
+                    const marked=[...tablist.querySelectorAll('[role=tab][aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')].filter(visible);
+                    const current=marked.filter(a=>!marked.some(b=>a!==b && a.contains(b)));
+                    if(siblings.length===2 && siblings[0]===tablist && siblings[1]===block &&
+                       current.length===1 && current[0]===t && block.innerText.length<=6500 &&
+                       !block.matches('[role=tabpanel],[role=tablist],form,nav,aside,figure,[inert],[data-state=inactive],[aria-selected=false]') &&
+                       !block.querySelector('section,article,[role=region],[role=tabpanel],[role=tablist],.semi-tabs-bar,.ant-tabs-nav') &&
+                       !otherScope.test(block.innerText+' '+(block.getAttribute('aria-label')||''))){
+                        const first=block.firstElementChild;
+                        const heading=first && first.matches('h1,h2,h3,h4,h5,h6,[role=heading]') && visible(first) &&
+                            sourceName.test(tidy(first.innerText));
+                        const described=block.getAttribute('aria-labelledby');
+                        const foreign=block.id && [...document.querySelectorAll('[aria-controls]')].some(e=>
+                            e!==t && (e.getAttribute('aria-controls')||'').split(/\s+/).includes(block.id));
+                        if((heading || sourceName.test(tidy(block.getAttribute('aria-label')||''))) &&
+                           (!described || (heading && first.id===described && document.getElementById(described)===first)) && !foreign){
+                            root=block;
+                            activePane=adjacentSource=true;
+                            if(root.id && /^[A-Za-z0-9_:-]{1,100}$/.test(root.id) &&
+                               document.querySelectorAll('[id="'+root.id+'"]').length===1)paneId=root.id;
+                            panel=root.innerText;
+                        }
+                    }
+                }
             }
         }
     }
@@ -124,16 +156,20 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         if(dates.length>40 || hits.length>128)return {};
     }
     let box=root, result={...(panel===undefined?{}:{panel}), cards:[], labels:[...new Set(hits.map(h=>h[1]))]};
+    if(traffic)result.tabActive=tabActive;
     if(activePane){
         result.activePane=true;
+        result.sourceVisible=adjacentSource;
+        if(adjacentSource)result.adjacentSource=true;
         if(paneId)result.paneId=paneId;
         if(paneLabel)result.paneLabel=paneLabel;
         // Counts without a unit are admissible only at the intersection
         // of one paid row and one explicit play-count column.
         for(const table of [...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8)){
             const scope=table.closest('section,article,[role=region],[role=tabpanel]')||root;
-            if(!root.contains(scope) || !/(?:流量来源|额外流量|来源分布)/.test(scope.innerText) ||
-                /同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|今日|昨日|近\s*\d+\s*[天日]/.test(scope.innerText))continue;
+            const context=scope.innerText+' '+(scope.getAttribute('aria-label')||'');
+            if(!root.contains(scope) || !/(?:流量来源|额外流量|来源分布|播放来源)/.test(context) ||
+                otherScope.test(context))continue;
             const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
             if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
             const cells=row=>[...row.children].filter(visible);
@@ -141,10 +177,19 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             if(!heads.length || heads.some(e=>!e.matches('th,[role=columnheader]')))continue;
             const column=re=>heads.map((h,i)=>re.test(tidy(h.innerText))?i:-1).filter(i=>i>=0);
             const sources=column(/^(流量)?来源(?:类型)?$/), plays=column(/^播放(?:量|次数)(?:\(次\))?$/);
-            if(sources.length!==1 || plays.length!==1)continue;
+            if(sources.length!==1)continue;
+            result.sourceVisible=true;
+            if(plays.length===1)result.playColumn=true;
             const paid=rows.slice(1).map(cells).filter(row=>row.length===heads.length &&
                 row.every(e=>!e.matches('[colspan],[rowspan]')) && /^dou\+(投放)?$/.test(tidy(row[sources[0]].innerText)));
             if(paid.length!==1 || heads.some(e=>e.matches('[colspan],[rowspan]')))continue;
+            result.paidRow=true;
+            const shares=column(/^(?:流量|播放|来源)?占比(?:\(%\))?$/);
+            if(shares.length===1){
+                const share=tidy(paid[0][shares[0]].innerText);
+                if(/^\d{1,3}(?:\.\d+)?%$/.test(share) && Number(share.slice(0,-1))<=100)result.paidShare=true;
+            }
+            if(plays.length!==1)continue;
             const count=paid[0][plays[0]].innerText.normalize('NFKC').trim();
             if(/^(?:\d{1,15}|\d{1,3}(?:,\d{3}){1,4})$/.test(count)){
                 result.cards.push(['DOU+投放','DOU+投放'+count+'次播放']);
@@ -1047,6 +1092,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if state:
                     return state,"stopped"
                 evidence=await probe(path,traffic=True)
+                if evidence.get("tabActive") is True:
+                    observed.add("tab_active")
                 if evidence.get("inactive"):
                     phase="inactive"
                     continue
@@ -1056,12 +1103,16 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 observed.update(evidence.get("labels",[]))
                 if (evidence.get("paneId") or evidence.get("activePane") is True) and isinstance(evidence.get("panel"),str):
                     observed.add("active_pane")
-                    if re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布)[ \t]*[:：]?[ \t]*$",traffic):
+                    if evidence.get("sourceVisible") is True or re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布|流量来源分布|播放来源)[ \t]*[:：]?[ \t]*$",traffic):
                         observed.add("source_panel")
-                    if re.search(r"DOU\s*[+＋]",traffic,re.I):
+                    if evidence.get("paidRow") is True or re.search(r"DOU\s*[+＋]",traffic,re.I):
                         observed.add("paid_in_panel")
-                sample=traffic_cards(traffic,evidence.get("cards",[]),conflicts)
-                _accumulate(data,sample,conflicts)
+                    if evidence.get("playColumn") is True:
+                        observed.add("play_column")
+                    if evidence.get("paidShare") is True:
+                        observed.add("paid_share")
+                    sample=traffic_cards(traffic,evidence.get("cards",[]),conflicts)
+                    _accumulate(data,sample,conflicts)
                 if any(k in data for k in TRAFFIC):
                     phase="parsed"
                 if all(k in data for k in TRAFFIC):
@@ -1069,16 +1120,16 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if not expanded and delay!=1500:
                     pane=evidence.get("paneId")
                     label=evidence.get("paneLabel")
-                    scope=page
                     if isinstance(pane,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",pane):
                         scope=page.locator('[id="'+pane+'"]')
                     elif isinstance(label,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",label):
                         scope=page.locator('[role=tabpanel][aria-labelledby="'+label+'"]').filter(visible=True)
-                    elif evidence.get("activePane") is True:
-                        # An id-less framework pane can supply visible metrics,
-                        # but expansion needs a stable, unique panel locator.
+                    elif evidence.get("adjacentSource") is True:
+                        scope=tab.locator("xpath=ancestor-or-self::*[@role='tablist'][1]/following-sibling::*[1]")
+                    else:
+                        # An unbound tab must not expand another section's control.
                         continue
-                    if scope is not page and await scope.count()!=1:
+                    if await scope.count()!=1:
                         continue
                     more=scope.get_by_text("展开更多",exact=True).filter(visible=True)
                     if (await more.count()==1 and await more.is_visible()
@@ -1136,12 +1187,13 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
-                        "active_pane" in observed,"source_panel" in observed)
+                        "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
+                        "play_column" in observed,"paid_share" in observed)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)

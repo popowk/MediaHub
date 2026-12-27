@@ -817,6 +817,30 @@ async def check_entry():
         result=await open_scoped_entry(page,"A",click,probe)
         assert result=="opened" and clicked[-1]=="comment-glyph",(result,probe.entry_scans)
         assert probe.entry_scans["video"]["rowControls"]["hintActions"]==1
+        # A non-interactive comment hint plus one separately positioned
+        # named icon on an indexed shadow card. Neither suffices alone.
+        metric='<span class="comment-stat"><span>5</span><span>次</span></span>'
+        drawer=('<span hidden><i class="weui-desktop-icon-btn__comment" id="standalone" '
+                'style="display:inline-block;width:16px;height:16px;cursor:pointer"></i></span>')
+        separate=plain[:plain.index('<span class="data-item"')]+metric+drawer+'</div></div>'
+        for cls in ("weui-desktop-icon-btn__comment","icon_comment","commentIcon","icon-common-comment"):
+            await component([separate.replace("weui-desktop-icon-btn__comment",cls)])
+            probe=preview_probe()
+            result=await open_scoped_entry(page,"A",click,probe)
+            assert result=="opened" and clicked[-1]=="standalone",(result,probe.entry_scans,cls)
+        count=len(clicked)
+        for card in (separate.replace(metric,""),separate.replace("完整标题","其他标题"),
+                     separate.replace('id="standalone"','id="standalone" aria-expanded="false"'),
+                     separate.replace("weui-desktop-icon-btn__comment","comment-operation"),
+                     separate.replace("weui-desktop-icon-btn__comment","icon_comment switch"),
+                     separate.replace("comment-stat","comment-setting"),
+                     separate.replace("weui-desktop-icon-btn__comment","icon-comment-edit"),
+                     separate.replace("<span hidden>",'<span hidden data-action="send">'),
+                     separate.replace(metric,metric+metric),
+                     separate.replace('id="standalone"','id="standalone" onmouseenter="this.closest(\'.listItem\').dataset.id=\'B\'"')):
+            await component([card])
+            assert await open_scoped_entry(page,"A",click,preview_probe())!="opened",card
+        assert len(clicked)==count
         # A unique glyph can be separate from all numeric counters. A
         # global, unlinked, hidden or unsafe tooltip cannot authorize a click.
         tooltip=('<span class="weui-desktop-tooltip__wrp" hidden>'

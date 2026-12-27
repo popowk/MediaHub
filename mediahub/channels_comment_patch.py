@@ -363,10 +363,38 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                          ![...(wrap?.children||[])].some(k=>k!==node && k.matches(tips) && k.getClientRects().length) &&
                          !node.querySelector('[title],[aria-label],[data-tooltip],[onclick]') &&
                          !node.closest('[onclick],[role=menuitem],[data-url],[data-href],[data-link]')){
-                    // No generic "comment" operation. Only an explicit read
-                    // action on the exact pinned glyph can stand on its own.
-                    described=/(?:^|\s)(?:view-comments?|comment-(?:list|detail|view)|icon-view-comments?)(?:\s|$)/i.test(classes) &&
-                        !/write|add|create|open|switch|cancel|ban|hide|pin|manage|config|operation/i.test(classes);
+                    const explicit=/(?:^|\s)(?:view-comments?|comment-(?:list|detail|view)|icon-view-comments?)(?:\s|$)/i.test(classes);
+                    // Shadow cards may separate the static metric from the
+                    // drawer glyph. Require both on the same unique card and
+                    // re-evaluate the action count after hover and at click.
+                    const symbol=/(?:^|\s)(?:(?:(?:weui[-_]desktop|finder|post|video)[-_]+)?icon(?:[-_]+(?:btn|common|outline|line|post|video))?[-_]*comments?|comments?[-_]*icon)(?:[-_]+(?:line|outline|normal|fill|list|detail))?(?:\s|$)/i;
+                    const changes=/write|add|create|open|switch|cancel|ban|hide|pin|manage|config|operation|permission|submit|compose|allow|forbid|mute|restrict|modify|change|关闭|允许|禁止|发表|权限|操作|设置/i;
+                    if(changes.test(classes))continue;
+                    described=explicit;
+                    if(!described && origin.getRootNode().host && uniquePreview(origin) &&
+                       symbol.test(classes) && node.matches('i,svg,span,div') &&
+                       getComputedStyle(node).cursor==='pointer' &&
+                       !node.closest('[role=link],[aria-haspopup],[aria-expanded],[aria-controls],[disabled],'+
+                           '[data-action],[data-route],[data-command],[data-event],form,[contenteditable]') &&
+                       !node.querySelector(':not(path,use,g)') &&
+                       !wrap?.querySelector(tips) && !wrap?.matches('[title],[aria-label],[data-tooltip]')){
+                        const peers=[...origin.querySelectorAll('[class*="comment" i]')].filter(e=>
+                            e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
+                            !e.closest('[hidden],[aria-hidden=true],[inert]'));
+                        const second=peers.find(e=>e!==node);
+                        const related=[node,wrap,second,...node.querySelectorAll('*')].filter(Boolean);
+                        const clean=related.every(e=>{
+                            const hint=[e.id,e.getAttribute('class'),e.getAttribute('title'),e.getAttribute('aria-label'),
+                                e.dataset.tooltip,e.dataset.content,e.getAttribute('href'),e.getAttribute('xlink:href')].join(' ');
+                            return !unsafe.test(hint) && !changes.test(hint) &&
+                                !e.matches('[data-action],[onclick],[aria-pressed],[aria-checked],[role=switch],[role=checkbox]');
+                        });
+                        described=peers.length===2 && peers.includes(node) && second && clean &&
+                            getComputedStyle(second).cursor!=='pointer' &&
+                            !second.closest('button,a,[role=button],[role=link],form,[contenteditable]') &&
+                            !second.matches('[title],[aria-label],[data-tooltip],[data-title],[data-original-title]') &&
+                            !second.querySelector('button,a,[role=button],[data-action],input');
+                    }
                 }
             }
             const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v)) ||
@@ -702,6 +730,11 @@ async def _reveal_post_controls(page,probe,evidence,stats):
                                     groupNumber:/^[0-9]+$/.test((n.parentElement?.innerText||'').trim()),
                                     icon:n.matches('i,svg,[class*="icon" i]'),
                                     commentIcon:n.matches('.icon-comment,.comment-icon,.weui-desktop-icon-comment'),
+                                    namedFirst:/icon[-_]*comments?/i.test(n.getAttribute('class')||''),
+                                    namedLast:/comments?[-_]*icon/i.test(n.getAttribute('class')||''),
+                                    namedToken:/[-_]comments?$/i.test(n.getAttribute('class')||''),
+                                    vector:n.matches('svg')||!!n.querySelector('svg,use'),
+                                    stateful:!!n.closest('[aria-expanded],[aria-controls],[role=switch],[aria-pressed],[aria-checked],[aria-haspopup]'),
                                     control:n.matches('button,[role=button]'),
                                     action:n.matches('[data-action],[onclick],[role=menuitem]'),
                                     siblingHint:!!n.parentElement?.querySelector('[class*="comment" i]:not(:hover)'),

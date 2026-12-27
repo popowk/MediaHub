@@ -1476,6 +1476,23 @@ async def creator_report_smoke():
                 await page.set_content(html)
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert probe.get("inactive") and not probe.get("cards"),probe
+            shell='<div id="garfish_app_for_creator_mono_pc_1"><div>'
+            tabs=('<div role="tablist"><div role="tab" aria-selected="false">作品概览</div>'
+                  '<div role="tab" aria-selected="true">流量分析</div></div>')
+            source=('<section><h3>流量来源</h3><table><tr><th>来源</th><th>播放量</th><th>占比</th></tr>'
+                    '<tr><td>DOU+投放</td><td>321</td><td>7%</td></tr></table></section>')
+            for content,expected in ((tabs+source,321),
+                                     (tabs+source.replace("<section><h3>流量来源</h3>",'<section aria-label="流量来源">'),321),
+                                     (tabs+source.replace("321","7%"),None),
+                                     (tabs+source.replace("<section>",'<section aria-labelledby="other">'),None),
+                                     (tabs.replace("true","false")+source,None),
+                                     (tabs+source.replace("流量来源","同类作品流量来源"),None),
+                                     (tabs+source+source,None)):
+                await page.set_content(shell+content+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                if expected is not None:
+                    assert all(probe.get(k) for k in ("activePane","sourceVisible","playColumn","paidRow","paidShare")),probe
+                assert traffic_cards(probe.get("panel",""),probe.get("cards",[])).get("dou_plus")==expected,probe
             from mediahub.ks_creator_works import _RELEASE_ROWS
             target=dict(key="abc",title="完整测试标题#场景",plays="1234",pair="13/2",ids=["abc","456"])
             published=('<div><div>00:31</div><span>完整测试标题&nbsp;<span>#场景</span></span>'

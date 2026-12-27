@@ -391,23 +391,37 @@ class LocalReportTests(unittest.TestCase):
             control.evaluate=AsyncMock(return_value=True)
             control.click=AsyncMock()
         page.get_by_text=lambda label,**kw:tab if label=="流量分析" else more
+        owned=Mock(count=AsyncMock(return_value=1))
+        owned.get_by_text.return_value=more
+        prior_locator=page.locator
+        page.locator=lambda name:owned if name.startswith("[id=") else prior_locator(name)
+        page.evaluate=AsyncMock(side_effect=[{},{},{},
+            {"tabActive":True,"paneId":"stats","panel":"完播率 12%\n2s跳出率 30%"},
+            {"tabActive":True,"paneId":"stats","panel":"额外流量 DOU+投放 10次播放"}])
         shell.inner_text=AsyncMock(side_effect=[header,"播放量 70","平均播放时长 8秒",
             "完播率 12%\n2s跳出率 30%","额外流量 DOU+投放 10次播放"])
         self.assertEqual(read()["details"][item],{"plays":70,"average_seconds":8,"completion_pct":12,
                                                  "bounce_pct":30,"dou_plus":10})
         more.click.assert_awaited_once()
         tab.click.assert_awaited_once()
+        page.locator=prior_locator
         for evidence,expected in (({"paneId":"active","panel":"流量来源\nDOU+投放\n占比20%"},"unparsed"),
                                   ({"paneId":"active","panel":"流量来源\n自然流量"},"no_label"),
                                   ({"activePane":True,"panel":"来源分布\nDOU+投放\n占比20%"},"unparsed"),
+                                  ({"activePane":True,"tabActive":True,"sourceVisible":True,"paidRow":True,
+                                    "playColumn":False,"paidShare":True,"panel":"来源\nDOU+投放\n7%"},"unparsed"),
+                                  ({"tabActive":True},"unconfirmed"),
                                   ({},"unconfirmed")):
-            shell.inner_text=AsyncMock(side_effect=[header,"播放量 200","播放量 200"]+["流量来源说明"]*3)
+            shell.inner_text=AsyncMock(side_effect=[header,"播放量 200","播放量 200"]+["其他面板\nDOU+投放 999次播放"]*3)
             page.evaluate=AsyncMock(side_effect=[{}, {}, {}]+[evidence]*3)
             more.count=AsyncMock(return_value=0)
             prior_locator=page.locator
             page.locator=lambda name:more if name.startswith("[id=") else prior_locator(name)
-            sample=read()["details"][item]
+            with self.assertLogs("mediahub.report_insights",level="INFO") as logs:
+                sample=read()["details"][item]
             self.assertEqual(sample,{"plays":200,"dou_plus_status":expected})
+            if evidence.get("paidShare"):
+                self.assertTrue(any("tab_active=True play_column=False paid_share=True" in msg for msg in logs.output))
             page.locator=prior_locator
         page.evaluate=AsyncMock(return_value={})
         tab.click.side_effect=TimeoutError()
