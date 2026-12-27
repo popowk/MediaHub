@@ -203,8 +203,8 @@ async def reject_unsafe_work_pagers(page):
         url="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/post/post_list"
     # Numeric pagers need independently verified native pagination.
     # Retain no request or response, reject partial/contradictory pages.
-    async def numbered(indicator,request_body='{"currentPage":1,"pageSize":2}',total=5):
-        await page.set_content('<main class="post-list">'+wrap(indicator+btn)+'</main>')
+    async def numbered(indicator,request_body='{"currentPage":1,"pageSize":2}',total=5,control=btn):
+        await page.set_content('<main class="post-list">'+wrap(indicator+control)+'</main>')
         p=CommentCapture("A")
         p.enter_route(route)
         p.record_entry("unscoped")
@@ -221,6 +221,15 @@ async def reject_unsafe_work_pagers(page):
     assert p.route_page is None
     step,p=await numbered("")
     assert step and step[1:3]==(1,3) and p.pager_results.get("native")==1,p.pager_results
+    previous='<span class="pagination-prev disabled">‹</span>'
+    forward='<span class="pagination-next" style="cursor:pointer">›</span>'
+    for control,ok in ((previous+forward,True),('<div style="cursor:pointer">下一页</div>',True),
+                       (forward,False),(previous+forward+forward,False),
+                       (previous+forward.replace("›","删除"),False),
+                       (previous+forward.replace("<span ","<span data-page='3' "),False),
+                       (previous+forward.replace("<span ","<span data-action='send' "),False)):
+        step,p=await numbered('<input value="1">',control=control)
+        assert bool(step)==ok,(control,p.pager_results)
     for args in (("",None),("<span>第3页</span>",),(active.replace(">1",">2"),),(active,None),(active,'{"currentPage":1,"pageSize":20}'),
                  (active,'{"currentPage":1,"pageSize":2}',2),(active+head.replace("3","5"),)):
         step,p=await numbered(*args)
@@ -815,7 +824,12 @@ async def check_entry():
                  'onmouseenter="this.nextElementSibling.hidden=false"></i>'
                  '<span role="tooltip" id="local-tip" hidden>查看评论</span></span>')
         card_with_tip=plain[:plain.index('<span class="data-item"')]+tooltip+'</div></div>'
-        for markup in (card_with_tip,card_with_tip.replace("weui-desktop-tooltip__wrp","actions").replace(
+        for markup in (card_with_tip,card_with_tip.replace("查看评论","评论"),
+                card_with_tip.replace("weui-desktop-tooltip__wrp","weui-desktop-popover").replace(
+                    'role="tooltip"','class="weui-desktop-popover__inner"').replace("查看评论","作品评论"),
+                card_with_tip.replace("comment-operation","icon-view-comments").replace(
+                    "weui-desktop-tooltip__wrp","actions").replace("hidden=false","hidden=true"),
+                card_with_tip.replace("weui-desktop-tooltip__wrp","actions").replace(
                 'id="drawer-icon"','id="drawer-icon" aria-describedby="local-tip"')):
             await component([markup])
             probe=preview_probe()
@@ -827,6 +841,8 @@ async def check_entry():
         count=len(clicked)
         for markup in (card_with_tip.replace("weui-desktop-tooltip__wrp","unlinked"),
                        card_with_tip.replace("查看评论","关闭评论"),
+                       card_with_tip.replace("查看评论","发表评论"),
+                       card_with_tip.replace("查看评论","评论").replace('id="drawer-icon"','id="drawer-icon" data-content="开启评论"'),
                        card_with_tip.replace("查看评论","评论设置"),
                        card_with_tip.replace("hidden=false","hidden=true"),
                        card_with_tip.replace("完整标题","其他标题"),

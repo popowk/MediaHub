@@ -18,7 +18,8 @@ from .report_analytics import (QUALITY, TRAFFIC, home, overview_panel, panel_lab
 ORIGIN="https://creator.douyin.com"
 HOME="/creator-micro/home"
 _LOCK=threading.Lock()
-_READER=13
+_READER=14
+_PAID_RECHECK_AGE=6*3600
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -32,14 +33,18 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     const apps=[...document.querySelectorAll('div[id^="garfish_app_for_creator_mono_pc"]')].filter(visible);
     if(!home && apps.length>1)return {};
     let root=home ? document.body : (apps[0] || document.body);
-    let panel,paneId;
+    let panel,paneId,paneLabel,activePane=false;
     if(traffic){
-        const selected=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
+        const tabs=[...root.querySelectorAll('[role=tab],.semi-tabs-tab,.ant-tabs-tab')]
             .filter(e=>visible(e) && tidy(e.innerText)==='流量分析');
+        const selected=tabs.filter(t=>!tabs.some(child=>child!==t && t.contains(child)));
         if(selected.length===1){
             const t=selected[0];
             let id=t.getAttribute('aria-controls');
             if(t.getAttribute('aria-selected')==='false')return {inactive:true};
+            const tablist=t.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
+            if(tablist && [...tablist.querySelectorAll('[role=tab][aria-selected=true]')].filter(visible).length>1)
+                return {inactive:true};
             // Some views declare only the reverse tab-panel relationship.
             // Require a unique visible panel, the exact active tab and a
             // stable id so expansion remains scoped to the same view.
@@ -47,9 +52,15 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                /^[A-Za-z0-9_:-]{1,100}$/.test(t.id)){
                 const linked=[...root.querySelectorAll('[role=tabpanel][aria-labelledby="'+t.id+'"]')].filter(visible);
                 if(linked.length){
-                    if(linked.length!==1 || !linked[0].id || document.querySelectorAll('[id="'+t.id+'"]').length!==1)
+                    if(linked.length!==1 || document.querySelectorAll('[id="'+t.id+'"]').length!==1)
                         return {inactive:true};
                     id=linked[0].id;
+                    if(!id){
+                        root=linked[0];
+                        activePane=true;
+                        paneLabel=t.id;
+                        panel=root.innerText.slice(0,60000);
+                    }
                 }
             }
             if(id){
@@ -58,8 +69,29 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(panes.length!==1 || !visible(panes[0]) || (t.id && panes[0].hasAttribute("aria-labelledby") &&
                    !panes[0].getAttribute("aria-labelledby").split(/\s+/).includes(t.id)))return {inactive:true};
                 root=panes[0];
-                if(t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active'))paneId=id;
+                if(t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')){
+                    paneId=id;
+                    activePane=true;
+                }
                 panel=root.innerText.slice(0,60000);
+            }else if(!activePane && t.matches('[aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')){
+                const family='.semi-tabs,.ant-tabs';
+                const owner=t.closest(family);
+                const bar=t.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
+                if(owner && bar && bar.closest(family)===owner){
+                    const marked=[...bar.querySelectorAll('[role=tab][aria-selected=true],.semi-tabs-tab-active,.ant-tabs-tab-active')].filter(visible);
+                    const selected=marked.filter(t=>!marked.some(child=>child!==t && t.contains(child)));
+                    const panes=[...owner.querySelectorAll('.semi-tabs-pane-active,.ant-tabs-tabpane-active')]
+                        .filter(p=>p.closest(family)===owner && visible(p));
+                    if(selected.length===1 && selected[0]===t && panes.length===1 &&
+                            !panes[0].hasAttribute('aria-labelledby') && !panes[0].contains(bar)){
+                        root=panes[0];
+                        if(root.id && /^[A-Za-z0-9_:-]{1,100}$/.test(root.id) &&
+                            document.querySelectorAll('[id="'+root.id+'"]').length===1)paneId=root.id;
+                        activePane=true;
+                        panel=root.innerText.slice(0,60000);
+                    }
+                }
             }
         }
     }
@@ -92,13 +124,15 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
         if(dates.length>40 || hits.length>128)return {};
     }
     let box=root, result={...(panel===undefined?{}:{panel}), cards:[], labels:[...new Set(hits.map(h=>h[1]))]};
-    if(paneId){
-        result.paneId=paneId;
+    if(activePane){
+        result.activePane=true;
+        if(paneId)result.paneId=paneId;
+        if(paneLabel)result.paneLabel=paneLabel;
         // Counts without a unit are admissible only at the intersection
         // of one paid row and one explicit play-count column.
         for(const table of [...root.querySelectorAll('table,[role=table]')].filter(visible).slice(0,8)){
             const scope=table.closest('section,article,[role=region],[role=tabpanel]')||root;
-            if(!root.contains(scope) || !/(?:流量来源|额外流量)/.test(scope.innerText) ||
+            if(!root.contains(scope) || !/(?:流量来源|额外流量|来源分布)/.test(scope.innerText) ||
                 /同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|今日|昨日|近\s*\d+\s*[天日]/.test(scope.innerText))continue;
             const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
             if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
@@ -1020,7 +1054,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 if re.search("加载失败|页面出错|请求失败",traffic):
                     return "","load_error"
                 observed.update(evidence.get("labels",[]))
-                if evidence.get("paneId") and isinstance(evidence.get("panel"),str):
+                if (evidence.get("paneId") or evidence.get("activePane") is True) and isinstance(evidence.get("panel"),str):
                     observed.add("active_pane")
                     if re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布)[ \t]*[:：]?[ \t]*$",traffic):
                         observed.add("source_panel")
@@ -1034,16 +1068,23 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     break
                 if not expanded and delay!=1500:
                     pane=evidence.get("paneId")
+                    label=evidence.get("paneLabel")
                     scope=page
                     if isinstance(pane,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",pane):
                         scope=page.locator('[id="'+pane+'"]')
-                        if await scope.count()!=1:
-                            continue
+                    elif isinstance(label,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,100}",label):
+                        scope=page.locator('[role=tabpanel][aria-labelledby="'+label+'"]').filter(visible=True)
+                    elif evidence.get("activePane") is True:
+                        # An id-less framework pane can supply visible metrics,
+                        # but expansion needs a stable, unique panel locator.
+                        continue
+                    if scope is not page and await scope.count()!=1:
+                        continue
                     more=scope.get_by_text("展开更多",exact=True).filter(visible=True)
                     if (await more.count()==1 and await more.is_visible()
                             and await more.evaluate("""e=>{
                                 const box=e.closest('[role=tabpanel],.semi-tabs-pane,.ant-tabs-tabpane,div[id^="garfish_app_for_creator_mono_pc"]');
-                                return !!box && /流量来源|额外流量|完播率|平均播放时长/.test(box.innerText)
+                                return !!box && /流量来源|额外流量|来源分布|完播率|平均播放时长/.test(box.innerText)
                                     && !e.closest('a,form,dialog,[disabled],[aria-disabled=true],[aria-hidden=true],[contenteditable=true]')
                                     && !e.querySelector('a,button,input,form');
                             }""") and allowed() and not _page_state(page.url,path,"")):
@@ -1196,6 +1237,18 @@ def collection_note(wb,key,start,last):
     return snapshot(wb,key,start,last)[2]
 
 
+def _missing_paid(payload):
+    """A missing source or count warrants one bounded follow-up per published work."""
+    details=payload.get("details")
+    checked=payload.get("paid_checked",[])
+    if not isinstance(details,dict) or not isinstance(checked,list) or len(checked)>=30:
+        return []
+    return [item for item,values in details.items()
+            if isinstance(item,str) and re.fullmatch("[0-9]{12,24}",item)
+            and item not in checked and isinstance(values,dict) and "dou_plus" not in values
+            and values.get("dou_plus_status") in (None,"unconfirmed","unparsed","unavailable","no_tab")]
+
+
 def resume_recent(wb):
     """Resume only the latest recent unfinished request. Never recreate a delivery."""
     if _LOCK.locked() or not getattr(wb,"xhs_auto_token",None) or wb.stop_event.is_set():
@@ -1246,8 +1299,11 @@ def resume_recent(wb):
                              "retry_at" not in payload and ((not payload.get("home") and not payload.get("rolling")) or
                              (payload.get("reader") in (5,6) and isinstance(payload.get("details"),dict) and any(
                                  isinstance(v,dict) and "dou_plus" not in v for v in payload["details"].values()))))
+            paid_gap=(account not in recent and _PAID_RECHECK_AGE<=now-checked<=7*86400
+                      and payload.get("reader") in (13,_READER) and payload.get("state") in ("verified","period")
+                      and "retry_at" not in payload and bool(_missing_paid(payload)))
             recent.add(account)
-            if not (legacy or stranded or basic_only or incomplete or missing_summary):
+            if not (legacy or stranded or basic_only or incomplete or missing_summary or paid_gap):
                 if now-checked>86400:
                     continue
                 if payload.get("state") in ("guarded","batch") or (payload.get("state") in ("waiting","interrupted") and "retry_at" in payload):
@@ -1317,10 +1373,14 @@ def request_insights(wb,report,*,resume=None):
                     items.sort(key=lambda item:item in known)
                     attempted=previous.get("attempted",[]) if resume is not None else []
                     summary_only=False
+                    paid_checked=previous.get("paid_checked",[])
+                    paid_retry=(resume is not None and (previous.get("paid_retry") is True or
+                                (previous.get("reader") in (13,_READER) and previous.get("state") in ("period","verified")
+                                 and now-found[0]>=_PAID_RECHECK_AGE and bool(_missing_paid(previous)))))
                     if resume is not None:
                         # An absent promoted-traffic card is not evidence of
                         # zero, nor a reason to revisit every completed detail.
-                        summary_only=(previous.get("summary_only") is True or (
+                        summary_only=not paid_retry and (previous.get("summary_only") is True or (
                             previous.get("reader") in (4,7,8,9,10,11,12) and previous.get("state")=="period"
                             and all(all(k in known.get(i,{}) for k in QUALITY) for i in items)))
                         if summary_only:
@@ -1330,12 +1390,29 @@ def request_insights(wb,report,*,resume=None):
                         if previous.get("reader") in (3,5,6) and previous.get("state") not in ("batch","guarded","waiting"):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
+                        if paid_retry:
+                            wanted=_missing_paid(previous)
+                            items=[i for i in items if i in wanted][:max(0,30-len(paid_checked))]
+                            if not items:
+                                # The original report may contain a work that was removed or reassigned.
+                                # Retire the local lookup without opening an unrelated account or work.
+                                with db:
+                                    previous["paid_checked"]=(paid_checked+wanted)[:30]
+                                    previous.pop("paid_retry",None)
+                                    if previous.get("state") in ("reading","batch","waiting","guarded","interrupted"):
+                                        previous["state"]="verified" if previous.get("home") else "period"
+                                        for name in ("retry_at","attempted","signal"):
+                                            previous.pop(name,None)
+                                    db.execute("UPDATE creator_reports SET payload=? WHERE account=? AND first=? AND last=?",
+                                               (json.dumps(previous),*args))
+                                continue
                     items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]
                     if resume is not None and args!=resume[key][:3]:
                         continue
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
-                                   (*args,int(time.time()),json.dumps({**previous,"reader":_READER,"state":"reading","summary_only":summary_only})))
+                                   (*args,int(time.time()),json.dumps({**previous,"reader":_READER,"state":"reading",
+                                                                     "summary_only":summary_only,"paid_retry":paid_retry})))
                     dispatched=time.monotonic()
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
@@ -1359,9 +1436,14 @@ def request_insights(wb,report,*,resume=None):
                         payload["rolling"]=rolling
                     finished=int(time.time())
                     _next_attempt(payload,result,previous if resume is not None else {},finished)
+                    if paid_retry and state in ("period","verified"):
+                        # A completed visit with no explicit play count is still a completed attempt.
+                        paid_checked=(paid_checked+items[:3])[:30]
+                    if paid_checked:
+                        payload["paid_checked"]=paid_checked
                     # Keep the three-work limit per visit. Only continue after
                     # verified progress, once per work and at most 30 per cycle.
-                    if state in ("verified","period") and any(incoming.get(i) for i in items[:3]):
+                    if state in ("verified","period") and (paid_retry or any(incoming.get(i) for i in items[:3])):
                         if len(items)>3:
                             payload.update(state="batch",retry_at=finished+300,attempted=attempted+items[:3])
                     elif "retry_at" in payload:
@@ -1372,6 +1454,8 @@ def request_insights(wb,report,*,resume=None):
                             attempted=attempted+items[:completed]
                         if attempted:
                             payload["attempted"]=attempted
+                    if paid_retry and "retry_at" in payload:
+                        payload["paid_retry"]=True
                     with db:
                         db.execute("UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?",
                                    (finished,json.dumps(payload),*args))

@@ -270,12 +270,12 @@ class CommentInbox:
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
                     WHEN s.state='interrupted' THEN -1
                     -- Keep the first Channels retry. After a failed historical
-                    -- lookup allow one more recent Channels turn, or one CP
+                    -- lookup allow a due recent Channels turn, or one CP
                     -- chooser retry. A recent miss hands the turn back to
                     -- history. No extra requests or changes to either deadline.
                     WHEN f.reason='unverified_entry'
                          AND ((w.platform='shipinhao' AND f.level=1) OR (
-                            ((w.platform='shipinhao' AND f.level=2 AND f.attempted_at<=?)
+                            ((w.platform='shipinhao' AND f.level>=2 AND f.attempted_at<=?)
                              OR (w.platform='kuaishou' AND f.level=1))
                             AND EXISTS (
                                 SELECT 1 FROM mh.comment_read_retry prev JOIN accountwork old

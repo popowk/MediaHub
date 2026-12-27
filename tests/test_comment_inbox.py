@@ -834,7 +834,7 @@ class CommentInboxTests(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET comment_count=0")
             db.execute("INSERT INTO douyinaccount VALUES(5,'kuaishou','','快手','active')")
-        for platform,account,level in (("shipinhao",3,2),("kuaishou",5,1)):
+        for platform,account,level in (("shipinhao",3,3),("kuaishou",5,1)):
             with closing(sqlite3.connect(self.source)) as db,db:
                 db.execute("DELETE FROM accountwork")
                 db.executemany("INSERT INTO accountwork VALUES(?,?,?,?,?,1,?)",

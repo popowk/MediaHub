@@ -1462,6 +1462,14 @@ async def creator_report_smoke():
             await page.set_content(linked_tab+linked_pane)
             probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
             assert probe["paneId"]=="source-panel" and traffic_cards(probe["panel"],probe["cards"])["dou_plus"]==321,probe
+            anonymous=linked_pane.replace(' id="source-panel"','').replace("流量来源","来源分布")
+            for html,expected in ((linked_tab+anonymous,321),(linked_tab+anonymous.replace("321","7%"),None),
+                                  (linked_tab+anonymous*2,None),(linked_tab+anonymous.replace("source-tab","other"),None)):
+                await page.set_content(html)
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                if expected is not None:
+                    assert probe.get("activePane") and not probe.get("paneId"),probe
+                assert traffic_cards(probe.get("panel",""),probe.get("cards",[])).get("dou_plus")==expected,probe
             for html in (linked_tab+linked_pane+linked_pane.replace("source-panel","second"),
                          linked_tab.replace('role=', 'aria-controls="source-panel" role=')+linked_pane.replace("source-tab","other"),
                          linked_tab.replace('true','false')+linked_pane):
@@ -1545,11 +1553,31 @@ async def creator_report_smoke():
                 assert await page.evaluate(_PICK,dict(choice,mode="advance"))!="moved"
                 assert await page.locator("#videos").first.evaluate("n=>n.scrollTop===0")
             selected=prompt+card
+            from mediahub.ks_creator_comments import _REPLY_DISCLOSURE
+            disclosure=('<li data-comment-id="rootA"><span>已核实根正文</span>'
+                        '<button type="button" aria-expanded="false" aria-controls="kr1">展开1条回复</button>'
+                        '<div id="kr1" hidden></div></li>')
+            for markup,ok in ((disclosure,True),(disclosure*2,False),(disclosure.replace('rootA','other'),False),
+                              (disclosure.replace("展开1条回复","回复"),False),
+                              (disclosure.replace("<li ","<li data-photo-id='other' "),False),
+                              (disclosure.replace("<button ","<button data-action='delete' "),False),
+                              (disclosure+'<div id="kr1" hidden></div>',False),
+                              ('<form>'+disclosure+'</form>',False)):
+                await page.set_content(selected+markup)
+                assert await page.evaluate("a=>!!("+_REPLY_DISCLOSURE+")(a)",
+                                           dict(params=choice,roots=["rootA"],numbers=[]))==ok,markup
             proof=dict(params=choice,items=[
                 dict(id="r1",body="第一条内容",name="作者甲",minute="2025-01-04 08:10"),
                 dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
             rows=('<div><div><a href="/user">作者甲</a><p>第一条内容</p></div>'
                   '<div><span>作者乙</span><p>第二条内容</p></div></div>')
+            expanded='<li data-comment-id="rootA"><div id="kr1">'+rows+'</div></li>'
+            for html,ok in ((expanded,True),(expanded.replace("rootA","rootB"),False),
+                            (expanded.replace('id="kr1"','id="kr1" hidden'),False),
+                            (expanded.replace(rows,"")+rows,False)):
+                await page.set_content(selected+html)
+                result=await page.evaluate(_VISIBLE_COMMENTS,dict(proof,replyPanel=dict(root="rootA",id="kr1")))
+                assert (result==2)==ok,(html,result)
             for html,ok in ((selected+rows,True),
                             (selected+rows.replace("作者甲","其他人"),False),
                             (selected+rows.replace("作者甲","<time>2025/01/04 08:10:42</time>").replace("<a href=\"/user\">","<div>").replace("</a>","</div>"),True),
@@ -1597,7 +1625,9 @@ async def creator_report_smoke():
                 assert ((await page.evaluate(_VISIBLE_COMMENTS,twins))["matched"]==2)==ok,html
             glyph='<img class="emoji" alt="[赞]" width="16" height="16">'
             rich=dict(proof,measure=True,items=[dict(proof["items"][0],body="好[赞]"),proof["items"][1]])
-            for icon,ok in ((glyph,True),(glyph.replace("emoji","avatar"),False),
+            wrapped='<span class="emoji"><img alt="[赞]" width="16" height="16"></span>'
+            for icon,ok in ((glyph,True),(wrapped,True),(wrapped.replace('class="emoji"','hidden class="emoji"'),False),
+                            (wrapped.replace("emoji","avatar"),False),(wrapped.replace("<img ",'<img title="[微笑]" '),False),(glyph.replace("emoji","avatar"),False),
                             (glyph.replace("[赞]","[微笑]"),False),(glyph.replace("<img ","<img hidden "),False)):
                 await page.set_content(selected+rows.replace("第一条内容","好"+icon))
                 row_proof=await page.evaluate(_VISIBLE_COMMENTS,rich)
