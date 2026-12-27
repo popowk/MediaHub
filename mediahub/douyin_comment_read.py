@@ -1,5 +1,7 @@
 """Validate each native own-work page before a later request can reset its error."""
 
+from random import randrange
+
 
 class _PageRejected(Exception):
     pass
@@ -109,6 +111,7 @@ class OwnWorkPages:
         # a native request when the distinct IDs cover the stated total.
         adjusted=[]
         previews=[]
+        partial_preview=False
         seen={str(row["cid"]) for row in rows} | self._confirmed.keys()
         # Index every candidate before accepting any of them. A CID
         # claimed by two roots must never be attributed by list order.
@@ -139,23 +142,25 @@ class OwnWorkPages:
             # different names. Conflicting previews never suppress a read.
             variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")
                       if root.get(k) is not None]
-            if not variants or any(value!=variants[0] for value in variants[1:]):
+            if not variants or any(not isinstance(v,list) or len(v)>100 for v in variants):
                 continue
             inline=variants[0]
-            # The list may contain extra placeholders not counted as visible
-            # replies. Validate each row, and reserve the length equality
-            # check for deciding whether it is safe to skip the detail read.
-            if (not isinstance(inline,list) or not inline or len(inline)>100
-                    or not self._expected.get(parent)):
-                continue
-            # Reject every occurrence of an ambiguous CID. An unrelated
-            # placeholder must not discard a fully verified sibling.
+            same_lists=all(v==inline for v in variants[1:])
+            # Different native preview fields can overlap. Preserve identical
+            # observations across fields and reject internally duplicated or
+            # contradictory IDs before validating each remaining reply.
             unique={}
-            for child in inline:
-                if not isinstance(child,dict):
-                    continue
-                cid=str(child.get("cid") or "")
-                unique[cid]=None if cid in unique else child
+            for variant in variants:
+                in_list=set()
+                for child in variant:
+                    if not isinstance(child,dict):
+                        continue
+                    cid=str(child.get("cid") or "")
+                    if cid in in_list or (cid in unique and unique[cid]!=child):
+                        unique[cid]=None
+                    else:
+                        unique[cid]=child
+                    in_list.add(cid)
             accepted=[]
             for cid,child in unique.items():
                 if not child or cid in seen:
@@ -178,16 +183,28 @@ class OwnWorkPages:
                 accepted.append(child)
                 seen.add(cid)
             previews.extend(accepted)
-            if len(accepted)==len(inline)==self._expected[parent] and all(root.get(key,0) in (0,"0") for key in
+            expected=self._expected.get(parent,0)
+            if accepted and same_lists and len(accepted)==len(inline)==expected and all(root.get(key,0) in (0,"0") for key in
                     ("has_more_reply","reply_comment_has_more","reply_has_more")):
                 adjusted[-1]=dict(root,reply_comment_total=0)
-            elif len(accepted)>self._expected[parent]:
-                # A stale low count cannot prove a complete thread. Only the
-                # detail stream can settle it, even when some rows are valid.
-                self._uncertain.add(parent)
+            elif accepted:
+                partial_preview=partial_preview or expected>0
+                if len(accepted)>expected or not same_lists:
+                    self._uncertain.setdefault(parent,set()).update(str(v["cid"]) for v in accepted)
         self._remember(rows)
         self._remember(previews)
         self._preview_ids.update(str(v["cid"]) for v in previews)
+        if partial_preview:
+            # The native loop stops on the first empty body. Give the other
+            # incomplete parents on this same authenticated page a turn on a
+            # normally admitted read. Never send anything after a restriction.
+            pending=[i for i,root in enumerate(adjusted)
+                     if int(root.get("reply_comment_total") or 0)>0]
+            if len(pending)>1:
+                offset=randrange(len(pending))
+                ordered=[adjusted[i] for i in pending[offset:]+pending[:offset]]
+                for i,root in zip(pending,ordered):
+                    adjusted[i]=root
         return self._page(dict(page,comments=adjusted),[],cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
@@ -214,8 +231,11 @@ class OwnWorkPages:
         result=self._page(page,rows,cursor,comment_id)
         # Check distinct coverage at the end of this read. A short thread
         # must not prevent other parents from being read at native pacing.
-        if not result["has_more"] and rows:
-            self._uncertain.discard(str(comment_id))
+        unconfirmed=self._uncertain.get(str(comment_id))
+        if unconfirmed is not None:
+            unconfirmed.difference_update(str(row["cid"]) for row in rows if _convertible(row))
+            if not result["has_more"] and not unconfirmed:
+                del self._uncertain[str(comment_id)]
         if not result["has_more"] and not cursor and not rows and page.get("total") in (0,"0"):
             self._expected.pop(str(comment_id),None)
         return result
@@ -232,7 +252,7 @@ class OwnWorkPages:
         self._preview_ids=set()
         self._bad_fields=False
         self._expected={}
-        self._uncertain=set()
+        self._uncertain={}
         self._pages={}
         try:
             await super().fetch_all_comments(item_id)

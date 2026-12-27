@@ -260,10 +260,11 @@ def main(root):
                 return dict(status_code=status,comments=raw,total=len(raw),has_more="0")
             async def fetch_replies_page(self,work,parent,cursor,count):
                 replies.append(parent)
-                if reply_error=="timeout":
+                issue=reply_error.get(parent,"") if isinstance(reply_error,dict) else reply_error
+                if issue=="timeout":
                     raise TimeoutError()
-                self.last_error=reply_error
-                return {} if reply_error else dict(status_code=0,has_more=0,
+                self.last_error=issue
+                return {} if issue else dict(status_code=0,has_more=0,
                     comments=[detail or dict(cid="reply",reply_id=parent,aweme_id=work)])
         browser=AsyncMock(return_value=([{"cid":"browser"}],""))
         ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie","repairable":set(),
@@ -307,6 +308,34 @@ def main(root):
     assert result==([{"comment_id":"one"},{"comment_id":"embedded"}],"api",True,
                     "douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
     verified=[{"comment_id":"one"},{"comment_id":"embedded"}]
+    second=dict(child,cid="also-seen")
+    for expected in (3,4):
+        # Each call is a separate admitted read. After an empty reply page
+        # no later parent or browser gets a request in that call.
+        incomplete=dict(complete,reply_comment_total=expected)
+        pair=[incomplete,roots[1]]
+        for offset,order in ((0,["one"]),(1,["two","one"])):
+            with patch("mediahub.douyin_comment_read.randrange",return_value=offset) as choose:
+                result,opened,replies=asyncio.run(exercise("hybrid","",pair,reply_error={"one":"empty_body"}))
+            choose.assert_called_once_with(2)
+            ids=[c["comment_id"] for c in result[0]]
+            assert ids==["one","two","embedded"]+(["reply"] if offset else []),ids
+            assert result[2:]==(True,"douyin_api_comments:risk_empty_body") and replies==order and not opened
+        overlap=dict(incomplete,reply_comments=[child,second])
+        result,opened,replies=asyncio.run(exercise("hybrid","",[overlap],reply_error="empty_body"))
+        assert [c["comment_id"] for c in result[0]]==["one","embedded","also-seen"]
+        assert result[2:]==(True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
+        conflict=dict(incomplete,reply_comments=[dict(child,reply_id="wrong"),second])
+        result,opened,replies=asyncio.run(exercise("api","",[conflict],reply_error="empty_body"))
+        assert [c["comment_id"] for c in result[0]]==["one","also-seen"]
+        assert result[2:]==(True,"douyin_api_comments:risk_empty_body") and replies==["one"] and not opened
+    conflicting_count=dict(complete,reply_comments=[child,second])
+    result,opened,replies=asyncio.run(exercise("api","",[conflicting_count],detail=child))
+    assert result[2:]==(True,"douyin_api_comments:reply_incomplete") and replies==["one"] and not opened
+    missing_total=dict(complete)
+    del missing_total["reply_comment_total"]
+    result,opened,replies=asyncio.run(exercise("api","",[missing_total]))
+    assert result==(verified,"api",True,"douyin_api_comments:reply_incomplete") and not replies and not opened
     # Use the actual native parser on a partial read; the invalid root must
     # not discard an independently verified child or hide the original reason.
     for broken in ({"digg_count":"--"},{"user":"bad"},{"text":{}},{"create_time":10**24}):

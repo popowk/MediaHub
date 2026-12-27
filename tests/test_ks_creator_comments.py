@@ -148,6 +148,8 @@ class CreatorComments(unittest.TestCase):
                         json=AsyncMock(return_value=data)))
             button=Mock(click=AsyncMock(side_effect=choose))
             async def find(script,args):
+                if script==reader._REPLY_DISCLOSURE:
+                    return Mock(as_element=Mock(return_value=None))
                 self.assertEqual(script,reader._PICK)
                 if args["mode"]=="row":
                     if chooser=="deep" and len(scrolls)<2:
@@ -195,9 +197,11 @@ class CreatorComments(unittest.TestCase):
         async def run():
             page=Mock(url=reader._MANAGE)
             page.wait_for_timeout=AsyncMock()
-            async def confirm(*,rows=None,reserved=frozenset(),state="selected",seen=2,expected=2,listed=False,**other):
+            async def confirm(*,rows=None,reserved=frozenset(),state="selected",seen=2,expected=2,
+                              listed=False,report=None,chooser_id=1,chooser_title=1,**other):
                 page.evaluate=AsyncMock(return_value=seen)
-                stats=dict(picker=state,listId=1,listTitle=1)
+                stats=report if report is not None else {}
+                stats.update(picker=state,listId=chooser_id,listTitle=chooser_title)
                 if listed:
                     stats.update(videoList=1,scoped=1)
                 payload=dict(result=1,commentList=[first,second] if rows is None else rows,**other)
@@ -221,9 +225,18 @@ class CreatorComments(unittest.TestCase):
             self.assertEqual(await confirm(rows=[first,dict(second,createTime=1)]),[])
             self.assertEqual(await confirm(hasMore=True),[])
             self.assertEqual(await confirm(expected=3),[])
+            report={}
+            self.assertEqual(len(await confirm(expected=None,totalCount=2,report=report)),2)
+            self.assertEqual(report["countSource"],"response")
+            for opts,why in ((dict(expected=None),"count"),(dict(expected=None,totalCount=2,total=3),"count"),
+                             (dict(expected=0),"count"),(dict(chooser_id=0),"chooser"),(dict(chooser_title=0),"chooser")):
+                report={}
+                self.assertEqual(await confirm(**opts,report=report),[],opts)
+                self.assertEqual(report["selectionIssue"],why)
             proof={"matched":2,"issue":""}
             short=dict(listed=True,expected=3,seen=proof)
             self.assertEqual(len(await confirm(**short,totalCount=3)),2)
+            self.assertEqual(len(await confirm(listed=True,expected=100,seen=proof)),2)
             for change in (dict(listed=False),dict(state="current"),dict(hasMore=True),
                            dict(seen={"matched":1,"issue":"body"}),dict(seen={"matched":2,"issue":"reuse"}),
                            dict(rows=[first,first]),dict(rows=[first,dict(second,photoId=number+1)]),
@@ -241,6 +254,65 @@ class CreatorComments(unittest.TestCase):
             page.url="https://cp.kuaishou.com/article/manage"
             self.assertEqual(await confirm(),[])
         asyncio.run(run())
+
+    def test_disclosed_replies_require_work_parent_record_and_unambiguous_request(self):
+        key="3x0000000000001"
+        root="a"
+        number="123456789012"
+        req=dict(photoId=key,rootCommentId=root)
+        child=dict(CHILD,photoId=key,rootCommentId=root)
+        payload=dict(result=1,data=dict(replyList=[child],hasMore=False))
+        def parse(body=payload,request=req):
+            return reader._native_replies(body,request,root,{key},{number},1699990000)
+        rows,terminal=parse()
+        self.assertTrue(terminal)
+        self.assertEqual([(r["comment_id"],r["reply_to"],r["text"]) for r in rows],[("b","a","回复")])
+        self.assertFalse(parse(dict(result=1,data=dict(replyList=[child])))[1])
+        self.assertFalse(parse(dict(result=1,data=dict(replyList=[child],hasMore=False,total=2)))[1])
+        self.assertTrue(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=0)],rows))
+        self.assertFalse(reader._all_replies_accounted([dict(ROOT,replyCount=1),dict(CHILD,replyCount=1)],rows))
+        self.assertFalse(reader._all_replies_accounted([ROOT,CHILD],rows))
+        for row in (dict(child,photoId=number),dict(child,photoId="other"),dict(child,rootCommentId="other"),
+                    dict(child,rootCommentId=None),dict(child,content=""),dict(child,createTime=1)):
+            self.assertEqual(parse(dict(result=1,data=dict(replyList=[row]))),([],False))
+        for request in (dict(req,photoId=number),dict(req,parentCommentId="other"),dict(req,reply_to="other")):
+            self.assertEqual(parse(request=request),([],False))
+        self.assertEqual(parse(dict(payload,rootCommentId="other")),([],False))
+        self.assertEqual(parse(dict(result=1,data=dict(replyList=[child,child]))),([],False))
+        url="https://cp.kuaishou.com/rest/creator/comment/reply/list"
+        def fields(query,body):
+            return reader._reply_fields(SimpleNamespace(method="POST",url=url+query,post_data=body))
+        self.assertEqual(fields("?photoId=x",'{"rootCommentId":"a"}'),dict(photoId="x",rootCommentId="a"))
+        for query,body in (("?photoId=x&photoId=x",""),("?photoId=x",'{"photoId":"y"}'),
+                           ("",'{"photoId":"x","photoId":"y"}'),("",'{"params":{"photoId":"y"}}')):
+            self.assertEqual(fields(query,body),{})
+
+    def test_disclosure_rechecks_visible_reply_after_the_click(self):
+        key="3x0000000000001"
+        root="a"
+        proof=dict(root=root,id="kr1")
+        async def run(visible):
+            events={}
+            page=Mock(url=reader._MANAGE)
+            page.on=events.__setitem__
+            page.remove_listener=lambda event,listener: events.pop(event)
+            page.wait_for_timeout=AsyncMock()
+            page.evaluate=AsyncMock(return_value=visible)
+            url="https://cp.kuaishou.com/rest/creator/comment/reply/list?photoId="+key+"&rootCommentId="+root
+            req=SimpleNamespace(url=url,resource_type="xhr",method="GET")
+            payload=dict(result=1,data=dict(replyList=[dict(CHILD,photoId=key,rootCommentId=root)],hasMore=False))
+            async def click(**kw):
+                events["request"](req)
+                events["response"](SimpleNamespace(request=req,url=url,status=200,json=AsyncMock(return_value=payload)))
+            button=Mock(click=AsyncMock(side_effect=click),evaluate=AsyncMock(return_value=proof))
+            page.evaluate_handle=AsyncMock(return_value=Mock(as_element=Mock(return_value=button)))
+            rows,end=await reader._expand_confirmed_replies(page,{"ids":[key]},[dict(comment_id=root)],
+                                                            {"123456789012"},{key},1699990000)
+            self.assertEqual(events,{})
+            self.assertEqual(page.evaluate.await_args.args[1]["replyPanel"],proof)
+            return [r["comment_id"] for r in rows],end
+        self.assertEqual(asyncio.run(run(dict(issue="",matched=1,positions=[0]))),(["b"],True))
+        self.assertEqual(asyncio.run(run(dict(issue="body",matched=0,positions=[]))),([],False))
 
     def test_read_through_manager_stops_on_session_change_and_hold(self):
         async def run(final,code=200,entry=True,multi=False,lazy=False):

@@ -6,6 +6,7 @@ The manager has already verified both the current account and the work.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -567,18 +568,29 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
 }"""
 
 
-_VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
+_VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     // The chooser must have closed on this exact CP work. Do not treat
     // a selected row, an account-wide list or a matching count as proof.
     const selected=("""+_PICK+r""")({...params,mode:'active'});
     if(!selected)return -1;
     const workRefs="""+_ROW_REFS+r""";
-    const clean=v=>(v||'').trim().replace(/[\s\u200b-\u200d\ufeff]+/g,' ');
+    const clean=v=>(v||'').trim().replace(/[\s\u200b\ufeff]+/g,' ');
     const hidden='nav,aside,dialog,form,header,button,a[href],textarea,input,[contenteditable=true],'+
         '[aria-hidden=true],[hidden],[inert],[role=dialog],[role=listbox]';
     const visible=n=>n.getClientRects().length && !n.closest(hidden) &&
         getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
-    const nodes=document.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
+    let scope=document;
+    if(replyPanel){
+        const key='[data-comment-id],[data-commentid]';
+        const panels=document.querySelectorAll('#'+CSS.escape(replyPanel.id));
+        if(panels.length!==1 || !visible(panels[0]))return -1;
+        const row=panels[0].parentElement?.closest(key);
+        const roots=row?['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k)):[];
+        if(!roots.length || roots.some(v=>!v || v!==replyPanel.root) ||
+           workRefs(row).some(v=>v!==number && !params.ids.includes(v)))return -1;
+        scope=panels[0];
+    }
+    const nodes=scope.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
     if(nodes.length>9000)return -2;
     const texts=new Map(), used=new Set(), leaves=new Map();
     const counts={repeated:0,emojiRows:0};
@@ -589,15 +601,24 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
     // innerText drops inline emoji. Reconstruct only short visible fragments
     // with an exact platform token. Never substitute arbitrary image alt text.
     const inline=n=>{
-        const parts=[...n.childNodes];
-        if(!parts.length || parts.length>32 || !parts.some(p=>p.nodeName==='IMG'))return null;
         const out=[];
-        for(const p of parts){
-            if(p.nodeType===Node.TEXT_NODE){out.push(p.data);continue;}
-            if(p.nodeName!=='IMG' || !visible(p) || !p.matches('[class*="emoji" i],[data-emoji]') ||
-               !/^(?:\[[^\s[\]]{1,18}\]|\p{Extended_Pictographic}\uFE0F?)$/u.test(p.alt||''))return null;
-            out.push(p.alt);
-        }
+        let count=0,emojis=0;
+        const marker='[class*="emoji" i],[class*="emoticon" i],[data-emoji]';
+        const token=/^(?:\[[^\s[\]]{1,18}\]|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?){0,6})$/u;
+        const visit=(p,depth)=>{
+            if(++count>48 || depth>5)return false;
+            if(p.nodeType===Node.TEXT_NODE){out.push(p.data);return true;}
+            if(p.nodeType!==Node.ELEMENT_NODE || !visible(p))return false;
+            if(p.tagName==='IMG'){
+                if(!p.matches(marker) && !p.parentElement?.matches('span:is('+marker+'),i:is('+marker+')'))return false;
+                const labels=[p.alt,p.title,p.dataset.emoji].filter(v=>token.test(v||''));
+                if(!labels.length || new Set(labels).size!==1)return false;
+                out.push(labels[0]);emojis++;return true;
+            }
+            if(p.tagName==='BR'){out.push(' ');return true;}
+            return p.matches('span,b,em,strong,i,small') && [...p.childNodes].every(k=>visit(k,depth+1));
+        };
+        if(![...n.childNodes].every(p=>visit(p,0)) || !emojis)return null;
         counts.emojiRows++;
         return clean(out.join(''));
     };
@@ -618,11 +639,11 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
         for(const [el,t] of leaves){
             if(t!==message)continue;
             if(++bodiesSeen>60)return finish('overflow');
-            for(let n=el,d=0;n && n!==document.body && d<8;n=n.parentElement,d++){
+            for(let n=el,d=0;n && n!==document.body && (!replyPanel || scope.contains(n)) && d<8;n=n.parentElement,d++){
                 if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
                     workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
                 const key='[data-comment-id],[data-commentid]';
-                const tags=[n,...n.querySelectorAll(key),n.closest(key)].filter(Boolean);
+                const tags=[n,...n.querySelectorAll(key),n.closest(key)].filter(e=>e && (!replyPanel || scope.contains(e)));
                 const refs=tags.flatMap(e=>[e.getAttribute('data-comment-id'),e.getAttribute('data-commentid')]).filter(Boolean);
                 if(refs.some(v=>v!==id))break;
                 if(n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]').length>1)break;
@@ -660,6 +681,172 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false})=>{
 }"""
 
 
+_REPLY_DISCLOSURE=r"""({params,roots,numbers})=>{
+    if(!("""+_PICK+r""")({...params,mode:'active'}))return null;
+    const refsFor="""+_ROW_REFS+r""";
+    const key='[data-comment-id],[data-commentid]',hits=[];
+    for(const b of document.querySelectorAll('button[type=button][aria-expanded=false][aria-controls]')){
+        const unsafe=/发送|举报|删除|屏蔽|发布|管理|拉黑|赞|置顶|表单|send|publish|submit|delete|remove|block|report|like|edit|pin|compose/i;
+        if(!b.getClientRects().length || getComputedStyle(b).visibility!=='visible' || b.form ||
+           b.closest('form,a,[href],[hidden],[inert],[disabled],[aria-hidden=true],[aria-disabled=true],[contenteditable=true],dialog,[role=dialog]') ||
+           b.querySelector('a,input,textarea,button,[href]') || b.hasAttribute('formaction') ||
+           b.closest('[onclick],[formaction],[aria-pressed],[aria-checked]') ||
+           [b.title,b.getAttribute('aria-label'),b.id,b.className].some(v=>unsafe.test(v||'')) ||
+           !/^(?:展开|查看更多|查看全部|查看)(?:\s*\d+\s*条)?回复$/.test(b.innerText.trim()))continue;
+        let badAction=false;
+        for(let n=b;n && n!==document.body;n=n.parentElement){
+            if(n.hasAttribute('data-action') && !/^(?:view|expand|show|list|load)[-_]?(?:repl(?:y|ies)|sub[-_]?comments?)$/i.test(n.dataset.action)){
+                badAction=true;break;
+            }
+        }
+        if(badAction)continue;
+        const row=b.closest(key), id=b.getAttribute('aria-controls');
+        if(!id || /\s/.test(id) || document.querySelectorAll('#'+CSS.escape(id)).length!==1 ||
+           document.querySelectorAll('[aria-controls="'+CSS.escape(id)+'"]').length!==1)continue;
+        const panel=document.getElementById(id);
+        if(!row || row.querySelector(key) || panel===b || !row.contains(panel) ||
+           panel.getClientRects().length || row.closest('nav,aside,[role=listbox]'))continue;
+        const ids=['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+        if(ids.length && ids.every(id=>id && id===ids[0] && roots.includes(id)) &&
+           refsFor(row).every(id=>params.ids.includes(id)||numbers.includes(id)))hits.push(b);
+    }
+    return hits.length===1?hits[0]:null;
+}"""
+
+
+def _native_replies(payload,request,root,aliases,numbers,published):
+    """Require both the exact requested work and a matching native parent."""
+    parents=("rootCommentId","parentCommentId","replyToCommentId","parent_id","reply_to")
+    if (_ids(request)!=aliases or
+            _one(request,parents)!=root or
+            not isinstance(payload,dict)):
+        return [],False
+    data=payload.get("data",payload)
+    if not isinstance(data,dict):
+        return [],False
+    accepted=aliases|numbers
+    codes=[str(n[k]) in allowed for n in (payload,data) for k,allowed in
+           (("result",("1",)),("code",("0",)),("success",("True",))) if k in n]
+    work=_ids(payload,response=True)|_ids(data,response=True)
+    if not codes or not all(codes) or work-accepted:
+        return [],False
+    envelopes={_one(n,parents) for n in (payload,data)}-{""}
+    lists=[data[k] for k in (*_COMMENT_LISTS,"replyList","subComments","subCommentsV2","subCommentList")
+           if isinstance(data.get(k),list)]
+    if envelopes-{root} or len(lists)!=1 or not 0<len(lists[0])<=30:
+        return [],False
+    rows={}
+    for entry in lists[0]:
+        if not isinstance(entry,dict):
+            return [],False
+        row_work=work|_ids(entry,response=True)
+        if row_work-accepted or not row_work & aliases:
+            return [],False
+        parent=_one(entry,parents)
+        if parent!=root and not (parent=="" and root in envelopes):
+            return [],False
+        row=_record(entry,root)
+        if not row or row["create_time"]<published or row["comment_id"] in rows:
+            return [],False
+        rows[row["comment_id"]]=row
+    flags=[str(n[k]).lower() for n in (data,payload) for k in ("hasMore","has_more","hasNext") if k in n]
+    totals=[str(n[k]) for n in (data,payload) for k in ("total","totalCount","replyCount") if k in n]
+    terminal=bool(flags and all(v in ("0","false") for v in flags) and all(v==str(len(rows)) for v in totals))
+    return list(rows.values()),terminal
+
+
+def _all_replies_accounted(entries,replies):
+    """Each native root must explicitly account for all its own replies."""
+    for entry in entries:
+        row=entry["comment"] if isinstance(entry.get("comment"),dict) else entry
+        cid=_one(row,("comment_id","commentId","commentIdStr","id"))
+        totals={str(n[k]) for n in (row,entry) for k in ("subCommentCount","replyCount","subCommentsCount") if k in n}
+        if not cid or totals!={str(sum(r["reply_to"]==cid for r in replies))}:
+            return False
+    return True
+
+
+def _visible_items(rows):
+    beijing=timezone(timedelta(hours=8))
+    return [dict(id=v["comment_id"],body=v["text"],name=v["user_nickname"],
+                 minute=datetime.fromtimestamp(v["create_time"],beijing).strftime("%Y-%m-%d %H:%M")) for v in rows]
+
+
+def _reply_fields(request):
+    def unique(pairs):
+        result=dict(pairs)
+        if len(result)!=len(pairs):
+            raise ValueError("duplicate")
+        return result
+    try:
+        query=parse_qs(urlsplit(request.url).query,keep_blank_values=True,max_num_fields=64)
+        if any(len(v)!=1 for v in query.values()):
+            return {}
+        fields={k:v[0] for k,v in query.items()}
+        if request.method=="POST" and request.post_data:
+            if len(request.post_data)>16384:
+                return {}
+            body=json.loads(request.post_data,object_pairs_hook=unique)
+            if (not isinstance(body,dict) or fields.keys() & body.keys() or
+                    any(isinstance(v,(dict,list)) for v in body.values())):
+                return {}
+            fields.update(body)
+        return fields
+    except (ValueError,TypeError):
+        return {}
+
+
+async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published):
+    arguments=dict(params=params,roots=[r["comment_id"] for r in roots],numbers=sorted(numbers))
+    handle=await page.evaluate_handle(_REPLY_DISCLOSURE,arguments)
+    button=handle.as_element()
+    if button is None:
+        return [],False
+    proof=await button.evaluate("(b,args)=>{if(("+_REPLY_DISCLOSURE+")(args)!==b)return null;"
+                               "const r=b.closest('[data-comment-id],[data-commentid]');"
+                               "return {root:r.dataset.commentId||r.dataset.commentid,id:b.getAttribute('aria-controls')};}",arguments)
+    if not isinstance(proof,dict) or proof.get("root") not in arguments["roots"] or not proof.get("id"):
+        return [],False
+    root=proof["root"]
+    pending={}
+    results=asyncio.Queue(maxsize=4)
+    def started(request):
+        if len(pending)<16 and _origin(request.url) and request.resource_type in ("xhr","fetch"):
+            pending[id(request)]=request
+    def finished(response):
+        if pending.pop(id(response.request),None) is not None and _response(response) and not results.full():
+            results.put_nowait(response)
+    page.on("request",started)
+    page.on("response",finished)
+    try:
+        await button.click(timeout=650)
+        for _ in range(4):
+            response=await asyncio.wait_for(results.get(),.65)
+            if response.status!=200:
+                return [],False
+            fields=_reply_fields(response.request)
+            if not fields:
+                continue
+            rows,terminal=_native_replies(await response.json(),fields,root,aliases,numbers,published)
+            if rows:
+                args=dict(params=params,items=_visible_items(rows),number=next(iter(numbers)),measure=True,replyPanel=proof)
+                for delay in (0,120):
+                    if delay:
+                        await page.wait_for_timeout(delay)
+                    origin=_origin(page.url)
+                    if not origin or origin.path.rstrip("/")!="/article/comment":
+                        return [],False
+                    visible=await page.evaluate(_VISIBLE_COMMENTS,args)
+                    if (isinstance(visible,dict) and visible.get("issue")=="" and visible.get("matched")==len(rows)
+                            and visible.get("positions")==list(range(len(rows)))):
+                        return rows,terminal
+                return [],False
+        return [],False
+    finally:
+        page.remove_listener("request",started)
+        page.remove_listener("response",finished)
+
+
 async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats):
     """Validate the returned page against the selected CP card and rendered rows.
 
@@ -667,21 +854,39 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     an unrelated numeric work ID even on a request carrying the public ID.
     """
     stats["proof"]="selection"
-    if (not isinstance(payload,dict) or not params.get("caption") or not params.get("when")
-            or set(params.get("ids",[]))!=aliases or len(aliases)!=1 or target!=aliases
-            or not re.fullmatch(r"3[xX][a-zA-Z0-9_-]{13}",next(iter(target)))
-            or type(expected) is not int or not 0<expected<=30 or not 0<published<=time.time()
-            or stats.get("picker") not in ("current","selected")):
+    if not isinstance(payload,dict):
         return []
-    if stats.get("picker")=="selected" and (stats.get("listId"),stats.get("listTitle"))!=(1,1):
-        return []
-    stats["proof"]="envelope"
     data=payload.get("data",payload)
-    if not isinstance(data,dict) or (_ids(payload,response=True)|_ids(data,response=True))-aliases:
+    if not isinstance(data,dict):
+        return []
+    # Validated below against the bound response as well. An omitted work
+    # counter cannot certify completion, even if the comment API gives a total.
+    if expected is None:
+        totals={int(data[k]) for k in ("total","totalCount","commentCount")
+                if re.fullmatch(r"[1-9][0-9]{0,6}",str(data.get(k)))}
+        if len(totals)==1:
+            expected=totals.pop()
+            stats["countSource"]="response"
+    conditions=(
+        ("card",bool(params.get("caption") and params.get("when"))),
+        ("aliases",set(params.get("ids",[]))==aliases and len(aliases)==1),
+        ("request",target==aliases),
+        ("public_id",len(target)==1 and bool(re.fullmatch(r"3[xX][a-zA-Z0-9_-]{13}",next(iter(target))))),
+        ("count",type(expected) is int and 0<expected<=10**6),
+        ("time",0<published<=time.time()),
+        ("picker",stats.get("picker") in ("current","selected")),
+        ("chooser",stats.get("picker")!="selected" or (stats.get("listId"),stats.get("listTitle"))==(1,1)),
+    )
+    for issue,valid in conditions:
+        if not valid:
+            stats["selectionIssue"]=issue
+            return []
+    stats["proof"]="envelope"
+    if (_ids(payload,response=True)|_ids(data,response=True))-aliases:
         return []
     lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
     stats.update(proof="list_size",expected=expected)
-    if len(lists)!=1 or not 0<len(lists[0])<=expected:
+    if len(lists)!=1 or not 0<len(lists[0])<=min(expected,30):
         return []
     numbers=set()
     for entry in lists[0]:
@@ -717,9 +922,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
         stats["parsed"]=len(rows)
         stats["beforePublish"]=int(any(v["create_time"]<published for v in rows))
         return []
-    items=[dict(id=v["comment_id"],body=v["text"],name=v["user_nickname"],
-                minute=datetime.fromtimestamp(v["create_time"],timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"))
-           for v in rows]
+    items=_visible_items(rows)
     stats["proof"]="render"
     for delay in (0,300,550):
         subset=None
@@ -844,6 +1047,7 @@ async def _select_video(page,params,stats,check,chooser=None):
                 for field in ("dates","atTime","fullTitle","metrics","safe"):
                     if type(result.get(field)) is int:
                         stats[field]=result[field]
+        return "ks_comments_entry"
     return ""
 
 
@@ -854,6 +1058,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     queue=asyncio.Queue(maxsize=12)
     chooser=[]
     selection_responses=set()
+    deadline=asyncio.get_running_loop().time()+12
     received=0
     blocked=""
     when=(datetime.fromtimestamp(published,timezone(timedelta(hours=8))).strftime(
@@ -1000,7 +1205,41 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     return [],error
                 if confirmed:
                     stats.pop("rejected",None)
-                    return confirmed,("ks_comments_partial" if len(confirmed)<expected else "")
+                    partial=(type(expected) is not int or len(confirmed)<expected)
+                    remaining=deadline-asyncio.get_running_loop().time()-.45
+                    if (partial and remaining>1 and stats.get("proof")=="visible_partial"
+                            and stats.get("rendered")==stats.get("listRows")==len(confirmed)
+                            and stats.get("scoped")==stats.get("afterSelect")==1):
+                        data=payload.get("data",payload)
+                        lists=[data[k] for k in _COMMENT_LISTS if isinstance(data.get(k),list)]
+                        numbers=set()
+                        for entry in lists[0]:
+                            numbers.update(_ids(entry,response=True))
+                            if isinstance(entry.get("comment"),dict):
+                                numbers.update(_ids(entry["comment"],response=True))
+                        numbers-=aliases
+                        if len(numbers)==1 and not numbers & reserved:
+                            try:
+                                replies,terminal=await asyncio.wait_for(
+                                    _expand_confirmed_replies(page,params,confirmed,numbers,aliases,published),
+                                    timeout=min(remaining,1.65))
+                            except Exception:
+                                replies,terminal=[],False
+                            if error:=await check():
+                                return [],error
+                            existing={r["comment_id"] for r in confirmed}
+                            if replies and not any(r["comment_id"] in existing for r in replies):
+                                stats["replyRows"]=len(replies)
+                                confirmed=[*confirmed,*replies]
+                                flags=[str(n[k]).lower() for n in (data,payload) for k in
+                                       ("hasMore","has_more","hasNext") if k in n]
+                                totals=[int(data[k]) for k in ("total","totalCount","commentCount")
+                                        if re.fullmatch(r"[0-9]{1,12}",str(data.get(k)))]
+                                partial=not (terminal and flags and all(v in ("0","false") for v in flags)
+                                             and type(expected) is int and len(confirmed)==expected
+                                             and all(n in (len(lists[0]),expected) for n in totals)
+                                             and _all_replies_accounted(lists[0],replies))
+                    return confirmed,("ks_comments_partial" if partial else "")
                 return [],reason
             if reason and not page_rows:
                 if combined and reason=="ks_comments_scope":

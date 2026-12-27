@@ -162,6 +162,96 @@ class LocalReportTests(unittest.TestCase):
     def test_798_summary_retry_preserves_existing_traffic(self):
         self._overview_only_upgrade(12)
 
+    def test_existing_report_retries_missing_paid_after_eleven_hours_without_repeating_completed_reads(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            first,last="2025-01-01","2025-01-07"
+            key=("douyin","2")
+            ids=[str(12345678901234000+i) for i in range(7)]
+            quality=dict.fromkeys(ri.QUALITY,1)
+            details={i:dict(quality,dou_plus_status="unconfirmed") for i in ids}
+            details[ids[0]]=dict(quality,dou_plus=2409)
+            details[ids[1]]=dict(quality,dou_plus=0)
+            details[ids[2]]=dict(quality,dou_plus_status="no_label")
+            details[ids[-1]]=dict(quality)
+            rolling={"fields":{"plays":100,"visits":2},"checked":now-11*3600}
+            payload=dict(reader=13,home={},rolling=rolling,state="period",details=details)
+            with closing(wb.history.connect()) as db,db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                db.execute("INSERT INTO creator_reports VALUES (?,?,?,?,?)",("2/0",first,last,now-11*3600,ri.json.dumps(payload)))
+            def answer(port,path,request,**kwargs):
+                self.assertEqual((path,request["start"],request["last"],request["revision"]),
+                                 ("/api/mediahub/report-read?account_id=2",first,last,0))
+                if call.call_count==1:
+                    return {"state":"guarded","signal":"cooldown","retry_at":now+600}
+                return {"home":{},"details":{i:dict(quality,dou_plus_status="unconfirmed") for i in request["items"]}}
+            with (patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]),
+                  patch.object(ri.time,"time",return_value=now) as clock,
+                  patch.object(ri,"published",return_value=[{"key":key,"item_id":i} for i in ids]),
+                  patch.object(ri.catalog,"call",side_effect=answer) as call):
+                ri.resume_recent(wb).join(5)
+                self.assertIsNone(ri.resume_recent(wb))
+                clock.return_value+=600
+                ri.resume_recent(wb).join(5)
+                self.assertIsNone(ri.resume_recent(wb))
+                clock.return_value+=300
+                ri.resume_recent(wb).join(5)
+                self.assertEqual([c.args[2]["items"] for c in call.call_args_list],
+                                 [ids[3:6],ids[3:6],ids[6:]])
+                clock.return_value+=12*3600
+                self.assertIsNone(ri.resume_recent(wb))
+                with closing(wb.history.connect()) as db:
+                    saved=ri.json.loads(db.execute("SELECT payload FROM creator_reports").fetchone()[0])
+                self.assertEqual(saved["paid_checked"],ids[3:])
+                self.assertEqual(saved["rolling"],rolling)
+                self.assertFalse(saved["home"])
+                self.assertEqual(saved["details"][ids[0]]["dou_plus"],2409)
+                self.assertEqual(saved["details"][ids[1]]["dou_plus"],0)
+                self.assertNotIn("dou_plus",saved["details"][ids[-1]])
+
+    def test_paid_recheck_resumes_three_accounts_in_their_own_report_periods(self):
+        from contextlib import closing
+        from unittest.mock import Mock
+        from mediahub import report_insights as ri
+        with tempfile.TemporaryDirectory() as tmp:
+            wb=Mock(source="fixture",upstream_port=9000,xhs_auto_token="test")
+            wb.history.connect.side_effect=lambda:sqlite3.connect(Path(tmp)/"history.db")
+            wb.stop_event.is_set.return_value=False
+            wb.upstream_status.status.return_value={"ready":True}
+            now=2_000_000_000
+            targets=[("2","2025-01-01","2025-01-07","12345678901234002"),
+                     ("4","2025-01-08","2025-01-14","12345678901234004"),
+                     ("6","2025-01-15","2025-01-21","12345678901234006")]
+            with closing(wb.history.connect()) as db,db:
+                db.execute("CREATE TABLE creator_reports(account,first,last,checked,payload,PRIMARY KEY(account,first,last))")
+                for account,first,last,item in targets:
+                    fields=dict.fromkeys(ri.QUALITY,1)
+                    if account!="4":
+                        fields["dou_plus_status"]="unconfirmed"
+                    prior=dict(reader=13,state="period",home={},details={item:fields})
+                    if account=="6":
+                        prior["rolling"]={"checked":now-39600,"fields":{"plays":10,"visits":1}}
+                    db.execute("INSERT INTO creator_reports VALUES (?,?,?,?,?)",
+                               (account+"/0",first,last,now-39600-int(account),ri.json.dumps(prior)))
+            works=[{"key":("douyin",a),"item_id":i} for a,_,_,i in targets]
+            with (patch.object(ri.catalog,"rows",return_value=[{"login_revision":0}]),
+                  patch.object(ri.time,"time",return_value=now),
+                  patch.object(ri,"published",return_value=works),
+                  patch.object(ri.catalog,"call",return_value={"home":{},"details":{}}) as call):
+                for account,first,last,item in targets:
+                    ri.resume_recent(wb).join(5)
+                    self.assertEqual(call.call_args.args[1],"/api/mediahub/report-read?account_id="+account)
+                    self.assertEqual(call.call_args.args[2],dict(start=first,last=last,items=[item],revision=0))
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,3)
+
     def _overview_only_upgrade(self,reader):
         from contextlib import closing
         from unittest.mock import Mock
@@ -309,6 +399,7 @@ class LocalReportTests(unittest.TestCase):
         tab.click.assert_awaited_once()
         for evidence,expected in (({"paneId":"active","panel":"流量来源\nDOU+投放\n占比20%"},"unparsed"),
                                   ({"paneId":"active","panel":"流量来源\n自然流量"},"no_label"),
+                                  ({"activePane":True,"panel":"来源分布\nDOU+投放\n占比20%"},"unparsed"),
                                   ({},"unconfirmed")):
             shell.inner_text=AsyncMock(side_effect=[header,"播放量 200","播放量 200"]+["流量来源说明"]*3)
             page.evaluate=AsyncMock(side_effect=[{}, {}, {}]+[evidence]*3)

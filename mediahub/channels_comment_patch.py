@@ -313,7 +313,8 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                     p.getAttribute('aria-label'),p.title,p.dataset.tooltip,p.dataset.originalTitle,p.dataset.title].join(' '));
                 if(p.matches(rowSelector))break;
             }
-            const tips='[role=tooltip],.weui-desktop-tooltip__bd,.weui-desktop-tooltip__inner';
+            const tips='[role=tooltip],.weui-desktop-tooltip__bd,.weui-desktop-tooltip__inner,'+
+                '.weui-desktop-popover__inner,.weui-desktop-popover__bd';
             if(blocked || node.closest(tips))continue;
             // A hover can reveal the only action label. Require either an
             // explicit accessible reference, a child, or a one-control WeUI
@@ -334,12 +335,20 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                     linked.add(matches[0]);
                 }
                 const wrap=node.parentElement;
-                if(wrap?.matches('.weui-desktop-tooltip,.weui-desktop-tooltip__wrp,[data-tooltip-wrapper]') &&
+                if(wrap?.matches('.weui-desktop-tooltip,.weui-desktop-tooltip__wrp,.weui-desktop-popover,.weui-desktop-popover__wrp,[data-tooltip-wrapper]') &&
                    wrap.children.length===2){
                     for(const k of wrap.children)if(k!==node && k.matches(tips))linked.add(k);
                 }
                 const origin=enclosing(node);
-                const hints=[...labels,node.dataset.tooltip,node.dataset.title,node.dataset.originalTitle].filter(Boolean);
+                const hints=[...labels,node.dataset.tooltip,node.dataset.title,node.dataset.originalTitle,
+                    node.dataset.content].filter(Boolean);
+                // Some shadow components render the hint entirely in CSS.
+                for(const part of ['::before','::after']){
+                    const style=getComputedStyle(node,part);
+                    if(style.display==='none' || style.visibility!=='visible' || style.opacity==='0')continue;
+                    const text=style.content;
+                    if(/^".*[\u4e00-\u9fff].*"$/.test(text))hints.push(text.slice(1,-1));
+                }
                 for(const tip of linked){
                     if(!tip.getClientRects().length || getComputedStyle(tip).visibility!=='visible' ||
                        getComputedStyle(tip).opacity==='0' || tip.closest('[hidden],[aria-hidden=true],[inert]') ||
@@ -348,8 +357,16 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                     hints.push(tip.innerText.trim());
                 }
                 if(hints.length){
-                    if(!hints.every(t=>/^(?:查看评论|查看全部评论|查看作品评论|评论管理|评论详情|评论列表)$/.test(t.trim())))continue;
+                    if(!hints.every(t=>/^(?:查看评论|查看全部评论|查看作品评论|评论管理|评论详情|评论列表|评论|作品评论)$/.test(t.trim())))continue;
                     described=true;
+                }else if(!linked.size && !refs && !wrap?.matches('[data-action],[role=menuitem]') &&
+                         ![...(wrap?.children||[])].some(k=>k!==node && k.matches(tips) && k.getClientRects().length) &&
+                         !node.querySelector('[title],[aria-label],[data-tooltip],[onclick]') &&
+                         !node.closest('[onclick],[role=menuitem],[data-url],[data-href],[data-link]')){
+                    // No generic "comment" operation. Only an explicit read
+                    // action on the exact pinned glyph can stand on its own.
+                    described=/(?:^|\s)(?:view-comments?|comment-(?:list|detail|view)|icon-view-comments?)(?:\s|$)/i.test(classes) &&
+                        !/write|add|create|open|switch|cancel|ban|hide|pin|manage|config|operation/i.test(classes);
                 }
             }
             const knownLabel=labels.some(v=>/^(评论|评论管理|查看评论|查看全部评论|评论\s*[（(]?\d+[）)]?|\d+\s*评论)$/.test(v)) ||
@@ -681,6 +698,19 @@ async def _reveal_post_controls(page,probe,evidence,stats):
                                 await icon.hover(timeout=700)
                                 await asyncio.sleep(0.35)
                                 stats["hintHover"]="done"
+                                stats["hoverShape"]=await icon.evaluate("""n=>({
+                                    groupNumber:/^[0-9]+$/.test((n.parentElement?.innerText||'').trim()),
+                                    icon:n.matches('i,svg,[class*="icon" i]'),
+                                    commentIcon:n.matches('.icon-comment,.comment-icon,.weui-desktop-icon-comment'),
+                                    control:n.matches('button,[role=button]'),
+                                    action:n.matches('[data-action],[onclick],[role=menuitem]'),
+                                    siblingHint:!!n.parentElement?.querySelector('[class*="comment" i]:not(:hover)'),
+                                    linked:n.hasAttribute('aria-describedby'),
+                                    nearTip:!!n.parentElement?.querySelector('[role=tooltip],[class*="tooltip"],[class*="popover"]'),
+                                    nested:!!n.parentElement?.closest('button,[role=button],a'),
+                                    numericPeer:!![...(n.parentElement?.children||[])].find(
+                                        p=>p!==n && /^[0-9]+$/.test((p.innerText||'').trim()))
+                                })""")
                                 if (not probe.overflow and not probe.hard_error and not probe.verified and
                                         on_post_list(page.url,probe.post_route,allow_query=True)):
                                     # Keep the exact hovered node even when a
@@ -1602,7 +1632,13 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
     const hits=[];
     for(let i=0;i<nodes.length;i++){
         const n=nodes[i];
-        if(!(n.matches('button,[role=button],a:not([href])') || n===paired ||
+        // Some native pagers render both arrows as plain elements.
+        // Require an explicit direction, never infer it from position.
+        const plain=basis==='native' && indexed && weui && nativePage &&
+            n.matches('span,div,i') && getComputedStyle(n).cursor==='pointer' &&
+            !n.closest('a,button,[role=button],[role=switch],[role=checkbox],[role=link],[onclick],[contenteditable]') &&
+            !n.querySelector('[role],[onclick],[contenteditable],[data-href],[href]');
+        if(!(n.matches('button,[role=button],a:not([href])') || n===paired || plain ||
            (indexed && n.matches('.weui-desktop-pagination__nav,.weui-desktop-icon-btn'))) || !visible(n))continue;
         const path=chain(n);
         if(!path.includes(pager) || path.some(p=>p.matches(excluded+',:disabled,[aria-disabled=true],[disabled],[form],[formaction],a[href],[href],[to],[data-href],[data-url],[data-route],[data-path],[download],[target],[data-action],[aria-pressed],[aria-checked]') ||
@@ -1625,6 +1661,17 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
         const captions=labels.filter(Boolean).map(v=>v.trim().toLowerCase()).filter(Boolean);
         const known=v=>v===label || v===english || (indexed && weui && v===(next?'下页':'上页'));
         const glyphs=next?['›','»','>','→']:['‹','«','<','←'];
+        if(plain){
+            const prev='.weui-desktop-pagination__prev,.weui-desktop-pagination__btn_prev,.pagination-prev';
+            const forward='.weui-desktop-pagination__next,.weui-desktop-pagination__btn_next,.pagination-next';
+            if(n.matches(next?prev:forward))continue;
+            if(n.matches(next?forward:prev) && !captions.some(known)){
+                const peers=nodes.filter(p=>p.matches(next?prev:forward) && visible(p));
+                if(peers.length!==1 || peers[0].parentElement!==n.parentElement ||
+                   (page===1 && !peers[0].matches('.disabled,.is-disabled,[disabled],[aria-disabled=true]')))continue;
+                captions.push(label);
+            }
+        }
         if(basis==='native' && !captions.some(known))continue;
         if((n!==paired && !wrapper && !captions.some(known)) || captions.some(v=>!known(v) && !glyphs.includes(v)))continue;
         if(n.querySelector('[data-action],[data-url],[data-route],[formaction],[aria-pressed],[aria-checked],[role=switch]'))continue;
@@ -1636,7 +1683,10 @@ _PAGER_STEP=r"""(nodes,{direction,target,heading,pagers,indexed,rowSelector,nati
          shape:[Number(weui),Number(!!nativePage),Number(!!workRows.length),Number(indexed),
                 Number(nodes.some(n=>n.matches('input'))),Number(nodes.some(n=>n.matches('[title],[aria-label]'))),
                 Number(controlNodes.length===2),Number(markers.length===1),Number(!!paired),
-                Number(controlNodes.length>2),Number(controlNodes.length===0),Number(basis==='native')]};
+                Number(controlNodes.length>2),Number(controlNodes.length===0),Number(basis==='native'),
+                Number(nodes.some(n=>visible(n) && getComputedStyle(n).cursor==='pointer')),
+                Number(nodes.some(n=>visible(n) && n.matches('[class*="next" i],[class*="prev" i]'))),
+                Number(nodes.some(n=>visible(n) && n.matches('a[href]')))]};
 }"""
 
 
@@ -1679,7 +1729,8 @@ async def _work_pager(page,route,target,direction,probe):
         _bump(probe.pager_results,evidence["stop"])
         if evidence.get("shape"):
             for key,value in zip(("weui","native","cards","indexedList","input","label","twoControls",
-                                  "indicator","paired","extraControls","noControls","noRatio"),evidence["shape"]):
+                                  "indicator","paired","extraControls","noControls","noRatio",
+                                  "pointer","directionClass","anchor"),evidence["shape"]):
                 if value==1:
                     _bump(probe.pager_results,key)
         return None
