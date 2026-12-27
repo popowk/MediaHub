@@ -1802,6 +1802,7 @@ async def creator_report_smoke():
                         '<button type="button" aria-expanded="false" aria-controls="kr1">展开1条回复</button>'
                         '<div id="kr1" hidden></div></li>')
             for markup,ok in ((disclosure,True),(disclosure*2,False),(disclosure.replace('rootA','other'),False),
+                              (disclosure.replace("展开1条回复","展开 <span>1 条</span> 回复"),True),
                               (disclosure.replace("展开1条回复","回复"),False),
                               (disclosure.replace("<li ","<li data-photo-id='other' "),False),
                               (disclosure.replace("<button ","<button data-action='delete' "),False),
@@ -1810,6 +1811,14 @@ async def creator_report_smoke():
                 await page.set_content(selected+markup)
                 assert await page.evaluate("a=>!!("+_REPLY_DISCLOSURE+")(a)",
                                            dict(params=choice,roots=["rootA"],numbers=[]))==ok,markup
+            for markup,kind in ((disclosure+disclosure.replace("kr1","kr2"),'multiple'),
+                                (disclosure*2,'unverified'),(disclosure.replace("rootA","other"),'unverified'),
+                                ('<div data-comment-id="rootA"><span>展开1条回复</span></div>','row_label'),
+                                ('<span>查看回复</span>','loose_label'),('<button>回复</button>','absent')):
+                await page.set_content(selected+markup)
+                args=dict(params=choice,roots=["rootA"],numbers=[])
+                assert await page.evaluate(_REPLY_DISCLOSURE,dict(args,measure=True))==kind
+                assert await page.evaluate(_REPLY_DISCLOSURE,args) is None
             proof=dict(params=choice,items=[
                 dict(id="r1",body="第一条内容",name="作者甲",minute="2025-01-04 08:10"),
                 dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
