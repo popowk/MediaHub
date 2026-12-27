@@ -265,6 +265,37 @@ async def reject_unsafe_work_pagers(page):
     assert p.route_page is None
     step,p=await numbered("")
     assert step and step[1:3]==(1,3) and p.pager_results.get("native")==1,p.pager_results
+    # The first list has been read, but the native pager mounts late.
+    # A new receipt, a changed target or duplicate controls stop the read.
+    for change in ("mounted","target","receipt","ambiguous","restricted","absent"):
+        await page.set_content('<main class="post-list"></main>')
+        p=CommentCapture("A")
+        p.enter_route(route)
+        p.record_entry("unscoped")
+        request=ListRequest()
+        p.post_requested(request)
+        value=p.ingest(request.url,201,'{"currentPage":1,"pageSize":2}',{"errCode":0,
+                       "data":{"totalCount":5,"list":[{"objectId":"B"},{"objectId":"C"}]}})
+        p.response_read(request,value)
+        delays=[]
+        async def mount(delay):
+            delays.append(delay)
+            if change=="absent":
+                return
+            if change=="target":
+                p.route_target=True
+            elif change=="receipt":
+                p.route_receipts+=1
+            elif change=="restricted":
+                p.hard_error="risk_http"
+            await page.locator("main").evaluate("(e,html)=>e.innerHTML=html",
+                                                wrap(btn)*(2 if change=="ambiguous" else 1))
+        with patch.object(page,"wait_for_timeout",side_effect=mount):
+            step=await step_work_pager(page,route,p,set())
+        assert bool(step)==(change=="mounted"),(change,p.pager_results)
+        assert len(delays)==(4 if change=="absent" else 1),change
+        assert p.pager_results.get("render_recovered",0)==int(change=="mounted")
+        assert p.page_advances==int(change=="mounted")
     previous='<span class="pagination-prev disabled">‹</span>'
     forward='<span class="pagination-next" style="cursor:pointer">›</span>'
     for control,ok in ((previous+forward,True),('<div style="cursor:pointer">下一页</div>',True),

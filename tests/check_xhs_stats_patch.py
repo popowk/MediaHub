@@ -481,6 +481,16 @@ def main(root):
             preview=dict(complete,reply_comment=[child,other])
             result,opened,replies=asyncio.run(exercise(mode,"",[preview],reply_error="empty_body"))
             assert result[0]==verified[:1] and result[2] and replies==["one"] and not opened
+        alternate_parent=dict(child,root_comment_id="one")
+        del alternate_parent["reply_id"]
+        result,opened,replies=asyncio.run(exercise(mode,"",[dict(complete,reply_comment=[alternate_parent])],reply_error="empty_body"))
+        assert result==(verified,"api",False,"") and not opened and not replies
+        missing_work=dict(alternate_parent)
+        del missing_work["aweme_id"]
+        for variant in (missing_work,dict(alternate_parent,reply_id="0"),dict(alternate_parent,aweme_id="other"),
+                        dict(alternate_parent,parent_comment_id="different")):
+            result,opened,replies=asyncio.run(exercise(mode,"",[dict(complete,reply_comment=[variant])],reply_error="empty_body"))
+            assert result[0]==verified[:1] and result[2] and not opened and replies==["one"],result
         nested=dict(child)
         del nested["aweme_id"]
         result,opened,replies=asyncio.run(exercise(mode,"",[dict(complete,reply_comment=[nested])],reply_error="empty_body"))
