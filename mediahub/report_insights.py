@@ -33,7 +33,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
     const apps=[...document.querySelectorAll('div[id^="garfish_app_for_creator_mono_pc"]')].filter(visible);
     if(!home && apps.length>1)return {};
     let root=home ? document.body : (apps[0] || document.body);
-    const sourceName=/^(?:流量来源|额外流量|来源分布|流量来源分布|播放来源)$/;
+    const sourceName=/^(?:流量来源|额外流量|来源分布|流量来源分布|播放来源|播放来源分布|流量来源分析)$/;
     const otherScope=/同类作品|其他作品|作品对比|对标|同行|行业均值|平均水平|昨日|今日|近\s*\d+\s*[天日]|过去\s*\d+\s*[天日]/;
     let panel,paneId,paneLabel,activeTab,activePane=false,tabActive=false,adjacentSource=false;
     if(traffic){
@@ -188,28 +188,51 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 // A flat work view has no pane to search. Its source table
                 // must neighbour the quality group in the same local tab widget.
                 const bar=activeTab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
+                const foreign='[inert],[data-state=inactive],[aria-selected=false],'+
+                    '[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],'+
+                    '[role=tabpanel],[role=tablist],[aria-labelledby],aside,nav,figure,form,dialog,a';
+                const notThisWork=/对比|比较|对照|同类|同行|行业|推荐作品|热门作品|其他作品|其他视频|其他账号|作品列表|作品排行|历史作品|上周|本周|上月|本月/;
                 const host=group.parentElement;
                 if(bar && host && host.children.length<=32 &&
                    (bar.parentElement===host || bar.nextElementSibling===host)){
                     const siblings=[...host.children].filter(visible);
-                    const withTables=siblings.filter(e=>e!==group && after(e) && (e.matches('table') || e.querySelector('table')));
+                    // A source breakdown can be visible even when no paid
+                    // channel is listed. Use only the next local section with
+                    // a unique heading and independent labelled share rows.
+                    // Percentages prove the section, never a paid play count.
+                    const next=siblings[siblings.indexOf(group)+1];
+                    if(next && siblings.includes(group) && after(next) && next.innerText.length<=2500 &&
+                       /^(?:SECTION|DIV|ARTICLE)$/.test(next.tagName) && next.querySelectorAll('*').length<=300 &&
+                       !next.closest(foreign) && !next.querySelector(foreign+',table,[role=table],button,[role=button]') &&
+                       !otherScope.test(next.innerText) && !notThisWork.test(next.innerText+' '+(next.getAttribute('aria-label')||''))){
+                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(visible);
+                        if(headings.length===1 && sourceName.test(tidy(headings[0].innerText))){
+                            result.sourceHeading=true;
+                            const kinds=new Set();
+                            for(const row of next.querySelectorAll('li,div,p,[role=listitem]')){
+                                if(!visible(row) || row.children.length>6 || !(headings[0].compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
+                                const share=tidy(row.innerText).match(/^(推荐页?|关注页?|个人主页|搜索页?|同城页?|朋友页?|消息页?|其他):?(\d{1,3}(?:\.\d+)?)%$/);
+                                if(share && Number(share[2])<=100)kinds.add(share[1].replace(/页$/,''));
+                            }
+                            if(kinds.size>=2 && !/dou\+|广告|推广|加热|投放|加载|失败|展开|更多|暂无|--/.test(tidy(next.innerText))){
+                                result.sourceBreakdown=true;
+                            }
+                        }
+                    }
+                    const withTables=siblings.filter(e=>e!==group && after(e) && (e.matches('table,[role=table]') || e.querySelector('table,[role=table]')));
                     const block=withTables[0];
                     if(withTables.length===1 && siblings.includes(group) &&
                        Math.abs(siblings.indexOf(block)-siblings.indexOf(group))===1 &&
                        block.innerText.length<=2500 && block.querySelectorAll('*').length<=300){
-                        const tables=block.matches('table')?[block]:[...block.querySelectorAll('table')];
+                        const tables=block.matches('table,[role=table]')?[block]:[...block.querySelectorAll('table,[role=table]')];
                         const table=tables.length===1 && tables[0];
-                        const foreign='[inert],[data-state=inactive],[aria-selected=false],'+
-                            '[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],'+
-                            '[role=tabpanel],[role=tablist],[aria-labelledby],aside,nav,figure,form,dialog,a';
                         const headings=[...block.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')]
-                            .filter(e=>visible(e) && !e.closest('table'));
+                            .filter(e=>visible(e) && !e.closest('table,[role=table]'));
                         const titles=headings.map(e=>e.innerText);
                         if(table && table.caption && visible(table.caption))titles.push(table.caption.innerText);
                         for(const e of new Set([block,table].filter(Boolean))){
                             if(e.hasAttribute('aria-label'))titles.push(e.getAttribute('aria-label'));
                         }
-                        const notThisWork=/对比|比较|对照|同类|同行|行业|推荐作品|热门作品|其他作品|其他视频|其他账号|作品列表|作品排行|历史作品|上周|本周|上月|本月/;
                         let local=true;
                         for(let e=table;e && e!==root;e=e.parentElement){
                             if(notThisWork.test(e.getAttribute('aria-label')||'')){local=false;break;}
@@ -227,7 +250,9 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     if(e.textContent.length>20 || !sourceName.test(tidy(e.textContent)) || !visible(e) ||
                        !after(e) || group.contains(e) || e.closest('table,[role=table]'))continue;
                     for(let p=e.parentElement,d=0;p && p!==root && d<5;p=p.parentElement,d++){
-                        if(!after(p) || p.contains(group) || p.innerText.length>2500 ||
+                        if(!after(p) || p.contains(group) || p.innerText.length>2500 || p.closest(foreign) ||
+                           p.querySelector('[data-aweme-id],[data-item-id],[data-work-id],[data-video-id]') ||
+                           notThisWork.test(p.innerText+' '+(p.getAttribute('aria-label')||'')) ||
                            p.querySelector('[role=tab],form,[role=dialog],table,[role=table]') || otherScope.test(p.innerText))break;
                         if(/DOU\s*[+＋]/i.test(p.innerText)){sources.add(p);break;}
                     }
@@ -246,7 +271,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                         let safe=true;
                         for(let p=e;p && p!==root && !p.contains(group);p=p.parentElement){
                             if(!after(p) || otherScope.test(p.innerText+' '+(p.getAttribute('aria-label')||'')) ||
-                               p.matches('[role=dialog],[aria-hidden=true],[hidden],header,footer,[data-item-id],[data-aweme-id]') ||
+                               p.matches('[role=dialog],[aria-hidden=true],[hidden],header,footer,'+foreign) ||
                                p.querySelector('[role=tab],form,button,a,input,textarea,[role=button]') ||
                                /推荐作品|其他视频|累计消费|订单金额|广告花费|单次成本/.test(p.innerText)){
                                 safe=false;break;
@@ -262,10 +287,29 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     }
                 }
                 if(flatTable && sources.size)flatTable=null;
-                else if(sources.size===1)flat.push(...sources);
+                else if(sources.size===1){
+                    const source=[...sources][0];
+                    flat.push(source);
+                    // Some source lists label the row "DOU+" without 投放.
+                    // Only an exact local row with a play unit can qualify.
+                    if((tidy(source.innerText).match(/dou\+/g)||[]).length===1 &&
+                       !source.closest(foreign) && !source.querySelector(foreign+',button,[role=button]') &&
+                       !notThisWork.test(source.innerText+' '+(source.getAttribute('aria-label')||''))){
+                        for(const row of source.querySelectorAll('li,div,p,[role=listitem]')){
+                            if(!visible(row) || row.innerText.length>80 || row.querySelector('[hidden],[aria-hidden=true]'))continue;
+                            const match=row.innerText.normalize('NFKC').trim().match(
+                                /^DOU\s*\+\s*:?\s*(?:(\d{1,15}|\d{1,3}(?:,\d{3}){1,4})\s*次\s*播放(?:量)?|播放(?:量|次数)\s*:?\s*(\d{1,15}|\d{1,3}(?:,\d{3}){1,4})\s*次?)$/i);
+                            if(match){
+                                result.cards.push(['DOU+投放','DOU+投放'+(match[1]||match[2])+'次播放']);
+                                result.paidRow=true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 result.flatTraffic=true;
                 result.activePane=true;
-                result.sourceVisible=flat.length>1 || !!flatTable;
+                result.sourceVisible=flat.length>1 || !!result.sourceBreakdown;
                 result.panel=flat.map(e=>e.innerText).join('\n');
                 result.labels=[...new Set(hits.filter(([e])=>flat.some(p=>p.contains(e))).map(([,k])=>k))];
             }
@@ -291,7 +335,11 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             }
             const rows=[...table.querySelectorAll('tr,[role=row]')].filter(visible);
             if(!rows.length || rows.length>100 || table.querySelector('table,[role=table]'))continue;
-            if(flatTable && rows.some(r=>[...r.children].some(c=>!visible(c) || !c.matches('th,td') || c.colSpan!==1 || c.rowSpan!==1)))continue;
+            if(flatTable && (table.querySelector('[aria-colindex],[aria-rowindex],[aria-colspan],[aria-rowspan],[colspan],[rowspan]') ||
+                rows.some((r,i)=>[...r.children].some(c=>!visible(c) ||
+                    !(c.matches('th,td') ? c.colSpan===1 && c.rowSpan===1 :
+                      table.matches('[role=table]') && r.matches('[role=row]') &&
+                      c.matches(i?'[role=cell],[role=rowheader]':'[role=columnheader]'))))))continue;
             const cells=row=>[...row.children].filter(visible);
             const heads=cells(rows[0]);
             if(!heads.length || heads.some(e=>!e.matches('th,[role=columnheader]')))continue;
@@ -1230,6 +1278,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     observed.add("active_pane")
                     if evidence.get("sourceVisible") is True or re.search(r"(?m)^[ \t]*(?:流量来源|额外流量|来源分布|流量来源分布|播放来源)[ \t]*[:：]?[ \t]*$",traffic):
                         observed.add("source_panel")
+                    if evidence.get("sourceHeading") is True:
+                        observed.add("source_heading")
+                    if evidence.get("sourceBreakdown") is True:
+                        observed.add("source_breakdown")
                     if evidence.get("paidRow") is True or re.search(r"DOU\s*[+＋]",traffic,re.I):
                         observed.add("paid_in_panel")
                     if evidence.get("playColumn") is True:
@@ -1336,13 +1388,14 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
                         "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
-                        "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed)
+                        "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed,
+                        "source_heading" in observed,"source_breakdown" in observed)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
@@ -1661,8 +1714,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                                         previous["state"]="verified" if previous.get("home") else "period"
                                         for name in ("retry_at","attempted","signal"):
                                             previous.pop(name,None)
-                                    db.execute("UPDATE creator_reports SET payload=? WHERE account=? AND first=? AND last=?",
-                                               (json.dumps(previous),*args))
+                                    db.execute("UPDATE creator_reports SET payload=? WHERE account=? AND first=? AND last=? AND payload=?",
+                                               (json.dumps(previous),*args,found[1]))
                                 continue
                     items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]
                     if resume is not None and args!=resume[key][:3]:
@@ -1671,9 +1724,15 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                     if table_retry:
                         # Reserve before dispatch: a process exit or transport timeout must not replay a work.
                         reading.update(paid_table_retry=True,paid_table_checked=table_checked+items[:3])
+                    reading_raw=json.dumps(reading)
                     with db:
-                        db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
-                                   (*args,int(time.time()),json.dumps(reading)))
+                        if table_retry:
+                            reserved=db.execute("""UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=?
+                                                AND last=? AND checked=? AND payload=?""",(now,reading_raw,*args,*found))
+                            if reserved.rowcount!=1:
+                                continue
+                        else:
+                            db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",(*args,now,reading_raw))
                     dispatched=time.monotonic()
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
@@ -1728,8 +1787,13 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                         if table_retry:
                             payload["paid_table_retry"]=True
                     with db:
-                        db.execute("UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?",
-                                   (finished,json.dumps(payload),*args))
+                        sql="UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?"
+                        params=(finished,json.dumps(payload),*args)
+                        if table_retry:
+                            sql+=" AND payload=?"
+                            params+= (reading_raw,)
+                        if db.execute(sql,params).rowcount!=1:
+                            continue
                     wb.creator_report_version=str(time.time_ns())
                     getattr(wb,"logger",logging.getLogger(__name__)).info(
                         "creator report account=%s state=%s home_fields=%d work_details=%d requested=%d signal=%s retry_at=%s deferrals=%d rolling_fields=%d traffic=%s elapsed_ms=%d",
