@@ -837,7 +837,8 @@ async def check_entry():
         drawer=('<span hidden><i class="weui-desktop-icon-btn__comment" id="standalone" '
                 'style="display:inline-block;width:16px;height:16px;cursor:pointer"></i></span>')
         separate=plain[:plain.index('<span class="data-item"')]+metric+drawer+'</div></div>'
-        for cls in ("weui-desktop-icon-btn__comment","icon_comment","commentIcon","icon-common-comment"):
+        for cls in ("weui-desktop-icon-btn__comment","icon_comment","commentIcon","icon-common-comment",
+                    "iconfont native-drawer-comment","weui-desktop-icon wx_finder_comment"):
             await component([separate.replace("weui-desktop-icon-btn__comment",cls)])
             probe=preview_probe()
             result=await open_scoped_entry(page,"A",click,probe)
@@ -847,6 +848,12 @@ async def check_entry():
                      separate.replace('id="standalone"','id="standalone" aria-expanded="false"'),
                      separate.replace("weui-desktop-icon-btn__comment","comment-operation"),
                      separate.replace("weui-desktop-icon-btn__comment","icon_comment switch"),
+                     separate.replace("weui-desktop-icon-btn__comment","enable-comment"),
+                     separate.replace("weui-desktop-icon-btn__comment","disable-comment"),
+                     separate.replace("weui-desktop-icon-btn__comment","write-comment"),
+                     separate.replace("weui-desktop-icon-btn__comment","iconfont wx-toggle-comment"),
+                     separate.replace("weui-desktop-icon-btn__comment","iconfont wx-filter-comment"),
+                     separate.replace("weui-desktop-icon-btn__comment","iconfont wx-new-comment"),
                      separate.replace("comment-stat","comment-setting"),
                      separate.replace("weui-desktop-icon-btn__comment","icon-comment-edit"),
                      separate.replace("<span hidden>",'<span hidden data-action="send">'),

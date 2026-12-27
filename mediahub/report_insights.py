@@ -193,6 +193,34 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                         if(/DOU\s*[+＋]/i.test(p.innerText)){sources.add(p);break;}
                     }
                 }
+                // A separate compact DOU+ card sometimes has no section heading.
+                // Read only a single, explicitly labelled play count in this
+                // work view. Reject comparators and any neighbouring section
+                // that controls another tab, even when the amount looks valid.
+                if(!sources.size){
+                    const candidates=new Set();
+                    for(const e of [...root.querySelectorAll('b,em,span,div,p,section,li')].slice(0,3000)){
+                        if(e.textContent.length>96 || !visible(e) || !after(e) || group.contains(e) ||
+                            !/^dou\+投放/.test(tidy(e.textContent)))continue;
+                        const line=tidy(e.innerText);
+                        if(!/^dou\+投放:?(?:(?:带来|贡献|新增|获得)?[\d,]+次播放(?:量)?|播放(?:量|次数):?[\d,]+次?)$/.test(line))continue;
+                        let safe=true;
+                        for(let p=e;p && p!==root && !p.contains(group);p=p.parentElement){
+                            if(!after(p) || otherScope.test(p.innerText+' '+(p.getAttribute('aria-label')||'')) ||
+                               p.matches('[role=dialog],[aria-hidden=true],[hidden],header,footer,[data-item-id],[data-aweme-id]') ||
+                               p.querySelector('[role=tab],form,button,a,input,textarea,[role=button]') ||
+                               /推荐作品|其他视频|累计消费|订单金额|广告花费|单次成本/.test(p.innerText)){
+                                safe=false;break;
+                            }
+                        }
+                        if(safe)candidates.add(e);
+                    }
+                    const leaves=[...candidates].filter(e=>![...candidates].some(child=>child!==e && e.contains(child)));
+                    if(leaves.length===1 && !/dou\+/i.test(tidy(group.innerText))){
+                        result.cards.push(['DOU+投放',leaves[0].innerText]);
+                        result.paidRow=true;
+                    }
+                }
                 if(sources.size===1)flat.push(...sources);
                 result.flatTraffic=true;
                 result.activePane=true;

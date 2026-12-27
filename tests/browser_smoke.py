@@ -1499,7 +1499,14 @@ async def creator_report_smoke():
                      '<div><b>完播率</b><div>12%</div></div>'
                      '<div><b>2s跳出率</b><div>30%</div></div></section>')
             paid='<section><h3>额外流量</h3><div>DOU+投放 321次播放</div></section>'
+            compact='<div><span>DOU+投放</span><strong>2,409</strong><span>次播放</span></div>'
             for content,seconds,boost in ((tabs+metrics+paid,10,321),
+                                           (tabs+metrics+compact,10,2409),
+                                           (tabs+metrics+compact.replace("2,409","0"),10,0),
+                                           (tabs+metrics+compact+compact,10,None),
+                                           (tabs+metrics+compact.replace("次播放","%"),10,None),
+                                           (tabs+metrics+'<section>同类作品'+compact+'</section>',10,None),
+                                           (tabs+metrics+'<aside>'+compact+'</aside>',10,None),
                                            (tabs+metrics+paid.replace("321次播放","7%"),10,None),
                                            (tabs+metrics+paid+paid,10,None),
                                            (tabs+metrics+paid.replace("额外流量","同类作品额外流量"),10,None),

@@ -369,10 +369,17 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                     // re-evaluate the action count after hover and at click.
                     const symbol=/(?:^|\s)(?:(?:(?:weui[-_]desktop|finder|post|video)[-_]+)?icon(?:[-_]+(?:btn|common|outline|line|post|video))?[-_]*comments?|comments?[-_]*icon)(?:[-_]+(?:line|outline|normal|fill|list|detail))?(?:\s|$)/i;
                     const changes=/write|add|create|open|switch|cancel|ban|hide|pin|manage|config|operation|permission|submit|compose|allow|forbid|mute|restrict|modify|change|关闭|允许|禁止|发表|权限|操作|设置/i;
+                    // Native glyph sets can put the icon family in a separate
+                    // class and end the symbol name in "-comment". Restrict
+                    // this shape to an inert, empty glyph with a passive peer.
+                    const terminal=/(?:^|\s)(?:(?:weui|wx|mp|finder|native|desktop|channels?|sns|post|feed|video|item|list|data|stat|icon|iconfont|common|drawer|detail|btn|view|outline|default|normal|line|fill|small|toolbar)[-_]+){1,8}comments?$/i.test(classes) &&
+                        node.matches('i,[class*="icon" i]') && !node.childElementCount &&
+                        !node.matches('[role],[tabindex],[aria-label],[title],[data-tooltip],[data-title],[data-original-title]') &&
+                        !/toggle|push|enable|silent|filter|input|limit|lock|save|notify|clear|sort|audit|review|mark[-_]|link|destroy/i.test(classes);
                     if(changes.test(classes))continue;
                     described=explicit;
                     if(!described && origin.getRootNode().host && uniquePreview(origin) &&
-                       symbol.test(classes) && node.matches('i,svg,span,div') &&
+                       (symbol.test(classes) || terminal) && node.matches('i,svg,span,div') &&
                        getComputedStyle(node).cursor==='pointer' &&
                        !node.closest('[role=link],[aria-haspopup],[aria-expanded],[aria-controls],[disabled],'+
                            '[data-action],[data-route],[data-command],[data-event],form,[contenteditable]') &&
@@ -390,6 +397,10 @@ ENTRY_MATCH=r"""(nodes, evidence) => {
                                 !e.matches('[data-action],[onclick],[aria-pressed],[aria-checked],[role=switch],[role=checkbox]');
                         });
                         described=peers.length===2 && peers.includes(node) && second && clean &&
+                            (!terminal || (!node.matches('[data-content]') && !node.closest('[aria-live],[role=menu]') &&
+                                !origin.querySelector('form,textarea,[contenteditable=true]') &&
+                                ![...origin.querySelectorAll('[class*="comment" i]')].some(e=>e!==node &&
+                                    e.getClientRects().length && e.matches('button,a,[role=button],[aria-pressed],[aria-checked]')))) &&
                             getComputedStyle(second).cursor!=='pointer' &&
                             !second.closest('button,a,[role=button],[role=link],form,[contenteditable]') &&
                             !second.matches('[title],[aria-label],[data-tooltip],[data-title],[data-original-title]') &&
