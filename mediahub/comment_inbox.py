@@ -312,7 +312,9 @@ class CommentInbox:
                   AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM stalled h
                       WHERE w.platform='douyin' AND w.account_id=h.account_id
-                        AND s.state='partial' AND f.reason='empty_reply' AND f.level>=2
+                        -- Once three other works have repeatedly failed, a
+                        -- fourth historical retry must not reset recovery.
+                        AND s.state='partial' AND f.reason='empty_reply' AND f.level>=1
                         AND f.work_count=w.comment_count AND coalesce(n.latest,0)<=f.attempted_at)
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)

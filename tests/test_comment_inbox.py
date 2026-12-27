@@ -1024,11 +1024,15 @@ class CommentInboxTests(unittest.TestCase):
         self.assertIsNotNone(self.inbox.next_work(self.source,now))
         with closing(self.inbox.connect()) as db,db:
             db.execute("UPDATE comment_read_retry SET level=2 WHERE identity='other-b'")
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'fourth',0,2,'partial')")
+            db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work','fourth','empty_reply',1,?,'fourth',2)",(now-3600,))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO accountwork VALUES(12,'douyin',1,'fourth','',2,100)")
         inbox=CommentInbox(self.path)
         self.assertIsNone(inbox.next_work(self.source,now+14399))
         self.assertIsNotNone(inbox.next_work(self.source,now+14400))
         with closing(sqlite3.connect(self.source)) as db,db:
-            for work in (10,11,1):
+            for work in (10,11,1,12):
                 db.execute("UPDATE accountwork SET comment_count=comment_count+1 WHERE id=?",(work,))
                 db.commit()
                 self.assertEqual(inbox.next_work(self.source,now+3600)["work_id"],work)
@@ -1040,7 +1044,7 @@ class CommentInboxTests(unittest.TestCase):
         self.assertIsNone(inbox.next_work(self.source,now+15))
         self.assertEqual(inbox.next_work(self.source,now+20)["work_id"],1)
         with closing(self.inbox.connect()) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM comment_inbox_scan WHERE state='partial' AND due=0").fetchone()[0],3)
+            self.assertEqual(db.execute("SELECT count(*) FROM comment_inbox_scan WHERE state='partial' AND due=0").fetchone()[0],4)
 
     def test_stalled_replies_back_off_per_work_without_hiding_new_comments(self):
         from mediahub.interaction_probe import InteractionProbe
