@@ -25,8 +25,9 @@ _PAID_RECHECK_AGE=6*3600
 _REPORT_READ_TIMEOUT=130
 
 # Read a bounded set of small, visible metric cards in the verified document.
-# No storage, network calls, page changes, titles or page contents in diagnostics.
-_CARD_PROBE=r"""({home,labels,traffic})=>{
+# No storage, navigation or direct network calls. Only an explicit post-expansion
+# pass may bring the adjacent source into view. Never log titles or page text.
+_CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
     const tidy=s=>s.normalize('NFKC').replace(/[\s\u200b-\u200d\ufeff]/g,'').toLowerCase();
     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible' &&
         (home || !e.closest('a')) && !e.closest('form,dialog,[role=dialog],[aria-hidden=true],nav,aside,[contenteditable=true]');
@@ -185,6 +186,11 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
             if(groups.size===1){
                 const group=[...groups][0];
                 flat.push(group);
+                // Count markers separately from verified data. Never read
+                // a value from the app-wide text, even with one paid label.
+                const surface=tidy(root.innerText.slice(0,60001));
+                result.sourceMarker=/流量来源|额外流量|来源分布|播放来源/.test(surface);
+                result.paidMarker=/dou\+/.test(surface);
                 // A flat work view has no pane to search. Its source table
                 // must neighbour the quality group in the same local tab widget.
                 const bar=activeTab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
@@ -201,11 +207,37 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                     // a unique heading and independent labelled share rows.
                     // Percentages prove the section, never a paid play count.
                     const next=siblings[siblings.indexOf(group)+1];
+                    // A single bounded viewport change after expansion lets a
+                    // lazy source section mount before the existing last probe.
+                    // Never scroll a second tab, comparison or unrelated work.
+                    if(reveal && next && siblings.includes(group) && after(next) &&
+                       /^(?:SECTION|DIV|ARTICLE)$/.test(next.tagName) && !next.closest(foreign) &&
+                       !next.querySelector(foreign+',button,input,[role=button],[role=tab]') &&
+                       next.getBoundingClientRect().top>=innerHeight && next.innerText.length<=2500 &&
+                       !otherScope.test(next.innerText) && !notThisWork.test(next.innerText+' '+(next.getAttribute('aria-label')||'')) &&
+                       (sourceName.test(tidy(next.innerText)) ||
+                        (!tidy(next.innerText) && sourceName.test(tidy(next.getAttribute('aria-label')||''))))){
+                        next.scrollIntoView({block:'nearest',behavior:'instant'});
+                        result.sourceRevealed=true;
+                    }
                     if(next && siblings.includes(group) && after(next) && next.innerText.length<=2500 &&
                        /^(?:SECTION|DIV|ARTICLE)$/.test(next.tagName) && next.querySelectorAll('*').length<=300 &&
                        !next.closest(foreign) && !next.querySelector(foreign+',table,[role=table],button,[role=button]') &&
                        !otherScope.test(next.innerText) && !notThisWork.test(next.innerText+' '+(next.getAttribute('aria-label')||''))){
-                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(visible);
+                        // Some flat layouts use one text node for the title,
+                        // channel and amount. Require the entire local card,
+                        // a single label and an exact play unit, never spend.
+                        const inline=next.innerText.normalize('NFKC').trim();
+                        if(root.innerText.length<=60000 && (surface.match(/dou\+/g)||[]).length===1 &&
+                           !next.querySelector('[hidden],[aria-hidden=true],input,textarea,[role=tab]') &&
+                           /^额外流量\s*:?\s*DOU\s*\+\s*投放\s*:?\s*(?:带来|贡献|新增|获得)?\s*(?:0|[1-9]\d{0,14}|[1-9]\d{0,2}(?:,\d{3}){1,4})\s*次\s*播放(?:量)?$/i.test(inline)){
+                            result.paidRow=true;
+                            result.sourceHeading=true;
+                            result.cards.push(['DOU+投放',inline]);
+                        }
+                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],:scope > div,:scope > span,:scope > p')]
+                            .filter(e=>visible(e) && (e.matches('h1,h2,h3,h4,h5,h6,[role=heading]') ||
+                                (!e.children.length && sourceName.test(tidy(e.innerText)))));
                         if(headings.length===1 && sourceName.test(tidy(headings[0].innerText))){
                             result.sourceHeading=true;
                             const kinds=new Set();
@@ -309,7 +341,7 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 }
                 result.flatTraffic=true;
                 result.activePane=true;
-                result.sourceVisible=flat.length>1 || !!result.sourceBreakdown;
+                result.sourceVisible=flat.length>1 || !!result.sourceBreakdown || !!(result.sourceHeading && result.paidRow);
                 result.panel=flat.map(e=>e.innerText).join('\n');
                 result.labels=[...new Set(hits.filter(([e])=>flat.some(p=>p.contains(e))).map(([,k])=>k))];
             }
@@ -1148,10 +1180,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 text=shell
             return (text.strip() or shell.strip())[:60000],state
 
-        async def probe(path,traffic=False):
+        async def probe(path,traffic=False,*,reveal=False):
             try:
                 result=await asyncio.wait_for(page.evaluate(_CARD_PROBE,dict(
-                    home=path==HOME,labels=panel_labels(path==HOME),traffic=traffic)),timeout=2)
+                    home=path==HOME,labels=panel_labels(path==HOME),traffic=traffic,reveal=reveal)),timeout=2)
             except Exception:
                 return {}
             if not isinstance(result,dict) or not allowed() or _page_state(page.url,path,""):
@@ -1262,7 +1294,10 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 traffic,state=await panel(path)
                 if state:
                     return state,"stopped"
-                evidence=await probe(path,traffic=True)
+                evidence=await probe(path,traffic=True,reveal=expanded and delay==1000 and "dou_plus" not in data)
+                for marker in ("sourceMarker","paidMarker","sourceRevealed"):
+                    if evidence.get(marker) is True:
+                        observed.add(marker)
                 if evidence.get("tabActive") is True:
                     observed.add("tab_active")
                 if evidence.get("flatTraffic") is True:
@@ -1388,14 +1423,15 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s source_marker=%s paid_marker=%s revealed=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len(observed-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown","sourceMarker","paidMarker","sourceRevealed"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
                         "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
                         "play_column" in observed,"paid_share" in observed,"flat_traffic" in observed,
-                        "source_heading" in observed,"source_breakdown" in observed)
+                        "source_heading" in observed,"source_breakdown" in observed,
+                        "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed)
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)
