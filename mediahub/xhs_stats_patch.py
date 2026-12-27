@@ -1084,10 +1084,55 @@ DY_REPAIR_EDITS = {
 }
 
 
+# Keep the 823 output reversible. Only the official, work-scoped browser
+# reader may re-observe and fill a Channels comment. Never treat it as new.
+CHANNELS_REPAIR_EDITS = {
+    "app/engine/work_sync.py": (
+        ('''            known = set(s.exec(known_query).all())''',
+         '''            channels_revision = None
+            if platform == "shipinhao":
+                channels_revision = (acc.login_revision, acc.sec_uid or "")
+                repairable = set(s.exec(known_query.where(
+                    (CommentRecord.user_nickname == "") | (CommentRecord.create_time == 0))).all())
+            known = set(s.exec(known_query).all())'''),
+        ('''                    raw, err = await fetch_channels_comments(
+                        self.browser, identity, item_id, known,''',
+         '''                    if getattr(identity, "account_id", None) != account_id:
+                        return {"ok": False, "error": "channels_comments_scope"}
+                    eligible = known - repairable
+                    raw, err = await fetch_channels_comments(
+                        self.browser, identity, item_id, eligible,'''),
+        ('''                                         for rc in flatten_channels_comments(raw))
+                             if c and c["comment_id"] not in known]''',
+         '''                                         for rc in flatten_channels_comments(raw))
+                             if c and c["comment_id"] not in eligible and not error]'''),
+        ('''            if dy_revision is not None and source == "api" and fresh:''',
+         '''            if channels_revision is not None and source in ("browser", "browser_fallback") and fresh:
+                from app.models import AccountWork
+                current = s.get(DouyinAccount, account_id)
+                owners = s.exec(select(AccountWork.account_id).where(
+                    AccountWork.platform == platform, AccountWork.item_id == item_id)).all()
+                if (not current or current.platform != platform or current.status != "active" or
+                        (current.login_revision, current.sec_uid or "") != channels_revision or list(owners) != [account_id]):
+                    return {"ok": False, "error": "channels_comments_scope"}
+            if dy_revision is not None and source == "api" and fresh:'''),
+        ('''                    if exists and source == "api":
+                        from mediahub.douyin_comment_read import fill_missing_comment''',
+         '''                    if exists and platform == "shipinhao" and source in ("browser", "browser_fallback"):
+                        from mediahub.channels_comment_patch import fill_channel_metadata
+                        if fill_channel_metadata(exists, c):
+                            s.add(exists)
+                            repaired += 1
+                    elif exists and source == "api":
+                        from mediahub.douyin_comment_read import fill_missing_comment'''),
+    ),
+}
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ()) + CHANNELS_REPAIR_EDITS.get(relative, ())
 
 
 

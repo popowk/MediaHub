@@ -311,9 +311,10 @@ _CARD_PROBE=r"""({home,labels,traffic})=>{
                 if(/^\d{1,3}(?:\.\d+)?%$/.test(share) && Number(share.slice(0,-1))<=100)result.paidShare=true;
             }
             if(plays.length!==1)continue;
-            const count=paid[0][plays[0]].innerText.normalize('NFKC').trim();
-            if(/^(?:\d{1,15}|\d{1,3}(?:,\d{3}){1,4})$/.test(count)){
-                result.cards.push(['DOU+投放','DOU+投放'+count+'次播放']);
+            const count=paid[0][plays[0]].innerText.normalize('NFKC').trim()
+                .match(/^(\d{1,15}|\d{1,3}(?:,\d{3}){1,4})(?:\s*次)?$/);
+            if(count){
+                result.cards.push(['DOU+投放','DOU+投放'+count[1]+'次播放']);
             }
         }
     }
@@ -1449,6 +1450,31 @@ def _missing_paid(payload):
             and values.get("dou_plus_status") in (None,"unconfirmed","unparsed","unavailable","no_tab")]
 
 
+def _table_recheck_items(payload):
+    """Reader 14 finished these works without binding a verified traffic source."""
+    old=payload.get("paid_checked")
+    checked=payload.get("paid_table_checked",[])
+    details=payload.get("details")
+    if (payload.get("reader")!=14 or not isinstance(details,dict) or
+            any(not isinstance(ids,list) or len(ids)>30 or any(
+                not isinstance(i,str) or not re.fullmatch("[0-9]{12,24}",i) for i in ids)
+                for ids in (old,checked)) or len(checked)>=30):
+        return []
+    return [i for i in dict.fromkeys(old) if i not in checked and isinstance(fields:=details.get(i),dict)
+            and fields.get("dou_plus_status")=="unconfirmed" and "dou_plus" not in fields
+            and "previous_dou_plus" not in fields and all(type(fields.get(k)) in (int,float) for k in QUALITY)]
+
+
+def _latest_table_period(db,account,first,last,now):
+    # Reopening an older report may give it a newer checked timestamp.
+    row=db.execute("""SELECT first,last FROM creator_reports WHERE account=? AND last<=?
+                      AND date(first,'+0 days')=first AND date(last,'+0 days')=last
+                      AND julianday(last)-julianday(first) BETWEEN 0 AND 30
+                      ORDER BY last DESC,first DESC LIMIT 1""",
+                   (account,datetime.fromtimestamp(now,ZONE).date().isoformat())).fetchone()
+    return row is not None and tuple(row)==(first,last)
+
+
 def resume_recent(wb):
     """Resume only the latest recent unfinished request. Never recreate a delivery."""
     if _LOCK.locked() or not getattr(wb,"xhs_auto_token",None) or wb.stop_event.is_set():
@@ -1461,6 +1487,8 @@ def resume_recent(wb):
                            WHERE checked>=? ORDER BY checked DESC LIMIT 32""",(now-7*86400,)).fetchall()
     selected={}
     recent=set()
+    table_upgrades=set()
+    blocked=set()
     for account,first,last,checked,raw in rows:
         if not re.fullmatch(r"[1-9][0-9]{0,15}/[0-9]+",account):
             continue
@@ -1502,8 +1530,16 @@ def resume_recent(wb):
             paid_gap=(account not in recent and _PAID_RECHECK_AGE<=now-checked<=7*86400
                       and payload.get("reader") in (13,_READER) and payload.get("state") in ("verified","period")
                       and "retry_at" not in payload and bool(_missing_paid(payload)))
+            if account not in recent and payload.get("state") in (
+                    "limited","login","verification","changed","identity","account_missing","manual","paused"):
+                blocked.add(account)
+            table_gap=(account not in blocked and _PAID_RECHECK_AGE<=now-checked<=7*86400
+                       and payload.get("state") in ("period","verified") and "retry_at" not in payload
+                       and bool(_table_recheck_items(payload)))
+            table_pending=payload.get("paid_table_retry") is True
             recent.add(account)
-            if not (legacy or stranded or basic_only or incomplete or missing_summary or paid_gap):
+            other_upgrade=legacy or stranded or basic_only or incomplete or missing_summary or paid_gap
+            if not (other_upgrade or table_gap):
                 if now-checked>86400:
                     continue
                 if payload.get("state") in ("guarded","batch") or (payload.get("state") in ("waiting","interrupted") and "retry_at" in payload):
@@ -1513,6 +1549,13 @@ def resume_recent(wb):
                         continue
                 elif now-checked<300 or (payload and payload.get("state") not in ("waiting","reading")):
                     continue
+            if table_gap or table_pending:
+                with closing(wb.history.connect()) as db:
+                    latest=_latest_table_period(db,account,first,last,now)
+                if account in blocked or not latest:
+                    if table_pending or not other_upgrade:
+                        continue
+                    table_gap=False
             start=datetime.strptime(first,"%Y-%m-%d").replace(tzinfo=ZONE)
             end=datetime.strptime(last,"%Y-%m-%d").replace(tzinfo=ZONE)+timedelta(days=1)
         except (TypeError,ValueError,OverflowError):
@@ -1526,13 +1569,15 @@ def resume_recent(wb):
             bounds=(start,end)
         if bounds==(start,end):
             selected[key]=(account,first,last,checked,raw)
+            if table_gap or table_pending:
+                table_upgrades.add(key)
     if selected and wb.upstream_status.status(max_age=2).get("ready"):
         report={"start":bounds[0].isoformat(),"end":bounds[1].isoformat(),
                 "accounts":[{"platform":p,"account_id":a} for p,a in selected]}
-        return request_insights(wb,report,resume=selected)
+        return request_insights(wb,report,resume=selected,table_upgrades=table_upgrades)
 
 
-def request_insights(wb,report,*,resume=None):
+def request_insights(wb,report,*,resume=None,table_upgrades=()):
     token=getattr(wb,"xhs_auto_token",None)
     if not token:
         return
@@ -1574,7 +1619,13 @@ def request_insights(wb,report,*,resume=None):
                     attempted=previous.get("attempted",[]) if resume is not None else []
                     summary_only=False
                     paid_checked=previous.get("paid_checked",[])
-                    paid_retry=(resume is not None and (previous.get("paid_retry") is True or
+                    table_checked=previous.get("paid_table_checked",[])
+                    table_retry=resume is not None and key in table_upgrades
+                    if table_retry and not _latest_table_period(db,*args,now):
+                        continue
+                    if table_retry:
+                        attempted=[]  # The durable per-work reservations bound this separate pass.
+                    paid_retry=table_retry or (resume is not None and (previous.get("paid_retry") is True or
                                 (previous.get("reader") in (13,_READER) and previous.get("state") in ("period","verified")
                                  and now-found[0]>=_PAID_RECHECK_AGE and bool(_missing_paid(previous)))))
                     if resume is not None:
@@ -1591,14 +1642,21 @@ def request_insights(wb,report,*,resume=None):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
                         if paid_retry:
-                            wanted=_missing_paid(previous)
-                            items=[i for i in items if i in wanted][:max(0,30-len(paid_checked))]
+                            wanted=_table_recheck_items(previous) if table_retry else _missing_paid(previous)
+                            checked=table_checked if table_retry else paid_checked
+                            if table_retry:
+                                # Retire local catalog mismatches without counting them as platform reads.
+                                published_ids=set(items)
+                                table_checked=checked=checked+[i for i in wanted if i not in published_ids]
+                                wanted=[i for i in wanted if i in published_ids]
+                            items=list(dict.fromkeys(i for i in items if i in wanted))[:max(0,30-len(checked))]
                             if not items:
                                 # The original report may contain a work that was removed or reassigned.
                                 # Retire the local lookup without opening an unrelated account or work.
                                 with db:
-                                    previous["paid_checked"]=(paid_checked+wanted)[:30]
+                                    previous["paid_table_checked" if table_retry else "paid_checked"]=(checked+wanted)[:30]
                                     previous.pop("paid_retry",None)
+                                    previous.pop("paid_table_retry",None)
                                     if previous.get("state") in ("reading","batch","waiting","guarded","interrupted"):
                                         previous["state"]="verified" if previous.get("home") else "period"
                                         for name in ("retry_at","attempted","signal"):
@@ -1609,10 +1667,13 @@ def request_insights(wb,report,*,resume=None):
                     items=[item for item in items if item not in attempted][:max(0,30-len(attempted))]
                     if resume is not None and args!=resume[key][:3]:
                         continue
+                    reading={**previous,"reader":_READER,"state":"reading","summary_only":summary_only,"paid_retry":paid_retry}
+                    if table_retry:
+                        # Reserve before dispatch: a process exit or transport timeout must not replay a work.
+                        reading.update(paid_table_retry=True,paid_table_checked=table_checked+items[:3])
                     with db:
                         db.execute("INSERT OR REPLACE INTO creator_reports VALUES (?,?,?,?,?)",
-                                   (*args,int(time.time()),json.dumps({**previous,"reader":_READER,"state":"reading",
-                                                                     "summary_only":summary_only,"paid_retry":paid_retry})))
+                                   (*args,int(time.time()),json.dumps(reading)))
                     dispatched=time.monotonic()
                     try:
                         result=catalog.call(wb.upstream_port,"/api/mediahub/report-read?account_id="+key[1],
@@ -1636,11 +1697,19 @@ def request_insights(wb,report,*,resume=None):
                         payload["rolling"]=rolling
                     finished=int(time.time())
                     _next_attempt(payload,result,previous if resume is not None else {},finished)
-                    if paid_retry and state in ("period","verified"):
+                    if table_retry:
+                        if not (state in ("guarded","pacing") and "retry_at" in payload and not incoming):
+                            table_checked=reading["paid_table_checked"]
+                    elif paid_retry and state in ("period","verified"):
                         # A completed visit with no explicit play count is still a completed attempt.
                         paid_checked=(paid_checked+items[:3])[:30]
+                        table_checked=list(dict.fromkeys(table_checked+items[:3]))[:30]
+                    elif state in ("period","verified") and paid_checked:
+                        table_checked=list(dict.fromkeys(table_checked+[i for i in items[:3] if i in paid_checked and incoming.get(i)]))[:30]
                     if paid_checked:
                         payload["paid_checked"]=paid_checked
+                    if table_checked:
+                        payload["paid_table_checked"]=table_checked
                     # Keep the three-work limit per visit. Only continue after
                     # verified progress, once per work and at most 30 per cycle.
                     if state in ("verified","period") and (paid_retry or any(incoming.get(i) for i in items[:3])):
@@ -1656,6 +1725,8 @@ def request_insights(wb,report,*,resume=None):
                             payload["attempted"]=attempted
                     if paid_retry and "retry_at" in payload:
                         payload["paid_retry"]=True
+                        if table_retry:
+                            payload["paid_table_retry"]=True
                     with db:
                         db.execute("UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?",
                                    (finished,json.dumps(payload),*args))

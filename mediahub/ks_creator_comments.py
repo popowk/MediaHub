@@ -291,6 +291,28 @@ def _record(row,root=""):
 _COMMENT_LISTS=("commentList","comments","list","items","records","rootComments","rootCommentsV2")
 
 
+def _pending_cursor(data,payload):
+    return any(str(obj[k]).strip().lower() not in ("","0","none","no_more")
+               for obj in (data,payload) for k in ("pcursor","nextCursor","next_cursor") if k in obj)
+
+
+def _comment_counts_only(payload):
+    """A successful count-only response carries no list to verify."""
+    if not isinstance(payload,dict):
+        return False
+    data=payload.get("data",payload)
+    if not isinstance(data,dict):
+        return False
+    outcomes=[str(obj[k]) in ok for obj in (payload,data) for k,ok in
+              (("result",("1",)),("code",("0",)),("success",("True",))) if k in obj]
+    counts=("commentCount","rootCommentCount","replyCount","totalCommentCount")
+    allowed=set(_PHOTO_KEYS)|set(counts)|{"total","totalCount","result","code","success"}
+    return bool(outcomes and all(outcomes) and data.keys()<=allowed and
+                any(k in data for k in counts) and
+                all(re.fullmatch(r"[0-9]{1,12}",str(data[k])) for k in counts if k in data) and
+                (data is payload or payload.keys()<={"result","code","success","data"}))
+
+
 def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozenset(),stats=None,verified_pair=None):
     """Never use a work counter as proof of a readable or empty comment list."""
     stats=stats if stats is not None else {}
@@ -375,7 +397,7 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
         incomplete |= len(children)>len(seen) or any(
             int(row[k])>len(seen) for k in ("subCommentCount","replyCount","subCommentsCount")
             if re.fullmatch("[0-9]{1,12}",str(row.get(k))))
-    more=any(str(d.get(k,"")).lower() in ("1","true")
+    more=_pending_cursor(data,payload) or any(str(d.get(k,"")).lower() in ("1","true")
              for d in (data,payload) for k in ("hasMore","has_more","hasNext"))
     totals=[int(data[k]) for k in ("total","totalCount","commentCount")
             if scoped and re.fullmatch("[0-9]{1,12}",str(data.get(k)))]
@@ -652,6 +674,16 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     counts.repeated=items.length-bodies.size;
     for(const [index,{id,body,name,minute}] of items.entries()){
         const message=clean(body), author=clean(name), hits=new Set();
+        let anchor=null;
+        if(items[index].requireId){
+            if(!replyPanel)return finish('metadata');
+            const keys=['data-comment-id','data-commentid'];
+            const marked=[...scope.querySelectorAll('[data-comment-id],[data-commentid]')]
+                .filter(e=>keys.some(k=>e.getAttribute(k)===id));
+            if(marked.length!==1 || !visible(marked[0]) ||
+               keys.some(k=>marked[0].hasAttribute(k) && marked[0].getAttribute(k)!==id))return finish('metadata');
+            anchor=marked[0];
+        }
         const same=items.filter(x=>x.id!==id && clean(x.body)===message);
         let bodiesSeen=0;
         for(const [el,t] of leaves){
@@ -680,7 +712,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 // matches one of the returned comments, or its exact ID.
                 const metadata=(named && !same.some(x=>clean(x.name)===author)) ||
                     (dated && !same.some(x=>x.minute===minute));
-                if(exact || metadata){
+                if(anchor ? exact && anchor.contains(el) : exact || metadata){
                     if(metadata)corroborated.push(index);
                     hits.add(el);
                     break;
@@ -741,7 +773,24 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers})=>{
 _REPLY_PARENTS=("rootCommentId","parentCommentId","replyToCommentId","parent_id","reply_to")
 
 
-def _native_replies(payload,request,root,aliases,numbers,published):
+def _restriction(*objects):
+    for obj in objects:
+        for key,value in obj.items():
+            name=key.replace("_","").lower()
+            if name in ("deleted","isdeleted","isdelete","hidden","ishidden","ishide","blocked","isblocked",
+                        "private","isprivate","removed","isremoved","masked","ismasked","isfiltered","isfolded"):
+                if str(value).lower() not in ("0","false"):
+                    return "restricted"
+            elif name in ("visible","isvisible","canview","canread","ispublic","showcomment","isshow"):
+                if str(value).lower() not in ("1","true"):
+                    return "restricted"
+            elif name in ("visibility","commentstatus","status","auditstatus","reviewstatus","moderationstatus"):
+                if str(value).lower() not in ("public","normal","published","approved","visible"):
+                    return "status"
+    return ""
+
+
+def _native_replies(payload,request,root,aliases,numbers,published,*,require_dom_ids=None):
     """Require both the exact requested work and a matching native parent."""
     parents=_REPLY_PARENTS
     if (_ids(request)!=aliases or
@@ -755,14 +804,15 @@ def _native_replies(payload,request,root,aliases,numbers,published):
     codes=[str(n[k]) in allowed for n in (payload,data) for k,allowed in
            (("result",("1",)),("code",("0",)),("success",("True",))) if k in n]
     work=_ids(payload,response=True)|_ids(data,response=True)
-    if not codes or not all(codes) or work-accepted:
+    if not codes or not all(codes) or work-accepted or _restriction(payload,data):
         return [],False
     envelopes={_one(n,parents) for n in (payload,data)}-{""}
-    lists=[data[k] for k in (*_COMMENT_LISTS,"replyList","subComments","subCommentsV2","subCommentList")
-           if isinstance(data.get(k),list)]
+    reply_lists=("replyList","replies","subComment","subComments","subCommentsV2","subCommentList")
+    lists=[data[k] for k in (*_COMMENT_LISTS,*reply_lists) if isinstance(data.get(k),list)]
     if envelopes-{root} or len(lists)!=1 or not 0<len(lists[0])<=30:
         return [],False
     rows={}
+    unlabelled=set()
     for entry in lists[0]:
         if not isinstance(entry,dict):
             return [],False
@@ -770,8 +820,12 @@ def _native_replies(payload,request,root,aliases,numbers,published):
         if not isinstance(native,dict):
             return [],False
         row_work=work|_ids(entry,response=True)|_ids(native,response=True)
-        if row_work-accepted or not row_work & aliases:
+        if row_work-accepted or _restriction(entry,native):
             return [],False
+        if not row_work & aliases:
+            if (row_work or require_dom_ids is None or not any(data.get(k) is lists[0] for k in reply_lists)
+                    or any(_ids(obj) for obj in (payload,data,entry,native))):
+                return [],False
         parent_ids=envelopes|({_one(entry,parents),_one(native,parents)}-{""})
         if parent_ids!={root}:
             return [],False
@@ -780,9 +834,14 @@ def _native_replies(payload,request,root,aliases,numbers,published):
                 native is not entry and _one(entry,("id","comment_id","commentId","commentIdStr")) not in ("",row["comment_id"])):
             return [],False
         rows[row["comment_id"]]=row
+        if not row_work:
+            unlabelled.add(row["comment_id"])
+    if require_dom_ids is not None:
+        require_dom_ids.update(unlabelled)
     flags=[str(n[k]).lower() for n in (data,payload) for k in ("hasMore","has_more","hasNext") if k in n]
     totals=[str(n[k]) for n in (data,payload) for k in ("total","totalCount","replyCount") if k in n]
-    terminal=bool(flags and all(v in ("0","false") for v in flags) and all(v==str(len(rows)) for v in totals))
+    terminal=bool(flags and all(v in ("0","false") for v in flags) and not _pending_cursor(data,payload)
+                  and all(v==str(len(rows)) for v in totals))
     return list(rows.values()),terminal
 
 
@@ -835,6 +894,24 @@ def _reply_fields(request,*,root_list=False):
         return fields
     except (ValueError,TypeError):
         return {}
+
+
+def _ordinary_first_page(request,aliases):
+    fields=_reply_fields(request,root_list=True)
+    if _ids(fields)!=aliases:
+        return False
+    for key,value in fields.items():
+        name=key.replace("_","").lower()
+        if key in (*_PHOTO_KEYS,"videoId","video_id"):
+            continue
+        if name in ("page","pageno","pagenum","pagenumber") and str(value)=="1":
+            continue
+        if name in ("cursor","pcursor","nextcursor","pageindex","offset") and str(value) in ("","0"):
+            continue
+        if name in ("pagesize","limit","count") and re.fullmatch(r"[1-9][0-9]{0,2}",str(value)):
+            continue
+        return False
+    return True
 
 
 async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,stats=None):
@@ -900,10 +977,15 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
             except Exception:
                 stats["replyInvalidJson"]=stats.get("replyInvalidJson",0)+1
                 continue
-            rows,terminal=_native_replies(payload,fields,root,aliases,numbers,published)
+            require_dom_ids=set()
+            rows,terminal=_native_replies(payload,fields,root,aliases,numbers,published,require_dom_ids=require_dom_ids)
             if rows:
                 stats["replyState"]="render"
-                args=dict(params=params,items=_visible_items(rows),number=next(iter(numbers)),measure=True,replyPanel=proof)
+                items=_visible_items(rows)
+                for item in items:
+                    if item["id"] in require_dom_ids:
+                        item["requireId"]=True
+                args=dict(params=params,items=items,number=next(iter(numbers)),measure=True,replyPanel=proof)
                 for delay in (0,120):
                     if delay:
                         await page.wait_for_timeout(delay)
@@ -959,6 +1041,8 @@ def _scoped_roots(account,item,number,rows,positions,entries,data,payload):
         return "pagination"
     if not any(data.get(k) is entries for k in ("commentList","comments","rootComments","rootCommentsV2")):
         return "list_type"
+    if denied:=_restriction(payload,data):
+        return denied
     for entry,parsed in zip(entries,rows):
         row=entry.get("comment",entry)
         if (not isinstance(row,dict) or _record(row)!=parsed or parsed["reply_to"] or not parsed["user_nickname"]
@@ -969,21 +1053,8 @@ def _scoped_roots(account,item,number,rows,positions,entries,data,payload):
                     or any(str(obj[k])!="0" for k in ("subCommentCount","replyCount","subCommentsCount") if k in obj)
                     or _one(obj,_REPLY_PARENTS)!=""):
                 return "thread"
-            # The ordinary CP root list is a creator-readable source. Do
-            # not import a tombstone or a restricted / moderated entry.
-            for key,value in obj.items():
-                name=key.replace("_","").lower()
-                value=str(value).lower()
-                if name in ("deleted","isdeleted","isdelete","hidden","ishidden","ishide","blocked","isblocked",
-                            "private","isprivate","removed","isremoved","masked","ismasked","isfiltered","isfolded"):
-                    if value not in ("0","false"):
-                        return "restricted"
-                if name in ("visible","isvisible","canview","canread","ispublic","showcomment","isshow"):
-                    if value not in ("1","true"):
-                        return "restricted"
-                if name in ("visibility","commentstatus","status","auditstatus","reviewstatus","moderationstatus"):
-                    if value not in ("public","normal","published","approved","visible"):
-                        return "status"
+            if denied:=_restriction(obj):
+                return denied
     ids=[row["comment_id"] for row in rows]
     try:
         prior=_prior_roots(account,item,number,ids)
@@ -1004,7 +1075,7 @@ def _scoped_roots(account,item,number,rows,positions,entries,data,payload):
     return "matched" if not needed else "insufficient"
 
 
-async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,*,account_id=None):
+async def _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,*,account_id=None,page_bound=False):
     """Validate the returned page against the selected CP card and rendered rows.
 
     No alias survives this response. The regular parser continues to reject
@@ -1066,11 +1137,17 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
     # Salvage a short batch only for an explicit chooser selection followed by
     # one matching request. Every returned root must be valid, distinct and
     # visibly confirmed. Never turn a truncated or mixed response into success.
-    short=(reason=="ks_comments_partial" and 0<len(rows)==len(lists[0])<expected
+    flags=[str(source[k]).lower() for source in (payload,data) for k in ("hasMore","has_more","hasNext") if k in source]
+    more=_pending_cursor(data,payload) or any(v in ("1","true") for v in flags)
+    open_page=(more and page_bound and all(v in ("0","false","1","true") for v in flags) and
+               any(data.get(k) is lists[0] for k in ("commentList","comments","rootComments","rootCommentsV2")) and
+               not _restriction(payload,data) and not any(_restriction(e,e.get("comment",e)) for e in lists[0]
+                                                         if isinstance(e.get("comment",e),dict)))
+    short=(reason=="ks_comments_partial" and 0<len(rows)==len(lists[0])<=expected
+           and (open_page or (len(rows)<expected and not more))
            and stats.get("picker")=="selected" and stats.get("videoList")==1 and stats.get("scoped")==1
            and not any(v.get("reply_to") for v in rows)
-           and not any(k in source and str(source[k]).lower() not in ("0","false")
-                       for source in (payload,data) for k in ("hasMore","has_more","hasNext"))
+           and (open_page or all(v in ("0","false") for v in flags))
            and not any(source.get(key) for entry in lists[0]
                        for source in (entry,entry.get("comment") if isinstance(entry.get("comment"),dict) else {})
                        for key in ("subCommentsV2","subComments","subComment","replies","replyList")))
@@ -1121,6 +1198,8 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
             stats["proof"]="visible_partial" if short else "visible"
             if short:
                 stats["counterGap"]=expected-len(rows)
+                if open_page:
+                    stats["rootMore"]=1
             return rows
     if (isinstance(subset,list) and 2<=seen==len(subset)<len(rows)
             and all(type(i) is int and 0<=i<len(rows) for i in subset)
@@ -1225,7 +1304,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     selection_responses=set()
     root_requests=[]
     def started(request):
-        if stats.get("picker") not in ("selecting","selected") or len(root_requests)>=2:
+        if stats.get("picker") not in ("selecting","selected"):
             return
         origin=_origin(request.url)
         if (not origin or request.resource_type not in ("xhr","fetch") or request.method not in ("GET","POST") or
@@ -1234,7 +1313,10 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             return
         fields=_reply_fields(request,root_list=True)
         if _ids(fields)==aliases and _one(fields,_REPLY_PARENTS)=="":
-            root_requests.append(request)
+            if len(root_requests)<12:
+                root_requests.append(request)
+            else:
+                stats["rootRequestOverflow"]=1
 
     deadline=asyncio.get_running_loop().time()+12
     received=0
@@ -1368,8 +1450,23 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                 payload=await response.json()
             except Exception:
                 continue
-            if not target and stats.get("videoList") and _picker_stamp(payload,params) is not None:
+            data=payload.get("data",payload) if isinstance(payload,dict) else None
+            explicit_comments=("commentList","comments","rootComments","rootCommentsV2","replyList","replies","subComments")
+            chooser_response=None
+            if (stats.get("videoList") and isinstance(data,dict) and
+                    not any(k in node for node in (data,payload) for k in explicit_comments)):
+                chooser_response=_picker_stamp(payload,params)
+            if not target and chooser_response is not None:
                 reason="ks_comments_entry" if stats.get("picker")=="open" else reason
+                continue
+            selected_photos=(chooser_response not in (None,False) and
+                             any(isinstance(data.get(k),list) for k in ("photoList","photoInfoList","photos","videoList","works","worksList")) and
+                             not any(k in node for node in (data,payload) for k in _COMMENT_LISTS))
+            if (target==aliases and (selected_photos or (_comment_counts_only(payload) and
+                    not (_ids(payload,response=True)|_ids(data,response=True))-aliases))):
+                if _ordinary_first_page(request,aliases):
+                    root_requests[:]=[entry for entry in root_requests if entry is not request]
+                stats["metadataResponses"]=stats.get("metadataResponses",0)+1
                 continue
             stats["scoped"]=stats.get("scoped",0)+int(bool(target))
             page_rows,reason=parse_page(payload,target,aliases,expected,prior=combined,
@@ -1381,21 +1478,24 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                     and (stats.get("picker")=="current" or id(response) in selection_responses)):
                 if error:=await check():
                     return [],error
-                bound=len(root_requests)==1 and root_requests[0] is request and response.url==request.url
+                bound=(len(root_requests)==1 and root_requests[0] is request and response.url==request.url and
+                       not stats.get("rootRequestOverflow") and _ordinary_first_page(request,aliases))
                 stats["selectedRootRequest"]=int(bound)
                 confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
-                                                   account_id=account_id if bound else None)
+                                                   account_id=account_id if bound else None,page_bound=bound)
                 if error:=await check():
                     return [],error
-                if stats.get("localProof")=="matched" and len(root_requests)!=1:
+                if stats.get("localProof")=="matched" and (len(root_requests)!=1 or stats.get("rootRequestOverflow")):
                     return [],"ks_comments_scope"
                 if confirmed:
                     stats.pop("rejected",None)
-                    partial=(type(expected) is not int or len(confirmed)<expected)
+                    partial=(type(expected) is not int or len(confirmed)<expected or bool(stats.get("rootMore")))
                     remaining=deadline-asyncio.get_running_loop().time()-.45
                     if partial:
                         stats["replyBudgetMs"]=max(0,int(1000*remaining))
-                        if remaining<=1:
+                        if stats.get("rootMore"):
+                            stats["replyState"]="more_root_pages"
+                        elif remaining<=1:
                             stats["replyState"]="budget"
                         elif stats.get("proof")!="visible_partial" or stats.get("rendered")!=stats.get("listRows") or stats.get("rendered")!=len(confirmed):
                             stats["replyState"]="root_proof"

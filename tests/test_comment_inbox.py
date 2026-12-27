@@ -680,6 +680,26 @@ class CommentInboxTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT seen_count,state FROM comment_inbox_scan").fetchone(),(1,"partial"))
             self.assertEqual(db.execute("SELECT due FROM comment_account_pause").fetchone()[0],10900)
 
+    def test_old_channels_gaps_use_one_due_read_without_notifying(self):
+        now=2_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>3")
+            db.execute("UPDATE commentrecord SET create_time=0 WHERE id=4")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,'c',?,1,'collected')",(now,))
+            db.execute("INSERT INTO comment_account_pause VALUES('shipinhao',3,?)",(now+5,))
+        self.assertIsNone(self.inbox.next_work(self.source,now-1))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+5)["work_id"],3)
+        self.wb.comment_notify_wake=threading.Event()
+        with patch("mediahub.comment_inbox.time.time",return_value=now+5),patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0,"repaired":1,"source":"browser"}):
+            self.assertEqual(self.inbox.sync(self.wb,3)["state"],"collected")
+        self.assertTrue(self.wb.creator_report_version)
+        self.assertFalse(self.wb.comment_notify_wake.is_set())
+        # A second missing field does not make it loop after restart.
+        self.assertIsNone(CommentInbox(self.path).next_work(self.source,now+86400))
+
     def test_partial_keeps_previous_scan_and_only_wakes_on_inserts(self):
         self.wb.comment_notify_wake=threading.Event()
         with closing(self.inbox.connect()) as db,db:

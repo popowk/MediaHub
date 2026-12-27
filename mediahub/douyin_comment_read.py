@@ -1,5 +1,6 @@
 """Validate each native own-work page before a later request can reset its error."""
 
+from collections import Counter, deque
 from random import randrange
 
 
@@ -27,7 +28,8 @@ def _rows(page, work_id, parent=None):
     for row in comments:
         if type(row.get("cid")) not in (int,str) or not str(row["cid"] or "").strip():
             raise _PageRejected("invalid_response")
-        if parent is not None and str(row.get("reply_id") or "")!=str(parent):
+        if parent is not None and (str(row.get("reply_id") or "")!=str(parent) or
+                (row.get("root_comment_id") not in (None,"") and str(row["root_comment_id"])!=str(parent))):
             raise _PageRejected("scope_mismatch")
     return comments
 
@@ -106,7 +108,10 @@ class OwnWorkPages:
         count=self._pages.get(parent,0)+1
         self._pages[parent]=count
         if count>=(12 if parent else 30):
-            raise _PageRejected("page_limit")
+            # A local page cap stops this cursor. Other identified parents
+            # remain eligible and the work as a whole stays incomplete.
+            self._limit_hit=True
+            return dict(page,has_more=0)
         return dict(page,has_more=1,cursor=int(next_cursor))
 
     async def fetch_comments_page(self,aweme_id,cursor=0,count=20):
@@ -121,7 +126,6 @@ class OwnWorkPages:
         # a native request when the distinct IDs cover the stated total.
         adjusted=[]
         previews=[]
-        partial_preview=False
         root_ids={str(row["cid"]) for row in rows}
         seen=root_ids | self._confirmed.keys()
         # Index every candidate before accepting any of them. A CID
@@ -144,10 +148,11 @@ class OwnWorkPages:
         for root in rows:
             adjusted.append(root)
             parent=str(root["cid"])
-            self._complete_previews.discard(parent)
+            previous_total=self._expected.get(parent)
             total=root.get("reply_comment_total")
-            if (type(total) in (int,str) and str(total).isascii() and
-                    str(total).isdecimal() and len(str(total))<=9):
+            valid_total=(type(total) in (int,str) and str(total).isascii() and
+                         str(total).isdecimal() and len(str(total))<=9)
+            if valid_total:
                 self._expected[parent]=max(self._expected.get(parent,0),int(total))
             elif total is not None and total!="":
                 # Native pagination calls int(total) on every root. Suppress
@@ -158,6 +163,12 @@ class OwnWorkPages:
             # different names. Conflicting previews never suppress a read.
             variants=[root[k] for k in ("reply_comment","reply_comments","reply_comment_list")
                       if root.get(k) is not None]
+            no_more=all(root.get(k,0) in (0,"0") for k in
+                        ("has_more_reply","reply_comment_has_more","reply_has_more"))
+            # A duplicate count-only root does not contradict an exact
+            # complete preview already observed during this same read.
+            if variants or not no_more or not valid_total or int(total)!=previous_total:
+                self._complete_previews.discard(parent)
             if not variants or any(not isinstance(v,list) or len(v)>100 for v in variants):
                 continue
             inline=variants[0]
@@ -205,28 +216,14 @@ class OwnWorkPages:
                 seen.add(cid)
             previews.extend(accepted)
             expected=self._expected.get(parent,0)
-            if accepted and same_lists and len(accepted)==len(inline)==expected and all(root.get(key,0) in (0,"0") for key in
-                    ("has_more_reply","reply_comment_has_more","reply_has_more")):
+            if accepted and same_lists and len(accepted)==len(inline)==expected and no_more:
                 adjusted[-1]=dict(root,reply_comment_total=0)
                 self._complete_previews.add(parent)
-            elif accepted:
-                partial_preview=partial_preview or expected>0
-                if len(accepted)>expected or not same_lists:
-                    self._uncertain.setdefault(parent,set()).update(str(v["cid"]) for v in accepted)
+            elif accepted and (len(accepted)>expected or not same_lists):
+                self._uncertain.setdefault(parent,set()).update(str(v["cid"]) for v in accepted)
         self._remember(rows)
         self._remember(previews)
         self._preview_ids.update(str(v["cid"]) for v in previews)
-        if partial_preview:
-            # The native loop stops on the first empty body. Give the other
-            # incomplete parents on this same authenticated page a turn on a
-            # normally admitted read. Never send anything after a restriction.
-            pending=[i for i,root in enumerate(adjusted)
-                     if int(root.get("reply_comment_total") or 0)>0]
-            if len(pending)>1:
-                offset=randrange(len(pending))
-                ordered=[adjusted[i] for i in pending[offset:]+pending[:offset]]
-                for i,root in zip(pending,ordered):
-                    adjusted[i]=root
         return self._page(dict(page,comments=adjusted),[],cursor)
 
     async def fetch_replies_page(self,aweme_id,comment_id,cursor=0,count=20):
@@ -296,38 +293,36 @@ class OwnWorkPages:
             else:
                 self._confirmed.setdefault(cid,row)
 
-    async def _read_windows(self,item_id):
+    async def _read_pages(self,item_id):
         from app.pacing import PagePacer, jittered_sleep
         pacer=PagePacer(0.55)
         cursor=0
-        visited=set()
-        # One page of lookahead keeps the next page's independently scoped
-        # previews even if a detail request stops this read. _page validates
-        # every cursor and enforces the pinned 30-root / 12-reply page caps.
         while True:
-            pending={}
-            for _ in range(2):
-                await pacer.step()
-                page=await self.fetch_comments_page(item_id,cursor)
-                for root in page["comments"]:
-                    if int(root.get("reply_comment_total") or 0)>0:
-                        pending[str(root["cid"])]=None
-                if not page["has_more"]:
-                    break
-                cursor=page["cursor"]
-            for parent in pending:
-                if parent in visited or parent in self._complete_previews or self._parents.get(parent)!="":
-                    continue
-                visited.add(parent)
-                reply_cursor=0
-                while True:
-                    await jittered_sleep(0.35,ratio=0.4,min_delay=0.12)
-                    detail=await self.fetch_replies_page(item_id,parent,reply_cursor)
-                    if not detail["has_more"]:
-                        break
-                    reply_cursor=detail["cursor"]
+            await pacer.step()
+            page=await self.fetch_comments_page(item_id,cursor)
             if not page["has_more"]:
-                return
+                break
+            cursor=page["cursor"]
+
+        # Decide after the final admitted root page: a later page can supply
+        # a complete preview, increase a total, or invalidate a claimed ID.
+        covered=Counter(self._parents[cid] for cid in self._preview_ids
+                        if cid in self._confirmed)
+        gaps={p:total-covered[p] for p,total in self._expected.items()
+              if total>0 and self._parents.get(p)==""
+              and (p not in self._complete_previews or covered[p]!=total or p in self._uncertain)}
+        parents=sorted(gaps,key=gaps.get,reverse=True)
+        if len(parents)>1:
+            # Even a one-reply gap gets a chance before a repeatedly empty
+            # thread. Remaining first pages start with the largest gaps.
+            parents.insert(0,parents.pop(randrange(len(parents))))
+        pending=deque((p,0) for p in parents)
+        while pending:
+            parent,cursor=pending.popleft()
+            await jittered_sleep(0.35,ratio=0.4,min_delay=0.12)
+            detail=await self.fetch_replies_page(item_id,parent,cursor)
+            if detail["has_more"]:
+                pending.append((parent,detail["cursor"]))
 
     async def read_work(self,item_id):
         self._confirmed={}
@@ -335,11 +330,12 @@ class OwnWorkPages:
         self._complete_previews=set()
         self._preview_ids=set()
         self._bad_fields=False
+        self._limit_hit=False
         self._expected={}
         self._uncertain={}
         self._pages={}
         try:
-            await self._read_windows(item_id)
+            await self._read_pages(item_id)
         except _PageRejected as exc:
             # The native loop would otherwise keep requesting replies and
             # overwrite last_error. Return only pages accepted before the gap.
@@ -353,11 +349,11 @@ class OwnWorkPages:
             if not str(self.last_error).startswith("network:"):
                 raise
             return self._accepted_rows(),self.last_error
-        counts={}
-        for row in self._confirmed.values():
-            key=str(row.get("reply_id") or "")
-            counts[key]=counts.get(key,0)+1
+        accepted=self._accepted_rows()
         if self._bad_fields:
-            return self._accepted_rows(),"invalid_response"
+            return accepted,"invalid_response"
+        if self._limit_hit:
+            return accepted,"page_limit"
+        counts=Counter(self._parents[str(row["cid"])] for row in accepted)
         incomplete=bool(self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
-        return self._accepted_rows(),"reply_incomplete" if incomplete else ""
+        return accepted,"reply_incomplete" if incomplete else ""
