@@ -178,8 +178,9 @@ class CommentInbox:
                 return
             now=time.time()
             policy=getattr(getattr(wb,"account_sync",None),"risk_policy",None)
-            window=policy()[1] if callable(policy) else 900
-            candidate=self.next_work(wb.source,now,rotate=True,risk_window=window)
+            cooldown_enabled,window=policy() if callable(policy) else (False,900)
+            candidate=self.next_work(wb.source,now,rotate=True,risk_window=window,
+                                     cooldown_enabled=cooldown_enabled)
             if candidate and not wb.stop_event.is_set() and self.enabled():
                 # Persist account admission before dispatch. Separate accounts
                 # can progress while this one waits for its five-minute slot.
@@ -207,7 +208,7 @@ class CommentInbox:
             with self.worker_lock:
                 self.running=False
 
-    def next_work(self,source,now,*,rotate=False,risk_window=900):
+    def next_work(self,source,now,*,rotate=False,risk_window=900,cooldown_enabled=False):
         """Select from the full local catalog, not the 200 rows displayed in UI."""
         source=Path(source).resolve()
         if not source.is_file():
@@ -236,6 +237,15 @@ class CommentInbox:
             if db.execute("SELECT 1 FROM mh.sqlite_master WHERE type='table' AND name='account_sync_run'").fetchone():
                 idle=""" AND NOT EXISTS (SELECT 1 FROM mh.account_sync_run r
                           WHERE r.status IN ('submitting','running') AND r.account_id=w.account_id)"""
+            # While CreatorHub only allows light probes, a heavy read
+            # cannot run. Leave the work due and preserve the account slot
+            # for after recovery instead of adding a new hour of deferral.
+            # The network group window and the account policy are independent.
+            if cooldown_enabled is True and {"account_id","risk_level"}<={
+                    c[1] for c in db.execute("PRAGMA main.table_info(accountriskstate)")}:
+                idle+=""" AND NOT (w.platform='douyin' AND EXISTS(
+                    SELECT 1 FROM main.accountriskstate recovering
+                    WHERE recovering.account_id=w.account_id AND recovering.risk_level>0))"""
             # A second account with a risk event on the same direct exit
             # within the configured window can pause every platform.
             # Defer automatic Douyin comment selection only. No work is
