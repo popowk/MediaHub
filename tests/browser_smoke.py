@@ -1528,12 +1528,40 @@ async def creator_report_smoke():
                 if seconds:
                     parsed=traffic_cards(probe["panel"],probe["cards"])
                     assert parsed.get("average_seconds")==seconds and parsed.get("dou_plus")==boost,(parsed,probe)
+            shares=('<section><h3>流量来源分析</h3><div>推荐页 75%</div><div>搜索 25%</div></section>')
+            for block,confirmed in ((shares,True),(shares.replace("搜索","推荐"),False),
+                                    (shares.replace("25%","120%"),False),(shares.replace("25%","25% 展开更多"),False),
+                                    (shares.replace("流量来源分析","同类作品流量来源分析"),False),
+                                    (shares.replace("<section>",'<section data-work-id="other">'),False)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert bool(probe.get("sourceBreakdown"))==bool(probe.get("sourceVisible"))==confirmed,probe
+                assert "dou_plus" not in traffic_cards(probe["panel"],probe["cards"]),probe
+            compact_paid='<section><h3>额外流量</h3><div><span>DOU+</span><b>2,409</b>次播放</div></section>'
+            for block,expected in ((compact_paid,2409),(compact_paid.replace("次播放","%"),None),
+                                   (compact_paid.replace("<b>2,409</b>次播放","播放量 2,409 次"),2409),
+                                   (paid.replace("<section>",'<section data-work-id="other">'),None),
+                                   (compact_paid.replace("次播放","元"),None),
+                                   (compact_paid.replace("2,409","2 409"),None),
+                                   (compact_paid.replace("<section>",'<section data-aweme-id="other">'),None),
+                                   (compact_paid.replace("额外流量","同类作品额外流量"),None),
+                                   (compact_paid+compact_paid,None)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
             # Flat source tables have their own headers. The quality block
             # and the source block are siblings of the verified work's tab bar.
             paidrow='<tr><td>DOU+投放</td><td>1,234</td><td>7%</td></tr>'
             table='<table><tr><th>来源</th><th>播放量</th><th>占比</th></tr>'+paidrow+'</table>'
             section='<section><h3>流量来源</h3>'+table+'</section>'
+            aria=section
+            for tag,role in (("table","table"),("tr","row"),("td","cell"),("th","columnheader")):
+                aria=aria.replace("<"+tag+">",'<div role="'+role+'">').replace("</"+tag+">","</div>")
             for block,expected in (
+                (aria,1234),
+                (aria.replace('role="cell"','role="cell" aria-colspan="2"',1),None),
+                (aria.replace('role="cell"','role="cell" hidden',1),None),
+                (aria.replace("播放量","花费"),None),
                 (section,1234),
                 (section.replace("1,234","2,409 次"),2409),
                 (section.replace("1,234","2,409 元"),None),
