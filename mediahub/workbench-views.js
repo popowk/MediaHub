@@ -60,7 +60,11 @@ async function commentsLoad(){
   }
   if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
   for(const w of data.works||[]){
-   const row=tr(works,[(platforms[w.platform]||w.platform)+" / "+w.account_name,(w.title||w.item_id).slice(0,100),fmt(w.comment_count),(commentStates[w.scan_state]||"待检查")+(w.count_changed?" · 评论数变化":""),""]);
+   const compared=Number.isInteger(w.local_comment_count)&&["partial","collected"].includes(w.scan_state);
+   const gap=compared&&w.local_comment_count!==w.comment_count;
+   const counts=compared?"平台 "+fmt(w.comment_count)+" · 本地 "+fmt(w.local_comment_count):fmt(w.comment_count);
+   const state=gap&&w.scan_state==="collected"?"已检查，数量差异待核对":(commentStates[w.scan_state]||"待检查");
+   const row=tr(works,[(platforms[w.platform]||w.platform)+" / "+w.account_name,(w.title||w.item_id).slice(0,100),counts,state+(w.count_changed?" · 评论数变化":""),""]);
    const sync=el("button","同步评论");sync.type="button";sync.disabled=w.next_due>Date.now()/1000;sync.onclick=()=>commentSync(w.work_id);row.lastElementChild.append(sync,commentLink(w));
   }
   const pending=(data.comments||[]).filter(c=>c.status==="pending").length;

@@ -1085,7 +1085,10 @@ def main():
                         {"work_id":2,"comment_id":"fixture-channel","item_id":"fixture-video",
                          "title":"另一件作品","account_name":"测试账号","platform":"shipinhao",
                          "user_nickname":"","text":"未提供时间的评论","comment_time":0,"status":"history"}],
-                    "works":[],"has_more":False}))
+                    "works":[{"work_id":2,"item_id":"fixture-video","platform":"shipinhao","account_name":"测试账号",
+                              "title":"另一件作品","comment_count":1,"local_comment_count":0,"scan_state":"collected"},
+                             {"work_id":3,"item_id":"fixture-ks","platform":"kuaishou","account_name":"快手账号",
+                              "title":"快手作品","comment_count":3,"local_comment_count":2,"scan_state":"partial"}],"has_more":False}))
                 page.locator('.nav-button[data-tab="comments-view"]').click()
                 expect(page.locator("#view-comments-view")).to_be_visible()
                 comment_row=page.locator("#comment-rows .comment-entry").first
@@ -1095,6 +1098,11 @@ def main():
                 expect(undated.locator(".comment-time")).to_have_text("时间未核实")
                 expect(undated.locator(".comment-author")).to_have_text("未知评论人")
                 expect(undated.locator(".comment-status-cell")).to_have_text("历史")
+                work_rows=page.locator("#comment-works tr")
+                expect(work_rows.nth(0).locator("td").nth(2)).to_have_text("平台 1 · 本地 0")
+                expect(work_rows.nth(0).locator("td").nth(3)).to_have_text("已检查，数量差异待核对")
+                expect(work_rows.nth(1).locator("td").nth(2)).to_have_text("平台 3 · 本地 2")
+                expect(work_rows.nth(1).locator("td").nth(3)).to_contain_text("部分收取")
                 expect(page.locator("#comment-status")).to_contain_text("不计入新消息")
                 expect(page.locator("#view-comments-view .comment-table th").first).to_have_text("评论内容")
                 expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")
@@ -1551,6 +1559,30 @@ async def creator_report_smoke():
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,(block,probe)
                 if expected is not None:
                     assert probe.get("paidBinding") in ("nested","nested_row") and probe.get("sourceVisible"),probe
+            # The frequency switch and comparison dates belong to the
+            # intervening chart. They must never be used as the play count.
+            chart=('<section><h3>播放量趋势</h3><div role="tablist"><span role="tab">近7天</span>'
+                   '<span role="tab">近30天</span></div><canvas></canvas><div>对比7日 16%</div></section>')
+            for block,expected in ((chart+nested,2409),
+                                   (chart.replace("h3","div")+nested,2409),
+                                   ('<div style="display:contents">其他作品</div>'+nested,None),
+                                   ('<div style="display:contents">'+nested+'</div>',2409),
+                                   ('<section><h3>观众留存分析</h3><svg width="60" height="20"></svg>今日</section>'+nested,2409),
+                                   (chart.replace("近30天","其他作品")+nested,None),
+                                   (chart.replace("近30天","同类作品")+nested,None),
+                                   (chart.replace("近30天","订单金额")+nested,None),
+                                   (chart.replace("播放量趋势","其他栏目")+nested,None),
+                                   (chart.replace("<canvas></canvas>","")+nested,None),
+                                   (chart.replace("<section>",'<section data-item-id="foreign">')+nested,None),
+                                   (chart+'<div style="display:contents">其他作品</div>'+nested,None),
+                                   (chart+'<div aria-label="其他账号">'+nested+'</div>',None),
+                                   (chart+nested.replace("2,409次播放","349元"),None),
+                                   (chart+nested.replace("2,409次播放","19%"),None),
+                                   (chart+nested.replace("额外流量","播放来源"),None),
+                                   (chart+nested+nested,None)):
+                await page.set_content(shell+tabs+metrics+block+'</div></div>')
+                probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
+                assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,(block,probe)
             paid_list='<dl><dt>DOU+投放</dt><dd>2,409 次播放</dd></dl>'
             paid_metric='<div><span>DOU+带来的播放量</span><b>2,409</b></div>'
             for block,expected in ((paid_list,2409),(paid_metric,2409),

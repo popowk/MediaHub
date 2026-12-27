@@ -206,7 +206,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                     while(branch.parentElement && !branch.parentElement.contains(group))branch=branch.parentElement;
                     const owner=branch.parentElement;
                     if(!owner || !root.contains(owner) || owner.children.length>48)return false;
-                    const siblings=[...owner.children].filter(visible);
+                    const siblings=[...owner.children].filter(n=>visible(n) || getComputedStyle(n).display==='contents');
                     const a=siblings.findIndex(n=>n.contains(group)),b=siblings.indexOf(branch);
                     if(a<0 || b<0 || a===b)return false;
                     return siblings.slice(Math.min(a,b)+1,Math.max(a,b)).every(n=>{
@@ -343,6 +343,63 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                         result.paidRow=true;
                     }
                 }
+                // Only an explicit extra-traffic row inside a second source
+                // heading can stand on its own beyond a dated trend chart.
+                // No text or number from the chart is sent to the parser.
+                let boundary='nested_boundary';
+                const nestedSection=(inner,boxes)=>{
+                    const outside=boxes.find(p=>boxes.every(n=>p.contains(n)));
+                    const explicit=outside && outside!==inner && root.innerText.length<=60000 &&
+                        (surface.match(/dou\+/g)||[]).length===1 &&
+                        /^(?:流量来源|播放来源|来源分布)/.test(tidy(outside.innerText)) &&
+                        /^额外流量:?dou\+投放/.test(tidy(inner.innerText));
+                    const cross='[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],[role=tabpanel]';
+                    const unrelated=/相似作品|其他作品|其他视频|同类作品|其他账号|作品对比|作品排行|作品列表|推荐作品|热门作品|对标|投放建议|订单金额|广告花费/;
+                    let branch=inner;
+                    while(branch && branch!==root){
+                        const label=branch.innerText+' '+(branch.getAttribute('aria-label')||'');
+                        if(branch.matches(cross) || branch.querySelector(cross) || unrelated.test(label) ||
+                           notThisWork.test(label) || otherScope.test(label)){
+                            boundary='nested_scope';return false;
+                        }
+                        if(branch.parentElement.contains(group))break;
+                        branch=branch.parentElement;
+                    }
+                    if(sameSection(inner,true))return true;
+                    if(!explicit || !branch || branch===root)return false;
+                    const owner=branch.parentElement;
+                    if(!owner || owner.children.length>48)return false;
+                    const all=[...owner.children];
+                    const a=all.findIndex(n=>n.contains(group)),b=all.indexOf(branch);
+                    if(a<0 || b<=a)return false;
+                    const trend=/^(?:(?:作品|视频)?播放(?:量|时长)?(?:趋势|分析|变化|走势)|流量趋势|完播率趋势|观看趋势|(?:观众|用户)?留存(?:率|分析|趋势)?|观众留存率分析)$/;
+                    const title='h1,h2,h3,h4,h5,h6,[role=heading]';
+                    for(const n of all.slice(a+1,b)){
+                        if(!visible(n) && getComputedStyle(n).display!=='contents')continue;
+                        const t=n.innerText+' '+(n.getAttribute('aria-label')||'');
+                        if(n.matches(cross) || n.querySelector(cross) || unrelated.test(t) ||
+                           n.matches('a,aside,nav,form,[role=tab]') || (n.innerText||'').length>2500){
+                            boundary='nested_scope';return false;
+                        }
+                        const heads=[n,...n.querySelectorAll(title)].filter(v=>v.matches(title) && visible(v));
+                        const chart=[...n.querySelectorAll('canvas,svg,[role=img]')].some(visible);
+                        if(!heads.length && !n.matches('[role=tab]') && !n.querySelector('[role=tab]') &&
+                           !notThisWork.test(t) && !otherScope.test(t))continue;
+                        if(chart && !heads.length){
+                            const label=[...n.querySelectorAll('span,div,p,b,strong')].find(q=>
+                                !q.children.length && visible(q) && trend.test(tidy(q.innerText)));
+                            if(label && tidy(n.innerText).startsWith(tidy(label.innerText)))heads.push(label);
+                        }
+                        if(!chart || heads.length!==1 || !trend.test(tidy(heads[0].innerText))){
+                            boundary=chart?'nested_chart':'nested_heading';return false;
+                        }
+                        if([...n.querySelectorAll('[role=tab]')].filter(visible).some(q=>
+                           !/^(?:近\d+[天日]|过去\d+[天日]|今日|昨日|累计|实时|发布以来|播放量|完播率|平均播放时长|按[时天日])$/.test(tidy(q.innerText)))){
+                            boundary='nested_tab';return false;
+                        }
+                    }
+                    return true;
+                };
                 // When "extra traffic" is inside "traffic sources" both
                 // headings can point at the same promotion row. Keep only
                 // the innermost region if every candidate contains it and
@@ -356,7 +413,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                     // marker in any enclosing panel remains a conflict.
                     const single=inner && boxes.every(n=>(tidy(n.innerText).match(/dou\+/g)||[]).length===1);
                     let why=!inner?'separate':!single?'nested_duplicate':
-                        !sameSection(inner,true)?'nested_boundary':'';
+                        !nestedSection(inner,boxes)?boundary:'';
                     if(!why){
                         const reject='[hidden],[aria-hidden=true],[inert],[data-state=inactive],table,[role=table],'+
                                      'form,[role=tabpanel],aside,nav,button,[role=button],a,input,textarea,dialog';
@@ -1426,7 +1483,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         observed.add(marker)
                 binding=evidence.get("paidBinding")
                 if binding in ("marker","ambiguous","position","boundary","unit","paired","nested","nested_row","nested_duplicate",
-                               "nested_boundary","nested_layout","nested_conflict",
+                               "nested_boundary","nested_scope","nested_chart","nested_heading","nested_tab","nested_layout","nested_conflict",
                                "separate","table","source","row","other_section"):
                     observed.add("binding_"+binding)
                 if evidence.get("tabActive") is True:
@@ -1564,7 +1621,7 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         "source_heading" in observed,"source_breakdown" in observed,
                         "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed,
                         next((k for k in ("paired","nested_row","nested","row","source","table","unit","nested_duplicate",
-                                          "nested_boundary","nested_layout","nested_conflict","separate",
+                                          "nested_boundary","nested_scope","nested_chart","nested_heading","nested_tab","nested_layout","nested_conflict","separate",
                                           "other_section","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",

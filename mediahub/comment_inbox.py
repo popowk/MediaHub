@@ -367,6 +367,20 @@ class CommentInbox:
             with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
                 db.row_factory=sqlite3.Row
                 db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
+                # Compare the work counter with actual owned records, never
+                # with the current page, the pending count or notifications.
+                # WORK_SQL already excludes ambiguous work/owner mappings.
+                tracked={w["work_id"]:w for w in works if w["platform"] in ("shipinhao","kuaishou")}
+                if tracked:
+                    marks=",".join("?" for _ in tracked)
+                    for wid,count in db.execute(f"""SELECT w.id,COUNT(DISTINCT c.comment_id)
+                            FROM accountwork w LEFT JOIN commentrecord c
+                            ON c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
+                            AND trim(c.comment_id)<>'' AND (c.create_time>0 OR
+                                (c.platform='shipinhao' AND coalesce(c.create_time,0)=0
+                                 AND length(trim(coalesce(c.text,''),char(9,10,13,32,12288)))>0))
+                            WHERE w.id IN ({marks}) GROUP BY w.id""",tuple(tracked)):
+                        tracked[wid]["local_comment_count"]=count
                 # Deduplicate and apply processing state before pagination,
                 # so old pending comments are not hidden by recent history.
                 comments=[dict(row) for row in db.execute("""WITH ranked AS (
