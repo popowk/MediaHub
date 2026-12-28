@@ -330,6 +330,10 @@ class InboxRealtime:
             if rotated and not receiver_stopped and not superseded:
                 delay=60
         except Exception as exc:
+            if isinstance(exc,http.client.RemoteDisconnected) and (stop.is_set() or self.closed or wb.stop_event.is_set()):
+                # Local shutdown interrupts getresponse(). The finally block
+                # records cancellation and releases this exact stream.
+                return
             exit_reason="exception"
             diagnostic_state="uncertain"
             detail=record(logger,exc,"CreatorHub","抖音实时私信监听",platform="douyin",account=str(ident),stage="SSE")

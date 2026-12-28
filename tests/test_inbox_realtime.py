@@ -18,6 +18,22 @@ class InboxRealtimeTest(unittest.TestCase):
                                 stop_event=threading.Event(),upstream_status=Mock(),logger=Mock())
         self.wb.upstream_status.status.return_value={"ready":True}
 
+    def test_local_shutdown_during_headers_is_not_a_remote_failure(self):
+        from http.client import RemoteDisconnected
+        for cancel in (True,False):
+            service=InboxRealtime(self.path)
+            stop=threading.Event()
+            def fail():
+                if cancel:
+                    stop.set()
+                raise RemoteDisconnected()
+            with patch("mediahub.inbox_realtime.http.client.HTTPConnection") as connect, \
+                 patch("mediahub.inbox_realtime.record",return_value={}) as record:
+                connect.return_value.getresponse.side_effect=fail
+                service.run(self.wb,1,stop)
+                self.assertEqual(record.call_count,int(not cancel))
+                self.assertEqual(1 in service.next_due,not cancel)
+
     def test_settings_persist_and_disabled_stops_worker(self):
         task=InboxRealtime(self.path)
         self.assertFalse(task.public()["enabled"])

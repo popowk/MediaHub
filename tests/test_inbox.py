@@ -28,6 +28,23 @@ class InboxTest(unittest.TestCase):
             db.execute("INSERT INTO dmmessage VALUES(36,'douyin',1,'c:1','last:c:1','in','35','text',35)")
             db.execute("INSERT INTO dmmessage VALUES(37,'xhs',2,'c:1','other','in','private other','text',36)")
 
+    def test_recall_handoff_requires_current_sent_record_and_never_deletes(self):
+        wb=SimpleNamespace(source=self.source,upstream_port=8000)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET direction='out' WHERE id=36")
+        with patch.object(inbox.catalog,"call",return_value={"ok":True}) as call:
+            for args in ((1,"c:1",35,35),(2,"c:1",34,34),(1,"c:1",34,35),
+                         (1,"wrong",34,34),(1,"c:1",36,35),(True,"c:1",34,34)):
+                with self.assertRaises(ValueError):
+                    inbox.recall_window(wb,*args)
+            call.assert_not_called()
+            self.assertEqual(inbox.recall_window(wb,1,"c:1",34,34),{"state":"window_opened"})
+            call.assert_called_once_with(8000,"/api/accounts/1/open-browser",{},timeout=40)
+            call.return_value={"ok":True,"opened_verification_url":True}
+            self.assertEqual(inbox.recall_window(wb,1,"c:1",34,34),{"state":"verification"})
+        with closing(sqlite3.connect(self.source)) as db:
+            self.assertEqual(db.execute("SELECT text FROM dmmessage WHERE id=34").fetchone(),("34",))
+
     def test_latest_window_and_account_isolation(self):
         result=inbox.messages(self.source,1,"c:1",10)
         self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(26,36)])

@@ -576,18 +576,27 @@ class LocalReportTests(unittest.TestCase):
                                   ({"activePane":True,"panel":"来源分布\nDOU+投放\n占比20%"},"unparsed"),
                                   ({"activePane":True,"tabActive":True,"sourceVisible":True,"paidRow":True,
                                     "playColumn":False,"paidShare":True,"panel":"来源\nDOU+投放\n7%"},"unparsed"),
+                                  ({"activePane":True,"flatTraffic":True,"sourceMarker":True,"sourceLayout":"share_rows",
+                                    "sourceVisible":True,"sourceHeading":True,"sourceBreakdown":True,"panel":""},"no_label"),
+                                  ({"activePane":True,"flatTraffic":True,"sourceMarker":True,"sourceLayout":"multiple_titles","panel":""},"unconfirmed"),
+                                  ({"activePane":True,"flatTraffic":True,"sourceMarker":True,"sourceLayout":"fixture_private_title","panel":""},"unconfirmed"),
                                   ({"tabActive":True},"unconfirmed"),
                                   ({},"unconfirmed")):
             shell.inner_text=AsyncMock(side_effect=[header,"播放量 200","播放量 200"]+["其他面板\nDOU+投放 999次播放"]*3)
             page.evaluate=AsyncMock(side_effect=[{}, {}, {}]+[evidence]*3)
             more.count=AsyncMock(return_value=0)
             prior_locator=page.locator
-            page.locator=lambda name:more if name.startswith("[id=") else prior_locator(name)
+            page.locator=lambda name:more if name.startswith("[id=") or name=='div[id^="garfish_app_for_creator_mono_pc"]' else prior_locator(name)
             with self.assertLogs("mediahub.report_insights",level="INFO") as logs:
                 sample=read()["details"][item]
             self.assertEqual(sample,{"plays":200,"dou_plus_status":expected})
             if evidence.get("paidShare"):
                 self.assertTrue(any("tab_active=True play_column=False paid_share=True" in msg for msg in logs.output))
+            if "sourceLayout" in evidence:
+                layout=evidence["sourceLayout"]
+                expected_layout="-" if layout=="fixture_private_title" else layout
+                self.assertTrue(any("source_layout="+expected_layout in msg for msg in logs.output))
+                self.assertFalse(any("fixture_private_title" in msg for msg in logs.output))
             page.locator=prior_locator
         page.evaluate=AsyncMock(return_value={})
         tab.click.reset_mock()
