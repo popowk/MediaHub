@@ -392,3 +392,6 @@ class DouyinVisibilityTest(unittest.TestCase):
         notice={"a:is_server":"true","s:do_not_increase_unread":"true","s:visible":"123456"}
         self.assertEqual(check(notice,1,'{"tips":"智能客服接待结束 {{1}}"}'),"service_end")
         self.assertEqual(check(notice,1,'{"text":"正常消息"}'),"")
+        self.assertEqual(check(notice,1,'{"tips":"智能客服接待结束","push_detail":""}'),"service_end")
+        self.assertEqual(check(notice,1,'{"tips":"智能客服接待结束","push_detail":"正文"}'),"")
+        self.assertEqual(check({},1,'{"tips":"智能客服接待结束"}'),"")

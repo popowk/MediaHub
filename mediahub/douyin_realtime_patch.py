@@ -438,7 +438,8 @@ def visibility(ext,conv,uid,sender,kind,content):
             data=json.loads(content)
         except (ValueError,TypeError,RecursionError):
             return ""
-        if isinstance(data,dict) and not data.get("text") and data.get("tips")=="智能客服接待结束 {{1}}":
+        if (isinstance(data,dict) and not data.get("text") and not data.get("push_detail")
+                and data.get("tips") in ("智能客服接待结束","智能客服接待结束 {{1}}")):
             return "service_end"
     return ""
 
