@@ -828,6 +828,33 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
             if(n.childElementCount || n.textContent.length>48 || !n.getClientRects().length || !labelled(n))continue;
             return n.closest(key)?'row_label':'loose_label';
         }
+        if(measure==='shape'){
+            // Describe only the already visible rows. This branch never returns a control.
+            const found=new Set(),seen=new Set(),rows=document.querySelectorAll(key);
+            if(rows.length>500)return {kind:'absent',layout:'limited'};
+            for(const row of rows){
+                const ids=['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+                if(!ids.length || ids.some(v=>v!==ids[0] || !roots.includes(v)) || !row.getClientRects().length ||
+                   row.closest('[hidden],[inert],[aria-hidden=true]') || getComputedStyle(row).visibility!=='visible' ||
+                   refsFor(row).some(v=>!numbers.includes(v) && !params.ids.includes(v)))continue;
+                if(seen.has(ids[0]))return {kind:'absent',layout:'ambiguous_root'};
+                seen.add(ids[0]);
+                const badges=row.querySelectorAll('summary,button,a,span,div,[role=button],[aria-controls],[aria-expanded]');
+                if(badges.length>160)return {kind:'absent',layout:'limited'};
+                for(const el of badges){
+                    if(el.closest(key)!==row || !el.getClientRects().length || el.closest('[hidden],[inert],[aria-hidden=true]') ||
+                       getComputedStyle(el).visibility!=='visible')continue;
+                    if(el.matches('summary'))found.add('summary');
+                    if(el.matches('[aria-expanded],[aria-controls]'))found.add('aria');
+                    if(el.childElementCount || el.textContent.length>32)continue;
+                    const label=clean(el.innerText);
+                    if(/^(?:共|全部)?\d+条回复$/.test(label))found.add('reply_count');
+                    if(label==='回复')found.add('reply_action');
+                }
+            }
+            const layout=['summary','aria','reply_count','reply_action'].find(v=>found.has(v));
+            return {kind:'absent',layout:layout||(seen.size?'keyed_no_marker':'no_keyed_root'),keyed:seen.size};
+        }
         return 'absent';
     }
     return hits.length===1?hits[0]:null;
@@ -1014,22 +1041,54 @@ def _root_form(request):
     return "/".join(category(part) for part in parts[start:start+5])
 
 
-def _ordinary_first_page(request,aliases):
-    fields=_reply_fields(request,root_list=True)
+def _root_operation(request):
+    """Classify a compound CP operation using fixed words only."""
+    origin=_origin(request.url)
+    if not origin:
+        return "other"
+    components=origin.path.rstrip("/").lower().split("/")
+    part=next((p for p in reversed(components) if "comment" in p),"").replace("-","").replace("_","")
+    if not part or len(part)>96:
+        return "other"
+    words=re.findall(r"comments?|photos?|videos?|works?|authors?|roots?|repl(?:y|ies)|list|query|page|feed|"
+                     r"get|by|ids?|all|received|receive|manage(?:ment|r)?|creator|detail|info|count|first|"
+                     r"type|status|filter|hidden|review|audit|search|sub|parent|child|v[0-9]+",part)
+    if not words or len(words)>12:
+        return "other"
+    labels=["version" if re.fullmatch("v[0-9]+",w) else w for w in words]
+    return ("" if "".join(words)==part else "unmapped/")+"/".join(labels)
+
+
+def _first_page_issue(fields,aliases):
     if _ids(fields)!=aliases:
-        return False
+        return "scope"
+    issues=set()
     for key,value in fields.items():
         name=key.replace("_","").lower()
         if key in (*_PHOTO_KEYS,"videoId","video_id"):
             continue
-        if name in ("page","pageno","pagenum","pagenumber") and str(value)=="1":
-            continue
-        if name in ("cursor","pcursor","nextcursor","pageindex","offset") and str(value) in ("","0"):
-            continue
-        if name in ("pagesize","limit","count") and re.fullmatch(r"[1-9][0-9]{0,2}",str(value)):
-            continue
-        return False
-    return True
+        if name in ("page","pageno","pagenum","pagenumber"):
+            if str(value)!="1":
+                issues.add("page")
+        elif name in ("cursor","pcursor","nextcursor","pageindex","offset"):
+            if str(value) not in ("","0"):
+                issues.add("cursor")
+        elif name in ("pagesize","limit","count"):
+            if not re.fullmatch(r"[1-9][0-9]{0,2}",str(value)):
+                issues.add("limit")
+        elif name in ("filter","status","commentstatus","commenttype","type","keyword","visibility","tab"):
+            issues.add("filter")
+        elif name in ("sort","order","orderby","sorttype"):
+            issues.add("sort")
+        elif name in ("userid","authorid","accountid","ownerid"):
+            issues.add("identity")
+        else:
+            issues.add("other")
+    return "/".join(sorted(issues))
+
+
+def _ordinary_first_page(request,aliases):
+    return not _first_page_issue(_reply_fields(request,root_list=True),aliases)
 
 
 async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,stats=None):
@@ -1047,7 +1106,14 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
         button=handle.as_element()
         if button is None:
             await handle.dispose()
-            kind=await page.evaluate(_REPLY_DISCLOSURE,dict(arguments,measure=True))
+            kind=await page.evaluate(_REPLY_DISCLOSURE,dict(arguments,measure="shape"))
+            if isinstance(kind,dict):
+                layout=kind.get("layout")
+                if layout in ("limited","ambiguous_root","summary","aria","reply_count","reply_action","keyed_no_marker","no_keyed_root"):
+                    stats["replyLayout"]=layout
+                if type(kind.get("keyed")) is int and 0<=kind["keyed"]<=len(roots):
+                    stats["replyKeyed"]=kind["keyed"]
+                kind=kind.get("kind")
             if kind in ("selection","late","multiple","unverified","row_label","loose_label","absent"):
                 stats["replyControl"]=kind
             if kind=="late":
@@ -1640,7 +1706,12 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                         "overlap" if len(root_requests)!=1 or stats.get("rootRequestOverflow") else "parameters")
                     if stats["rootIssue"]=="route":
                         stats["rootForm"]=_root_form(request)
-                        stats["rootFirst"]=int(_ordinary_first_page(request,aliases))
+                        stats["rootOperation"]=_root_operation(request)
+                    if stats["rootIssue"] in ("route","parameters"):
+                        rejected=_first_page_issue(fields,aliases)
+                        stats["rootFirst"]=int(not rejected)
+                        if rejected:
+                            stats["rootParams"]=rejected
                 confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
                                                    account_id=account_id if bound else None,page_bound=bound)
                 if error:=await check():

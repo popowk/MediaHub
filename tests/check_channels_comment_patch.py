@@ -84,6 +84,29 @@ def check_reply_delta():
         assert fresh_channel_rows(raw,set())==list(raw.values())
 
 
+def check_scoped_empty_alias():
+    endpoint="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list?objectId=work"
+    row=dict(objectId="work",commentId="first",content="fixture")
+    def capture(rows,url=endpoint,**extra):
+        probe=CommentCapture("work")
+        probe.ingest(url,201,None,dict(errCode=0,data=dict(commentInfo=[],commentList=rows,**extra)))
+        return probe
+    probe=capture([row])
+    assert probe.verified==1 and set(probe.rows)=={"first"}
+    assert probe.summary()["listSources"]=={"assistant_list_scoped_alias":1}
+    assert probe.summary()["nativeWorkCount"] is None
+    probe.index_posts(201,{"errCode":0,"data":{"list":[{"objectId":"work","commentCount":3}]}})
+    assert probe.summary()["nativeWorkCount"]==3
+    for failed in (capture([dict(row,objectId="other")]),capture([{"commentId":"first"}]),
+                   capture([dict(row,id="second")]),capture([dict(row,rootCommentId="other")]),
+                   capture([row],comments=[dict(row,commentId="second")]),
+                   capture([row],endpoint.replace("/comment/list?","/comment/other?")),
+                   capture([row],endpoint.replace("=work","=other"))):
+        assert not failed.verified and not failed.rows and failed.error()
+    assert capture([]).verified==1
+
+
+check_scoped_empty_alias()
 check_reply_delta()
 
 raw=(Path(sys.argv[1])/PATH).read_bytes()

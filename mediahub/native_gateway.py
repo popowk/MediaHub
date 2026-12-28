@@ -413,7 +413,8 @@ def _native_request(handler,wb,access):
         handler.trace_stage("complete")
     except (OSError,http.client.HTTPException,ValueError,UnicodeError) as exc:
         downstream_closed=phase in ("downstream_headers","downstream_body") and isinstance(exc,(BrokenPipeError,ConnectionResetError))
-        if dm_stream and sent and mime=="text/event-stream" and response.status==200 and downstream_closed:
+        progress_stream=handler.command=="GET" and decoded=="/api/progress/stream"
+        if (dm_stream or progress_stream) and sent and mime=="text/event-stream" and response.status==200 and downstream_closed:
             # Only a failure writing to the browser is a normal stream
             # disconnect. An upstream reset must remain visible as a fault.
             handler.trace_stage("stream_client_closed",error=type(exc).__name__)

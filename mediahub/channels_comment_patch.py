@@ -1277,6 +1277,7 @@ class CommentCapture:
         self.unscoped=0
         self.invalid=0
         self.list_shapes={}
+        self.list_sources={}
         self.rejected=0
         self.overflow=False
         self.hard_error=""
@@ -1564,12 +1565,37 @@ class CommentCapture:
             return
         data=payload.get("data")
         envelope=data if isinstance(data,dict) else payload
-        raw=next((envelope[k] for k in ROW_KEYS if isinstance(envelope.get(k),list)),None)
-        _bump(self.list_shapes,"absent" if raw is None else "empty" if not raw else "rows")
+        arrays=[envelope[k] for k in ROW_KEYS if isinstance(envelope.get(k),list)]
+        raw=arrays[0] if arrays else None
+        target={self.object_id} if self.object_id else set()
+        shape="absent" if raw is None else "empty" if not raw else "rows"
+        path=urlsplit(url).path.rstrip("/")
+        family=("finder_list" if path.endswith("/pc_findergetcommentlist") else
+                "assistant_list" if _assistant_path(url)[1]=="comment/list" else "other_comment")
+        if raw==[] and any(arrays):
+            # Some envelopes have both an empty alias and a populated list.
+            # Never promote arbitrary generic rows, even on a scoped request.
+            populated=[values for values in arrays if values]
+            alternate=populated[0]
+            if (target and family=="assistant_list" and len(alternate)<=1000 and
+                    all(values==alternate for values in populated[1:]) and
+                    all(isinstance(row,dict) and ids(row)==target and
+                        all(scalar(row[k])==self.object_id for k in OBJECT_KEYS if k in row) and
+                        all(row.get(k) in (None,"",0,"0") for k in
+                            ("rootCommentId","root_comment_id","replyCommentId","parent_comment_id","reply_to")) and
+                        scalar(row.get("commentId") or row.get("comment_id")) not in ("","0") and
+                        len({scalar(row[k]) for k in ("commentId","comment_id","id") if k in row})==1
+                        for row in alternate)):
+                raw=alternate
+                shape="scoped_alias"
+            else:
+                raw=None
+                shape="conflicting_lists"
+        _bump(self.list_shapes,shape)
+        _bump(self.list_sources,family+"_"+shape)
         if raw is None or any(not isinstance(row,dict) for row in raw):
             self.invalid+=1
             return
-        target={self.object_id} if self.object_id else set()
         req=request_ids(url,body)
         rsp=ids(payload)|ids(envelope)
         if not target or (req and req!=target) or (rsp and rsp!=target):
@@ -1648,7 +1674,8 @@ class CommentCapture:
     def summary(self):
         return {"responses":self.seen,"verified":self.verified,"unscoped":self.unscoped,
                 "invalid":self.invalid,"rejected":self.rejected,"rows":len(self.rows),
-                "listShapes":dict(self.list_shapes),
+                "listShapes":dict(self.list_shapes),"listSources":dict(self.list_sources),
+                "nativeWorkCount":self.target_count(),
                 "replyRows":sum(len(r[k]) for r in self.rows.values() for k in CHILD_KEYS if isinstance(r.get(k),list)),
                 "timeShapes":dict(self.time_shapes),
                 "timedRows":sum(any(_comment_seconds(r.get(k)) for k in ("createtime","createTime","create_time","create_time_raw"))

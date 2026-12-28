@@ -1020,6 +1020,21 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                 except ValueError as exc:
                     self.response({"error":str(exc)},400)
                 return
+            if parts.path=="/api/inbox/recall-window":
+                if access.lan:
+                    self.response({"error":"请在运行 MediaHub 的电脑上打开平台撤回入口"},403)
+                    return
+                try:
+                    data=self.json_body()
+                    if not isinstance(data,dict) or set(data)!={"account_id","conv_id","record_id","create_time"}:
+                        raise ValueError("无效的消息选择")
+                    self.response(inbox.recall_window(workbench,data["account_id"],data["conv_id"],
+                                                      data["record_id"],data["create_time"]))
+                except ValueError as exc:
+                    self.response({"error":str(exc)},400)
+                except Exception:
+                    self.response({"error":"无法确认平台窗口状态，请查看账号浏览器。尚未撤回消息。"},502)
+                return
             if parts.path in ("/api/inbox/sync","/api/inbox/history","/api/inbox/reply","/api/inbox/mark-read"):
                 try:
                     data=self.json_body()

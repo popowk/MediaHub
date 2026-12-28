@@ -20,6 +20,7 @@ HOME="/creator-micro/home"
 _LOCK=threading.Lock()
 _READER=14
 _PAID_RECHECK_AGE=6*3600
+_SOURCE_LAYOUTS=("share_rows","adjacent_title","multiple_titles","exact_after_tab","marker_text")
 # Includes the native queue wait behind other creator reads. This is a
 # local socket deadline, not a longer page wait or extra platform attempt.
 _REPORT_READ_TIMEOUT=130
@@ -191,6 +192,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                 const surface=tidy(root.innerText.slice(0,60001));
                 result.sourceMarker=/流量来源|额外流量|来源分布|播放来源/.test(surface);
                 result.paidMarker=/dou\+/.test(surface);
+                if(result.sourceMarker)result.sourceLayout='marker_text';
                 // A flat work view has no pane to search. Its source table
                 // must neighbour the quality group in the same local tab widget.
                 const bar=activeTab.closest('[role=tablist],.semi-tabs-bar,.ant-tabs-nav');
@@ -260,12 +262,18 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                             result.sourceHeading=true;
                             result.cards.push(['DOU+投放',inline]);
                         }
-                        const headings=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],:scope > div,:scope > span,:scope > p,:scope > header:first-child')]
+                        const titleNodes=[...next.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],:scope > div,:scope > span,:scope > p,:scope > header:first-child')]
                             .filter(e=>visible(e) && (e.matches('h1,h2,h3,h4,h5,h6,[role=heading]') ||
                                 (e.matches('header') && sourceName.test(tidy(e.innerText))) ||
                                 (!e.children.length && sourceName.test(tidy(e.innerText)))));
+                        // A header that contains only its h3 is one visible title.
+                        // Independent titles, even with the same text, stay ambiguous.
+                        const headings=titleNodes.filter(e=>!titleNodes.some(n=>n!==e && e.contains(n) &&
+                            tidy(e.innerText)===tidy(n.innerText)));
+                        if(headings.length>1 && headings.some(e=>sourceName.test(tidy(e.innerText))))result.sourceLayout='multiple_titles';
                         if(headings.length===1 && sourceName.test(tidy(headings[0].innerText))){
                             result.sourceHeading=true;
+                            result.sourceLayout='adjacent_title';
                             const kinds=new Set();
                             for(const row of next.querySelectorAll('li,div,p,[role=listitem]')){
                                 if(!visible(row) || row.children.length>6 || !(headings[0].compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
@@ -274,6 +282,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                             }
                             if(kinds.size>=2 && !/dou\+|广告|推广|加热|投放|加载|失败|展开|更多|暂无|--/.test(tidy(next.innerText))){
                                 result.sourceBreakdown=true;
+                                result.sourceLayout='share_rows';
                             }
                         }
                     }
@@ -307,6 +316,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                 for(const e of [...root.querySelectorAll('h2,h3,h4,[role=heading],span,div,p')].slice(0,2400)){
                     if(e.textContent.length>20 || !sourceName.test(tidy(e.textContent)) || !visible(e) ||
                        !after(e) || group.contains(e) || e.closest('table,[role=table]'))continue;
+                    if(result.sourceLayout==='marker_text')result.sourceLayout='exact_after_tab';
                     for(let p=e.parentElement,d=0;p && p!==root && d<5;p=p.parentElement,d++){
                         if(!after(p) || p.contains(group) || p.innerText.length>2500 || p.closest(foreign) ||
                            p.querySelector('[data-aweme-id],[data-item-id],[data-work-id],[data-video-id]') ||
@@ -1484,6 +1494,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                 for marker in ("sourceMarker","paidMarker","sourceRevealed"):
                     if evidence.get(marker) is True:
                         observed.add(marker)
+                layout=evidence.get("sourceLayout")
+                if layout in _SOURCE_LAYOUTS:
+                    observed.add("layout_"+layout)
                 binding=evidence.get("paidBinding")
                 if binding in ("marker","ambiguous","position","boundary","unit","paired","nested","nested_row","nested_duplicate",
                                "nested_boundary","nested_scope","nested_chart","nested_heading","nested_tab","nested_layout","nested_conflict",
@@ -1614,9 +1627,9 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                     else:
                         values["details"].pop(item,None)
                     logging.getLogger(__name__).info(
-                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s source_marker=%s paid_marker=%s revealed=%s binding=%s",
+                        "creator traffic account=%s slot=%s phase=%s duration=%s completion=%s bounce=%s paid=%s labels=%d conflicts=%d paid_label=%s paid_state=%s pane=%s source=%s tab_active=%s play_column=%s paid_share=%s flat_traffic=%s heading=%s share_rows=%s source_marker=%s paid_marker=%s revealed=%s binding=%s source_layout=%s",
                         account_id,slot+1,phase,"average_seconds" in data,"completion_pct" in data,
-                        "bounce_pct" in data,"dou_plus" in data,len({k for k in observed if not k.startswith("binding_")}-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown","sourceMarker","paidMarker","sourceRevealed"}),len(conflicts),
+                        "bounce_pct" in data,"dou_plus" in data,len({k for k in observed if not k.startswith(("binding_","layout_"))}-{"source_panel","paid_in_panel","active_pane","tab_active","play_column","paid_share","flat_traffic","source_heading","source_breakdown","sourceMarker","paidMarker","sourceRevealed"}),len(conflicts),
                         "paid_in_panel" in observed or any(str(k).lower().startswith("dou+") for k in observed),
                         "observed" if "dou_plus" in data else _paid_status(phase,observed,conflicts),
                         "active_pane" in observed,"source_panel" in observed,"tab_active" in observed,
@@ -1625,7 +1638,8 @@ async def read_creator(account_id,body,runtime,get_session,model,leases,kind):
                         "sourceMarker" in observed,"paidMarker" in observed,"sourceRevealed" in observed,
                         next((k for k in ("paired","nested_row","nested","row","source","table","unit","nested_duplicate",
                                           "nested_boundary","nested_scope","nested_chart","nested_heading","nested_tab","nested_layout","nested_conflict","separate",
-                                          "other_section","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"))
+                                          "other_section","position","boundary","ambiguous","marker") if "binding_"+k in observed),"-"),
+                        next((k for k in _SOURCE_LAYOUTS if "layout_"+k in observed),"-"))
                 except Exception as exc:
                     logging.getLogger(__name__).info("creator detail stopped account=%s slot=%s stage=%s error=%s",
                                                      account_id,slot+1,stage,type(exc).__name__)

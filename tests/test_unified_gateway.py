@@ -331,10 +331,10 @@ class UnifiedGatewayTest(unittest.TestCase):
     def test_native_stream_distinguishes_upstream_and_browser_reset(self):
         from unittest.mock import MagicMock
         from mediahub.native_gateway import _native_request
-        for upstream_reset in (True,False):
-            with self.subTest(upstream_reset=upstream_reset):
+        for upstream_reset,path in ((v,p) for v in (True,False) for p in ("dm/stream?account_id=1","progress/stream")):
+            with self.subTest(upstream_reset=upstream_reset,path=path):
                 handler=MagicMock()
-                handler.path="/creatorhub/api/dm/stream?account_id=1"
+                handler.path="/creatorhub/api/"+path
                 handler.command="GET"
                 handler.headers={}
                 handler._response_started=False

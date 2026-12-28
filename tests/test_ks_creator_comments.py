@@ -313,6 +313,19 @@ class CreatorComments(unittest.TestCase):
         for options in (dict(method="PUT"),dict(kind="document"),dict(host="cp.kuaishou.com.example.invalid")):
             self.assertFalse(allowed("/api/comment/list",**options))
 
+    def test_rejected_root_evidence_reports_only_fixed_categories(self):
+        base="https://cp.kuaishou.com/rest/creator/comment/"
+        request=SimpleNamespace(url=base+"queryOwnerSensitiveCommentListV29",method="GET",resource_type="xhr")
+        self.assertFalse(reader._root_route(request))
+        self.assertEqual(reader._root_operation(request),"unmapped/query/comment/list/version")
+        self.assertEqual(reader._root_operation(SimpleNamespace(url=base+"getRootCommentList")),"get/root/comment/list")
+        key="private-work"
+        for fields,want in ((dict(photoId=key,page=1,pageSize=30),""),
+                            (dict(photoId=key,page=0,offset="private-cursor"),"cursor/page"),
+                            (dict(photoId=key,commentType="private",sortType="private"),"filter/sort"),
+                            (dict(photoId=key,secretField="private"),"other"),(dict(photoId="foreign"),"scope")):
+            self.assertEqual(reader._first_page_issue(fields,{key}),want)
+
     def test_public_request_needs_one_rendered_page_before_numeric_rows_are_usable(self):
         key="3x0000000000001"
         number=123456789012
@@ -471,10 +484,17 @@ class CreatorComments(unittest.TestCase):
             self.assertEqual(page.evaluate_handle.await_count,1+int(hint=="positive")+int(kind=="late"))
             self.assertEqual(page.wait_for_timeout.await_count,int(hint=="positive"))
             self.assertEqual(stats["replyState"],"control_changed" if late or final_control else "no_control")
-            self.assertEqual(stats.get("replyControl"),kind if kind in ("row_label","late","multiple") else None)
+            category=kind.get("kind") if isinstance(kind,dict) else kind
+            self.assertEqual(stats.get("replyControl"),category if category in ("row_label","late","multiple","absent") else None)
+            if isinstance(kind,dict):
+                self.assertNotIn("user-content",str(stats))
+                if kind.get("layout")=="no_keyed_root":
+                    self.assertEqual((stats["replyLayout"],stats["replyKeyed"]),("no_keyed_root",0))
         asyncio.run(run("positive",True,None))
         asyncio.run(run("positive",False,"row_label"))
         asyncio.run(run("positive",False,"multiple"))
+        asyncio.run(run("positive",False,dict(kind="absent",layout="no_keyed_root",keyed=0,extra="user-content")))
+        asyncio.run(run("positive",False,dict(kind="absent",layout="user-content",keyed=100)))
         asyncio.run(run("positive",False,"late"))
         asyncio.run(run("positive",False,"late",final_control=True))
         asyncio.run(run("positive",False,"private"))

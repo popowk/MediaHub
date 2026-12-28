@@ -697,6 +697,9 @@ def main():
                 expect(page.locator("#inbox-contact-phones")).to_contain_text("13800138000（北京）")
                 expect(page.locator("#inbox-contact-phones button")).to_have_text("复制")
                 expect(page.locator("#inbox-thread .inbox-message")).to_have_count(30)
+                assert page.evaluate("""()=>inboxBubbleText({text:"",msg_type:"1"}).includes("未获取") &&
+                    inboxBubbleText({text:"[1]",msg_type:"text"})==="[1]" """)
+                expect(page.locator("#inbox-thread .inbox-message:not(.out) button").filter(has_text="去平台撤回")).to_have_count(0)
                 # Identical local snapshots should not rebuild the conversation
                 # list or chat bubble DOM (and should retain scroll position).
                 page.evaluate("""async()=>{await inboxCachedRefresh();

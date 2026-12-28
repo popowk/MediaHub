@@ -70,7 +70,7 @@ class TransportDiagnostics:
     def finish_trace(self,handler):
         entry=self.save_trace(handler,True)
         if entry["stage"]=="stream_client_closed" and entry["status"]==200 and entry["headers_started"]:
-            self._diagnostics_logger.info("DM stream closed normally id=%s elapsed_ms=%d",entry["id"],entry["elapsed_ms"])
+            self._diagnostics_logger.info("SSE stream closed normally id=%s elapsed_ms=%d",entry["id"],entry["elapsed_ms"])
         elif entry["error"] or not entry["headers_started"]:
             self._diagnostics_logger.warning("HTTP trace %s",json.dumps(entry,ensure_ascii=False))
 

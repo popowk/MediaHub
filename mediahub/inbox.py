@@ -193,6 +193,26 @@ def messages(source,ident,conv_id,limit=30):
             "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
             "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
 
+def recall_window(wb,ident,conv_id,record_id,stamp):
+    """Hand off to the platform's own UI. Never delete or assert recall locally."""
+    a,c=conversation(wb.source,ident,conv_id,experimental=True)
+    if (a["status"]!="active" or type(record_id) is not int or record_id<=0 or
+            type(stamp) is not int or stamp<=0):
+        raise ValueError("请确认账号有效并重新选择已发消息")
+    found=catalog.rows(wb.source,"""SELECT id FROM dmmessage WHERE id=? AND account_id=?
+        AND platform=? AND conv_id=? AND direction='out' AND create_time=?
+        AND trim(msg_id)<>'' AND msg_id NOT LIKE 'last:%'""",
+        (record_id,ident,a["platform"],c["conv_id"],stamp))
+    if len(found)!=1:
+        raise ValueError("未找到对应的已发消息，请刷新会话")
+    result=catalog.call(wb.upstream_port,f"/api/accounts/{ident}/open-browser",{},timeout=40)
+    if not isinstance(result,dict) or result.get("ok") is not True:
+        raise ValueError("未确认账号窗口已打开，请检查平台登录状态")
+    if result.get("opened_verification_url") or result.get("logged_out") or result.get("login_state") in ("verification","logged_out"):
+        return {"state":"verification"}
+    return {"state":"window_opened"}
+
+
 def contact_history(source,ident,conv_id):
     """Explicit, bounded lookup of stored verified inbound phone messages."""
     a,c=conversation(source,ident,conv_id,experimental=True,allow_archive=True)
