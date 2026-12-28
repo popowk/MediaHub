@@ -121,7 +121,7 @@ def archived_conversations(source,ident,search,*,leads=False,number=""):
         ROW_NUMBER() OVER (PARTITION BY m.account_id,m.platform,m.conv_id
                            ORDER BY m.create_time DESC,m.id DESC) AS rn
         FROM dmmessage m JOIN douyinaccount a ON a.id=m.account_id AND a.platform=m.platform
-        WHERE m.platform IN ('douyin','xhs') AND m.conv_id!='' AND COALESCE(TRIM(m.msg_id),'')!=''
+        WHERE COALESCE(m.direction,'')<>'hidden' AND m.platform IN ('douyin','xhs') AND m.conv_id!='' AND COALESCE(TRIM(m.msg_id),'')!=''
         AND m.msg_id NOT LIKE 'last:%' AND (? IS NULL OR m.account_id=?)
         AND NOT EXISTS (SELECT 1 FROM dmconversation c
             WHERE c.account_id=m.account_id AND c.platform=m.platform AND c.conv_id=m.conv_id)
@@ -155,7 +155,7 @@ def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):
     if not rows:
         if allow_archive and a["platform"] in SUPPORTED and catalog.rows(source,
                 """SELECT 1 FROM dmmessage WHERE account_id=? AND platform=? AND conv_id=?
-                   AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
+                   AND COALESCE(direction,'')<>'hidden' AND COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%' LIMIT 1""",(ident,a["platform"],conv_id)):
             return a,{"conv_id":conv_id,"archived":True}
         raise ValueError("会话不存在，请先同步")
     return a,rows[0]
@@ -168,6 +168,7 @@ def messages(source,ident,conv_id,limit=30):
     rows=catalog.rows(source, """SELECT id,direction,text,msg_type,create_time,
         CASE WHEN COALESCE(TRIM(msg_id),'')='' OR msg_id LIKE 'last:%' THEN 1 ELSE 0 END AS summary_only
         FROM dmmessage AS m WHERE account_id=? AND platform=? AND conv_id=?
+        AND COALESCE(m.direction,'')<>'hidden'
         AND (?=0 OR (COALESCE(TRIM(msg_id),'')!='' AND msg_id NOT LIKE 'last:%'))
         AND (COALESCE(msg_id,'') NOT LIKE 'last:%' OR NOT EXISTS (
             SELECT 1 FROM dmmessage AS real WHERE real.account_id=m.account_id
@@ -188,7 +189,7 @@ def messages(source,ident,conv_id,limit=30):
                     if len(contacts)<20:
                         contacts.setdefault(phone["number"],phone)
     return {"messages":window,"contact_phones":list(contacts.values()),"has_more":len(rows)>limit,"limit":limit,
-            "real_count":sum(not r["summary_only"] for r in window),
+            "real_count":sum(not r["summary_only"] and r["direction"]!="system" for r in window),
             "summary_count":sum(bool(r["summary_only"]) for r in window),
             "peer_nickname":c.get("peer_nickname",""),"archived":bool(c.get("archived")),"read_only":a["platform"]=="shipinhao" and not c.get("peer_uid"),
             "can_reply":a["status"]=="active" and not c.get("archived") and ((a["platform"] in SUPPORTED and bool(c.get("peer_uid") or c.get("peer_sec_uid"))) or (a["platform"]=="shipinhao" and bool(c.get("peer_uid"))))}
