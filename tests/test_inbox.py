@@ -45,6 +45,14 @@ class InboxTest(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db:
             self.assertEqual(db.execute("SELECT text FROM dmmessage WHERE id=34").fetchone(),("34",))
 
+    def test_hidden_history_filtered_before_paging(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET direction='hidden' WHERE id IN (34,35,36)")
+            db.execute("UPDATE dmmessage SET direction='system' WHERE id=33")
+        result=inbox.messages(self.source,1,"c:1",10)
+        self.assertEqual([m["id"] for m in result["messages"]],list(range(24,34)))
+        self.assertEqual(result["real_count"],9)
+
     def test_latest_window_and_account_isolation(self):
         result=inbox.messages(self.source,1,"c:1",10)
         self.assertEqual([m["text"] for m in result["messages"]],[str(i) for i in range(26,36)])
@@ -367,3 +375,20 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(inbox.aggregate_conversations(self.source,2,search="13500135000"),[])
         with self.assertRaises(ValueError):
             inbox.contact_history(self.source,1,"missing")
+
+
+class DouyinVisibilityTest(unittest.TestCase):
+    def test_scoped_visibility(self):
+        from mediahub.douyin_realtime_patch import visibility
+        def check(ext,kind=7,content="",uid="123456"):
+            return visibility(ext,"0:1:123456:654321",uid,"654321",kind,content)
+        self.assertEqual(check({"s:visible":"654321","visible_code":"1"}),"hidden")
+        self.assertEqual(check({"s:invisible":"123456,654321"},1),"hidden")
+        self.assertEqual(check({"s:visible":"123456"}),"")
+        self.assertEqual(check({"s:visible":"654321"},uid="111111"),"")
+        self.assertEqual(check({"s:visible":"654321,unknown"}),"")
+        self.assertEqual(check({},7,'{"text":"[7]"}'),"")
+        self.assertEqual(check({},1),"")
+        notice={"a:is_server":"true","s:do_not_increase_unread":"true","s:visible":"123456"}
+        self.assertEqual(check(notice,1,'{"tips":"智能客服接待结束 {{1}}"}'),"service_end")
+        self.assertEqual(check(notice,1,'{"text":"正常消息"}'),"")

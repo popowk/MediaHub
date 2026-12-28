@@ -130,8 +130,28 @@ def current_dm_edits():
             (DM_V013_NICKNAME_OLD,DM_V013_NICKNAME_NEW),
             (DM_V013_NICKNAME_LOOP_OLD,DM_V013_NICKNAME_LOOP_NEW))
 
+DM_AUDIENCE_OLD=b"            if existing is None:\n"
+DM_AUDIENCE_NEW="""            if platform == "douyin" and m.get("_mh_visibility"):
+                # Scope corrections to this account, thread and exact server message.
+                if (not self_uid or str(self_uid) != str(parsed.get("self_uid"))
+                        or str(self_uid) != str(acc.uid) or m.get("conv_id") != conv_id
+                        or not str(mid).isdigit() or (existing is not None and existing.platform != platform)):
+                    continue
+                if m["_mh_visibility"] == "hidden":
+                    if existing is not None:
+                        existing.direction = "hidden"
+                        s.add(existing)
+                    continue
+                if m["_mh_visibility"] == "service_end":
+                    direction = "system"
+                    m = {**m, "text": "智能客服接待结束"}
+            if existing is None:
+""".encode()
+
 def canonical_current_dm(raw):
     canonical=raw.replace(b"\r\n",b"\n")
+    if canonical.count(DM_AUDIENCE_NEW)==1:
+        canonical=canonical.replace(DM_AUDIENCE_NEW,DM_AUDIENCE_OLD,1)
     for before,after in reversed(current_dm_edits()):
         if canonical.count(after)==1:
             canonical=canonical.replace(after,before,1)
@@ -435,6 +455,11 @@ def main() -> int:
                                 workbench.logger.info("CreatorHub DM scope repair: %s",result)
                                 history_result=repair_dm_history(source)
                                 workbench.logger.info("CreatorHub DM history repair: %s",history_result)
+                                from mediahub.douyin_realtime_patch import repair_history_visibility
+                                audience=repair_current_dm(source,((DM_AUDIENCE_OLD,DM_AUDIENCE_NEW),))
+                                if audience in ("applied","already_fixed"):
+                                    audience=repair_history_visibility(source)
+                                workbench.logger.info("CreatorHub Douyin history visibility: %s",audience)
                                 channels_result=repair_dm_channels(source)
                                 workbench.logger.info("CreatorHub video-channel read adapter: %s",channels_result)
                                 stream_limit_result=repair_dm_stream_limit(source)

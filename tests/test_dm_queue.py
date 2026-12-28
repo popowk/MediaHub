@@ -26,6 +26,8 @@ class QueueTest(unittest.TestCase):
                 (3,"douyin",1,"c","real1",now-10,"in","我想评价本次服务"),
                 (4,"douyin",1,"c","real2",now-9,"in","为什么收到‘诚邀您评价本次服务（匿名）’？"),
                 (5,"xhs",2,"c","other",now-8,"in","诚邀您评价本次服务（匿名）"),
+                (6,"douyin",1,"c","sender-only",now-7,"hidden",""),
+                (7,"douyin",1,"c","service",now-6,"system","智能客服接待结束"),
             ]
             with closing(sqlite3.connect(source)) as db,db:
                 db.execute("CREATE TABLE dmmessage(id INTEGER PRIMARY KEY,platform TEXT,account_id INTEGER,conv_id TEXT,msg_id TEXT,create_time INTEGER,direction TEXT,text TEXT)")

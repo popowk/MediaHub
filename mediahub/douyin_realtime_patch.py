@@ -68,7 +68,7 @@ WS_CONTACT_EDITS=((
 ),)
 
 def transform_ws(raw):
-    return transform_staged(raw,WS_SHA,(WS_EDITS,WS_CONTACT_EDITS),WS_PATH)
+    return transform_staged(raw,WS_SHA,(WS_EDITS,WS_CONTACT_EDITS,WS_VISIBILITY),WS_PATH)
 
 def repair_ws(source):
     target=source_file(source,WS_PATH)
@@ -411,3 +411,60 @@ async def _fill_contacts(receiver,account_id,state,batch=None,info=None,*,snapsh
     # threads. A blocked or failed operation never triggers another read.
     if targets and remaining and receiver._accts.get(account_id) is state:
         await _fill_contacts(receiver,account_id,state,remaining,info,snapshot_only=True)
+
+
+def visibility(ext,conv,uid,sender,kind,content):
+    """Return only a local disposition. Never retain the platform's audience list."""
+    import json
+    import re
+    if not isinstance(conv,str) or not isinstance(ext,dict):
+        return ""
+    pair=conv.split(":")
+    if (len(pair)!=4 or pair[:2]!=["0","1"] or pair[2]==pair[3]
+            or not all(re.fullmatch(r"[1-9][0-9]{5,23}",v) for v in pair[2:])
+            or uid not in pair[2:] or sender not in pair[2:]):
+        return ""
+    for key in ("s:invisible","s:visible"):
+        value=ext.get(key)
+        if not isinstance(value,str) or not value or len(value)>64:
+            continue
+        ids={part.strip() for part in value.split(",")}
+        if ids.issubset(pair[2:]) and ((uid in ids)==(key=="s:invisible")):
+            return "hidden"
+    if kind==1 and ext.get("a:is_server")=="true" and ext.get("s:do_not_increase_unread")=="true":
+        if not content or len(content)>8192:
+            return ""
+        try:
+            data=json.loads(content)
+        except (ValueError,TypeError,RecursionError):
+            return ""
+        if isinstance(data,dict) and not data.get("text") and data.get("tips")=="智能客服接待结束 {{1}}":
+            return "service_end"
+    return ""
+
+
+PB_PATH="app/browser/douyin_im_pb.py"
+PB_SHA="369ac84521788b90eee9631f73a4c51b629037db"
+PB_VISIBILITY=(('            mm = _msg_from_body(v)', '''            mm = _msg_from_body(v)
+            if mm:
+                from mediahub.douyin_realtime_patch import visibility
+                disposition = visibility(_ext_map(_get_fields(v)), mm["conv_id"], self_uid,
+                                         mm["sender_uid"], mm["msg_type"], mm["content"])
+                if disposition:
+                    mm["_mh_visibility"] = disposition'''),)
+
+WS_VISIBILITY=(('    msg_type = _first(m, 6) or 0', '''    msg_type = _first(m, 6) or 0
+    from .douyin_im_pb import _ext_map
+    from mediahub.douyin_realtime_patch import visibility
+    if visibility(_ext_map(m), conv_id, self_uid, sender, msg_type, content):
+        # Service notices are rendered by history, never as a live customer DM.
+        return []'''),)
+
+
+def repair_history_visibility(source):
+    target=source_file(source,PB_PATH)
+    if target is None:
+        return "skipped_missing_or_unsafe"
+    raw=target.read_bytes()
+    changed,status=transform_staged(raw,PB_SHA,(PB_VISIBILITY,),PB_PATH)
+    return replace_source(target,raw,changed) if status=="applied" else status
