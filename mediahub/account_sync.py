@@ -20,6 +20,8 @@ PROGRESS_SECONDS=4
 # Leave a quiet period on both sides of automatic, browser-heavy reads.
 VIDEO_COMMENT_GAP=120
 NOTICE_GAP=45
+# Exact preflight messages from guarded_read_pair, never arbitrary task text.
+WORK_PACING={"尚未达到该操作最小间隔":"kind_gap","账号操作节奏等待中":"operation_pacing"}
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
@@ -274,6 +276,25 @@ class AccountSync:
         except (sqlite3.Error,OSError,ValueError):
             return {}
 
+    def _work_waits(self,now):
+        """Short scheduling hints, separate from user-visible risk holds."""
+        if not self.source or not self.port:
+            return set()
+        try:
+            # The last light recovery probe may come from the DM reader.
+            # It is invisible to the in-process notification reservation.
+            return {(r["id"],r["platform"]) for r in catalog.rows(self.source,"""
+                SELECT a.id,a.platform FROM accountriskstate r JOIN douyinaccount a ON a.id=r.account_id
+                WHERE a.status='active' AND (
+                    julianday(r.operation_not_before)>julianday(?,'unixepoch') OR
+                    julianday(r.session_rest_until)>julianday(?,'unixepoch') OR
+                    (r.risk_level=0 AND julianday(r.last_recovery_at)>julianday(?,'unixepoch')
+                        AND julianday(r.last_recovery_at)<=julianday(?,'unixepoch')))""",
+                (now,now,now-NOTICE_GAP,now))}
+        except (sqlite3.Error,OSError,ValueError):
+            # Older databases may lack pacing fields. Upstream still guards every read.
+            return set()
+
     def public(self):
         holds=self.cooldowns(time.time())
         with closing(self.connect()) as db:
@@ -322,10 +343,19 @@ class AccountSync:
         with closing(self.connect()) as db:
             return {str(row["account_id"]):dict(row) for row in db.execute("SELECT * FROM ks_creator_exclusions")}
 
-    def finish(self,ident,status,detail,now,*,exclusions=None):
+    def finish(self,ident,status,detail,now,*,exclusions=None,paced=None):
         with closing(self.connect()) as db,db:
             db.execute("UPDATE account_sync_run SET status=?,detail=?,finished=? WHERE id=?",
                        (status,detail[:1000],now,ident))
+            if paced is not None and paced["trigger"]=="auto":
+                # An operation can race the pre-dispatch check. Revisit the
+                # local gate once, only if this run still owns the plan.
+                db.execute("""UPDATE account_sync_plan SET due=? WHERE account_id=? AND platform=?
+                    AND enabled=1 AND due=?+hours*3600 AND due>? AND COALESCE((
+                        SELECT status FROM account_sync_run WHERE account_id=? AND id<?
+                        ORDER BY id DESC LIMIT 1),'')<>'skipped'""",
+                    (now+90,paced["account_id"],paced["platform"],paced["started"],now+90,
+                     paced["account_id"],ident))
             if exclusions is not None:
                 db.execute("INSERT OR REPLACE INTO ks_creator_exclusions VALUES(?,?,?,?)",(*exclusions,now))
         if self._following and self._following[0]==ident:
@@ -469,6 +499,10 @@ class AccountSync:
                 exclusions=None
                 detail={"completed":"上游作品同步完成","failed":"上游作品同步失败，请检查账号登录状态及 CreatorHub 日志",
                         "skipped":"平台风控或操作间隔暂缓","canceled":"上游任务已取消"}[status]
+                reason=task.get("error")
+                pacing=WORK_PACING.get(reason) if status=="skipped" and isinstance(reason,str) else None
+                if pacing:
+                    detail="账号操作间隔未到，本轮未读取作品"
                 if status=="failed":
                     detail=failure_reason(task,row["platform"])
                 if status=="completed":
@@ -498,7 +532,7 @@ class AccountSync:
                         if row["platform"]=="xhs":
                             detail+=xhs_traffic_detail(result.get("xhs_traffic"))
                     completed.append(row)
-                self.finish(row["id"],status,detail,now,exclusions=exclusions)
+                self.finish(row["id"],status,detail,now,exclusions=exclusions,paced=row if pacing else None)
                 committed_ms=time.time_ns()//1_000_000
                 if row["platform"]=="shipinhao" and status=="completed":
                     self._align_channels_check(row["account_id"],now)
@@ -514,7 +548,7 @@ class AccountSync:
                         result_observed_ms=observed_ms,history_committed_ms=committed_ms,
                         first_verified_page_ms=timing.get("first_verified_page_ms") if row["platform"]=="kuaishou" else None,
                         reader_result_ms=timing.get("reader_result_ms"),source_db_committed_ms=timing.get("source_db_committed_ms"),
-                        failure_code=work_failure_code(detail) if status=="failed" else None,
+                        defer_reason=pacing,failure_code=work_failure_code(detail) if status=="failed" else None,
                         business_code=ks_business_code(task) if status=="failed" and row["platform"]=="kuaishou" else None,
                         fetched=result.get("fetched"),added=result.get("added"),
                         **({k:traffic.get(v) for k,v in (
@@ -648,6 +682,8 @@ class AccountSync:
                 return {"accepted":False,"status":"skipped","retry_at":hold["until"],
                         "message":reason+"，预计至 "+datetime.fromtimestamp(hold["until"],timezone.utc).astimezone(
                             timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")+"（北京时间）"}
+            if trigger in ("auto","report") and (account_id,account["platform"]) in self._work_waits(now):
+                return {"accepted":False,"status":"busy","message":"该账号刚完成读取或正在休息，稍后再同步作品"}
             progress=tasks(wb.upstream_port) if progress is None else progress
             self.reconcile(progress,now,logger,refresh=getattr(wb,"refresh",None))
             # A single active works sync across accounts, including upstream UI.
@@ -711,7 +747,9 @@ class AccountSync:
             # Preserve original due times. A cleared or extended hold takes
             # effect on the next tick without starving unrelated accounts.
             holds=self.cooldowns(now) if candidates else {}
+            waits=self._work_waits(now) if candidates else set()
             due=next((plan for plan in candidates if
+                      (plan["account_id"],plan["platform"]) not in waits and
                       holds.get(plan["account_id"],{}).get("platform")!=plan["platform"]),None)
             if not pending and not due:
                 return

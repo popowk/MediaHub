@@ -151,6 +151,26 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
         for text in ("收到评论和@","评论和@234567","评论和@消息 删除"):
             self.assertIsNone(pattern.search(text))
 
+    async def test_late_tab_group_uses_same_page_and_validates_three_categories(self):
+        page=Page(False)
+        raw=page.goto
+        async def delayed(url,**options):
+            if url==auto.HOME:
+                page.url=url  # No initial response or rendered rows.
+            else:
+                await raw(url,**options)
+        page.goto=AsyncMock(side_effect=delayed)
+        wait=asyncio.sleep
+        async def mount(delay):
+            if delay==.5:
+                page.labels=True
+            await wait(0)
+        with patch.object(auto.asyncio,"sleep",side_effect=mount):
+            result=await auto.collect_page(page,self.path,5,lambda:True)
+        self.assertEqual(result,{"state":"ok","categories":3})
+        self.assertEqual(page.clicks,["likes","connections","mentions"])
+        self.assertEqual([c.args[0] for c in page.goto.await_args_list],[auto.HOME,"about:blank"])
+
     async def test_unrelated_worker_does_not_disable_notifications(self):
         page=Page()
         page.context.service_workers=[SimpleNamespace(url="https://creator.xiaohongshu.com/sw.js")]
@@ -291,6 +311,22 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(worker.passive_accounts(options),[5])
         with patch.object(auto.time,"monotonic",return_value=200+auto.INTERVAL+61):
             self.assertEqual(worker.passive_accounts(options),[])
+
+    def test_missing_tabs_retry_once_until_verified_and_never_shorten_platform_guard(self):
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()))
+        worker=auto.XHSAuto()
+        missing={"state":"selector_missing","categories":0}
+        with patch.object(auto.time,"monotonic",return_value=100) as clock, patch("mediahub.catalog.accounts",
+                return_value=[{"id":5,"status":"active"}]), patch("mediahub.catalog.call") as read:
+            for reply,delay in ((missing,auto.INTERVAL),(missing,auto.READ_GUARD),
+                                ({"state":"ok","categories":3},auto.INTERVAL),
+                                (dict(missing,blocked_status=429),auto.READ_GUARD),
+                                (missing,auto.INTERVAL)):
+                read.return_value=reply
+                worker.tick(wb)
+                self.assertEqual(worker.due[5],clock.return_value+delay)
+                clock.return_value=worker.due[5]+1
 
     def test_unknown_worker_has_one_normal_recheck_before_long_guard(self):
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,

@@ -373,14 +373,21 @@ async def _collect_guarded_page(page,path,account,allowed,guard):
         # that this round loaded the current list. Give the page a bounded
         # chance to hydrate after the first HTTP response, without reloading.
         if at_notification() and len(http_categories)!=len(LABELS):
-            for attempt in range(7):
-                if not at_notification():
+            # A cold page can still be mounting all three tabs after the
+            # initial response wait. Only extend the local checks on a blank
+            # read, without navigating again or relaxing the control match.
+            attempts=7 if observed or read_problem else 11
+            for attempt in range(attempts):
+                if not at_notification() or len(http_categories)==len(LABELS):
                     break
-                if all([await find_label(page,labels) is not None for labels in LABELS.values()]):
+                for labels in LABELS.values():
+                    if await find_label(page,labels) is None:
+                        break
+                else:
                     selectors=True
                     break
-                if attempt<6:
-                    await asyncio.sleep(.25)
+                if attempt+1<attempts:
+                    await asyncio.sleep(.25 if attempt<6 else .5)
         if selectors:
             # The notification route opens on comments/@. If it only supplied
             # cached rows, visit the other categories first so selecting the
@@ -769,7 +776,11 @@ class NotificationAuto:
         # Startup may expose a worker before its origin is available. One
         # ordinary cycle later check the guard again, never skip the guard.
         worker_unknown=(self.platform=="xhs" and state=="unsupported" and details.get(reason_key)==UNKNOWN)
-        if (load_failure or worker_unknown) and account not in self._load_failed:
+        # A missing XHS tab group can be transient. Spend at most one
+        # ordinary interval on this before falling back to the long guard.
+        tabs_missing=(self.platform=="xhs" and state=="selector_missing" and not categories
+                      and not details.get(reason_key) and "remote_http" not in details)
+        if (load_failure or worker_unknown or tabs_missing) and account not in self._load_failed:
             self._load_failed.add(account)
             self.due[account]=time.monotonic()+INTERVAL
         elif state=="manual_window":
