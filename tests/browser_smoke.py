@@ -1699,6 +1699,19 @@ async def creator_report_smoke():
                 probe=await page.evaluate(_CARD_PROBE,dict(home=False,traffic=True,labels=panel_labels(False)))
                 assert probe["sourceMarker"] and probe["paidMarker"],probe
                 assert traffic_cards(probe["panel"],probe["cards"]).get("dou_plus")==expected,probe
+            # Flat creator views can place a lazy title after a separate trend.
+            for trend,attrs,extra,allowed in (("播放趋势","","",True),("其他作品","","",False),
+                    ("播放趋势",'data-item-id="other"',"",False),("播放趋势","","<h3>流量来源</h3>",False)):
+                lazy='<section '+attrs+' style="margin-top:150vh;height:800px"><div><h3>流量来源</h3></div>'+extra+'</section>'
+                await page.set_content(shell+tabs+metrics+"<section><h3>"+trend+"</h3></section>"+lazy+"</div></div>")
+                await page.evaluate("window.scrollTo(0,0)")
+                options=dict(home=False,traffic=True,labels=panel_labels(False),reveal=True)
+                probe=await page.evaluate(_CARD_PROBE,options)
+                assert bool(probe.get("sourceRevealed"))==allowed and not probe.get("paidRow"),probe
+                if allowed:
+                    await page.evaluate("s=>document.querySelector('section:last-child').insertAdjacentHTML('beforeend',s)",paid)
+                    sample=await page.evaluate(_CARD_PROBE,dict(options,reveal=False))
+                    assert traffic_cards(sample["panel"],sample["cards"]).get("dou_plus")==321,sample
             # A delayed card becomes visible only inside the selected work
             # and only when the reader explicitly requests a single reveal.
             for attrs,label,allowed in (('',"额外流量",True),('',"额外流量 加载中…",True),
@@ -1828,6 +1841,11 @@ async def creator_report_smoke():
             # complete caption in the CP response is independent evidence.
             keyed=dict(choice,listBound=True)
             bare=split.replace("<b>23</b>","")
+            for html,ok in ((bare,True),(bare+bare.replace("17:12","17:13"),False),
+                            (bare.replace("完整测试","其他测试"),False),(bare.replace("cursor:pointer","cursor:default"),False)):
+                await page.set_content(prompt+"<section><div>作品列表 共30个作品</div>"+html+"</section>")
+                assert bool(await page.evaluate(_PICK,dict(keyed,mode="stamp",when="")))==ok,html
+                assert not await page.evaluate(_PICK,dict(choice,mode="stamp",when="")),html
             for html,ok in ((bare,True),(bare+bare,False),(bare.replace("17:12","17:13"),False),
                             (bare.replace("完整测试","其他测试"),False),
                             (bare.replace("cursor:pointer","cursor:default"),False),
@@ -1857,7 +1875,10 @@ async def creator_report_smoke():
             disclosure=('<li data-comment-id="rootA"><span>已核实根正文</span>'
                         '<button type="button" aria-expanded="false" aria-controls="kr1">展开1条回复</button>'
                         '<div id="kr1" hidden></div></li>')
-            for markup,ok in ((disclosure,True),(disclosure*2,False),(disclosure.replace('rootA','other'),False),
+            for markup,ok in ((disclosure,True),(disclosure.replace("data-comment-id","data-comment-id-str"),True),
+                              (disclosure.replace("data-comment-id","data-comment_id"),True),
+                              (disclosure.replace("<li ",'<li data-comment-id-str="other" '),False),
+                              (disclosure*2,False),(disclosure.replace('rootA','other'),False),
                               (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复"><'),True),
                               (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复">回复<'),False),
                               (disclosure.replace('>展开1条回复<',' aria-label="回复">展开1条回复<'),False),

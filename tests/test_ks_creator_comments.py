@@ -157,6 +157,9 @@ class CreatorComments(unittest.TestCase):
             scrolls=[]
             async def evaluate(script,*args):
                 if script==reader._PICK:
+                    if args[0]["mode"]=="stamp" and undated:
+                        self.assertTrue(args[0]["listBound"])
+                        return "2024-01-0208:00" if chooser=="visible" else None
                     if args[0]["mode"]=="diagnose" and undated:
                         return None
                     self.assertEqual(args[0]["mode"],"advance")
@@ -177,6 +180,8 @@ class CreatorComments(unittest.TestCase):
                 payload=dict(result=1,comments=[comment if photo==selected else CHILD])
                 if batch and photo==selected:
                     import json
+                    if batch=="ordered":
+                        request.post_data_json.update(sortType=1,orderType="desc",lastId=0,subCommentCount=2)
                     if batch=="filtered":
                         request.post_data_json["status"]="hidden"
                     if batch=="id_conflict":
@@ -262,14 +267,14 @@ class CreatorComments(unittest.TestCase):
                 local.assert_called_once_with(3,aliases)
             else:
                 local.assert_not_called()
-            if undated and chooser!="exact":
+            if undated and chooser not in ("exact","visible"):
                 row.click.assert_not_awaited()
                 self.assertEqual((records,reason),([],"ks_comments_entry"))
                 return
             if undated:
                 self.assertIn("'chooserTime': 1",captured.output[-1])
             if batch:
-                if batch in ("ok","counts","picker_metadata","compound","versioned","scoped","namespaced"):
+                if batch in ("ok","ordered","counts","picker_metadata","compound","versioned","scoped","namespaced"):
                     lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
                     self.assertIn("'localProof': 'matched'",captured.output[-1])
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
@@ -313,6 +318,7 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(True))
         asyncio.run(run(chooser="exact"))
         asyncio.run(run(chooser="exact",visible=1,undated=True))
+        asyncio.run(run(chooser="visible",visible=1,undated=True))
         asyncio.run(run(chooser="minute",visible=1,undated=True))
         asyncio.run(run(chooser="exact",visible=1,undated=True,hidden=True))
         asyncio.run(run(chooser="minute",visible=1,undated=True,hidden=True))
@@ -326,7 +332,7 @@ class CreatorComments(unittest.TestCase):
         partial=dict(matched=2,issue="body",repeated=0,positions=[0,1],corroborated=[0,1],missingWithId=0)
         def attempt(kind,known=history,visible=partial,**edits):
             asyncio.run(run(chooser="exact",expected=3,visible=visible,batch=kind,prior=known,edits=edits))
-        for kind in ("ok","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope",
+        for kind in ("ok","ordered","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope",
                      "mixed","foreign_count","compound","versioned","scoped","moderated","id_conflict","namespaced","unknown"):
             attempt(kind)
         attempt("next",visible=dict(matched=2,issue="",positions=[0,1]))
@@ -370,6 +376,9 @@ class CreatorComments(unittest.TestCase):
         for fields,want in ((dict(photoId=key,page=1,pageSize=30),""),
                             (dict(photoId=key,page=0,offset="private-cursor"),"cursor/page"),
                             (dict(photoId=key,commentType="private",sortType="private"),"filter/sort"),
+                            (dict(photoId=key,sortType=True),"sort"),(dict(photoId=key,sort="blocked"),"sort"),
+                            (dict(photoId=key,sortType=1,lastCommentId=15),"cursor"),
+                            (dict(photoId=key,sortOrder="desc",status="hidden"),"filter"),
                             (dict(photoId=key,secretField="private"),"other"),(dict(photoId="foreign"),"scope")):
             self.assertEqual(reader._first_page_issue(fields,{key}),want)
 

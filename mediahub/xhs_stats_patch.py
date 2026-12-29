@@ -1153,6 +1153,13 @@ DY_DELETION_EDITS = {
 }
 
 
+DY_REPLY_EDITS = {"app/engine/work_sync.py":((
+    "                                raw, api_error = await client.read_work(item_id)",
+    """                                client.reply_scope = (account_id, dy_revision[0])
+                                client.known_comments = known - repairable
+                                raw, api_error = await client.read_work(item_id)"""),)}
+
+
 CHANNEL_PUBLICATION_EDITS = {"app/browser/hub_works.py":((
     "def _norm_channels_work(it: dict) -> Optional[dict]:",
     """def _norm_channels_work(it: dict) -> Optional[dict]:
@@ -1166,7 +1173,7 @@ def _channels_work_fields(it: dict) -> Optional[dict]:"""),)}
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ()) + CHANNELS_REPAIR_EDITS.get(relative, ()) + DY_DELETION_EDITS.get(relative, ()) + CHANNEL_PUBLICATION_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ()) + CHANNELS_REPAIR_EDITS.get(relative, ()) + DY_DELETION_EDITS.get(relative, ()) + CHANNEL_PUBLICATION_EDITS.get(relative, ()) + DY_REPLY_EDITS.get(relative, ())
 
 
 

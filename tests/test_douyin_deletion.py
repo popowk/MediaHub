@@ -62,6 +62,47 @@ class DeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.reader.read_work("10"), (self.reader.roots, ""))
         self.assertFalse(self.reader.deleted)
 
+    async def test_empty_first_page_temporarily_defers_only_that_account_and_parent(self):
+        from unittest.mock import AsyncMock
+        from mediahub import douyin_comment_read as mod
+        import sys
+        calls=[]
+        roots=[dict(aweme_id="10",cid=i,text="root",reply_comment_total=1) for i in ("20","30")]
+        class Wire(Native):
+            async def fetch_replies_page(self,work,parent,cursor=0,count=20):
+                calls.append(parent)
+                self.last_error="empty_body" if parent=="20" else ""
+                return dict(status_code=0,comments=[dict(cid="31",aweme_id=work,reply_id=parent,text="response",
+                            create_time=1700000000,user=dict(nickname="test"))],has_more=0,total=1)
+        class Live(OwnWorkPages,Wire):
+            pass
+        async def run(owner=(1,0)):
+            calls.clear()
+            r=Live()
+            r.roots=roots
+            r.reply_scope=owner
+            rows,error=await r.read_work("10")
+            return [v["cid"] for v in rows],error,list(calls)
+        pacing=SimpleNamespace(PagePacer=lambda _:SimpleNamespace(step=AsyncMock()),jittered_sleep=AsyncMock())
+        from collections import OrderedDict
+        with patch.dict(sys.modules,{"app.pacing":pacing}),patch.object(mod,"randrange",return_value=0), \
+                patch.object(mod,"_EMPTY_THREADS",OrderedDict()):
+            first=(["20","30"],"risk_empty_body",["20"])
+            self.assertEqual(await run(),first)
+            self.assertEqual(await run(),(["20","30","31"],"reply_incomplete",["30"]))
+            self.assertEqual(await run((1,1)),first)
+            self.assertEqual(await run((2,0)),first)
+            roots[0]["reply_comment_total"]=2
+            self.assertEqual(await run(),first)
+            key=(1,0,"10","20")
+            mod._EMPTY_THREADS[key]=(2,0)
+            self.assertEqual(await run(),first)
+            roots[0].update(reply_comment_total=1,reply_comment=[dict(cid="21",root_comment_id="20",parent_comment_id="20",
+                            text="inline",user=dict(nickname="test"),create_time=1700000000)])
+            self.assertEqual(await run(),(["20","30","21","31"],"",["30"]))
+            roots[0]["reply_comment"][0]["reply_id"]="0"
+            self.assertEqual(await run(),first)
+
     async def test_persist_only_matching_existing_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "notifications.sqlite")

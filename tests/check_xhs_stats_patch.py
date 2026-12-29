@@ -438,6 +438,7 @@ def main(root):
                                              create_time=1700000000,user={"nickname":"fixture"})])
         browser=AsyncMock(return_value=([{"cid":"browser"}],""))
         ns={"DouyinClient":Client,"dy_cookie_from_state":lambda state:"cookie","repairable":set(),
+            "account_id":1,"dy_revision":(0,""),
             "fetch_comments":browser,"parse_comment":(parser_ns["parse_comment"] if detail else lambda c:{"comment_id":c["cid"]})}
         src=ast.parse("async def run(self,dy_transport,state,ua,proxy,direct_environment,item_id,identity,known):\n    source = 'browser'\n    error = ''\n    configured_mode = 'browser'\n    partial = False\n    return fresh, source, partial, error")
         src.body[0].body[4:4]=douyin.body

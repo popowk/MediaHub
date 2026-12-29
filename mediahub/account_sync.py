@@ -419,6 +419,16 @@ class AccountSync:
                     WHERE platform='shipinhao' AND account_id=? AND status='scheduled'
                       AND typeof(create_time)='integer' AND create_time>? AND create_time<=?""",
                     (account,now-90,now+3600)).fetchone()[0]
+                if not stamp or stamp>now+210:
+                    recent=source.execute("""SELECT 1 FROM accountwork WHERE platform='shipinhao'
+                        AND account_id=? AND status='scheduled' AND create_time BETWEEN ? AND ? LIMIT 1""",
+                        (account,now-300,now-90)).fetchone()
+                    if recent:
+                        from .channels_publication import overrides
+                        pending=set()
+                        overrides(source,follow_up=pending)
+                        if any(owner==str(account) and now-300<=due<=now-90 for owner,due in pending):
+                            stamp=now
             if stamp:
                 target=max(stamp+90,now+300)
                 with closing(self.connect()) as db,db:

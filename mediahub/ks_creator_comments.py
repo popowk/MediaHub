@@ -519,7 +519,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
     const open=labels.length===1?labels[0]:null;
     if(mode==='open')return open;
     const list=/作品列表共\d+个作品/.test(clean(document.body.innerText));
-    if(!caption || (!when && mode!=='advance') || (mode==='active' ? (!open || list) : !list))return null;
+    if(!caption || (!when && mode!=='advance' && !(mode==='stamp' && listBound)) || (mode==='active' ? (!open || list) : !list))return null;
     const matches=new Set();
     const refsFor="""+_ROW_REFS+r""";
     const clock=/^\d{4}-\d\d-\d\d\d\d:\d\d(?::\d\d)?$/;
@@ -611,6 +611,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
         }
     }
     if(mode==='diagnose')return diag;
+    if(mode==='stamp')return matches.size===1 && diag.fullTitle===1 ? clean([...matches][0].innerText):null;
     if(listBound && mode==='row' && diag.atTime!==1)return null;
     return matches.size===1?[...matches][0]:null;
 }"""
@@ -629,16 +630,16 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
     let scope=document;
     if(replyPanel){
-        const key='[data-comment-id],[data-commentid]';
+        const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]';
         const panels=document.querySelectorAll('#'+CSS.escape(replyPanel.id));
         if(panels.length!==1 || !visible(panels[0]))return -1;
         const row=panels[0].parentElement?.closest(key);
-        const roots=row?['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k)):[];
+        const roots=row?['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k)):[];
         if(!roots.length || roots.some(v=>!v || v!==replyPanel.root) ||
            workRefs(row).some(v=>v!==number && !params.ids.includes(v)))return -1;
         scope=panels[0];
     }
-    const nodes=scope.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid]');
+    const nodes=scope.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]');
     if(nodes.length>9000)return -2;
     const texts=new Map(), used=new Set(), leaves=new Map();
     const counts={repeated:0,emojiRows:0,inlineActions:0,missingWithId:0,missingWithToken:0};
@@ -679,7 +680,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
            !children.slice(1).every(k=>k.nodeType===Node.ELEMENT_NODE &&
               k.matches('button,[role=button]') && k.getClientRects().length &&
               /^(?:回复|复制|收起|展开|展开全文)$/.test(clean(k.innerText)) &&
-              !k.querySelector('a,img,input,textarea,[data-comment-id],[data-commentid]')))return null;
+              !k.querySelector('a,img,input,textarea,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')))return null;
         const range=n.ownerDocument.createRange();
         range.selectNodeContents(children[0]);
         if(!range.getClientRects().length || !clean(n.innerText).startsWith(clean(children[0].data)))return null;
@@ -700,10 +701,10 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     for(const [index,{id,body,name,minute}] of items.entries()){
         const message=clean(body), author=clean(name), hits=new Set(), supported=new Set();
         let anchor=null;
+        const keys=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'];
         if(items[index].requireId){
             if(!replyPanel)return finish('metadata');
-            const keys=['data-comment-id','data-commentid'];
-            const marked=[...scope.querySelectorAll('[data-comment-id],[data-commentid]')]
+            const marked=[...scope.querySelectorAll('[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')]
                 .filter(e=>keys.some(k=>e.getAttribute(k)===id));
             if(marked.length!==1 || !visible(marked[0]) ||
                keys.some(k=>marked[0].hasAttribute(k) && marked[0].getAttribute(k)!==id))return finish('metadata');
@@ -714,7 +715,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         for(const [el,t] of leaves){
             if(t!==message)continue;
             if(++bodiesSeen>60)return finish('overflow');
-            const key='[data-comment-id],[data-commentid]';
+            const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]';
             const owner=el.closest(key);
             let seekOwner=false;
             for(let n=el,d=0;n && n!==document.body && (!replyPanel || scope.contains(n)) && d<8;n=n.parentElement,d++){
@@ -722,12 +723,12 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
                     workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
                 const tags=[n,...n.querySelectorAll(key),n.closest(key)].filter(e=>e && (!replyPanel || scope.contains(e)));
-                const refs=tags.flatMap(e=>[e.getAttribute('data-comment-id'),e.getAttribute('data-commentid')]).filter(Boolean);
+                const refs=tags.flatMap(e=>keys.map(k=>e.getAttribute(k))).filter(Boolean);
                 if(refs.some(v=>v!==id))break;
                 const subrows=n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]');
                 if(subrows.length>1 || (seekOwner && [...subrows].some(r=>!r.contains(el))))break;
                 if(seekOwner && n!==owner)continue;
-                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid]')];
+                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')];
                 if(parts.length>70)break;
                 // One visible message per proof. Two identical bodies may
                 // occur in distinct rows, never borrow a sibling's author.
@@ -752,7 +753,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                     // is in scope. Inspect only that same, unambiguous row.
                     if(exact && !metadata && !seekOwner && owner && n!==owner && owner.contains(n) &&
                        (!replyPanel || scope.contains(owner)) && !owner.querySelector(key) &&
-                       ['data-comment-id','data-commentid'].every(k=>!owner.hasAttribute(k) || owner.getAttribute(k)===id)){
+                       ['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].every(k=>!owner.hasAttribute(k) || owner.getAttribute(k)===id)){
                         seekOwner=true;
                         continue;
                     }
@@ -782,7 +783,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
 _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
     if(!("""+_PICK+r""")({...params,mode:'active'}))return measure?'selection':null;
     const refsFor="""+_ROW_REFS+r""";
-    const key='[data-comment-id],[data-commentid]',hits=[];
+    const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]',hits=[];
     const clean=v=>(v||'').replace(/[\s\u200b\ufeff]+/g,'');
     const labelled=n=>{
         const text=clean(n.innerText),aria=clean(n.getAttribute('aria-label')),title=clean(n.title),label=text||aria;
@@ -818,7 +819,7 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
         const panel=document.getElementById(id);
         if(!row || row.querySelector(key) || panel===b || !row.contains(panel) ||
            panel.getClientRects().length || row.closest('nav,aside,[role=listbox]'))continue;
-        const ids=['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+        const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
         if(ids.length && ids.every(id=>id && id===ids[0] && roots.includes(id)) &&
            refsFor(row).every(id=>params.ids.includes(id)||numbers.includes(id)))hits.push(b);
     }
@@ -835,7 +836,7 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
             const found=new Set(),seen=new Set(),rows=document.querySelectorAll(key);
             if(rows.length>500)return {kind:'absent',layout:'limited'};
             for(const row of rows){
-                const ids=['data-comment-id','data-commentid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+                const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
                 if(!ids.length || ids.some(v=>v!==ids[0] || !roots.includes(v)) || !row.getClientRects().length ||
                    row.closest('[hidden],[inert],[aria-hidden=true]') || getComputedStyle(row).visibility!=='visible' ||
                    refsFor(row).some(v=>!numbers.includes(v) && !params.ids.includes(v)))continue;
@@ -1080,8 +1081,21 @@ def _first_page_issue(fields,aliases):
                 issues.add("limit")
         elif name in ("filter","status","commentstatus","commenttype","type","keyword","visibility","tab"):
             issues.add("filter")
-        elif name in ("sort","order","orderby","sorttype"):
-            issues.add("sort")
+        elif name in ("sort","order","orderby","sorttype","sortorder","ordertype","sortby"):
+            # Ordering the verified first page does not change its scope.
+            if type(value) not in (str,int) or str(value).lower() not in (
+                    "0","1","2","asc","desc","time","hot","latest","newest","default","createtime","timestamp"):
+                issues.add("sort")
+        elif name in ("isfirst","isfirstpage","firstpage"):
+            if str(value).lower() not in ("1","true"):
+                issues.add("page")
+        elif name in ("lastid","lastcommentid","lasttime","starttime","endtime","lasttimestamp","maxid",
+                      "nextpagecursor","startcursor","pagecursor","subcursor"):
+            if value is not None and str(value) not in ("","0"):
+                issues.add("cursor")
+        elif name in ("subcommentcount","subcommentsize","subcommentpagesize","replysize","replycount"):
+            if not re.fullmatch(r"0|[1-9][0-9]?",str(value)):
+                issues.add("limit")
         elif name in ("userid","authorid","accountid","ownerid"):
             issues.add("identity")
         else:
@@ -1127,8 +1141,8 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
         stats["replyState"]="no_control"
         return [],False
     proof=await button.evaluate("(b,args)=>{if(("+_REPLY_DISCLOSURE+")(args)!==b)return null;"
-                               "const r=b.closest('[data-comment-id],[data-commentid]');"
-                               "return {root:r.dataset.commentId||r.dataset.commentid,id:b.getAttribute('aria-controls')};}",arguments)
+                               "const r=b.closest('[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]');"
+                               "return {root:r.dataset.commentId||r.dataset.commentid||r.dataset.commentIdStr||r.getAttribute('data-comment_id'),id:b.getAttribute('aria-controls')};}",arguments)
     if not isinstance(proof,dict) or proof.get("root") not in arguments["roots"] or not proof.get("id"):
         stats["replyState"]="control_changed"
         return [],False
@@ -1503,6 +1517,17 @@ async def _select_video(page,params,stats,check,chooser=None):
             if more is False:
                 stats["picker"]="conflict"
                 return "ks_comments_scope"
+            if (not more and not params["when"] and info.get("listId")==info.get("listTitle")==1
+                    and _origin(page.url) and _origin(page.url).path.rstrip("/")=="/article/comment"):
+                # Some chooser lists return the photo ID and title only.
+                # Read the single safe visible timestamp, then reselect and
+                # revalidate that row. Never write this hint as publication.
+                shown=await page.evaluate(_PICK,dict(params,listBound=True,mode="stamp"))
+                if isinstance(shown,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{4}:[0-9]{2}(?::[0-9]{2})?",shown):
+                    stamp=_work_seconds(shown[:10]+" "+shown[10:])
+                    if stamp and stamp<=time.time():
+                        more=shown
+                        stats["visibleTime"]=1
             if more:
                 stats["exactTime"]=int(len(more)==18)
                 params=dict(params,when=more,listBound=True)
@@ -1763,6 +1788,14 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                         stats["rootFirst"]=int(not rejected)
                         if rejected:
                             stats["rootParams"]=rejected
+                            # Fixed categories only, no parameter names or values.
+                            if "other" in rejected:
+                                unknown=[k.replace("_","").lower() for k,v in fields.items()
+                                         if _first_page_issue({"photoId":next(iter(aliases)),k:v},aliases)=="other"]
+                                stats["extraFields"]=len(unknown)
+                                stats["extraKinds"]="/".join(sorted({next((tag for tag in
+                                    ("page","time","cursor","order","sort","reply","comment","token","client","source","type","filter","id")
+                                    if tag in k),"other") for k in unknown}))
                 confirmed=await _confirmed_visible(page,params,payload,target,aliases,expected,published,reserved,stats,
                                                    account_id=account_id if bound else None,page_bound=bound)
                 if error:=await check():
