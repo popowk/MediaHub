@@ -55,6 +55,19 @@ class ChannelsPublicationTest(unittest.TestCase):
         self.assertEqual(parsed["status"],"scheduled")
         self.assertEqual(datetime.fromtimestamp(parsed["create_time"],timezone.utc).hour,11)
 
+    def test_new_confirmed_id_replaces_appointment_even_before_first_play(self):
+        from mediahub.channels_publication import overrides
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("""CREATE TABLE accountwork(platform,account_id,item_id,desc,cover_url,
+                create_time,status,fetched_at,play_count,comment_count,like_count,share_count,collect_count)""")
+            for item,timestamp,status,seen in [("old",1704067200,"scheduled","2023-12-31"),
+                                                ("new",1704067203,"published","2024-01-02")]:
+                db.execute("""INSERT INTO accountwork VALUES('shipinhao',1,?,'标题',?,?,?,?,0,0,0,0,0)""",
+                           ("export/"+item,COVER,timestamp,status,seen))
+            self.assertEqual(overrides(db),{("1","export/old"):"superseded"})
+            db.execute("UPDATE accountwork SET status='publication_unknown' WHERE item_id='export/new'")
+            self.assertNotIn(("1","export/old"),overrides(db))
+
     def test_scope_and_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/"up.db"

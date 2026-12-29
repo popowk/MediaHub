@@ -11,6 +11,28 @@ from unittest.mock import Mock,patch
 from mediahub.account_sync import AccountSync
 
 class AccountSyncTest(unittest.TestCase):
+    def test_channels_next_hourly_check_follows_appointment_without_repeating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"up.sqlite"
+            svc=AccountSync(Path(tmp)/"notify.sqlite",source=source)
+            now=1800000000
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("CREATE TABLE accountwork(platform,account_id,create_time,status)")
+                db.executemany("INSERT INTO accountwork VALUES('shipinhao',?,?,?)",
+                    [(1,now+100,"published"),(1,now-800,"scheduled"),(2,now+50,"scheduled"),
+                     (1,now+900,"scheduled"),(1,now+900,"scheduled")])
+            for enabled,hours,due,expected in [(1,1,3600,990),(1,1,150,150),(0,1,3600,3600),(1,3,10800,10800)]:
+                with closing(svc.connect()) as db,db:
+                    db.execute("INSERT OR REPLACE INTO account_sync_plan VALUES(1,'shipinhao',?,?,?)",
+                               (hours,enabled,now+due))
+                svc._align_channels_check(1,now)
+                with closing(svc.connect()) as db,db:
+                    self.assertEqual(db.execute("SELECT due FROM account_sync_plan").fetchone()[0],now+expected)
+                    db.execute("UPDATE account_sync_plan SET due=?", (now+7200,))
+                svc._align_channels_check(1,now+990)
+                with closing(svc.connect()) as db:
+                    self.assertEqual(db.execute("SELECT due FROM account_sync_plan").fetchone()[0],now+7200)
+
     def test_work_commit_hint_only_advances_one_local_status_check(self):
         for changed in (False,True):
             with self.subTest(changed=changed),tempfile.TemporaryDirectory() as tmp:

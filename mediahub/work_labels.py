@@ -114,9 +114,10 @@ class WorkLabels:
             db.row_factory=sqlite3.Row
             db.execute("ATTACH DATABASE ? AS mh",(self.store.path.resolve().as_uri()+"?mode=ro",))
             found=db.execute(f"""SELECT {COLUMNS},{TRAFFIC_COLUMNS},COALESCE(m.content_group,'') AS content_group,
-                (SELECT substr(p.state,9) FROM mh.work_publication p WHERE p.platform=w.platform
+                (SELECT CASE WHEN p.state='superseded' THEN p.state ELSE substr(p.state,9) END FROM mh.work_publication p WHERE p.platform=w.platform
                  AND p.account_id=CAST(w.account_id AS TEXT) AND p.item_id=w.item_id
-                 AND p.state IN ('creator_scheduled','creator_cancelled')) AS creator_state,
+                 AND (p.state IN ('creator_scheduled','creator_cancelled')
+                     OR (p.platform='xhs' AND p.state='superseded'))) AS creator_state,
                 (SELECT json_group_array(t.tag) FROM mh.work_tag t
                  WHERE t.platform=w.platform AND t.account_id=CAST(w.account_id AS TEXT) AND t.item_id=w.item_id) AS tags
                 FROM accountwork w LEFT JOIN mh.work_meta m ON m.platform=w.platform

@@ -130,7 +130,8 @@ def overrides(db):
         if len(pair)!=2:
             continue
         old,new=sorted(pair,key=lambda r:r[3])
-        if (old[0]!=new[0] and old[3]<new[3] and not old[4] and new[4] and new[5]=="published"
+        if (old[0]!=new[0] and old[3]<new[3] and not old[4]
+                and (new[4] or new[1] in _LIVE) and new[5]=="published"
                 and (old[0] in result or old[5] in ("scheduled","unconfirmed"))
                 and (not old[2] or old[2]<=new[2])):
             result[old[0]]="superseded"

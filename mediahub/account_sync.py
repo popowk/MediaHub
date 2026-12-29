@@ -407,6 +407,28 @@ class AccountSync:
                     account_id=row["account_id"],ui_ack_ms=stamp)
         return True
 
+    def _align_channels_check(self,account,now):
+        # Move the next hourly check, never start a second reader. Longer
+        # operator-selected intervals, disabled plans and normal guards stand.
+        if not self.source:
+            return
+        try:
+            with closing(sqlite3.connect(Path(self.source).resolve().as_uri()+"?mode=ro",
+                                         uri=True,timeout=1)) as source:
+                stamp=source.execute("""SELECT min(create_time) FROM accountwork
+                    WHERE platform='shipinhao' AND account_id=? AND status='scheduled'
+                      AND typeof(create_time)='integer' AND create_time>? AND create_time<=?""",
+                    (account,now-90,now+3600)).fetchone()[0]
+            if stamp:
+                target=max(stamp+90,now+300)
+                with closing(self.connect()) as db,db:
+                    db.execute("""UPDATE account_sync_plan SET due=? WHERE account_id=?
+                        AND platform='shipinhao' AND enabled=1 AND hours=1 AND due>?""",
+                        (target,account,target))
+        except (sqlite3.Error,OSError):
+            # An unavailable optional hint must not undo a successful sync.
+            logging.getLogger("mediahub.account_sync").debug("Channels schedule hint unavailable")
+
     def reconcile(self,progress,now,logger=None,*,refresh=None):
         completed=[]
         with closing(self.connect()) as db:
@@ -453,6 +475,8 @@ class AccountSync:
                     completed.append(row)
                 self.finish(row["id"],status,detail,now,exclusions=exclusions)
                 committed_ms=time.time_ns()//1_000_000
+                if row["platform"]=="shipinhao" and status=="completed":
+                    self._align_channels_check(row["account_id"],now)
                 if logger is not None:
                     extra=task.get("extra")
                     observed=extra.get("result") if isinstance(extra,dict) else None
