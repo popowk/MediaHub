@@ -370,7 +370,15 @@ def generate(report,wb):
     accounts=scope(report)
     works=published(wb.source,start,end,accounts)
     libraries=_inventory(wb.source,accounts)
-    _ks_supplement(getattr(wb,"store",None),libraries,works)
+    store=getattr(wb,"store",None)
+    _ks_supplement(store,libraries,works)
+    if store and any(key[0]=="xhs" for key in libraries):
+        with closing(store.connect()) as db:
+            for owner,item in db.execute("""SELECT account_id,item_id FROM work_publication
+                    WHERE platform='xhs' AND state='superseded'"""):
+                row=libraries.get(("xhs",owner),{}).get(item)
+                if row:
+                    row["state"]="superseded"
     works=[w for w in works if libraries[w["key"]].get(str(w["item_id"]),{}).get("state")=="published"]
     comments=feedback(wb.source,libraries,start,end,getattr(wb,"comment_inbox",None))
     title="多账号" if len(accounts)>1 else "账号"

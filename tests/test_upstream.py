@@ -10,6 +10,48 @@ from mediahub.upstream import sync
 
 
 class UpstreamTest(unittest.TestCase):
+    def test_xhs_alternate_requires_exact_metadata_and_one_creator_id(self):
+        from mediahub.report import build_report
+        from mediahub.work_labels import WorkLabels
+        from mediahub.local_report import generate
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"creator.db"
+            store=Store(Path(tmp)/"metrics.db")
+            start=datetime(2024,1,1,tzinfo=timezone.utc)
+            end=datetime(2024,1,5,tzinfo=timezone.utc)
+            first="650000000000000034010001"
+            other="650000000000000234010002"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("""CREATE TABLE accountwork(id INTEGER PRIMARY KEY,platform,account_id,item_id,
+                    desc,media_type,cover_url,create_time,like_count,comment_count,collect_count,share_count,
+                    play_count,status,fetched_at)""")
+                for n,ident in enumerate([first,other]):
+                    db.execute("""INSERT INTO accountwork VALUES(NULL,'xhs',1,?,'原始标题','video',
+                        ?,1704067200,5,0,0,0,0,'','2024-01-02 00:00:00')""",
+                        (ident,f"https://sns.xhscdn.com/{n}/spectrum/unique0123456789abcdef!webp"))
+            def read():
+                sync(source,store.path)
+                return build_report(store,start,end)
+            self.assertEqual(read()["work_count"],2)
+            store.observe("xhs","1",first,start,{"reads":0},"xhs_creator_note_manager")
+            report=read()
+            self.assertEqual([w["item_id"] for w in report["works"]],[first])
+            self.assertEqual(sum(w["publication_state"]=="superseded" for w in WorkLabels(store).list_works(source)),1)
+            self.assertEqual(generate(report,SimpleNamespace(source=source,store=store)).count("#### 《原始标题》"),1)
+            for col,val in [("account_id",2),("desc","另一个标题"),("create_time",1704067201),("cover_url","")]:
+                with closing(sqlite3.connect(source)) as db,db:
+                    previous=db.execute(f"SELECT {col} FROM accountwork WHERE item_id=?",(other,)).fetchone()[0]
+                    db.execute(f"UPDATE accountwork SET {col}=? WHERE item_id=?",(val,other))
+                isolated=Store(Path(tmp)/(col+".db"))
+                isolated.observe("xhs","1",first,start,{"reads":1},"xhs_creator_note_manager")
+                sync(source,isolated.path)
+                self.assertEqual(build_report(isolated,start,end)["work_count"],2)
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute(f"UPDATE accountwork SET {col}=? WHERE item_id=?",(previous,other))
+            store.observe("xhs","1",other,start,{"reads":11},"xhs_creator_note_manager")
+            self.assertEqual(read()["work_count"],2)
+
     def test_pending_publication_rechecks_fetch_and_hides_legacy_observations(self):
         from mediahub.report import build_report
         with tempfile.TemporaryDirectory() as tmp:

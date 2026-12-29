@@ -9,6 +9,8 @@ import argparse
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import re
+from urllib.parse import urlsplit
 from pathlib import Path
 import sqlite3
 
@@ -42,6 +44,46 @@ def _generation(path):
     return path,signature(path),signature(Path(str(path)+"-wal"))
 
 
+def _xhs_aliases(db,store,columns):
+    """Suppress a second public ID only with a unique creator-confirmed counterpart."""
+    if not {"desc","cover_url","create_time","media_type","status"}<=columns:
+        return set()
+    pairs={}
+    for account,item,title,cover,stamp,kind,status in db.execute("""
+            SELECT account_id,item_id,desc,cover_url,create_time,media_type,status
+            FROM accountwork WHERE platform='xhs' AND create_time>0"""):
+        if not (isinstance(title,str) and title.strip() and isinstance(cover,str)
+                and isinstance(item,str) and re.fullmatch("[0-9a-f]{24}",item)):
+            continue
+        try:
+            url=urlsplit(cover)
+            if not (url.hostname or "").endswith(".xhscdn.com"):
+                continue
+        except ValueError:
+            continue
+        asset=url.path.rsplit("/",1)[-1].split("!",1)[0]
+        if not re.fullmatch("[a-zA-Z0-9_-]{20,128}",asset):
+            continue
+        key=(str(account),stamp,title,kind,asset)
+        pairs.setdefault(key,[]).append((item,status))
+    aliases=set()
+    with closing(store.connect()) as local:
+        def verified(item):
+            return local.execute("""SELECT 1 FROM observation WHERE platform='xhs'
+                AND account_id=? AND item_id=? AND metric='reads'
+                AND source='xhs_creator_note_manager' AND value IS NOT NULL LIMIT 1""",
+                (owner,item)).fetchone() is not None
+        for (owner,*_),rows in pairs.items():
+            if len(rows)!=2 or any(status for _,status in rows):
+                continue
+            a,b=sorted(item for item,_ in rows)
+            if (a[8:16]=="00000000" and b[8:16]=="00000002"
+                    and a[:8]==b[:8] and a[16:20]==b[16:20]
+                    and verified(a) and not verified(b)):
+                aliases.add((owner,b))
+    return aliases
+
+
 def sync(source: Path, destination: Path, *, cache=None) -> dict:
     source, destination = source.resolve(), destination.resolve()
     if source == destination:
@@ -66,6 +108,7 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
         extra=", ".join(name if name in columns else "NULL AS "+name for name in ("create_time","status"))
         from .channels_publication import overrides
         channel_states=overrides(db)
+        aliases=_xhs_aliases(db,store,columns)
         rows = db.execute(
             f"SELECT platform, account_id, item_id, fetched_at, {extra}, {fields} FROM accountwork"
         )
@@ -77,6 +120,8 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
             state=publication_state(row["create_time"],row["status"],row["fetched_at"],now=now)
             if row["platform"]=="shipinhao":
                 state=channel_states.get(identity[1:3],state)
+            if row["platform"]=="xhs" and identity[1:3] in aliases and state=="published":
+                state="superseded"
             published=instant(datetime.fromtimestamp(row["create_time"],timezone.utc)) if state=="published" else ""
             if "create_time" in columns or "status" in columns:
                 publications.append((*identity[:3],state,published))
