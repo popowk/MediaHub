@@ -99,6 +99,24 @@ def lan_smoke(browser, root):
                 expect(work).to_contain_text("第二个账号")
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-conversations")).to_contain_text("测试访客")
+                from mediahub.dm_queue import message_identity
+                stamp=int(time.time())
+                with closing(sqlite3.connect(wb.source)) as db,db:
+                    db.execute("INSERT INTO dmmessage VALUES(2,'douyin',1,'fresh','new','in','新客户咨询','text',?)",(stamp,))
+                event=message_identity(dict(platform="douyin",account_id=1,conv_id="fresh",msg_id="new"))
+                with closing(wb.dm_queue.connect()) as db,db:
+                    db.execute("""INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time,
+                        source_id,queued_at) VALUES('test',?,'','douyin','1',?,2,?)""",(event,stamp,stamp))
+                fresh=page.locator("#inbox-conversations button").filter(has_text="新客户咨询")
+                expect(fresh).to_contain_text("会话资料同步中",timeout=8000)
+                fresh.click()
+                expect(page.locator("#inbox-thread")).to_contain_text("新客户咨询")
+                expect(page.locator("#inbox-text")).to_be_disabled()
+                with closing(sqlite3.connect(wb.source)) as db,db:
+                    db.execute("INSERT INTO dmconversation VALUES(2,'douyin',1,'fresh','客户已确认','user2','','新客户咨询',?,1)",(stamp,))
+                expect(fresh).to_have_count(1)
+                expect(fresh).to_contain_text("客户已确认",timeout=8000)
+                expect(page.locator("#inbox-text")).to_be_enabled()
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
                 page.locator('.nav-button[data-tab="settings-view"]').click()
                 expect(page.locator("#settings-tab-network")).to_be_visible()
