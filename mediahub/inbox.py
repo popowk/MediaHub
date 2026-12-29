@@ -15,14 +15,85 @@ SUPPORTED=("douyin","xhs")
 EXPERIMENTAL=("shipinhao",)
 READABLE=SUPPORTED+EXPERIMENTAL
 
-def account_directory(source,accounts):
+def _notice_refs(queue):
+    """Read only recent references. One message may have several delivery routes."""
+    if queue is None:
+        return []
+    now=int(time.time())
+    return catalog.rows(queue.path,"""SELECT d.source_id AS id,d.event_id AS event,
+        d.event_time AS stamp,d.platform,d.account,s.event_id IS NULL AND max(coalesce(d.queued_at,d.event_time))>=
+            (SELECT event_time FROM dm_inbox_seen WHERE event_id='baseline') AS unseen
+        FROM dm_delivery d LEFT JOIN dm_inbox_seen s USING(event_id)
+        WHERE d.platform IN ('douyin','xhs') AND d.source_id>0 AND d.event_time BETWEEN ? AND ?
+        GROUP BY d.source_id,d.event_id,d.event_time,d.platform,d.account,s.event_id""",
+        (now-86400,now+300))
+
+
+def _event_key(platform,account,conv,msg):
+    from .dm_queue import message_identity
+    return message_identity(dict(platform=platform,account_id=account,conv_id=conv,msg_id=msg))
+
+
+def _inbox_view(queue,kwargs):
+    """Join by exact source identity before filtering, sorting or applying the page limit.
+
+    The notification worker can see a committed message many minutes before
+    the platform supplies its conversation. Do not create a reply target.
+    """
+    refs=_notice_refs(queue)
+    if not refs:
+        return "",(),"dmconversation", "0"
+    kwargs["functions"]=(*kwargs.get("functions",()),("mh_event",4,_event_key))
+    sql="""WITH notified AS (
+        SELECT m.platform,m.account_id,m.conv_id,m.create_time,m.id,m.text,
+               json_extract(j.value,'$.unseen') AS unseen
+        FROM json_each(?) j JOIN dmmessage m ON m.id=json_extract(j.value,'$.id')
+        WHERE m.platform=json_extract(j.value,'$.platform')
+          AND CAST(m.account_id AS TEXT)=json_extract(j.value,'$.account')
+          AND m.create_time=json_extract(j.value,'$.stamp') AND m.direction='in'
+          AND trim(m.conv_id)<>'' AND trim(m.msg_id)<>'' AND m.msg_id NOT LIKE 'last:%'
+          AND mh_event(m.platform,m.account_id,m.conv_id,m.msg_id)=json_extract(j.value,'$.event')
+    ), missing AS (
+        SELECT m.*,row_number() OVER (PARTITION BY m.platform,m.account_id,m.conv_id
+            ORDER BY m.create_time DESC,m.id DESC) AS rn,
+            sum(m.unseen) OVER (PARTITION BY m.platform,m.account_id,m.conv_id) AS fresh
+        FROM notified m WHERE NOT EXISTS (SELECT 1 FROM dmconversation c
+            WHERE c.platform=m.platform AND c.account_id=m.account_id AND c.conv_id=m.conv_id
+              AND c.last_time>=m.create_time)
+    ), latest AS (
+        SELECT m.platform,m.account_id,m.conv_id,r.id,r.text,r.create_time,
+            CASE WHEN r.direction='out' THEN 0 ELSE m.fresh END AS fresh
+        FROM missing m JOIN dmmessage r ON r.id=(
+            SELECT x.id FROM dmmessage x WHERE x.platform=m.platform AND x.account_id=m.account_id
+                AND x.conv_id=m.conv_id AND x.direction IN ('in','out') AND trim(x.msg_id)<>''
+                AND x.msg_id NOT LIKE 'last:%' AND x.create_time BETWEEN m.create_time AND ?
+            ORDER BY x.create_time DESC,x.id DESC LIMIT 1)
+        WHERE m.rn=1
+    ), visible AS (
+        SELECT c.id,c.platform,c.account_id,c.conv_id,c.peer_uid,c.peer_sec_uid,c.peer_nickname,
+            CASE WHEN m.id IS NULL THEN c.last_text ELSE m.text END AS last_text,
+            coalesce(m.create_time,c.last_time) AS last_time,
+            max(coalesce(c.unread_count,0),coalesce(m.fresh,0)) AS unread_count,0 AS waiting
+        FROM dmconversation c LEFT JOIN latest m ON m.platform=c.platform
+            AND m.account_id=c.account_id AND m.conv_id=c.conv_id
+        UNION ALL
+        SELECT m.id,m.platform,m.account_id,m.conv_id,'','','',m.text,m.create_time,m.fresh,1
+        FROM latest m WHERE NOT EXISTS (SELECT 1 FROM dmconversation c
+            WHERE c.platform=m.platform AND c.account_id=m.account_id AND c.conv_id=m.conv_id)
+    ) """
+    return sql,(json.dumps(refs,separators=(",",":")),int(time.time())+300),"visible","c.waiting"
+
+
+def account_directory(source,accounts,*,queue=None):
     import sqlite3
     try:
-        counts=catalog.rows(source,"""SELECT platform,account_id,
+        options={}
+        prefix,args,table,_=_inbox_view(queue,options)
+        counts=catalog.rows(source,prefix+f"""SELECT platform,account_id,
             SUM(CASE WHEN unread_count>0 THEN unread_count ELSE 0 END) AS unread,
             COUNT(CASE WHEN unread_count>0 THEN 1 END) AS unread_conversations
-            FROM dmconversation WHERE platform IN ('douyin','xhs')
-            GROUP BY platform,account_id""")
+            FROM {table} WHERE platform IN ('douyin','xhs')
+            GROUP BY platform,account_id""",args,**options)
         known=Path(source).is_file()
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc).lower():
@@ -54,8 +125,11 @@ def account(source, ident, *, experimental=False):
         raise ValueError("账号不存在或平台暂不支持")
     return found
 
-def conversations(source, ident):
+def conversations(source, ident, *, queue=None):
     a=account(source,ident)
+    if queue is not None:
+        return [{key:r[key] for key in ("conv_id","peer_nickname","last_text","last_time","unread_count")}
+                for r in aggregate_conversations(source,ident,queue=queue)]
     return display_rows(nickname_rows(source, """SELECT c.conv_id,__PEER_NAME__ AS peer_nickname,c.last_text,c.last_time,c.unread_count
         FROM dmconversation c WHERE c.account_id=? AND c.platform=?
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",(ident,a["platform"])),"last_text",a["platform"])
@@ -81,7 +155,7 @@ def lead_filter(alias, enabled, number):
         AND mediahub_matches_phone(m.platform,m.text,?)=1)"""
     return sql,(number,),{"functions":(("mediahub_matches_phone",3,matches_display_phone),)}
 
-def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False,leads=False):
+def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=False,leads=False,queue=None):
     """Show local conversations across the supported and video-channel accounts."""
     selected=account(source,ident,experimental=True) if ident is not None else None
     experiment=bool(selected and selected["platform"] in EXPERIMENTAL)
@@ -98,10 +172,12 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
             return []
         return archived_conversations(source,ident,search,leads=leads,number=number)
     clause,extra,kwargs=lead_filter("c",leads or bool(number),number)
-    return display_rows(nickname_rows(source,"""SELECT c.account_id,c.platform,c.conv_id,__PEER_NAME__ AS peer_nickname,
+    prefix,args,table,waiting=_inbox_view(queue,kwargs)
+    return display_rows(nickname_rows(source,prefix+f"""SELECT c.account_id,c.platform,c.conv_id,__PEER_NAME__ AS peer_nickname,
+        {waiting} AS awaiting_summary,{waiting} AS archived,
         c.last_text,c.last_time,c.unread_count,
         COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未命名账号') AS account_name
-        FROM dmconversation c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
+        FROM {table} c JOIN douyinaccount a ON a.id=c.account_id AND a.platform=c.platform
         WHERE c.platform IN ('douyin','xhs','shipinhao')
         AND (? IS NULL OR c.account_id=?)
         AND (?=0 OR c.unread_count>0)
@@ -110,7 +186,7 @@ def aggregate_conversations(source,ident=None,unread=False,search="",*,archived=
         OR instr(lower(COALESCE(a.alias,'')),lower(?))>0
         OR instr(lower(COALESCE(a.nickname,'')),lower(?))>0)"""+clause+"""
         ORDER BY c.last_time DESC,c.id DESC LIMIT 200""",
-        (ident,ident,int(unread),search,search,search,search,search)+extra,**kwargs),"last_text")
+        args+(ident,ident,int(unread),search,search,search,search,search)+extra,**kwargs),"last_text")
 
 def archived_conversations(source,ident,search,*,leads=False,number=""):
     # Only real messages for existing supported accounts, never orphan summaries.
@@ -137,12 +213,30 @@ def archived_conversations(source,ident,search,*,leads=False,number=""):
 
 
 def mark_read(wb,ident,conv_id):
-    a,c=conversation(wb.source,ident,conv_id)
-    wb.upstream_status.require()
-    result=catalog.call(wb.upstream_port,
-        f"/api/accounts/{ident}/dm/conversations/{quote(c['conv_id'],safe='')}/mark-read",timeout=25)
-    if not isinstance(result,dict) or result.get("ok") is not True:
-        raise ValueError("本地已读状态未确认")
+    from contextlib import closing
+    queue=getattr(wb,"dm_queue",None)
+    a,c=conversation(wb.source,ident,conv_id,allow_archive=True)
+    refs=_notice_refs(queue)
+    seen=[]
+    if refs:
+        actual={r["id"]:(r["create_time"],_event_key(a["platform"],ident,conv_id,r["msg_id"]))
+                for r in catalog.rows(wb.source,"""SELECT id,create_time,msg_id FROM dmmessage
+                    WHERE platform=? AND account_id=? AND conv_id=? AND direction='in'
+                    AND create_time>=? AND trim(msg_id)<>'' AND msg_id NOT LIKE 'last:%'""",
+                    (a["platform"],ident,conv_id,min(r["stamp"] for r in refs)))}
+        seen=[(r["event"],r["stamp"]) for r in refs if actual.get(r["id"])==(r["stamp"],r["event"])]
+    if not c.get("archived"):
+        wb.upstream_status.require()
+        result=catalog.call(wb.upstream_port,
+            f"/api/accounts/{ident}/dm/conversations/{quote(c['conv_id'],safe='')}/mark-read",timeout=25)
+        if not isinstance(result,dict) or result.get("ok") is not True:
+            raise ValueError("本地已读状态未确认")
+    elif not seen:
+        raise ValueError("会话不存在，请先同步")
+    if seen:
+        with closing(queue.connect()) as db,db:
+            db.execute("DELETE FROM dm_inbox_seen WHERE event_id<>'baseline' AND event_time<?",(int(time.time())-86400,))
+            db.executemany("INSERT OR IGNORE INTO dm_inbox_seen VALUES(?,?)",seen)
     return {"ok":True,"scope":"local"}
 
 def conversation(source,ident,conv_id,*,experimental=False,allow_archive=False):

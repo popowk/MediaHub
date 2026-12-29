@@ -619,14 +619,19 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"service":"MediaHub","status":"ok"})
                 elif parts.path == "/api/runtime":
                     self.response({"service":"MediaHub","pid":os.getpid(),"version":current_version()})
+                elif parts.path=="/api/inbox/activity":
+                    # A local queue read only. No upstream traffic or message content.
+                    rows=catalog.rows(workbench.dm_queue.path,
+                        "SELECT rowid AS revision FROM dm_delivery ORDER BY rowid DESC LIMIT 1")
+                    self.response({"revision":rows[0]["revision"] if rows else 0})
                 elif parts.path in ("/api/inbox/accounts","/api/inbox/conversations","/api/inbox/messages","/api/inbox/reply-status","/api/inbox/aggregate","/api/inbox/contact-history"):
                     try:
                         q=parse_qs(parts.query)
                         param=lambda key,default="":q.get(key,[default])[0]
                         if parts.path.endswith("/accounts"):
-                            result=inbox.account_directory(workbench.source,workbench.account_order.list(workbench.source))
+                            result=inbox.account_directory(workbench.source,workbench.account_order.list(workbench.source),queue=workbench.dm_queue)
                         elif parts.path.endswith("/conversations"):
-                            result=inbox.conversations(workbench.source,int(param("account")))
+                            result=inbox.conversations(workbench.source,int(param("account")),queue=workbench.dm_queue)
                         elif parts.path.endswith("/aggregate"):
                             scope=param("account","all")
                             unread=param("unread","0")
@@ -634,7 +639,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                             leads=param("leads","0")
                             if unread not in ("0","1") or archived not in ("0","1") or leads not in ("0","1"):
                                 raise ValueError("无效会话筛选")
-                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1",leads=leads=="1")
+                            result=inbox.aggregate_conversations(workbench.source,None if scope=="all" else int(scope),unread=="1",param("search"),archived=archived=="1",leads=leads=="1",queue=workbench.dm_queue)
                         elif parts.path.endswith("/contact-history"):
                             result=inbox.contact_history(workbench.source,int(param("account")),param("conv"))
                         elif parts.path.endswith("/reply-status"):

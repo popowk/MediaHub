@@ -144,6 +144,55 @@ class InboxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             inbox.aggregate_conversations(self.source,ident=99)
 
+    def test_notice_before_summary_is_visible_scoped_and_readable(self):
+        import time
+        from mediahub.dm_queue import DMQueue,message_identity
+        q=DMQueue(self.source.with_name("queue.db"))
+        now=int(time.time())
+        wb=SimpleNamespace(source=self.source,dm_queue=q)
+        def notify(mid,conv,text,account=1):
+            stamp=now+mid-40
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("INSERT INTO dmmessage VALUES(?,'douyin',?,?,?,'in',?,'text',?)",
+                           (mid,account,conv,str(mid),text,stamp))
+            event=message_identity(dict(platform="douyin",account_id=account,conv_id=conv,msg_id=str(mid)))
+            with closing(q.connect()) as db,db:
+                for route in ("a","b"):
+                    db.execute("""INSERT INTO dm_delivery(route_id,event_id,target,platform,account,event_time,
+                        source_id,queued_at) VALUES(?,?,'','douyin',?,?,?,?)""",(route,event,str(account),stamp,mid,now))
+        def listing(**kw):
+            return inbox.aggregate_conversations(self.source,queue=q,**kw)
+        def count():
+            return inbox.account_directory(self.source,inbox.inbox_accounts(self.source),queue=q)[0]["unread"]
+        notify(40,"new","测试一")
+        notify(41,"new","测试二")
+        row=listing(unread=True)[0]
+        self.assertEqual((row["awaiting_summary"],row["last_text"],row["unread_count"]),(1,"测试二",2))
+        self.assertEqual(count(),3)
+        self.assertEqual(len(listing(search="测试二")),1)
+        self.assertFalse(listing(ident=2,search="测试二"))
+        self.assertFalse(inbox.messages(self.source,1,"new")["can_reply"])
+        with patch("mediahub.inbox.catalog.call") as upstream:
+            inbox.mark_read(wb,1,"new")
+            upstream.assert_not_called()
+        self.assertEqual(count(),1)
+        self.assertFalse(listing(unread=True,search="测试二"))
+        notify(42,"new","测试三")
+        self.assertEqual(count(),2)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO dmconversation VALUES(4,'douyin',1,'new','已确认','uid3','','旧摘要',?,0)",(now,))
+        self.assertEqual([(r["last_text"],r["unread_count"],r["awaiting_summary"]) for r in listing()
+                          if r["conv_id"]=="new"],[("测试三",1,0)])
+        self.assertTrue(inbox.messages(self.source,1,"new")["can_reply"])
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("INSERT INTO dmmessage VALUES(43,'douyin',1,'new','43','out','已回复','text',?)",(now+3,))
+        self.assertEqual(listing()[0]["last_text"],"已回复")
+        self.assertEqual(count(),1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE dmmessage SET direction='hidden' WHERE id IN (40,41)")
+            db.execute("UPDATE dmmessage SET msg_id='different' WHERE id=42")
+        self.assertEqual(listing(search="已确认")[0]["last_text"],"旧摘要")
+
     def test_mark_read_is_explicit_and_local(self):
         wb=SimpleNamespace(source=self.source,upstream_port=12345,upstream_status=Mock())
         with patch("mediahub.inbox.catalog.call",return_value={"ok":True}) as call:

@@ -332,10 +332,15 @@ class DMQueue:
                 DROP INDEX IF EXISTS dm_event_time;
                 CREATE INDEX IF NOT EXISTS dm_pending_route_order ON dm_delivery(route_id,event_time) WHERE status='pending';
                 CREATE TABLE IF NOT EXISTS dm_route_pause (route_id TEXT PRIMARY KEY,due INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS dm_inbox_seen (
+                    event_id TEXT PRIMARY KEY, event_time INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS dm_cursor (
                     route_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                 );
             """)
+            # Do not turn past deliveries into new unread alerts on upgrade.
+            db.execute("INSERT OR IGNORE INTO dm_inbox_seen VALUES('baseline',?)",(int(time.time()),))
             columns={r[1] for r in db.execute("PRAGMA table_info(dm_delivery)")}
             for column in ("source_id","queued_at","sent_at","send_started_at","send_elapsed_ms"):
                 if column not in columns:
