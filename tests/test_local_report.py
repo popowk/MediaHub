@@ -38,27 +38,43 @@ class LocalReportTests(unittest.TestCase):
                      "3":{"dou_plus_status":"unavailable"}})
             with patch("mediahub.report_insights.snapshot",return_value=(*values,"")):
                 out=generate(report,SimpleNamespace(source=path))
-            for phrase in ("测试抖音账号周报","12 月 20 日","发布时间（北京时间） 2026-12-14 00:00:00","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
-                           "DOU+ 播放 未核实（流量来源未显示 DOU+ 标签）","流量分析未能加载","评论 0","评论 未核实"):
+            for phrase in ("测试抖音账号周报","12 月 20 日","12 月 14 日 00:00 发布","共创 2 条",
+                           "4,734","净减粉丝 2 人","询价","DOU+ 带来 2,409 次播放","首页播放 1,980",
+                           "较前 7 日增加 399 次","评论 0","累计播放 4,977 次"):
                 self.assertIn(phrase,out)
-            with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"dou_plus_status":"unconfirmed"}},"")):
-                missing=generate(report,SimpleNamespace(source=path))
-            self.assertIn("DOU+ 播放 未核实（未识别到流量来源区）",missing)
-            self.assertNotIn("DOU+ 播放 0 次",missing)
-            with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"dou_plus":2409,"dou_plus_cached":True}},"")):
-                prior=generate(report,SimpleNamespace(source=path))
-            self.assertIn("DOU+ 播放 2,409 次（上次核实，本次未读取到）",prior)
-            for wrong in ("13800000001","其他账户","下期","软件广告","耐用性"):
+            self.assertEqual(out.count("DOU+"),1)
+            for wrong in ("13800000001","其他账户","下期","软件广告","耐用性","6,714","覆盖","未核实","流量来源","上次","补采"):
                 self.assertNotIn(wrong,out)
+            for detail in ({"dou_plus_status":"unconfirmed"},{"dou_plus":2409,"dou_plus_cached":True},
+                           {"dou_plus":0},{"dou_plus":False},{"dou_plus":32,"dou_plus_status":"conflict"}):
+                with patch("mediahub.report_insights.snapshot",return_value=({},{"1":detail},"覆盖 3 条。下周快照 2,047")):
+                    for style in ("standard","brief","review"):
+                        missing=generate(report,SimpleNamespace(source=path),style)
+                        for wrong in ("DOU+","覆盖","2,047","账号表现","未核实"):
+                            self.assertNotIn(wrong,missing)
             with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"comments":0}},"")):
                 limited=generate(report,SimpleNamespace(source=path))
-            self.assertIn("本期新发作品累计小计  播放 4,977，点赞 15，评论 0（覆盖 1/3 条）",limited)
-            self.assertIn("所选周期的账号首页数据未核实",limited)
+                brief=generate(report,SimpleNamespace(source=path),"brief")
+                review=generate(report,SimpleNamespace(source=path),"review")
+            self.assertIn("累计播放 4,977 次。这批作品累计点赞 15。",limited)
             self.assertNotIn("首页播放 4,977",limited)
+            self.assertNotIn("逐条复盘",brief)
+            self.assertNotIn("####",brief)
+            self.assertIn("重点作品",brief)
+            self.assertIn("逐条复盘",review)
+            self.assertIn("《夜视》播放最高",review)
+            self.assertIn("跟进建议",brief)
+            self.assertIn("重点跟进询价",brief)
+            with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"bounce_pct":38.47},
+                       "2":{"bounce_pct":29.89},"3":{"bounce_pct":50.51}},"")):
+                review=generate(report,SimpleNamespace(source=path),"review")
+            self.assertIn("比《实测》低 20.62 个百分点",review)
+            with self.assertRaises(ValueError):
+                generate(report,SimpleNamespace(source=path),"invalid")
             rec={"model":MODEL,"markdown":out}
             self.assertEqual(markdown_bytes(rec).decode().strip(),out.strip())
             self.assertNotIn("AI 运营",printable_html(rec).decode())
-            self.assertIn("6,714",printable_html(rec).decode())
+            self.assertIn("4,734",printable_html(rec).decode())
             self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
@@ -111,12 +127,10 @@ class LocalReportTests(unittest.TestCase):
                     "ks_exclusions":{"2":{"pending":1,"unverified":1,"checked":1704240100}}}
             with patch("mediahub.report_insights.snapshot",return_value=({},{},"")):
                 out=generate(report,SimpleNamespace(source=path,comment_inbox=inbox))
-            for phrase in ("预约待发布 1 条","本地已核实 3 条评论","楼中楼 1 条","往期作品收到 3 条","夜视拖影",
-                           "通知补充 1 条","询价","安装条件","截至期末的快手累计播放 1,000 次",
-                           "快手本地作品库共 2 条，播放 2,000","1 条发布时间待核实","已记录播放 699 次",
-                           "编号或作品数据待核实 1 行","快手作品的评论数来自平台计数"):
+            for phrase in ("本期收到 3 条评论","楼中楼 1 条","往期作品收到 3 条","夜视拖影","询价","安装条件"):
                 self.assertIn(phrase,out)
-            for bad in ("保密标题","1,111","45,678","耐用性","其他账号"):
+            for bad in ("保密标题","1,111","45,678","耐用性","其他账号","预约待发布","1,000","2,000",
+                        "699","覆盖","待核实","待补采","通知补充","暂无","取消预约"):
                 self.assertNotIn(bad,out)
 
     def test_788_overview_only_upgrade_does_not_repeat_quality_or_paid_reads(self):

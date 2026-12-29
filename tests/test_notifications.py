@@ -5,6 +5,18 @@ from mediahub.notifications import Notifications, validate_url
 
 
 class NotificationTest(unittest.TestCase):
+    def test_summary_omits_incomplete_changes_and_comment_content(self):
+        from mediahub.notifications import report_summary
+        totals={key:{"delta":None,"covered":0,"total":2}
+                for key in ("plays","reads","impressions","likes","comments","shares","favorites")}
+        totals["plays"].update(delta=207,covered=2)
+        totals["likes"].update(delta=51,covered=1)
+        body=report_summary({"start":"2026-12-01T00:00:00Z","end":"2026-12-08T00:00:00Z",
+            "evidence":{"totals":totals,"account_count":1,"work_count":2},"markdown":"客户原文"})
+        self.assertIn("播放变化 +207",body)
+        for term in ("覆盖","未知","点赞","评论","客户原文"):
+            self.assertNotIn(term,body)
+
     def test_multiple_destinations_and_secret_redaction(self):
         n = Notifications()
         n.add("a", "https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh", "private-secret")

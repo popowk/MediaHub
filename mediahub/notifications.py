@@ -274,12 +274,14 @@ def deliver(target, message):
 
 def report_summary(record):
     e = record["evidence"]
-    lines = ["MediaHub 运营报告", "区间（北京时间）："+beijing_time(record["start"])+" — "+beijing_time(record["end"]),
-             "账号数："+str(e["account_count"]), "作品数："+str(e["work_count"])]
+    # Keep webhook summaries aggregate-only. A partial delta must never
+    # look like a complete result when coverage annotations are omitted.
+    lines = ["MediaHub 运营报告", "统计周期（北京时间） "+beijing_time(record["start"])+" 至 "+beijing_time(record["end"])+"（不含结束时刻）",
+             f"统计账号 {e['account_count']} 个"]
     names = {"plays":"播放","reads":"阅读","impressions":"曝光","likes":"点赞",
              "comments":"评论","shares":"分享","favorites":"收藏"}
     for key, label in names.items():
         m = e["totals"][key]
-        lines.append(f"{label}变化：{m['delta'] if m['delta'] is not None else '未知'}（覆盖 {m['covered']}/{m['total']}）")
-    lines.append("仅统计有可比较快照的作品；非全量。")
+        if m.get("total") and m.get("covered")==m["total"] and type(m.get("delta")) in (int,float):
+            lines.append(f"{label}变化 {m['delta']:+,}")
     return "\n".join(lines)

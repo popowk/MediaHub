@@ -100,6 +100,52 @@ def _comment_rows(db, *, summary=False):
     return sql
 
 
+def _recent_checks(db,columns,now):
+    """One recently published work per account, even before its counter moves.
+
+    Require a post-publication observation. A local conversation buys a
+    shorter interval, never an exemption from a retry or an account pause.
+    """
+    empty="SELECT NULL work_id WHERE 0",()
+    if not {"status","fetched_at"}<=columns:
+        return empty
+    fields={r[1] for r in db.execute("PRAGMA main.table_info(commentrecord)")}
+    if not {"platform","watch_id","aweme_id","create_time","comment_id"}<=fields:
+        return empty
+    # A successful scan stores its completion time + 300 s in due. During
+    # the first hour or an active thread revisit after 15 min, else 30 min.
+    # Stop speculative zero-count reads after three hours.
+    return """SELECT work_id FROM (
+        SELECT w.id work_id,row_number() OVER (
+            PARTITION BY w.platform,w.account_id ORDER BY w.create_time DESC,w.id DESC) position,
+            w.create_time,w.comment_count,w.platform,w.item_id,s.state,s.due
+        FROM accountwork w LEFT JOIN mh.comment_inbox_scan s
+          ON s.platform=w.platform AND s.account_id=w.account_id AND s.item_id=w.item_id
+        WHERE w.create_time BETWEEN ? AND ? AND trim(w.item_id)<>''
+          AND (w.platform='douyin' OR (w.platform='shipinhao' AND w.status='published'))
+          AND w.fetched_at IS NOT NULL AND trim(w.fetched_at)<>''
+          AND publication_state(w.create_time,w.status,w.fetched_at)='published'
+    ) r WHERE position=1 AND (r.comment_count>0 OR r.create_time>=?)
+        AND (r.state IS NULL OR (r.state='collected' AND r.due<=? - CASE
+            WHEN r.create_time>=? OR EXISTS(
+                SELECT 1 FROM commentrecord c WHERE c.platform=r.platform AND c.aweme_id=r.item_id
+                    AND c.watch_id=0 AND c.comment_id NOT IN ('','0') AND c.create_time BETWEEN ? AND ?)
+            THEN 600 ELSE 1500 END))""",(now-86400,now-180,now-3*3600,now,now-3600,now-5400,now)
+
+
+def _arrival_delay(source,work,started,finished):
+    """Largest measured publish-to-insert delay in this read, in whole seconds."""
+    try:
+        rows=catalog.rows(source,"""SELECT max(cast(strftime('%s',created_at) AS INTEGER)-create_time) delay
+            FROM commentrecord WHERE platform=? AND aweme_id=? AND watch_id=0 AND create_time>0
+              AND cast(strftime('%s',created_at) AS INTEGER) BETWEEN ? AND ?
+              AND create_time<=cast(strftime('%s',created_at) AS INTEGER)""",
+            (work["platform"],work["item_id"],int(started),int(finished)))
+        return rows[0]["delay"] if rows else None
+    except sqlite3.Error:
+        return None  # Older databases have no insertion timestamp.
+
+
 class CommentInbox:
     def __init__(self,path):
         self.path=Path(path)
@@ -158,8 +204,10 @@ class CommentInbox:
                 self.next_tick=0.0
         return {"enabled":enabled}
 
-    def tick(self,wb):
+    def tick(self,wb,*,events_changed=False):
         with self.worker_lock:
+            if events_changed:
+                self.next_tick=0  # local queue only, never reset persistent deadlines
             if self.running or wb.stop_event.is_set() or time.monotonic()<self.next_tick:
                 return
             self.next_tick=time.monotonic()+30
@@ -294,7 +342,8 @@ class CommentInbox:
             # account back into recovery every hour. Limit only automatic
             # retries on unchanged, repeatedly empty works. A real new
             # comment signal or count change keeps the ordinary schedule.
-            row=db.execute("""WITH hints AS ("""+hints+"""), stalled AS (
+            recent,recent_params=_recent_checks(db,columns,now)
+            row=db.execute("""WITH hints AS ("""+hints+"""), recent AS ("""+recent+"""), stalled AS (
                 SELECT account_id FROM mh.comment_read_retry
                 WHERE platform='douyin' AND scope='work' AND reason='empty_reply' AND level>=2
                       AND attempted_at BETWEEN ? AND ?
@@ -302,12 +351,13 @@ class CommentInbox:
                 ) SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
                 AND (w.platform<>'kuaishou' OR publication_state(w.create_time,"""+status+","+fetched+""")
                     IN ('published','undated'))) w
+                LEFT JOIN recent r ON r.work_id=w.work_id
                 LEFT JOIN hints n ON n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.item_id
                 LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform
                     AND s.account_id=w.account_id AND s.item_id=w.item_id
                 LEFT JOIN mh.comment_read_retry f ON f.platform=w.platform AND f.account_id=w.account_id
                     AND f.scope='work' AND f.identity=w.item_id
-                WHERE (w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
+                WHERE (r.work_id IS NOT NULL OR w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
                     OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+"""
                   AND NOT EXISTS (SELECT 1 FROM stalled h
@@ -319,11 +369,14 @@ class CommentInbox:
                   AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                       WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
                   AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0))
-                       OR s.seen_count<>w.comment_count
+                       OR s.seen_count<>w.comment_count OR r.work_id IS NOT NULL
                        OR (w.create_time>=? AND s.due<=?) OR """+review+""")
-                ORDER BY CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
-                    WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
+                ORDER BY CASE
                     WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
+                    WHEN s.state='collected' AND w.comment_count>s.seen_count THEN -1
+                    ELSE 0 END,
+                    CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
+                    WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN s.state='interrupted' THEN -1
                     -- Keep the first Channels retry. After a failed historical
                     -- lookup allow a due recent Channels turn, or one CP
@@ -347,14 +400,15 @@ class CommentInbox:
                             LIMIT 1 OFFSET 19) THEN 2
                     WHEN f.level>0 AND f.work_count IS w.comment_count AND f.attempted_at>? THEN 4
                     WHEN s.seen_count IS NOT NULL AND s.seen_count<>w.comment_count THEN 0
+                    WHEN r.work_id IS NOT NULL THEN 1
                     WHEN s.state='collected' THEN 2
                     WHEN w.platform='shipinhao' AND s.state='unverified' THEN 3
                     WHEN w.create_time>=? THEN 1
                     ELSE 3 END,
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                (now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],
-                 "","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,rotate,now-86400,
+                (*recent_params,now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],
+                 "","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,now-86400,rotate,
                  now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
@@ -802,7 +856,8 @@ class CommentInbox:
                 wb.creator_report_version=str(time.time_ns())
             if inserts and wake is not None and w["platform"]!="kuaishou":
                 wake.set()
-            task_detail(wb.logger,"comment_collect","finished",**context,state=state,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due),comment_reason=cause or None)
+            delay=_arrival_delay(wb.source,w,now,finished) if inserts else None
+            task_detail(wb.logger,"comment_collect","finished",**context,state=state,delay_seconds=delay,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due),comment_reason=cause or None)
             return {"state":state,"next_due":due}
         finally:
             if reserved is not None:

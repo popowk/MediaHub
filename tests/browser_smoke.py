@@ -288,7 +288,13 @@ def main():
                 expect(page.locator("#tab-ai")).to_have_text("报告")
                 expect(page.locator("#local-output h2")).to_be_visible(timeout=15000)
                 expect(page.locator("#local-output")).to_contain_text("统计周期")
-                with page.expect_response(lambda r:"/api/local-report?" in r.url and "save=1" in r.url) as stored:
+                for style in ("review","brief"):
+                    with page.expect_response(lambda r:"/api/local-report?" in r.url and "style="+style in r.url) as switched:
+                        page.locator("#local-style").select_option(style)
+                    assert "collect=" not in switched.value.url and "save=" not in switched.value.url
+                    assert switched.value.ok and "覆盖" not in switched.value.json()["markdown"]
+                    expect(page.locator("#local-copy")).to_be_enabled()
+                with page.expect_response(lambda r:"/api/local-report?" in r.url and "save=1" in r.url and "style=brief" in r.url) as stored:
                     page.locator("#local-save").click()
                 local_id=stored.value.json()["id"]
                 expect(page.locator("#history")).to_contain_text("本地自动报告")
