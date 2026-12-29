@@ -363,6 +363,28 @@ class CommentInboxTests(unittest.TestCase):
         self.assertIsNone(self.inbox.next_work(self.source,now))
         self.assertEqual(self.inbox.next_work(self.source,now+300)["work_id"],1)
 
+    def test_active_older_conversation_uses_the_same_bounded_slot_then_expires(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                ALTER TABLE accountwork ADD COLUMN status TEXT;
+                ALTER TABLE accountwork ADD COLUMN fetched_at TEXT;
+                DELETE FROM accountwork WHERE id<>1;
+                UPDATE accountwork SET status='',fetched_at='1970-01-24 03:33:19';
+                INSERT INTO accountwork VALUES(2,'douyin',1,'new','新作',0,1999200,'','1970-01-24 03:33:19');
+            """)
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id=1",(now-500,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,2,'collected')",(now-600,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        self.assertEqual(self.inbox.next_work(self.source,now+4901)["work_id"],2)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_scan SET due=?,state='partial'",(now+900,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],2)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+1200,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+
     def test_fast_notice_and_count_increase_win_rotation_but_keep_deadlines(self):
         from mediahub.interaction_probe import InteractionProbe
         InteractionProbe(self.path)

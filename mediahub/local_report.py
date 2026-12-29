@@ -1,4 +1,5 @@
 """Local reporting. Only aggregate comment topics leave the local database."""
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -241,7 +242,7 @@ def feedback(source,libraries,start,end,inbox=None,*,brief=False):
         with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
             selected,samples=_local_feedback(db,libraries,start,end,getattr(inbox,"path",None))
     except sqlite3.OperationalError:
-        return {k:[] for k in libraries}
+        return {k:([],Counter()) for k in libraries}
     results={}
     for key,library in libraries.items():
         topics={}
@@ -257,6 +258,7 @@ def feedback(source,libraries,start,end,inbox=None,*,brief=False):
             collect(item,text)
         for item,text in sorted(samples[key]):
             collect(item,text)
+        received=Counter(item for item,_ in selected[key])
         paragraphs=[]
         if selected[key]:
             result=f"本期收到 {len(selected[key])} 条评论"
@@ -270,7 +272,7 @@ def feedback(source,libraries,start,end,inbox=None,*,brief=False):
             for topic in ("询价","软件广告","夜视拖影","安装条件","网络与费用","耐用性"):
                 if topic in topics:
                     items.append(topic)
-            results[key]=["重点跟进"+"、".join(items[:2])+"。"+"。".join(topics[t][1] for t in items[:2])+"。"]
+            results[key]=(["重点跟进"+"、".join(items[:2])+"。"+"。".join(topics[t][1] for t in items[:2])+"。"],received)
             continue
         grouped={}
         for topic,(item,action) in topics.items():
@@ -279,19 +281,27 @@ def feedback(source,libraries,start,end,inbox=None,*,brief=False):
             title=_title(library[item])
             subject="《"+title+"》的评论" if title else "评论"
             paragraphs.append(subject+"涉及"+"、".join(t for t,_ in pairs)+"。"+"。".join(a for _,a in pairs)+"。")
-        results[key]=paragraphs
+        results[key]=(paragraphs,received)
     return results
 
 
 def advice(w):
-    if (w.get("bounce_pct") or 0)>=40:
-        if re.search("夜视|夜间|晚上|补光|天光",w["title"] or ""):
+    # Hashtags often describe the whole channel and may not match this video.
+    title=_title(w)
+    bounce=w.get("bounce_pct")
+    early=_known(bounce) and 40<=bounce<=100
+    if re.search("夜视|夜间|晚上|补光|天光|夜晚|长夜|夜景|夜长",title):
+        if early:
             return "建议用前两秒对比同一位置的夜间移动画面，再交代光照条件。"
-        return "建议把测试结果放在前两秒，再交代场景和条件。"
-    if re.search("夜视|夜间|晚上|补光|天光",w["title"] or ""):
         return "建议把移动画面和明暗对比前置，再解释参数。"
-    if re.search("网线|布线|安装",w["title"] or ""):
+    if re.search("网线|布线|安装",title):
         return "建议沿用现场问题开场，补充距离、成本和施工过程。"
+    if re.search("录像|回放",title):
+        return "建议从一次异常画面切入，演示如何找到对应时段的录像。"
+    if re.search("售后|质保|服务",title):
+        return "建议用一次匿名的售后案例开场，展示从报修到解决问题的过程。"
+    if early:
+        return "建议把关键画面放在前两秒，再交代场景和条件。"
     return ""
 
 
@@ -384,6 +394,11 @@ def _metrics(w,fields):
     parts=[]
     for field,label in fields:
         value=w.get(field)
+        if field=="comments" and w.get("received") and value!=w["received"]:
+            if _known(value):
+                parts.append("平台显示评论 "+num(value," 条"))
+            parts.append("本期收到 "+num(w["received"]," 条评论"))
+            continue
         if _known(value):
             stamp=w.get("reads_at") if field=="reads" else None
             prefix=f"截至 {stamp.year} 年 {stamp.month} 月 {stamp.day} 日" if stamp else ""
@@ -454,7 +469,8 @@ def _sections(rows,key,acc,home,feedback_lines,style):
             if active:
                 counts+=("该作品" if active is top else f"《{_title(active)}》")+"收到的评论最多，共 "+num(active["comments"]," 条。")
         else:
-            actions="，".join(name+" "+num(totals[f]) for f,name in fields[1:] if f in totals)
+            actions="，".join(("平台评论" if f=="comments" else name)+" "+num(totals[f])
+                             for f,name in fields[1:] if f in totals)
             if actions:
                 counts+="这批作品累计"+actions+"。"
         lines+=["### " + ("内容复盘" if style=="review" else "汇报结论"),counts]
@@ -466,7 +482,7 @@ def _sections(rows,key,acc,home,feedback_lines,style):
     if rows and style=="brief":
         highlights=[]
         if top:
-            text=f"《{_title(top)}》{label}最高，累计"+label+" "+num(top[field]," 次")
+            text=f"《{_title(top)}》以 "+num(top[field],f" 次{label}居首")
             if active is top:
                 text+="，评论也最多，共 "+num(active["comments"]," 条")
             highlights.append(text+"。")
@@ -476,6 +492,7 @@ def _sections(rows,key,acc,home,feedback_lines,style):
             lines+=["### 重点作品",*highlights]
     elif rows:
         lines.append("### "+("逐条复盘" if style=="review" else "作品表现"))
+        suggestions=Counter(advice(w) for w in rows)
         for w in rows:
             stamp=datetime.fromtimestamp(w["create_time"],ZONE)
             title=_title(w)
@@ -485,8 +502,11 @@ def _sections(rows,key,acc,home,feedback_lines,style):
             if text:
                 lines.append(text)
             suggestion=advice(w)
-            if suggestion:
+            if suggestion and suggestions[suggestion]==1:
                 lines.append(suggestion)
+        shared=[message for message,n in suggestions.items() if message and n>1]
+        if shared:
+            lines+=["### 共性建议",*shared]
     if feedback_lines:
         lines+=["### "+("跟进建议" if style=="brief" and feedback_lines[0].startswith("重点跟进") else "评论反馈"),*feedback_lines]
     if not lines and account:
@@ -533,11 +553,13 @@ def generate(report,wb,style="standard"):
         if key[0]=="xhs":
             readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{}).get("end")
                       for v in report.get("works",[]) if (v["platform"],str(v["account_id"]))==key}
+        feedback_lines,received=comments[key]
         for w in rows:
+            w["received"]=received[str(w["item_id"])]
             if key[0]=="xhs":
                 w.setdefault("reads",readings.get(str(w["item_id"])))
             w.update(details.get(str(w["item_id"]),{}))
-        sections=_sections(rows,key,acc,home if aligned else {},comments[key],style)
+        sections=_sections(rows,key,acc,home if aligned else {},feedback_lines,style)
         if sections and len(accounts)>1:
             lines.append("## "+label(key))
         lines.extend(sections)
