@@ -1369,6 +1369,7 @@ class CommentCapture:
              ("video_" if route.endswith("/list") else "article_")+stage)
         reason="budget"
         ticks=0
+        mount_until=None
         try:
             while True:
                 if self.hard_error or self.overflow:
@@ -1385,8 +1386,17 @@ class CommentCapture:
                         reason="route_changed"
                         break
                     if self.route_receipts:
-                        reason="response"
-                        break
+                        # A list response can beat the creator UI's render, especially
+                        # after reopening an interrupted video list. Wait for rows
+                        # inside the existing budget without another navigation.
+                        if stage!="direct" or not self.route_target:
+                            reason="response"
+                            break
+                        if mount_until is None:
+                            mount_until=min(cutoff,time.monotonic()+1.8)
+                        if time.monotonic()>=mount_until:
+                            reason="response"
+                            break
                     if len(page.frames)>12:
                         reason="frame_limit"
                         break
@@ -1399,14 +1409,16 @@ class CommentCapture:
                         except Exception:
                             continue
                     if visible:
-                        reason="rows_visible"
+                        reason="response" if self.route_receipts else "rows_visible"
                         break
                 elif not _channels_frame(page):
                     reason="route_changed"
                     break
-                remaining=cutoff-time.monotonic()
+                remaining=(mount_until if mount_until is not None else cutoff)-time.monotonic()
                 if remaining<=0:
-                    if stage!="comment" and self.post_route in self._post_pending.values():
+                    if stage!="comment" and self.route_receipts:
+                        reason="response"
+                    elif stage!="comment" and self.post_route in self._post_pending.values():
                         reason="request_pending"
                     break
                 if (stage=="direct" and ticks and remaining>=2

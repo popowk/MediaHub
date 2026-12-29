@@ -482,7 +482,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                     if late_post=="interrupted_list":
                         markup+='''<script>fetch("/cgi-bin/mmfinderassistant-bin/auth/auth_data")
                         .then(()=>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list"))
-                        .then(r=>r.json()).then(loaded).catch(()=>{})</script>'''
+                        .then(r=>r.json()).then(()=>setTimeout(loaded,350)).catch(()=>{})</script>'''
                     if late_post=="wait_pending":
                         markup+='<script>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list").then(r=>r.json()).then(loaded)</script>'
                     if late_post=="wait_comment":
@@ -618,7 +618,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
         expected=(["动态管理","评论管理"] if late_post=="wait_sidebar" else ["评论管理"])
         retries=int(late_post=="interrupted_list")
         assert summary["post_reloads"]==retries and summary["post_request_failures"]==retries,summary
-        assert clicks==expected and sum("/platform/post/list" in u for u in calls)==1+retries,(calls,clicks)
+        assert clicks==expected and sum("/platform/post/list" in u for u in calls)==1+retries,(late_post,calls,clicks,summary)
         assert sum("/comment/list?" in u for u in calls)==1
         assert bool(rows)==expect_rows and bool(err)!=expect_rows,(rows,err)
         if expect_rows:
