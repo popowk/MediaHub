@@ -172,8 +172,11 @@ body.native-mode #sync{display:none}
 #local-output h2{font-size:23px;line-height:1.45;margin:0 0 8px}
 #local-output h3{border-top:1px solid #b6c6d6;padding-top:24px;margin-top:32px}
 #local-output h4{font-size:16px;margin:22px 0 8px;border-left:3px solid #3686ba;padding-left:10px}
-#local-output h5{font-size:15px;margin:18px 0 4px}
+#local-output h5{font-size:15px;line-height:1.6;margin:20px 0 4px}
+#local-output h5~h5{padding-top:16px;border-top:1px solid #94a3b844}
+#local-output h4+p{line-height:1.95}
+#local-style{max-width:100%;font:inherit}
 #local-output p{font-size:14px;line-height:1.9;margin:6px 0 10px}
-#local-output h2+p,#local-output p:last-child{font-size:13px;opacity:.78}
+#local-output h2+p{font-size:13px;opacity:.78}
 #optional-analysis>summary{cursor:pointer}
 .local-report-panel .section-title{flex-wrap:wrap;gap:10px}

@@ -88,6 +88,7 @@ async function localReport(save=false,collect=true){
  state.textContent=save?"正在保存…":"正在核对本地作品与评论…";
  try{
   const params=new URLSearchParams(q);
+  params.set("style",$("local-style").value);
   if(collect&&!save)params.set("collect","1");
   if(save)params.set("save","1");
   const data=await request("/api/local-report?"+params,{method:"POST"});
@@ -96,8 +97,7 @@ async function localReport(save=false,collect=true){
   feedbackVersion=data.local_feedback_version||0;
   if(collect&&!save)localRequested=q;
   localText=data.markdown;displayReport(localText);
-  const note={queued:"已排队核对和补采",in_progress:"正在补采",cooldown:"本轮已核对，等待下次采集",unavailable:"补采暂不可用",not_needed:"无需追加作品或评论采集"}[data.collection?.state];
-  state.textContent=save?"已保存。可在报告历史中导出 Word、PDF 或 Markdown。":"本地自动生成 · "+(note||"已刷新可用数据")+" · 未核实数据不计为零";
+  state.textContent=save?"已保存。可在报告历史中导出 Word、PDF 或 Markdown。":"已根据现有数据自动生成";
   if(save)await historyLoad();
   if(!save&&!$("ai-pane").hidden&&localAttempts<3&&(localAttempts>0||["queued","in_progress"].includes(data.collection?.state))){
    localTimer=setTimeout(()=>{localAttempts++;localReport(false,false)},[20000,45000,90000][localAttempts]);
@@ -105,6 +105,12 @@ async function localReport(save=false,collect=true){
  }catch(err){if(seq===localSequence)state.textContent=err.message;}
  finally{if(seq===localSequence){localBusy=false;$("local-save").disabled=$("local-copy").disabled=!localText;}}
 }
+$("local-style").onchange=()=>{
+ localSequence++;localText="";localBusy=false;
+ $("local-output").replaceChildren();
+ $("local-save").disabled=$("local-copy").disabled=true;
+ localReport(false,false);
+};
 $("local-refresh").onclick=()=>{localAttempts=0;localReport();};
 $("local-save").onclick=()=>localReport(true,false);
 $("local-copy").onclick=async()=>{try{if(localQuery!==query()||!localText)return;await navigator.clipboard.writeText(localText.replace(/^#{1,4} /gm,""));$("local-state").textContent="报告正文已复制";}catch{$("local-state").textContent="请在报告正文中选中内容复制";}};

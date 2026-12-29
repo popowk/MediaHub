@@ -324,6 +324,79 @@ class CommentInboxTests(unittest.TestCase):
                 "mediahub.comment_inbox.catalog.call",return_value={"skipped":True,"reason":"operation_pacing","retry_after_seconds":900}):
             self.assertEqual(self.inbox.sync(self.wb,2)["next_due"],11900)
 
+    def test_current_posts_get_bounded_early_checks_only_after_verified_publication(self):
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executescript("""
+                ALTER TABLE accountwork ADD COLUMN status TEXT;
+                ALTER TABLE accountwork ADD COLUMN fetched_at TEXT;
+                DELETE FROM accountwork WHERE id NOT IN (1,3);
+                UPDATE accountwork SET comment_count=0,status='scheduled',create_time=1999400,
+                    fetched_at='1970-01-24 03:33:19';
+            """)
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET status='',fetched_at='1970-01-24 02:00:00' WHERE id=1")
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET status='published' WHERE id=3")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,'c',?,0,'collected')",(now+300,))
+        self.assertIsNone(self.inbox.next_work(self.source,now+899))
+        self.assertEqual(self.inbox.next_work(self.source,now+900)["work_id"],3)
+        self.assertIsNone(self.inbox.next_work(self.source,now+3*3600))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET status='',fetched_at='1970-01-24 03:33:19' WHERE id=1")
+            db.execute("UPDATE accountwork SET create_time=?,comment_count=8 WHERE id=1",(now-20*3600,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,8,'collected')",(now-601,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (3,6)",(now-30,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE commentrecord SET create_time=? WHERE id=1",(now-4500,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+300,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+300)["work_id"],1)
+
+    def test_fast_notice_and_count_increase_win_rotation_but_keep_deadlines(self):
+        from mediahub.interaction_probe import InteractionProbe
+        InteractionProbe(self.path)
+        now=2000000
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now-4,))
+            db.execute("INSERT INTO comment_account_pause VALUES('shipinhao',3,?)",(now-8,))
+            db.execute("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,'c',?,0,'collected')",(now-300,))
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,2,'collected')",(now+15,))
+            db.execute("""INSERT INTO interaction_event
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
+                    VALUES('douyin',1,'1','mentions',?,'客户','评论','咨询','same','作品','42')""",(now-10,))
+        self.assertEqual(self.inbox.next_work(self.source,now,rotate=True)["work_id"],3)
+        self.assertEqual(self.inbox.next_work(self.source,now+15,rotate=True)["work_id"],1)
+        self.inbox.configure(True)
+        self.inbox.next_tick=float("inf")
+        with patch("mediahub.comment_inbox.threading.Thread") as worker:
+            self.inbox.tick(self.wb)
+            worker.assert_not_called()
+            self.inbox.wake()
+            self.inbox.tick(self.wb)
+            worker.return_value.start.assert_called_once()
+
+    def test_delay_measures_only_this_works_committed_native_rows(self):
+        from mediahub.comment_inbox import _arrival_delay
+        work={"platform":"douyin","item_id":"same"}
+        self.assertIsNone(_arrival_delay(self.source,work,7660,7672))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("ALTER TABLE commentrecord ADD COLUMN created_at TEXT")
+            db.execute("UPDATE commentrecord SET created_at=datetime(7671,'unixepoch')")
+            db.execute("UPDATE commentrecord SET create_time=10 WHERE id IN (3,6)")
+        self.assertEqual(_arrival_delay(self.source,work,7660,7672),6671)
+        self.assertIsNone(_arrival_delay(self.source,work,7673,7999))
+
     def test_auto_reads_at_most_one_candidate(self):
         self.inbox.configure(True)
         with patch.object(self.inbox,"sync") as sync:

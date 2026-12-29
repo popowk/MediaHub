@@ -216,16 +216,17 @@ class Workbench:
                 detail=log_error(self.logger,exc,"CreatorHub","定时私信同步")
                 task_detail(self.logger,"dm_collect","failed",incident=detail.get("incident"),state="uncertain")
             try:
+                if self.interaction_probe.tick(self.logger) is True:
+                    self.comment_notify_wake.set()
+                    self.interaction_notify_wake.set()
+                    self.comment_inbox.wake()
+            except Exception as exc:
+                log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
+            try:
                 self.comment_inbox.tick(self)
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","作品评论接收")
                 task_detail(self.logger,"comment_collect","failed",incident=detail.get("incident"),state="failed")
-            try:
-                if self.interaction_probe.tick(self.logger) is True:
-                    self.comment_notify_wake.set()
-                    self.interaction_notify_wake.set()
-            except Exception as exc:
-                log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             self.stop_event.wait(5)
 
     def loop(self):
@@ -1398,13 +1399,16 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     self.response({"error":error_text(detail),"detail":detail},500)
                 return
             if parts.path == "/api/local-report":
-                from .local_report import MODEL,generate as local_generate
+                from .local_report import MODEL,STYLES,generate as local_generate
                 from .report_collection import request_missing
                 from .report_insights import request_insights
                 query=parse_qs(parts.query)
                 query.pop("calendar",None)
                 query.pop("weeks",None)
                 try:
+                    style=query.pop("style",["standard"])[0]
+                    if style not in STYLES:
+                        raise ValueError("invalid report style")
                     report=workbench.report(query)
                     collection={}
                     if query.get("collect")==["1"]:
@@ -1412,7 +1416,7 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                         request_insights(workbench,report)
                     version=getattr(workbench,"creator_report_version","")
                     feedback_version=workbench.interaction_probe.logged_revision
-                    markdown=local_generate(report,workbench)
+                    markdown=local_generate(report,workbench,style)
                     result={"markdown":markdown,"collection":collection,"creator_report_version":version,
                             "local_feedback_version":feedback_version}
                     if query.get("save")==["1"]:

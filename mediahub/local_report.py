@@ -6,16 +6,17 @@ import re
 import sqlite3
 from . import catalog, channels_publication
 from .comment_inbox import COMMENT_EVENTS
-from .metrics import publication_state
+from .metrics import instant, publication_state
 
 MODEL="本地自动报告"
+STYLES=("standard","brief","review")
 ZONE=timezone(timedelta(hours=8))
 NAMES={"douyin":"抖音","xhs":"小红书","kuaishou":"快手","shipinhao":"视频号","tiktok":"TikTok"}
 FIELDS=(("plays","播放"),("likes","点赞"),("comments","评论"),("favorites","收藏"),("shares","分享"))
 TOPICS=(("询价",r"多少钱|什么价|价格|报价|怎么卖|售价","客服可按型号说明价格和安装费用"),
-        ("夜视拖影",r"拖影|夜视|夜间效果","下期用移动人物和车辆实拍展示夜间效果"),
+        ("夜视拖影",r"拖影|残影","下期用移动人物和车辆实拍展示夜间效果"),
         ("软件广告",r"广告|弹窗","请产品团队核查广告出现的位置和频率"),
-        ("网络与费用",r"4[gG]|流量费|年费","补充网络要求和长期使用费用"),
+        ("网络与费用",r"(?<![0-9])4[gG](?![bB])|流量费|年费","补充网络要求和长期使用费用"),
         ("安装条件",r"安装|布线|网线|供电","列清安装距离、供电方式和所需配件"),
         ("耐用性",r"耐用|寿命|质保","补充长期使用和售后保障说明"))
 
@@ -151,47 +152,26 @@ def _ks_supplement(store,libraries,works):
                     published_rows[key,item][metric]=value
 
 
-def _library_notes(key,library,acc,excluded):
-    lines=[]
-    pending=sum(w["state"]=="scheduled" for w in library.values())
-    if pending:
-        lines.append(f"当前预约待发布 {pending} 条，单独列示，不计入作品数和各项指标。")
-    unconfirmed=sum(w["state"]=="unconfirmed" for w in library.values())
-    if unconfirmed:
-        lines.append(f"发布待核实 {unconfirmed} 条，确认实际发布时间后才计入。")
-    if key[0]!="kuaishou":
-        return lines
-    if excluded:
-        extra=[]
-        if excluded["pending"]:
-            extra.append(f"预约待发布 {excluded['pending']} 条")
-        if excluded["unverified"]:
-            extra.append(f"编号或作品数据待核实 {excluded['unverified']} 行")
-        if extra:
-            when=datetime.fromtimestamp(excluded["checked"],ZONE)
-            lines.append(f"快手创作者平台最近同步（{when:%m 月 %d 日 %H:%M}）另有"+"，".join(extra)+"，均未计入本次同步的作品指标。")
-    endpoint=acc.get("metrics",{}).get("plays",{})
-    if type(endpoint.get("end")) is int:
-        lines.append("截至期末的快手累计播放 "+num(endpoint["end"]," 次")+
-                     f"（快照覆盖 {endpoint.get('end_covered',0)}/{endpoint.get('total',0)} 条）。")
-    visible=[w for w in library.values() if w["state"] in ("published","undated")]
-    if not visible:
-        return lines
-    parts=[]
-    for field,name in (("play_count","播放"),("like_count","点赞"),("comment_count","平台评论数")):
-        values=[w[field] for w in visible if type(w[field]) is int and w[field]>0]
-        if values:
-            parts.append(name+" "+num(sum(values)))
-    line=f"快手本地作品库共 {len(visible)} 条"
-    if parts:
-        line+="，"+"，".join(parts)
-    lines.append(line+"。按各作品最近一次采集的累计值展示，仅汇总有记录的数值，不计作本期增量。")
-    undated=[w for w in visible if w["state"]=="undated"]
-    if undated:
-        plays=[w["play_count"] for w in undated if type(w["play_count"]) is int and w["play_count"]>0]
-        note="，已记录播放 "+num(sum(plays)," 次") if plays else ""
-        lines.append(f"其中 {len(undated)} 条发布时间待核实"+note+"，仅列入作品库累计，不计入本期新发。")
-    return lines
+def _note_lifetime_reads(db,works):
+    # The calendar report and its deltas retain their historical endpoints.
+    # Only the published-work narrative may use a later, explicitly dated
+    # cumulative reading from the same creator and note.
+    now=instant(datetime.now(timezone.utc))
+    for w in works:
+        if w["key"][0]!="xhs":
+            continue
+        released=instant(datetime.fromtimestamp(w["create_time"],timezone.utc))
+        row=db.execute("""SELECT value,observed_at FROM observation
+              WHERE platform='xhs' AND account_id=? AND item_id=? AND metric='reads'
+              AND source='xhs_creator_note_manager' AND value IS NOT NULL
+              AND observed_at BETWEEN ? AND ? ORDER BY observed_at DESC LIMIT 1""",
+              (w["key"][1],str(w["item_id"]),released,now)).fetchone()
+        if row:
+            try:
+                stamp=datetime.fromisoformat(row[1]).astimezone(ZONE)
+            except (ValueError,TypeError,OverflowError):
+                continue
+            w.update(reads=row[0],reads_at=stamp)
 
 
 def _local_feedback(db,libraries,start,end,path):
@@ -256,56 +236,62 @@ def _local_feedback(db,libraries,start,end,path):
     return selected,samples
 
 
-def feedback(source,libraries,start,end,inbox=None):
+def feedback(source,libraries,start,end,inbox=None,*,brief=False):
     try:
         with closing(sqlite3.connect(Path(source).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
             selected,samples=_local_feedback(db,libraries,start,end,getattr(inbox,"path",None))
     except sqlite3.OperationalError:
-        return {k:"评论明细待补采。" for k in libraries}
+        return {k:[] for k in libraries}
     results={}
     for key,library in libraries.items():
         topics={}
-        replies=older=notices=0
+        replies=older=0
         def collect(item,text):
             for topic,pattern,action in TOPICS:
                 if re.search(pattern,text or ""):
-                    topics.setdefault(topic,(plain(library[item]["title"],18) or "未命名作品",action))
-        for (item,_),(_,text,reply,event) in sorted(selected[key].items(),key=lambda pair:pair[1][0],reverse=True):
+                    topics.setdefault(topic,(item,action))
+        for (item,_),(_,text,reply,_) in sorted(selected[key].items(),key=lambda pair:pair[1][0],reverse=True):
             work=library[item]
             replies+=reply
             older+=work["state"]=="published" and work["create_time"]<start.timestamp()
-            notices+=event
             collect(item,text)
         for item,text in sorted(samples[key]):
             collect(item,text)
+        paragraphs=[]
         if selected[key]:
-            result=f"本期本地已核实 {len(selected[key])} 条评论，含楼中楼 {replies} 条，往期作品收到 {older} 条"
-            if notices:
-                result+=f"，其中本地互动通知补充 {notices} 条"
-            result+="。"
-        elif samples[key]:
-            result=""
-        elif key[0]=="kuaishou" and library:
-            result="快手作品的评论数来自平台计数，本期暂无可核实的本地评论正文。"
-        else:
-            result="本期暂无可核实的本地评论明细。"
-        if samples[key]:
-            result+="部分历史评论缺少编号，仅用于提取主题，不计入已核实条数。"
-        for topic,(title,action) in list(topics.items())[:5]:
-            result+=f"《{title}》有用户关注{topic}，{action}。"
-        results[key]=result
+            result=f"本期收到 {len(selected[key])} 条评论"
+            if replies:
+                result+=f"，其中楼中楼 {replies} 条"
+            if older:
+                result+=f"。往期作品收到 {older} 条"
+            paragraphs.append(result+"。")
+        if brief and topics:
+            items=[]
+            for topic in ("询价","软件广告","夜视拖影","安装条件","网络与费用","耐用性"):
+                if topic in topics:
+                    items.append(topic)
+            results[key]=["重点跟进"+"、".join(items[:2])+"。"+"。".join(topics[t][1] for t in items[:2])+"。"]
+            continue
+        grouped={}
+        for topic,(item,action) in topics.items():
+            grouped.setdefault(item,[]).append((topic,action))
+        for item,pairs in grouped.items():
+            title=_title(library[item])
+            subject="《"+title+"》的评论" if title else "评论"
+            paragraphs.append(subject+"涉及"+"、".join(t for t,_ in pairs)+"。"+"。".join(a for _,a in pairs)+"。")
+        results[key]=paragraphs
     return results
 
 
 def advice(w):
     if (w.get("bounce_pct") or 0)>=40:
-        return "前 2 秒流失较高，建议开场直接展示测试条件和结果。"
+        if re.search("夜视|夜间|晚上|补光|天光",w["title"] or ""):
+            return "建议用前两秒对比同一位置的夜间移动画面，再交代光照条件。"
+        return "建议把测试结果放在前两秒，再交代场景和条件。"
     if re.search("夜视|夜间|晚上|补光|天光",w["title"] or ""):
         return "建议把移动画面和明暗对比前置，再解释参数。"
     if re.search("网线|布线|安装",w["title"] or ""):
         return "建议沿用现场问题开场，补充距离、成本和施工过程。"
-    if w.get("comments"):
-        return "可从评论中选取具体问题，制作后续答疑。"
     return ""
 
 
@@ -364,7 +350,153 @@ def rolling_note(snapshot):
     return f"账号首页近 7 天快照（{dates}北京时间 {stamp} 采集，仅供参考，不计入本期合计）  "+"，".join(values)+"。"
 
 
-def generate(report,wb):
+def _title(w):
+    raw=str(w.get("title") or "").strip()
+    lead=re.split(r"#|[。！!]|(?<=[？?])",raw,maxsplit=1)[0].strip()
+    if len(lead)>22 and "，" in lead:
+        lead=lead.split("，",1)[0]+"…"
+    return plain(lead or raw,28)
+
+
+def _home(home,acc):
+    parts=[]
+    for field,name in (("plays","首页播放"),("visits","主页访问"),("likes","点赞"),("comments","评论"),("shares","分享")):
+        value=home.get(field)
+        if not _known(value):
+            continue
+        part=name+" "+num(value," 次" if field in ("plays","visits","shares") else "")
+        change=home.get("plays_change")
+        if field=="plays" and type(change) is int:
+            part+=("，与前 7 日持平" if change==0 else
+                   "，较前 7 日"+("增加 " if change>0 else "减少 ")+num(abs(change)," 次"))
+        parts.append(part)
+    fans=home.get("net_followers",acc.get("delta"))
+    if type(fans) is int:
+        parts.append("粉丝数持平" if not fans else ("净减粉丝 " if fans<0 else "净增粉丝 ")+num(abs(fans)," 人"))
+    return "，".join(parts)+"。" if parts else ""
+
+
+def _known(value):
+    return type(value) in (int,float) and 0<=value<float("inf")
+
+
+def _metrics(w,fields):
+    parts=[]
+    for field,label in fields:
+        value=w.get(field)
+        if _known(value):
+            stamp=w.get("reads_at") if field=="reads" else None
+            prefix=f"截至 {stamp.year} 年 {stamp.month} 月 {stamp.day} 日" if stamp else ""
+            parts.append(prefix+("累计" if field in ("plays","reads") else "")+label+" "+num(value," 次" if field in ("plays","reads") else ""))
+    if _known(w.get("followers")) and w["followers"]:
+        parts.append("涨粉 "+num(w["followers"]," 人"))
+    return "，".join(parts)+"。" if parts else ""
+
+
+def _quality(w):
+    parts=[]
+    for field,label,unit in (("average_seconds","平均播放"," 秒"),("completion_pct","完播率","%"),
+                             ("bounce_pct","2 秒跳出率","%")):
+        value=w.get(field)
+        if _known(value) and (unit!="%" or value<=100):
+            parts.append(f"{label} {value:g}{unit}")
+    paid=w.get("dou_plus")
+    if type(paid) is int and paid>0 and not w.get("dou_plus_cached") and w.get("dou_plus_status")!="conflict":
+        parts.append("DOU+ 带来 "+num(paid," 次播放"))
+    return "，".join(parts)+"。" if parts else ""
+
+
+def _leader(rows,field):
+    if len(rows)<2 or not all(_known(w.get(field)) for w in rows):
+        return None
+    first,second=sorted(rows,key=lambda w:w[field],reverse=True)[:2]
+    return first if first[field]>second[field] and _title(first) else None
+
+
+def _retention(rows):
+    if len(rows)<2 or not all(_known(w.get("bounce_pct")) and w["bounce_pct"]<=100 for w in rows):
+        return ""
+    low=min(rows,key=lambda w:w["bounce_pct"])
+    high=max(rows,key=lambda w:w["bounce_pct"])
+    gap=round(high["bounce_pct"]-low["bounce_pct"],2)
+    if not gap or not _title(low) or not _title(high) or _title(low)==_title(high):
+        return ""
+    return (f"《{_title(low)}》的 2 秒跳出率为 {low['bounce_pct']:g}%，"
+            f"比《{_title(high)}》低 {gap:g} 个百分点。建议用同一场景分别测试这两种开场，比较前两秒的留存。")
+
+
+def _sections(rows,key,acc,home,feedback_lines,style):
+    # Only comparable, complete measurements support totals and rankings.
+    field,label=("reads","阅读") if key[0]=="xhs" else ("plays","播放")
+    fields=((field,label),)+FIELDS[1:]
+    lines=[]
+    if rows:
+        counts=f"本期发布 {len(rows)} 条作品"
+        collabs=[w for w in rows if w.get("co_created") is True]
+        if collabs:
+            counts+=f"，其中共创 {len(collabs)} 条"
+        totals={f:sum(w[f] for w in rows) for f,_ in fields if all(_known(w.get(f)) for w in rows)}
+        if field in totals:
+            stamps={w["reads_at"].date() for w in rows if w.get("reads_at")}
+            if field!="reads" or not stamps:
+                counts+=f"，累计{label} "+num(totals[field]," 次")
+            elif len(stamps)==1 and all(w.get("reads_at") for w in rows):
+                stamp=next(iter(stamps))
+                counts+=f"，截至 {stamp.year} 年 {stamp.month} 月 {stamp.day} 日累计阅读 "+num(totals[field]," 次")
+        counts+="。"
+        if collabs and len(collabs)<len(rows) and all(_known(w.get(field)) for w in collabs):
+            counts+="共创作品累计"+label+" "+num(sum(w[field] for w in collabs)," 次。")
+        top=_leader(rows,field)
+        active=_leader(rows,"comments")
+        if style=="review":
+            if top:
+                counts+=f"《{_title(top)}》{label}最高，达到 "+num(top[field]," 次。")
+            if active:
+                counts+=("该作品" if active is top else f"《{_title(active)}》")+"收到的评论最多，共 "+num(active["comments"]," 条。")
+        else:
+            actions="，".join(name+" "+num(totals[f]) for f,name in fields[1:] if f in totals)
+            if actions:
+                counts+="这批作品累计"+actions+"。"
+        lines+=["### " + ("内容复盘" if style=="review" else "汇报结论"),counts]
+        if style=="review" and (contrast:=_retention(rows)):
+            lines.append(contrast)
+    account=_home(home,acc)
+    if account and style!="review":
+        lines+=["### 账号表现",account]
+    if rows and style=="brief":
+        highlights=[]
+        if top:
+            text=f"《{_title(top)}》{label}最高，累计"+label+" "+num(top[field]," 次")
+            if active is top:
+                text+="，评论也最多，共 "+num(active["comments"]," 条")
+            highlights.append(text+"。")
+        if active and active is not top:
+            highlights.append(f"《{_title(active)}》收到的评论最多，共 "+num(active["comments"]," 条。"))
+        if highlights:
+            lines+=["### 重点作品",*highlights]
+    elif rows:
+        lines.append("### "+("逐条复盘" if style=="review" else "作品表现"))
+        for w in rows:
+            stamp=datetime.fromtimestamp(w["create_time"],ZONE)
+            title=_title(w)
+            heading=("《"+title+"》" if title else f"{stamp:%m-%d %H:%M} 发布的作品")
+            lines.append("#### "+heading+(" · 共创" if w.get("co_created") is True else ""))
+            text=(f"{stamp.month} 月 {stamp.day} 日 {stamp:%H:%M} 发布。" if title else "")+_metrics(w,fields)+_quality(w)
+            if text:
+                lines.append(text)
+            suggestion=advice(w)
+            if suggestion:
+                lines.append(suggestion)
+    if feedback_lines:
+        lines+=["### "+("跟进建议" if style=="brief" and feedback_lines[0].startswith("重点跟进") else "评论反馈"),*feedback_lines]
+    if not lines and account:
+        lines+=["### 账号表现",account]
+    return lines
+
+
+def generate(report,wb,style="standard"):
+    if style not in STYLES:
+        raise ValueError("invalid report style")
     from .report_insights import snapshot
     start,end,last,kind=period(report)
     accounts=scope(report)
@@ -374,13 +506,14 @@ def generate(report,wb):
     _ks_supplement(store,libraries,works)
     if store and any(key[0]=="xhs" for key in libraries):
         with closing(store.connect()) as db:
+            _note_lifetime_reads(db,works)
             for owner,item in db.execute("""SELECT account_id,item_id FROM work_publication
                     WHERE platform='xhs' AND state='superseded'"""):
                 row=libraries.get(("xhs",owner),{}).get(item)
                 if row:
                     row["state"]="superseded"
     works=[w for w in works if libraries[w["key"]].get(str(w["item_id"]),{}).get("state")=="published"]
-    comments=feedback(wb.source,libraries,start,end,getattr(wb,"comment_inbox",None))
+    comments=feedback(wb.source,libraries,start,end,getattr(wb,"comment_inbox",None),brief=style=="brief")
     title="多账号" if len(accounts)>1 else "账号"
     def label(key):
         return plain(accounts[key].get("account_name") or "账号 "+key[1])+NAMES.get(key[0],key[0])+"账号"
@@ -393,101 +526,21 @@ def generate(report,wb):
         lines[1]=f"统计周期（北京时间）  {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}（不含结束时刻）"
     if start.year==1970:
         lines[1]="统计周期  全部已收录作品，截至 "+date(last)
-    if not accounts:
-        lines.append("当前范围没有可核实的账号，请检查账号选择和同步状态。")
     for key,acc in accounts.items():
         rows=[w for w in works if w["key"]==key]
-        if len(accounts)>1:
-            lines.append("## "+label(key))
-        home,details,note=snapshot(wb,key,start,last)
-        if not aligned:
-            home={}
+        home,details,_=snapshot(wb,key,start,last)
+        readings={}
         if key[0]=="xhs":
-            readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{})
+            readings={str(v["item_id"]):v.get("metrics",{}).get("reads",{}).get("end")
                       for v in report.get("works",[]) if (v["platform"],str(v["account_id"]))==key}
         for w in rows:
+            if key[0]=="xhs":
+                w.setdefault("reads",readings.get(str(w["item_id"])))
             w.update(details.get(str(w["item_id"]),{}))
-        collabs=[w for w in rows if w.get("co_created") is True]
-        conclusion=f"本期已收录 {len(rows)} 条新发布作品" if rows else "暂未查到本期新发布作品，待核实发布覆盖情况"
-        if collabs:
-            conclusion+=f"，其中已确认共创 {len(collabs)} 条"
-        elif rows and key[0]=="douyin" and any(w.get("co_created") is None for w in rows):
-            conclusion+="，共创归属尚未完全核实"
-        if "plays" in home:
-            conclusion+="。账号首页播放 "+num(home["plays"]," 次")
-        if collabs and all(w.get("plays") is not None for w in collabs):
-            total=sum(w["plays"] for w in collabs)
-            conclusion+="。已确认共创作品累计播放 "+num(total," 次")
-            if "plays" in home:
-                conclusion+="，按相加口径参考 "+num(home["plays"]+total," 次")+"（时间范围不同且可能重叠，不能作为去重总播放）"
-        lines+=["### 汇报结论",conclusion+"。","### 账号表现"]
-        lines.extend(_library_notes(key,libraries[key],acc,report.get("ks_exclusions",{}).get(key[1])))
-        if key[0]=="xhs":
-            lines.append(reading_note(readings))
-        if note:
-            if not aligned:
-                lines.append("所选时段未覆盖完整自然日，仅使用作品明细。")
-            lines.append(note)
-        data=[]
-        if key[0]=="douyin" and not home:
-            data.append("所选周期的账号首页数据未核实")
-        elif key[0]=="douyin":
-            for field,name in (("plays","首页播放"),("visits","主页访问"),("likes","点赞"),("comments","评论"),("shares","分享")):
-                data.append(name+" "+num(home.get(field)))
-            change=home.get("plays_change")
-            if change is not None:
-                data[0]+=f"（较前 7 日{change:+,}）"
-        fans=home.get("net_followers",acc.get("delta"))
-        data.append(("净减粉丝 " if fans is not None and fans<0 else "净增粉丝 ")+num(abs(fans) if fans is not None else None," 人"))
-        lines.append("，".join(data)+"。")
-        changes=[]
-        for field,name in (("reads","阅读"),)+FIELDS:
-            obs=acc.get("metrics",{}).get(field,{})
-            if obs.get("delta") is not None:
-                changes.append(f"{name} {obs['delta']:+,}（覆盖 {obs['covered']}/{obs['total']}）")
-        if changes:
-            lines.append("作品快照区间变化  "+"，".join(changes)+"。")
-        if rows:
-            lines+=["### 作品表现","以下为截至采集时的累计值，可能包含周期结束后的增长。账号首页数据与单条作品口径不同。"]
-        if key[0] in ("douyin","kuaishou") and rows:
-            totals=[]
-            for field,name in FIELDS:
-                known=[w[field] for w in rows if type(w.get(field)) is int]
-                if known:
-                    coverage="" if len(known)==len(rows) else f"（覆盖 {len(known)}/{len(rows)} 条）"
-                    totals.append(name+" "+num(sum(known))+coverage)
-            if totals:
-                lines.append("本期新发作品累计小计  "+"，".join(totals)+"。")
-        for w in rows[:30]:
-            heading=plain(w["title"]) or "未命名作品"
-            parts=[]
-            for field,name in FIELDS:
-                if field=="plays" and key[0]=="xhs":
-                    parts.append("阅读快照 "+num(readings.get(str(w["item_id"]),{}).get("end")))
-                    continue
-                parts.append(name+" "+num(w.get(field)))
-            if key[0]=="douyin":
-                for field,name,unit in (("followers","涨粉"," 人"),("dou_plus","DOU+ 播放"," 次")):
-                    if field in w or field=="dou_plus":
-                        value=num(w.get(field),unit)
-                        if field=="dou_plus" and w.get("dou_plus_cached") is True and w.get(field) is not None:
-                            value+="（上次核实，本次未读取到）"
-                        if field=="dou_plus" and w.get(field) is None:
-                            reason={"no_label":"流量来源未显示 DOU+ 标签","unparsed":"未显示明确的投放播放次数",
-                                    "conflict":"页面数值不一致","unavailable":"流量分析未能加载",
-                                    "unconfirmed":"未识别到流量来源区",
-                                    "no_tab":"未找到可核实的流量分析入口"}.get(w.get("dou_plus_status"))
-                            if reason:
-                                value+="（"+reason+"）"
-                        parts.append(name+" "+value)
-                for field,name,unit in (("completion_pct","完播率","%"),("average_seconds","平均播放时长"," 秒"),("bounce_pct","2 秒跳出率","%")):
-                    if field in w:
-                        parts.append(name+" "+num(w[field],unit))
-            released=datetime.fromtimestamp(w["create_time"],ZONE)
-            lines+=["#### 《"+heading+"》"+(" · 共创" if w.get("co_created") else ""),
-                    f"发布时间（北京时间） {released:%Y-%m-%d %H:%M:%S}","，".join(parts)+"。"+advice(w)]
-        if len(rows)>30:
-            lines.append(f"本节展示最近 30 条，另有 {len(rows)-30} 条可在作品明细查看。")
-        lines+=["### 评论反馈",comments[key]]
-    lines.append("数据说明  未核实项不按零计算。补采只能更新当前可见数据，不能倒推历史首页数据。")
+        sections=_sections(rows,key,acc,home if aligned else {},comments[key],style)
+        if sections and len(accounts)>1:
+            lines.append("## "+label(key))
+        lines.extend(sections)
+    if len(lines)==2:
+        lines.append("所选周期暂无可展示的数据。")
     return "\n\n".join(lines)
