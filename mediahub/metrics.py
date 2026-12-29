@@ -43,12 +43,18 @@ def publication_state(created, status="", fetched=None, *, now=None):
     Upstream stores naive UTC fetch dates. Crossing an appointment on the
     wall clock alone cannot turn a previously observed reservation into a post.
     """
-    state=str(status or "").strip().lower()
+    state=str(status or "").strip().lower().replace("-","_").replace(" ","_")
     if state in {"scheduled","pending_publish","scheduled_publish","预约中","已预约","定时发布",
-                 "预约发布","预约待发布","已预约发布","待定时发布","已定时","定时待发布","等待定时发布"}:
+                 "预约发布","预约待发布","已预约发布","待定时发布","已定时","定时待发布","等待定时发布",
+                 "预约","定时","待发布","定时中","已定时发布","待预约发布","等待发布","预约发布中","未发布",
+                 "pending","unpublished","schedule","reserved","scheduled_for_publish","publish_pending","timed_publish"}:
         return "scheduled"
-    if state in {"已取消预约","预约已取消","取消预约","已取消定时发布","schedule_canceled","schedule_cancelled"}:
+    if state in {"已取消预约","预约已取消","取消预约","已取消定时发布","schedule_canceled","schedule_cancelled",
+                 "已取消定时","定时已取消","取消定时","已取消","cancelled","canceled"}:
         return "cancelled"
+    if state in {"draft","reviewing","under_review","pending_review","rejected","failed","publishing",
+                 "草稿","草稿箱","审核中","待审核","审核未通过","发布中","发布失败"}:
+        return "unpublished"
     if type(created) is not int or not 0<created<10**10:
         return "undated"
     now=datetime.now(timezone.utc).timestamp() if now is None else now

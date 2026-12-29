@@ -52,25 +52,40 @@ def lan_smoke(browser, root):
                 page.locator("#submit").click()
                 expect(page.locator("#lan-logout")).to_be_visible()
                 assert re.fullmatch("[0-9a-f]{32}",page.evaluate("newSubmissionKey()"))
-                page.locator('.nav-button[data-tab="comments-view"]').click()
-                expect(page.locator("#comment-rows")).to_contain_text("客户留言")
-                expect(page.locator("#comment-rows")).to_contain_text("不同平台")
+                expect(page.locator('.sidebar [data-tab="comments-view"]')).to_have_count(0)
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 rows=page.locator("#interaction-rows")
                 expect(rows).to_contain_text("测试互动")
+                expect(rows).to_contain_text("客户留言")
+                expect(rows).to_contain_text("不同平台")
                 preview=rows.locator("tr").filter(has_text="通知汇总")
                 expect(preview).to_contain_text("作品 ID 77")
                 expect(preview).to_contain_text("1 条")
                 expect(preview.locator("button")).to_have_count(0)
-                expect(rows.locator("tr")).to_have_count(4)
+                expect(rows.locator("tr")).to_have_count(6)
                 work=rows.locator("tr").filter(has_text="第二个账号")
                 expect(work).to_contain_text("作品评论")
-                expect(work.locator("input")).to_have_count(0)
+                expect(work.locator("input")).to_have_count(1)
                 work.get_by_role("button",name="标记处理",exact=True).click()
                 expect(work).to_contain_text("撤销处理")
                 native=rows.locator("tr").filter(has_text="测试互动")
                 native.get_by_role("button",name="标记处理",exact=True).click()
                 expect(native).to_contain_text("撤销处理")
+                native.locator("input").check()
+                work.locator("input").check()
+                page.once("dialog",lambda dialog:dialog.accept())
+                page.locator("#interaction-batch-undo").click()
+                expect(work).to_contain_text("标记处理")
+                expect(native).to_contain_text("标记处理")
+                work.get_by_role("button",name="回复",exact=True).click()
+                expect(page.locator("#comment-reply-panel")).to_be_visible()
+                page.locator("#comment-draft-content").fill("统一草稿")
+                page.locator("#comment-draft-save").click()
+                expect(work).to_contain_text("继续回复")
+                page.locator("#comment-draft-close").click()
+                page.locator("#interaction-search").fill("第二个账号")
+                expect(rows.locator("tr")).to_have_count(1)
+                expect(work).to_contain_text("第二个账号")
                 page.locator('.nav-button[data-tab="inbox-view"]').click()
                 expect(page.locator("#inbox-conversations")).to_contain_text("测试访客")
                 expect(page.locator("#inbox-sync-now")).to_be_enabled()
@@ -170,8 +185,8 @@ def main():
                     page.locator(f'#report-periods [data-period="{period}"]').click()
                     expect(page.locator("#report-state")).to_have_attribute("data-state","ready")
                     expect(page.locator("#report-state")).to_contain_text(label)
-                    expect(page.locator("#cards .kpi-label").first).to_have_text("播放增量")
-                    expect(page.locator("#platform-chart-basis")).to_have_value("delta")
+                    expect(page.locator("#cards .kpi-label").first).to_have_text("播放期末累计")
+                    expect(page.locator("#platform-chart-basis")).to_have_value("end")
                 page.locator('#report-periods [data-period="custom"]').click()
                 expect(page.locator("#report-start-field")).to_be_visible()
                 page.evaluate("""()=>{for(const [id,days] of [["start",7],["end",0]]){document.getElementById(id).value=new Date(Date.now()-days*86400000+8*3600000).toISOString().slice(0,16);}}""")
@@ -1088,25 +1103,28 @@ def main():
                 comment_text="请问这款摄像头支持4G吗？\n"+"长评论测试"*35
                 page.route("**/api/comment-inbox?*",lambda route:route.fulfill(json={
                     "available":True,"enabled":False,"accounts":[{"id":1,"platform":"douyin","name":"运营账号 A"}],
-                    "comments":[{"work_id":1,"comment_id":"fixture-comment","item_id":"fixture-work",
-                        "title":"作品标题","account_name":"运营账号 A","platform":"douyin",
-                        "user_nickname":"测试评论人","text":comment_text,"comment_time":1760000000,"status":"pending"},
-                        {"work_id":2,"comment_id":"fixture-channel","item_id":"fixture-video",
-                         "title":"另一件作品","account_name":"测试账号","platform":"shipinhao",
-                         "user_nickname":"","text":"未提供时间的评论","comment_time":0,"status":"history"}],
                     "works":[{"work_id":2,"item_id":"fixture-video","platform":"shipinhao","account_name":"测试账号",
                               "title":"另一件作品","comment_count":1,"local_comment_count":0,"scan_state":"collected"},
                              {"work_id":3,"item_id":"fixture-ks","platform":"kuaishou","account_name":"快手账号",
                               "title":"快手作品","comment_count":3,"local_comment_count":2,"scan_state":"partial","next_due":4102444800}],"has_more":False}))
-                page.locator('.nav-button[data-tab="comments-view"]').click()
-                expect(page.locator("#view-comments-view")).to_be_visible()
-                comment_row=page.locator("#comment-rows .comment-entry").first
+                page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
+                    "enabled":True,"rows":[{"work_id":1,"account_id":1,"comment_id":"fixture-comment","note_id":"fixture-work",
+                        "note_title":"作品标题","account_name":"运营账号 A","platform":"douyin","category":"mentions",
+                        "actor":"测试评论人","body":comment_text,"event_time":1760000000,"processing":"pending"},
+                        {"work_id":2,"account_id":2,"comment_id":"fixture-channel","note_id":"fixture-video",
+                         "note_title":"另一件作品","account_name":"测试账号","platform":"shipinhao","category":"mentions",
+                         "actor":"","body":"未提供时间的评论","event_time":0,"processing":"history"}],
+                    "pending":1,"handled":0,"total":2,"offset":0}))
+                page.locator('.nav-button[data-tab="interaction-view"]').click()
+                expect(page.locator("#view-interaction-view")).to_be_visible()
+                comment_row=page.locator("#interaction-rows .comment-entry").first
                 expect(comment_row.locator("td").first).to_have_text(comment_text)
                 expect(comment_row.locator("td").nth(1)).to_have_text("测试评论人")
-                undated=page.locator("#comment-rows .comment-entry").nth(1)
+                undated=page.locator("#interaction-rows .comment-entry").nth(1)
                 expect(undated.locator(".comment-time")).to_have_text("时间未核实")
                 expect(undated.locator(".comment-author")).to_have_text("未知评论人")
-                expect(undated.locator(".comment-status-cell")).to_have_text("历史")
+                expect(undated.locator(".comment-actions")).to_contain_text("历史")
+                page.locator("#comment-checks summary").click()
                 work_rows=page.locator("#comment-works tr")
                 expect(work_rows.nth(0).locator("td").nth(2)).to_have_text("平台 1 · 本地 0")
                 expect(work_rows.nth(0).locator("td").nth(3)).to_have_text("已检查，数量差异待核对")
@@ -1115,16 +1133,17 @@ def main():
                 expect(work_rows.nth(1).locator("td").nth(3)).to_contain_text("最早重试")
                 expect(work_rows.nth(1).locator("button")).to_be_disabled()
                 assert page.evaluate("""async ()=>{
-                    const first=document.querySelector('#comment-rows tr'), last=document.querySelector('#comment-works tr:last-child');
-                    await commentsLoad();
-                    return first===document.querySelector('#comment-rows tr') && last===document.querySelector('#comment-works tr:last-child');
+                    const first=document.querySelector('#interaction-rows tr'), last=document.querySelector('#comment-works tr:last-child');
+                    await commentsLoad();await interactionLoad();
+                    return first===document.querySelector('#interaction-rows tr') && last===document.querySelector('#comment-works tr:last-child');
                 }""")
                 assert page.evaluate("""()=>{
-                    const target=document.createElement('tbody'), rows=document.createElement('tbody');
-                    const c={platform:'shipinhao',title:'作品',text:'正文',status:'history',comment_time:0};
-                    renderCommentRows(rows,[c]);
+                    const target=document.createElement('tbody'),rows=document.createElement('tbody');
+                    const c={work_id:1,platform:'shipinhao',note_title:'作品',body:'正文',processing:'history',event_time:0};
+                    renderInteractionRow(rows,c);
                     if(!rows.textContent.includes('时间未核实'))return false;
-                    renderCommentRows(rows,[{...c,comment_time:1760000000,user_nickname:'更新后昵称'}]);
+                    rows.replaceChildren();
+                    renderInteractionRow(rows,{...c,event_time:1760000000,actor:'更新后昵称'});
                     if(rows.textContent.includes('时间未核实') || !rows.textContent.includes('更新后昵称'))return false;
                     const item={platform:'kuaishou',work_id:3,item_id:'test',scan_state:'partial',next_due:4102444800};
                     const now=Date.now;
@@ -1136,8 +1155,8 @@ def main():
                         return !target.querySelector('button').disabled && !target.textContent.includes('最早重试');
                     }finally{Date.now=now;}
                 }""")
-                expect(page.locator("#comment-status")).to_contain_text("不计入新消息")
-                expect(page.locator("#view-comments-view .comment-table th").first).to_have_text("评论内容")
+                expect(page.locator("#interaction-status")).to_contain_text("不计入新消息")
+                expect(page.locator("#view-interaction-view .comment-table th").first).to_have_text("评论与通知内容")
                 expect(comment_row.locator(".comment-actions button").first).to_have_text("回复")
                 assert comment_row.locator(".comment-content").evaluate("(node)=>node.scrollWidth<=node.clientWidth+1"), "comment text overflows"
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), "comment mobile page overflows"
@@ -1147,11 +1166,11 @@ def main():
                 assert comment_row.locator(".comment-content").bounding_box()["x"] < comment_row.locator(".comment-work").bounding_box()["x"]
                 page.screenshot(path=str(out/"comments-content-first-desktop.png"),full_page=True)
                 page.set_viewport_size({"width":390,"height":844})
-                expect(page.locator("#location-title")).to_have_text("评论管理")
+                expect(page.locator("#location-title")).to_have_text("评论与互动")
                 expect(page.locator("#view-notify-view")).not_to_be_visible()
                 expect(page.locator("#view-inbox-view")).not_to_be_visible()
-                expect(page.locator("#comment-platform")).to_be_visible()
-                expect(page.locator("#comment-refresh")).to_be_visible()
+                expect(page.locator("#interaction-platform")).to_be_visible()
+                expect(page.locator("#interaction-refresh")).to_be_visible()
                 page.route("**/api/interaction-inbox?*",lambda route:route.fulfill(json={
                     "enabled":True,"accounts":[{"id":5,"platform":"xhs","name":"运营账号"},{"id":6,"platform":"douyin","name":"抖音测试账号"}],
                     "source_status":[{"platform":"douyin","state":"count_only"},{"platform":"xhs","state":"list_seen"}],
@@ -1168,7 +1187,7 @@ def main():
                 expect(page.locator("#interaction-auto")).to_be_checked()
                 expect(page.get_by_role("region",name="抖音作品评论",include_hidden=True)).to_have_count(0)
                 expect(page.locator("#interaction-work-rows")).to_have_count(0)
-                expect(page.locator("#interaction-status")).to_contain_text("互动通知 · 本页 1 条")
+                expect(page.locator("#interaction-status")).to_contain_text("本页 1 条")
                 expect(page.locator("#interaction-sources")).not_to_be_visible()
                 page.locator("#view-interaction-view summary").filter(has_text="接收状态").click()
                 expect(page.locator("#interaction-sources")).to_contain_text("仅有未读计数，尚无通知明细")
@@ -1200,7 +1219,7 @@ def main():
                 expect(page.locator("#comment-draft-content")).to_have_value("本地回复草稿")
                 page.locator("#comment-draft-close").click()
                 # Each MediaHub top-level page must remain navigable at phone width.
-                for tab in ("account-list","work-list","inbox-view","interaction-view","comments-view","logs-view","settings-view"):
+                for tab in ("account-list","work-list","inbox-view","interaction-view","logs-view","settings-view"):
                     page.locator(f'.nav-button[data-tab="{tab}"]').click()
                     expect(page.locator(f"#view-{tab}")).to_be_visible()
                     expect(page.locator(f'.nav-button[data-tab="{tab}"]')).to_have_attribute("aria-current","page")

@@ -12,6 +12,42 @@ def day(n):
 
 
 class ReportTest(unittest.TestCase):
+    def test_elapsed_schedule_and_draft_are_not_publications(self):
+        from mediahub.metrics import publication_state
+        for state in ("预约","待发布","定时中","已定时发布","scheduled","pending-publish",
+                      "预约已取消","审核中","发布失败","草稿"):
+            self.assertNotEqual(publication_state(100,state,now=200),"published",state)
+        self.assertEqual(publication_state(100,"已发布","1970-01-01 00:01:39",now=200),"unconfirmed")
+        self.assertEqual(publication_state(100,"已发布","1970-01-01 00:01:41",now=200),"published")
+
+    def test_confirmed_publication_window_not_observation_window(self):
+        from contextlib import closing
+        from mediahub.metrics import instant
+        with tempfile.TemporaryDirectory() as tmp:
+            store=Store(Path(tmp)/"m.db")
+            for item in ("prior","start","end","scheduled","cancelled","unconfirmed","undated","held"):
+                store.observe("douyin","1",item,day(3),{"plays":7},"official")
+            store.observe("douyin","1","late",day(5),{"plays":999},"official")
+            store.observe("douyin","2","orphan",day(3),{"plays":999},"official")
+            with closing(store.connect()) as db,db:
+                db.executemany("INSERT INTO work_publication VALUES('douyin','1',?,?,?)",
+                    [(name,"published",instant(day(n))) for name,n in
+                     (("prior",1),("start",2),("late",3),("missing",3),("end",4))]+
+                    [(state,state,"") for state in ("scheduled","cancelled","unconfirmed","undated")]+
+                    [("held","creator_scheduled","")])
+            report=build_report(store,day(2),day(4))
+            self.assertEqual({w["item_id"] for w in report["works"]},{"start","late","missing"})
+            self.assertEqual((report["work_count"],report["totals"]["plays"]["end"]),(3,7))
+            self.assertEqual(report["totals"]["plays"]["end_covered"],1)
+            self.assertEqual(report["works"][-1]["published_at"],instant(day(2)))
+            csv=export_csv(report).decode("utf-8-sig")
+            self.assertIn("发布时间UTC",csv)
+            self.assertNotIn("scheduled",csv)
+            self.assertNotIn("999",csv)
+            calendar=build_comparison(store,day(2),day(4),weekly_now=day(10),include_calendar=True)["calendar"]
+            self.assertEqual(calendar["total"]["totals"]["plays"]["end"],1013)
+            self.assertEqual(calendar["this-week"]["totals"]["plays"]["total"],0)
+
     def test_read_subtotal_and_playback_have_separate_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=Store(Path(tmp)/"metrics.sqlite")

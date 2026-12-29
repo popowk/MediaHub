@@ -38,7 +38,7 @@ class LocalReportTests(unittest.TestCase):
                      "3":{"dou_plus_status":"unavailable"}})
             with patch("mediahub.report_insights.snapshot",return_value=(*values,"")):
                 out=generate(report,SimpleNamespace(source=path))
-            for phrase in ("测试抖音账号周报","12 月 20 日","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
+            for phrase in ("测试抖音账号周报","12 月 20 日","发布时间（北京时间） 2026-12-14 00:00:00","共创 2 条","4,734","6,714","净减粉丝 2 人","询价",
                            "DOU+ 播放 未核实（流量来源未显示 DOU+ 标签）","流量分析未能加载","评论 0","评论 未核实"):
                 self.assertIn(phrase,out)
             with patch("mediahub.report_insights.snapshot",return_value=({},{"1":{"dou_plus_status":"unconfirmed"}},"")):

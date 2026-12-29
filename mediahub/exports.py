@@ -40,12 +40,12 @@ def xlsx_bytes(report):
             append(accounts,[a["platform"],a["account_id"],a["work_count"],LABELS.get(key,key),
                              value["delta"],value["covered"],value["total"]])
     works = wb.create_sheet("作品明细")
-    append(works,["平台","账号 ID","作品 ID","指标","期初","期末","变化","状态","期初观测 UTC","期末观测 UTC"])
+    append(works,["平台","账号 ID","作品 ID","指标","期初","期末","变化","状态","期初观测 UTC","期末观测 UTC","发布时间 UTC"])
     for row in report["works"]:
         for key,value in row["metrics"].items():
             append(works,[row["platform"],row["account_id"],row["item_id"],LABELS.get(key,key),
                           value["start"],value["end"],value["delta"],value["status"],
-                          value["start_at"],value["end_at"]])
+                          value["start_at"],value["end_at"],row.get("published_at")])
     sheets=[(summary,4),(accounts,1),(works,1)]
     if report.get("account_groups"):
         groups=wb.create_sheet("分组汇总")

@@ -76,7 +76,7 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
             published=instant(datetime.fromtimestamp(row["create_time"],timezone.utc)) if state=="published" else ""
             if "create_time" in columns or "status" in columns:
                 publications.append((*identity[:3],state,published))
-            if state in ("scheduled","cancelled","unconfirmed") or not row["fetched_at"]:
+            if state not in ("published","undated") or not row["fetched_at"]:
                 skipped+=1
                 continue
             if cache is not None:

@@ -39,14 +39,21 @@ def build_report(store: Store, start: datetime, end: datetime,
         _db.execute("DELETE FROM report_scope")
         _db.executemany("INSERT OR IGNORE INTO report_scope VALUES (?,?)",account_keys)
         filters.append("(k.platform,k.account_id) IN (SELECT platform,account_id FROM report_scope)")
-    # Reuse a compact, connection-local key set across current, prior,
-    # week and calendar windows. Look up only the two boundary snapshots
-    # for each metric, even with millions of historical observations.
-    _db.execute("""CREATE TEMP TABLE IF NOT EXISTS report_keys AS
-        SELECT DISTINCT o.platform,o.account_id,o.item_id,o.metric,coalesce(p.published_at,'') AS valid_from
-        FROM observation AS o INDEXED BY observation_metric_boundary
-        LEFT JOIN work_publication p USING(platform,account_id,item_id)
-        WHERE p.state IS NULL OR p.state NOT IN ('scheduled','cancelled','unconfirmed','creator_scheduled','creator_cancelled')""")
+    # With a publication catalogue, enumerate verified posts and the fixed
+    # metric set. A scan of all historical observations is unnecessary and
+    # orphaned snapshots must not introduce works into a publication window.
+    if _db.execute("SELECT 1 FROM work_publication LIMIT 1").fetchone():
+        metrics=",".join("(?)" for _ in METRICS)
+        _db.execute("""CREATE TEMP TABLE IF NOT EXISTS report_keys AS
+            WITH fields(metric) AS (VALUES """+metrics+""")
+            SELECT p.platform,p.account_id,p.item_id,f.metric,p.published_at AS valid_from
+            FROM work_publication p CROSS JOIN fields f
+            WHERE p.state='published' AND p.published_at<>''""",METRICS)
+    else:
+        # Standalone legacy snapshot stores have no publication metadata.
+        _db.execute("""CREATE TEMP TABLE IF NOT EXISTS report_keys AS
+            SELECT DISTINCT platform,account_id,item_id,metric,'' AS valid_from
+            FROM observation INDEXED BY observation_metric_boundary""")
     # Use the same group, account and platform boundary for the separate
     # current reservation count as for the observation totals.
     pending=dict(_db.execute("SELECT state,count(*) FROM work_publication k WHERE k.state IN ('scheduled','unconfirmed') AND "+
@@ -62,15 +69,20 @@ def build_report(store: Store, start: datetime, end: datetime,
             l.value AS last_value, l.source AS last_source
         FROM report_keys k
         LEFT JOIN observation f ON f.rowid=("""+endpoint+""")
-        JOIN observation l ON l.rowid=("""+endpoint+""")
+        LEFT JOIN observation l ON l.rowid=("""+endpoint+""")
         WHERE """+" AND ".join(filters)+"""
-        ORDER BY k.platform,k.account_id,k.item_id,k.metric
-    """, args)
+          AND ((k.valid_from>=? AND k.valid_from<?) OR (k.valid_from='' AND l.rowid IS NOT NULL))
+        ORDER BY k.valid_from DESC,k.platform,k.account_id,k.item_id,k.metric
+    """, (*args,a,b))
     items = {}
     for r in raw:
         key = (r["platform"], r["account_id"], r["item_id"])
         item = items.setdefault(key, {"platform": key[0], "account_id": key[1],
-                                       "item_id": key[2], "metrics": {}})
+                                       "item_id": key[2], "published_at":r["valid_from"] or None, "metrics": {}})
+        # Count a confirmed release even when its first observation is later
+        # than the report. A future snapshot cannot supply a historical total.
+        if r["last_at"] is None:
+            continue
         delta, status = None, "missing"
         if r["first_value"] is not None and r["last_value"] is not None:
             if r["first_at"] == r["last_at"]:
@@ -125,7 +137,8 @@ def build_report(store: Store, start: datetime, end: datetime,
         "start": a, "end": b, "platform": platform, "account": account,
         "work_count": len(works), "account_count": len(groups), "scheduled_count": pending.get("scheduled",0),
         "unconfirmed_count":pending.get("unconfirmed",0),
-        "method": "区间两端之前最近的观测值之差；仅合计有可比较观测的作品，覆盖不足不得视为全量。",
+        "method": "按实际发布时间纳入作品，含开始、不含结束。预约和时间待核实的作品不计入。"
+                  "增量仅统计期初、期末可比快照。"+("未提供发布信息的旧快照库仍按观测统计。" if any(not w["published_at"] for w in works) else ""),
         "totals": summarize(works),
         "accounts": [{"platform": p, "account_id": acc, **account_info(directory,p,acc), "work_count": len(rows),
                       "metrics": summarize(rows)} for (p, acc), rows in groups.items()],
@@ -170,13 +183,13 @@ def export_csv(report: dict) -> bytes:
     w = csv.writer(out)
     w.writerow(["平台", "账号ID", "作品ID", "指标", "期初", "期末", "变化",
                 "状态", "实际期初观测UTC", "实际期末观测UTC",
-                "请求开始UTC", "请求结束UTC"])
+                "请求开始UTC", "请求结束UTC", "发布时间UTC"])
     for row in report["works"]:
         for metric, entry in row["metrics"].items():
             w.writerow([safe_cell(x) for x in (
                 row["platform"], row["account_id"], row["item_id"], metric,
                 entry["start"], entry["end"], entry["delta"], entry["status"],
-                entry["start_at"], entry["end_at"], report["start"], report["end"],
+                entry["start_at"], entry["end_at"], report["start"], report["end"], row.get("published_at"),
             )])
     if report.get("comparison"):
         comp=report["comparison"]
@@ -291,7 +304,8 @@ def calendar_summary(store,now,platform,account,account_keys,directory,db,weekly
         return {"start":r["start"],"end":r["end"],"totals":r["totals"]}
     current_week=weekly["current"]
     previous_week=weekly["previous"]
-    latest=previous_week if current_week["start"]==current_week["end"] else current_week
+    # The all-time card spans every publication, including prior periods.
+    latest=summary(datetime(1970,1,1,tzinfo=timezone.utc),local)
     return {"timezone":"Asia/Shanghai",
             "total":{"end":latest["end"],"totals":latest["totals"]},
             "this-week":current_week,"last-week":previous_week,

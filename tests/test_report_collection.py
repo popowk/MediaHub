@@ -111,6 +111,11 @@ class ReportCollectionTest(unittest.TestCase):
                 INSERT INTO accountwork VALUES(20,'kuaishou',4,'prior','',2,500,''),
                                               (21,'kuaishou',4,'future','',2,600,'scheduled');
             """)
+        from mediahub.metrics import Store
+        self.wb.store=Store(self.source.parent/"metrics.db")
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.execute("INSERT INTO accountwork VALUES(22,'kuaishou',4,'held','',2,700,'published')")
+        self.wb.store.creator_publications(4,{"held":"scheduled"})
         task=("comments","kuaishou",4)
         self.assertIn(task,collect._plan(report(row("kuaishou",4,1,comments={"end":0})),NOW))
         with patch.object(collect.time,"time",return_value=NOW), patch.object(

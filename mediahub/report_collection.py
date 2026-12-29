@@ -118,6 +118,16 @@ def _comment_job(wb, platform, account, end, now):
         if _direct_hold(db, account, now, window):
             return "deferred"
         db.execute("ATTACH DATABASE ? AS mh", (inbox.path.resolve().as_uri()+"?mode=ro",))
+        # The creator manager may have put a previously public item on
+        # hold while the local upstream library still has its old timestamp.
+        holds=set()
+        store=getattr(wb,"store",None)
+        if platform=="kuaishou" and store is not None:
+            with closing(store.connect()) as metrics:
+                holds={r[0] for r in metrics.execute("""SELECT item_id FROM work_publication
+                    WHERE platform='kuaishou' AND account_id=? AND state IN ('creator_scheduled','creator_cancelled')""",
+                    (str(account),))}
+        db.create_function("creator_hold",1,lambda item: str(item) in holds)
         fields={r[1] for r in db.execute("PRAGMA table_info(accountwork)")}
         status="w.status" if "status" in fields else "NULL"
         fetched="w.fetched_at" if "fetched_at" in fields else "NULL"
@@ -127,10 +137,9 @@ def _comment_job(wb, platform, account, end, now):
         # native count alone even if comments were removed on the platform.
         target = db.execute("""SELECT w.work_id FROM (""" + WORK_SQL + """
             AND a.status='active' AND w.account_id=? AND w.comment_count>0
-            AND ((w.create_time>0 AND w.create_time>=? AND w.create_time<?
-                AND publication_state(w.create_time,""" + status + "," + fetched + """)='published')
-              OR (w.platform='kuaishou' AND coalesce(w.create_time,0)<?
-                AND publication_state(w.create_time,""" + status + "," + fetched + """) IN ('published','undated')))) w
+            AND w.create_time>0 AND (w.create_time>=? OR w.platform='kuaishou') AND w.create_time<?
+            AND NOT creator_hold(w.item_id)
+            AND publication_state(w.create_time,""" + status + "," + fetched + """)='published') w
             LEFT JOIN mh.comment_inbox_scan s ON s.platform=w.platform AND s.account_id=w.account_id
                 AND s.item_id=w.item_id
             WHERE coalesce(s.due,0)<=? AND (s.state IS NULL OR s.state<>'collected'
@@ -141,7 +150,7 @@ def _comment_job(wb, platform, account, end, now):
                 WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                 AND c.comment_id<>'' AND c.create_time>0) < w.comment_count
             ORDER BY w.create_time DESC,w.work_id DESC LIMIT 1""",
-            (platform, platform, account, start, end, end, now, now)).fetchone()
+            (platform, platform, account, start, end, now, now)).fetchone()
     if not target:
         return "no_due_comments"
     # Share the same durable per-account pause as the automatic inbox worker.

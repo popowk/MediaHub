@@ -469,7 +469,9 @@ def generate(report,wb):
                 for field,name,unit in (("completion_pct","完播率","%"),("average_seconds","平均播放时长"," 秒"),("bounce_pct","2 秒跳出率","%")):
                     if field in w:
                         parts.append(name+" "+num(w[field],unit))
-            lines+=["#### 《"+heading+"》"+(" · 共创" if w.get("co_created") else ""),"，".join(parts)+"。"+advice(w)]
+            released=datetime.fromtimestamp(w["create_time"],ZONE)
+            lines+=["#### 《"+heading+"》"+(" · 共创" if w.get("co_created") else ""),
+                    f"发布时间（北京时间） {released:%Y-%m-%d %H:%M:%S}","，".join(parts)+"。"+advice(w)]
         if len(rows)>30:
             lines.append(f"本节展示最近 30 条，另有 {len(rows)-30} 条可在作品明细查看。")
         lines+=["### 评论反馈",comments[key]]
