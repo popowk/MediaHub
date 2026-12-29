@@ -131,8 +131,22 @@ class CreatorComments(unittest.TestCase):
                      dict(row,photoId="another"),dict(row,caption="另一作品")):
             self.assertIs(stamp(case),False)
 
+    def test_local_picker_hint_requires_one_undated_work_owned_by_account(self):
+        db=Mock()
+        session=Mock(__enter__=Mock(return_value=db),__exit__=Mock(return_value=False))
+        statement=Mock()
+        modules={"app":Mock(),"app.db":SimpleNamespace(get_session=lambda:session),
+                 "app.models":SimpleNamespace(AccountWork=Mock()),
+                 "sqlmodel":SimpleNamespace(select=Mock(return_value=statement))}
+        local=(3,"完整 测试标题",0)
+        with patch.dict("sys.modules",modules):
+            for rows in ([],[local,local],[(4,local[1],0)],[(3,local[1],1704153600)],[(3,"短标题",0)],[local]):
+                db.exec.return_value.all.return_value=rows
+                self.assertEqual(reader._undated_caption(3,{"abc"}),"完整测试标题" if rows==[local] else "")
+            modules["app.models"].AccountWork.item_id.in_.assert_called_with(["abc"])
+
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False,chooser=False,visible=None,expected=1,*,batch="",edits=None,prior=None,undated=False):
+        async def run(held=False,chooser=False,visible=None,expected=1,*,batch="",edits=None,prior=None,undated=False,hidden=False):
             selected="123" if visible is None else "3x0000000000001"
             aliases=IDS if visible is None else {selected}
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
@@ -240,9 +254,14 @@ class CreatorComments(unittest.TestCase):
                 return handle
             page.evaluate_handle=AsyncMock(side_effect=find)
             with self.assertLogs(reader.__name__,level="INFO") as captured, patch.object(reader,"_live_number",new=AsyncMock(return_value="7")), \
+                    patch.object(reader,"_undated_caption",return_value="完整测试标题") as local, \
                     patch.object(reader,"_prior_roots",return_value=prior) as lookup:
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
-                    caption="完整测试标题",published=0 if undated else 1704153600,minute=True,account_id=3)
+                    caption="" if hidden else "完整测试标题",published=0 if undated else 1704153600,minute=True,account_id=3)
+            if hidden:
+                local.assert_called_once_with(3,aliases)
+            else:
+                local.assert_not_called()
             if undated and chooser!="exact":
                 row.click.assert_not_awaited()
                 self.assertEqual((records,reason),([],"ks_comments_entry"))
@@ -295,6 +314,8 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(chooser="exact"))
         asyncio.run(run(chooser="exact",visible=1,undated=True))
         asyncio.run(run(chooser="minute",visible=1,undated=True))
+        asyncio.run(run(chooser="exact",visible=1,undated=True,hidden=True))
+        asyncio.run(run(chooser="minute",visible=1,undated=True,hidden=True))
         asyncio.run(run(chooser="minute"))
         asyncio.run(run(chooser="minute",visible=1))
         asyncio.run(run(chooser="minute",visible=0))

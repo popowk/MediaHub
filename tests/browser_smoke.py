@@ -38,6 +38,13 @@ def lan_smoke(browser, root):
     with running(upstream):
         wb=Workbench(root/"lan.db",root/"lan"/"metrics.sqlite",upstream.server_address[1])
         seed_messages(wb)
+        from mediahub.interaction_probe import douyin_events,save_observation
+        import time
+        notices=[{"nid":102,"type":400,"aweme_id":"77","create_time":int(time.time())},
+                 {"nid":103,"aweme_id":"78","create_time":int(time.time()),
+                  "comment":{"comment":{"cid":"31","text":"保留留言原文","deleted":True}}}]
+        save_observation(wb.interaction_probe.path,"douyin",1,"notifications",200,"notice_list_v2",2,
+                         douyin_events(notices))
         access=TestLan(password_verifier=verifier("test-lan"),session_login=True)
         errors=[]
         try:
@@ -62,7 +69,11 @@ def lan_smoke(browser, root):
                 expect(preview).to_contain_text("作品 ID 77")
                 expect(preview).to_contain_text("1 条")
                 expect(preview.locator("button")).to_have_count(0)
-                expect(rows.locator("tr")).to_have_count(6)
+                expect(preview).to_contain_text("未获取原文")
+                removed=rows.locator("tr").filter(has_text="保留留言原文")
+                expect(removed).to_contain_text("已删除")
+                expect(removed.locator("button,input")).to_have_count(0)
+                expect(rows.locator("tr")).to_have_count(7)
                 work=rows.locator("tr").filter(has_text="第二个账号")
                 expect(work).to_contain_text("作品评论")
                 expect(work.locator("input")).to_have_count(1)

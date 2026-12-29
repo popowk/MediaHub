@@ -2,7 +2,7 @@
 
 No navigation, extra HTTP requests or platform read-marking calls.
 Verified native events and bounded Douyin visible-panel snapshots remain
-separate. Only bounded metadata is retained for unclassified individual notices.
+separate. Unclassified display text is read-only and expires with its snapshot.
 """
 from __future__ import annotations
 
@@ -110,10 +110,48 @@ def douyin_description(payload):
     return schema,count,[]
 
 
+def _header_evidence(row):
+    """Fixed field-presence labels only, no unknown names, type codes or values."""
+    metadata={"nid","nid_str","notice_id","notice_id_str","type","create_time","createTime",
+              "aweme_id","aweme_id_str","item_id","item_id_str"}
+    fields=set(row)-metadata
+    known=fields.intersection({"comment","comment_notice","comment_id","cid","digg","aweme",
+                               "notice","content","text","title","system_notice","notice_body",
+                               "message","is_deleted","deleted","comment_deleted","is_comment_deleted"})
+    if fields-known:
+        known.add("extra")
+    return ",".join(sorted(known)) or "header"
+
+
+def _notice_display(row):
+    """Public display fields only. Never read quoted comments, URLs, JSON or actor metadata."""
+    fields=("text","content","notice_text","notice_content","notice_title","title","description","subtitle")
+    values=[]
+    for key in ("notice_body","notice","notice_info","system_notice","general_notice","activity_notice",
+                "biz_notice","notice_message","notification","message","template_notice","aweme_notice",
+                "creator_notice","data_notice","notice_template","notice_v2","aggregate_notice"):
+        obj=row.get(key)
+        if isinstance(obj,dict):
+            values.extend(obj.get(k) for k in fields)
+        else:
+            values.append(obj)
+    values.extend(row.get(k) for k in fields)
+    for value in values:
+        if not isinstance(value,str) or len(value)>2000:
+            continue
+        value=" ".join(value.split())
+        if (value and value.isprintable() and not value.startswith(("{","[","<"))
+                and not any(x in value.lower() for x in ("://","www.","token=","cookie=","javascript:","data:"))):
+            return value
+    return ""
+
+
 class DouyinNotices(list):
     """Only verified events are iterable or eligible for notification delivery."""
-    def __init__(self,events,previews,deleted=()):
-        self.deleted=tuple(deleted)
+    def __init__(self,events,previews,deleted,details):
+        self.deleted=tuple(sorted(deleted))
+        self.removed=deleted
+        self.details=details
         super().__init__(events.values())
         self.previews=[(key,*row) for key,row in previews.items() if key not in events][:20]
 
@@ -140,7 +178,10 @@ def douyin_events(rows,now=None):
 
     events={}
     previews={}
-    deleted=set()
+    deleted={}
+    details={}
+    comment_flags=("comment_deleted","is_comment_deleted","isCommentDeleted")
+    cid_keys=("cid","cid_str","comment_id","comment_id_str","commentId")
     for row in rows[:500]:
         if not isinstance(row,dict):
             continue
@@ -159,14 +200,23 @@ def douyin_events(rows,now=None):
         matches=[(row[k],category,title,kind) for kind,category,title in kinds
                  for k in (kind+"_notice",kind+"Notice",kind)
                  if isinstance(row.get(k),dict) and row[k]]
+        if not matches and any(row.get(k) is True or row.get(k)==1 for k in comment_flags):
+            matches=[({},"mentions","评论","comment")]
         if not matches and type(row.get("type")) is int and "aweme_id" in row:
             # A real notice header identifies a time, not a like or a follow.
             # Never retain raw JSON, type values, or speculative sender data.
-            previews.setdefault(key,(stamp,identifier(row,"aweme_id")))
+            work=identifier(row,"aweme_id","aweme_id_str","item_id","item_id_str","awemeId","itemId")
+            previews.setdefault(key,(stamp,work))
+            if previews[key]==(stamp,work):
+                display=_notice_display(row) if work else ""
+                if display or key not in details:
+                    details[key]=(display,_header_evidence(row))
         if len(matches)!=1:
             continue
         notice,category,title,kind=matches[0]
         comment=notice.get("comment") if kind=="comment" else {}
+        if comment is None and any(k in obj for obj in (row,notice) for k in comment_flags):
+            comment={}
         if not isinstance(comment,dict):
             continue
         aweme=notice.get("aweme") or notice.get("item")
@@ -180,13 +230,26 @@ def douyin_events(rows,now=None):
         work=next(iter(work_ids)) if len(work_ids)==1 else ""
         caption=clean(aweme.get("desc"),160) if work and isinstance(aweme,dict) else ""
         cid=identifier(comment,"cid","comment_id","cid_str","comment_id_str") if work else ""
-        if any(type(comment.get(k)) in (bool,int) and comment[k]==1 for k in ("is_deleted","isDeleted","deleted")):
-            if (work and cid and all(type(comment[k]) in (bool,int) and comment[k]==1
-                    for k in ("is_deleted","isDeleted","deleted") if k in comment)
-                    and all(str(comment[k])==cid for k in ("cid","cid_str","comment_id","comment_id_str","commentId") if k in comment)
+        flags=[comment[k] for k in ("is_deleted","isDeleted","deleted") if k in comment]
+        if kind=="comment":
+            flags.extend(obj[k] for obj in (row,notice) for k in comment_flags if k in obj)
+        if flags and any(type(v) not in (bool,int) or v!=0 for v in flags):
+            # A generic notification deletion, missing item or literal text is
+            # never evidence that a particular comment has been removed.
+            ids={identifier(obj,*cid_keys) for obj in (row,notice,comment) if any(k in obj for k in cid_keys)}
+            if (work and len(ids)==1 and "" not in ids
+                    and all(str(obj[k]) in ids for obj in (row,notice,comment) for k in cid_keys if k in obj)
+                    and all(type(v) in (bool,int) and v==1 for v in flags)
                     and all(str(obj[k])==work for obj in (row,notice,aweme,comment) if isinstance(obj,dict)
                             for k in (*work_keys,"awemeId","itemId") if k in obj)):
-                deleted.add((work,cid))
+                original=clean(comment.get("text"),2000) if identifier(comment,*cid_keys) else ""
+                if original in ("已删除","评论已删除","该评论已删除","该评论已被删除","[已删除]"):
+                    original=""
+                user=comment.get("user")
+                author=clean(user.get("nickname"),100) if isinstance(user,dict) and original else ""
+                pair=(work,ids.pop())
+                if pair not in deleted or original and not deleted[pair][2]:
+                    deleted[pair]=(key,stamp,original,author,caption)
             continue
         body=clean(comment.get("text"),2000)
         if kind=="comment" and not body:
@@ -209,20 +272,23 @@ def douyin_events(rows,now=None):
             continue
         actor=actors.pop()
         events.setdefault(key,(key,category,stamp,actor,title,body,work,caption,cid))
-    return DouyinNotices(events,previews,sorted(deleted))
+    return DouyinNotices(events,previews,deleted,details)
 
 
 def douyin_previews(db,source,names,account):
     """Group the latest page by account and work, outside all actionable totals."""
     from . import catalog
     groups=[dict(r) for r in db.execute("""
-        SELECT p.account_id,p.work_id,MAX(p.event_time) AS latest,COUNT(*) AS notices
+        SELECT p.account_id,p.work_id,MAX(p.event_time) AS latest,COUNT(*) AS notices,p.display_text
         FROM interaction_douyin_preview p JOIN active_interaction_accounts a
           ON a.platform='douyin' AND p.account_id=a.account_id
         WHERE p.observed>=? AND (?='' OR CAST(p.account_id AS TEXT)=?)
           AND NOT EXISTS (SELECT 1 FROM interaction_event e WHERE e.platform='douyin'
               AND e.account_id=p.account_id AND e.event_id=p.event_id)
-        GROUP BY p.account_id,p.work_id ORDER BY latest DESC LIMIT 100""",
+          AND NOT EXISTS (SELECT 1 FROM interaction_douyin_removed r
+              WHERE r.account_id=p.account_id AND r.event_id=p.event_id AND r.work_id=p.work_id)
+        GROUP BY p.account_id,p.work_id,CASE WHEN p.display_text<>'' THEN p.event_id ELSE '' END
+        ORDER BY latest DESC LIMIT 100""",
         (int(time.time())-douyin_panel.MAX_AGE,account,account))]
     ids=sorted({g["work_id"] for g in groups if g["work_id"]})
     titles={}
@@ -567,6 +633,14 @@ class InteractionProbe:
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_douyin_preview(
                 account_id INTEGER NOT NULL,event_id TEXT NOT NULL,event_time INTEGER NOT NULL,
                 work_id TEXT NOT NULL,observed INTEGER NOT NULL,PRIMARY KEY(account_id,event_id))""")
+            if "display_text" not in {r[1] for r in db.execute("PRAGMA table_info(interaction_douyin_preview)")}:
+                db.execute("ALTER TABLE interaction_douyin_preview ADD COLUMN display_text TEXT NOT NULL DEFAULT ''")
+            if "evidence" not in {r[1] for r in db.execute("PRAGMA table_info(interaction_douyin_preview)")}:
+                db.execute("ALTER TABLE interaction_douyin_preview ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
+            db.execute("""CREATE TABLE IF NOT EXISTS interaction_douyin_removed(
+                account_id INTEGER NOT NULL,work_id TEXT NOT NULL,comment_id TEXT NOT NULL,event_id TEXT NOT NULL,
+                event_time INTEGER NOT NULL,body TEXT NOT NULL,actor TEXT NOT NULL,note_title TEXT NOT NULL,
+                PRIMARY KEY(account_id,work_id,comment_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_probe(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 http_status INTEGER NOT NULL,schema_kind TEXT NOT NULL,rows_count INTEGER,stamp INTEGER NOT NULL,
@@ -935,6 +1009,19 @@ class InteractionProbe:
             tables={r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
             deletion="""LEFT JOIN main.comment_deleted z ON z.platform=e.platform AND z.account_id=e.account_id
                     AND z.item_id=e.note_id AND z.comment_id=e.comment_id AND e.category='mentions'""" if "comment_deleted" in tables else ""
+            if timeline and deletion and platform in ("","douyin") and category not in ("likes","connections"):
+                # Read-only history only. Local work rows take precedence, followed
+                # by the original notification. No delivery, draft or action ID.
+                db.execute("""INSERT OR IGNORE INTO work_rows
+                    SELECT 'douyin',r.account_id,r.work_id,r.comment_id,NULL,r.body,r.actor,r.note_title,
+                        r.event_time,NULL,NULL,'deleted' FROM main.interaction_douyin_removed r
+                    JOIN active_interaction_accounts a ON a.platform='douyin' AND a.account_id=r.account_id
+                    JOIN main.comment_deleted z ON z.platform='douyin' AND z.account_id=r.account_id
+                        AND z.item_id=r.work_id AND z.comment_id=r.comment_id AND z.origin='platform'
+                    WHERE r.event_time>=? AND (?='' OR CAST(r.account_id AS TEXT)=?)
+                        AND NOT EXISTS (SELECT 1 FROM main.interaction_event n WHERE n.platform='douyin'
+                            AND n.account_id=r.account_id AND n.note_id=r.work_id AND n.comment_id=r.comment_id
+                            AND n.category='mentions' AND n.event_time>=?)""",(cutoff,account,account,cutoff))
             origin="z.origin" if deletion else "NULL"
             drafts="""LEFT JOIN main.comment_reply_draft d ON d.platform=e.platform AND d.account_id=e.account_id
                     AND d.item_id=e.note_id AND d.comment_id=e.comment_id AND e.category='mentions'""" if timeline and "comment_reply_draft" in tables else ""
@@ -1009,7 +1096,10 @@ class InteractionProbe:
             panels=[] if category in ("comments","root","reply") else douyin_panel.previews(db,{i:n for (p,i),n in names.items() if p=='douyin' and (not account or str(i)==account)},
                 category, bool(enabled and enabled[0]) and platform in ('','douyin'))
             previews=douyin_previews(db,source,names,account) if (
-                enabled and enabled[0] and platform in ("","douyin") and not (category or state or offset or search)) else []
+                enabled and enabled[0] and platform in ("","douyin") and not (category or state or offset)) else []
+            if search:
+                previews=[p for p in previews if search.strip().casefold() in
+                          "\n".join((p["display_text"],p["work_id"],p["work_title"])).casefold()]
         panel_states={r['account_id']:r for r in panels if r['observed']>self.diagnostics_started_at and r['observed']>=int(time.time())-120}
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
         douyin_sources=[]
@@ -1072,6 +1162,7 @@ class InteractionProbe:
         """Age out idle stores as well as busy accounts, at most hourly."""
         now=int(time.time())
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            db.execute("DELETE FROM interaction_douyin_removed WHERE event_time<?",(now-30*86400,))
             db.execute("DELETE FROM interaction_douyin_preview WHERE observed<?",(now-douyin_panel.MAX_AGE,))
             db.execute("UPDATE interaction_douyin_panel SET items='[]',snapshot_at=0 WHERE snapshot_at>0 AND snapshot_at<?",(now-douyin_panel.MAX_AGE,))
             for table,field,cutoff in (("interaction_douyin_panel","observed",now-douyin_panel.MAX_AGE),("interaction_event","event_time",now-30*86400),("interaction_probe","stamp",now-7*86400),("interaction_shape","stamp",now-7*86400),("interaction_douyin_failure","stamp",now-86400),("interaction_resident_status","stamp",now-7*86400),("interaction_unread","stamp",now-86400),("interaction_delivery","stamp",now-7*86400),("interaction_route_pause","due",now)):
@@ -1630,11 +1721,25 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
                     db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES(?,?,?,?,'platform')",
                         [(platform,account,note,cid) for note,cid in events.deleted])
+                    if verified_douyin:
+                        db.executemany("""INSERT INTO interaction_douyin_removed VALUES(?,?,?,?,?,?,?,?)
+                            ON CONFLICT(account_id,work_id,comment_id) DO UPDATE SET
+                                body=excluded.body,actor=excluded.actor
+                            WHERE interaction_douyin_removed.body='' AND excluded.body<>''""",
+                            [(account,*pair,*data) for pair,data in events.removed.items()])
             if verified_douyin and (count==0 or isinstance(events,DouyinNotices)):
+                previous={(k,t,w):text for k,t,w,text in db.execute("""SELECT event_id,event_time,work_id,display_text
+                    FROM interaction_douyin_preview WHERE account_id=? AND observed>=? AND display_text<>''""",
+                    (account,observed-douyin_panel.MAX_AGE))}
                 db.execute("DELETE FROM interaction_douyin_preview WHERE account_id=?",(account,))
                 if count:
-                    db.executemany("INSERT INTO interaction_douyin_preview VALUES(?,?,?,?,?)",
-                                   [(account,*item,observed) for item in events.previews])
+                    snapshot=[]
+                    for item in events.previews:
+                        display,evidence=events.details[item[0]]
+                        snapshot.append((account,*item,observed,display or previous.get(item,""),evidence))
+                    db.executemany("""INSERT INTO interaction_douyin_preview
+                        (account_id,event_id,event_time,work_id,observed,display_text,evidence)
+                        VALUES(?,?,?,?,?,?,?)""",snapshot)
             if events and (verified_douyin or (platform=="xhs" and status in (None,200))):
                 before=db.total_changes
                 db.executemany("""INSERT INTO interaction_event

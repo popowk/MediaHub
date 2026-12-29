@@ -1209,6 +1209,24 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
         page.remove_listener("response",finished)
 
 
+def _undated_caption(account,aliases):
+    """A repeated title may be checked against an exact CP ID, never used alone."""
+    from app.db import get_session
+    from app.models import AccountWork
+    from sqlmodel import select
+    from .ks_creator_works import _caption_key
+    with get_session() as db:
+        rows=db.exec(select(AccountWork.account_id,AccountWork.desc,AccountWork.create_time).where(
+            AccountWork.platform=="kuaishou",AccountWork.item_id.in_(list(aliases))).limit(2)).all()
+        if len(rows)!=1:
+            return ""
+        owner,title,stamp=rows[0]
+        if owner!=account or stamp or not isinstance(title,str):
+            return ""
+        key=_caption_key({"desc":title})
+        return key if 6<=len(key)<2000 else ""
+
+
 def _prior_roots(account,item,number,ids):
     """No comments leave this query's caller. Ownership is rechecked at commit."""
     from app.db import get_session
@@ -1581,7 +1599,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             await route.fallback()
 
     async def read():
-        nonlocal received,published
+        nonlocal received,published,caption
         if error:=await check():
             return [],error
         await page.route("**/*",creator_only)
@@ -1617,7 +1635,18 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                 return [],"ks_comments_entry"
             # A verified CP work can lack a release date locally. Let the
             # CP chooser supply it, but never select by caption alone.
-            recover=bool(not published and caption and aliases and type(expected) is int and expected>0)
+            # The works feed suppresses non-unique captions. Only recover a
+            # local hint for an undated work. The picker must independently
+            # prove ID + full title + timestamp before any row can be selected.
+            undated=bool(not published and aliases and type(expected) is int and expected>0)
+            if undated and not caption and type(account_id) is int and account_id>0:
+                try:
+                    caption=_undated_caption(account_id,aliases)
+                except Exception:
+                    stats["localCaption"]="unavailable"
+                else:
+                    stats["localCaption"]="candidate" if caption else "missing"
+            recover=bool(undated and caption)
             can_select=bool(caption and when) or recover
             if not found and not can_select:
                 return [],"ks_comments_entry"

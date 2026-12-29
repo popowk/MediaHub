@@ -322,9 +322,9 @@ function douyinReadHint(info){
 }
 function renderInteractionRow(body,x){
  const work=!!x.work_id,linked=x.category==="mentions"&&x.note_id&&x.comment_id;
- const kind=work?(x.reply_to&&x.reply_to!=="0"?"楼中楼":"作品评论"):interactionKinds[x.category]||x.category;
+ const kind=x.deleted_origin&&!work&&linked?"评论":work?(x.reply_to&&x.reply_to!=="0"?"楼中楼":"作品评论"):interactionKinds[x.category]||x.category;
  const label=x.deleted_origin?"已删除":commentHandling[x.processing]||(x.handled_at?"已处理":"待处理");
- const line=tr(body,[x.body||x.title||"非文本评论",x.actor||(work?"未知评论人":"—"),
+ const line=tr(body,[x.body||(x.deleted_origin?"评论原文未获取":x.title||"非文本评论"),x.actor||(work?"未知评论人":"—"),
   (platforms[x.platform]||x.platform)+" · "+x.account_name,kind,x.note_title||x.note_id||"—",
   x.event_time?commentTime(x.event_time):"时间未核实",label]);
  styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
@@ -412,7 +412,7 @@ async function interactionLoad(){
   for(const x of timeline){
    if(x.preview){
     const title=x.work_title||(x.work_id?"作品 ID "+x.work_id:"未关联作品");
-    styleMessageRow(tr(body,[x.notices+" 条通知 · 类型待核实","—","抖音 · "+x.account_name,"通知汇总",title,stamp(x.latest),"只读"]),["content","author","account","status-cell","work","time","actions"]);
+    styleMessageRow(tr(body,[x.display_text||x.notices+" 条通知 · 未获取原文","—","抖音 · "+x.account_name,x.display_text?"抖音通知":"通知汇总",title,stamp(x.latest),"只读"]),["content","author","account","status-cell","work","time","actions"]);
     continue;
    }
    renderInteractionRow(body,x);
@@ -433,7 +433,7 @@ async function interactionLoad(){
     +(!data.enabled?" · 互动接收已暂停":"")+(interactionBatchError?" · "+interactionBatchError:"");
   if(data.rows.some(x=>x.work_id&&!x.event_time))$("interaction-status").textContent+=" · 时间未核实的评论归入历史，不计入新消息";
   if(data.douyin_comments?.available===false)$("interaction-status").textContent+=" · 作品评论暂时读取失败";
-  if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知按作品汇总，仅供查看";
+  if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知仅供查看，未计入待处理";
   if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
    const accounts=data.douyin_sources;
    const ok=accounts.filter(x=>x.automatic?.state==="ok").length;
