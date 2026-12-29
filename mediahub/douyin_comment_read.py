@@ -1,7 +1,14 @@
 """Validate each native own-work page before a later request can reset its error."""
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
+import logging
+import time
 from random import randrange
+
+
+# Short-lived scheduling hints only. They contain no comment bodies and
+# never certify coverage. Platform and account cooldowns still take priority.
+_EMPTY_THREADS=OrderedDict()
 
 
 class _PageRejected(Exception):
@@ -289,7 +296,10 @@ class OwnWorkPages:
                     continue
                 if (not _deleted(child) and "aweme_id" not in child and "item_id" not in child and
                         str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
-                        str(child.get("reply_id",""))==parent and str(child.get("parent_comment_id",parent))==parent):
+                        (str(child.get("reply_id",""))==parent or
+                         ("reply_id" not in child and str(child.get("root_comment_id",""))==parent
+                          and str(child.get("parent_comment_id",""))==parent)) and
+                        str(child.get("parent_comment_id",parent))==parent):
                     child=dict(child,aweme_id=aweme_id)
                 if not _convertible(child) or not (_deleted(child) or _usable_preview(child,aweme_id)):
                     continue
@@ -320,7 +330,12 @@ class OwnWorkPages:
             # Counts only: distinguish an unsupported preview from a
             # partially covered thread without logging comments or IDs.
             if self.last_error=="empty_body":
-                import logging
+                if not cursor and self._scope:
+                    key=(*self._scope,str(comment_id))
+                    _EMPTY_THREADS[key]=(self._expected.get(str(comment_id)),time.monotonic()+12*3600)
+                    _EMPTY_THREADS.move_to_end(key)
+                    if len(_EMPTY_THREADS)>1024:
+                        _EMPTY_THREADS.popitem(last=False)
                 logging.getLogger(__name__).info(
                     "Douyin reply page empty expected=%d previews=%d first_page=%s preview_candidates=%d root_pages=%d",
                     self._expected.get(str(comment_id),0),sum(
@@ -419,6 +434,28 @@ class OwnWorkPages:
             # Even a one-reply gap gets a chance before a repeatedly empty
             # thread. Remaining first pages start with the largest gaps.
             parents.insert(0,parents.pop(randrange(len(parents))))
+        if self._scope:
+            # Never let an unchanged, previously empty first page repeatedly
+            # stop every other thread. Check previews on every admitted run.
+            # A changed total or expired hint restores normal eligibility.
+            eligible=[]
+            now=time.monotonic()
+            for p in parents:
+                key=(*self._scope,p)
+                hint=_EMPTY_THREADS.get(key)
+                if hint and hint[0]==self._expected[p] and now<hint[1]:
+                    continue
+                _EMPTY_THREADS.pop(key,None)
+                eligible.append(p)
+            self._deferred=len(parents)-len(eligible)
+            if self._deferred:
+                logging.getLogger(__name__).info(
+                    "Douyin replies deferred=%d eligible=%d previews=%d",
+                    self._deferred,len(eligible),len(self._preview_ids))
+            # Existing IDs affect ordering only, never count as fresh data.
+            known=getattr(self,"known_comments",set())
+            recent={self._parents[c] for c in self._preview_ids if c not in known}
+            parents=sorted(eligible,key=lambda p:p in known and p not in recent)
         pending=deque((p,0) for p in parents)
         while pending:
             parent,cursor=pending.popleft()
@@ -429,6 +466,9 @@ class OwnWorkPages:
 
     async def read_work(self,item_id):
         self.deleted={}
+        owner=getattr(self,"reply_scope",None)
+        self._scope=(*owner,str(item_id)) if owner and _native_id(item_id) else None
+        self._deferred=0
         self._confirmed={}
         self._parents={}
         self._complete_previews=set()
@@ -462,5 +502,5 @@ class OwnWorkPages:
             return accepted,"page_limit"
         self.deleted={cid:self._parents[cid] for cid,row in self._confirmed.items() if _deleted(row)}
         counts=Counter(self._parents[cid] for cid in self._confirmed)
-        incomplete=bool(self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
+        incomplete=bool(self._deferred or self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
         return accepted,"reply_incomplete" if incomplete else ""

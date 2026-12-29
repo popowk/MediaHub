@@ -43,6 +43,15 @@ class ChannelsPublicationTest(unittest.TestCase):
         for item in (dict(status=1,handleStatus=2),dict(desc=dict(effectiveTime=NOW+60))):
             self.assertEqual(normalize(item,WORK,now=NOW)["status"],"publication_unknown")
 
+    def test_live_analytics_with_no_views_requires_release_row(self):
+        row=dict(status=1,createTime=NOW-1000,yesterdayReadCount=0,avgPlayTimeSec=0,
+                 fastFlipRate=0.0,fullPlayRate=0)
+        self.assertEqual(normalize(row,WORK,now=NOW),dict(WORK,status="published"))
+        for extra in (dict(effectiveTime=NOW-60),dict(status=0),dict(isScheduled=True),
+                      dict(createTime=NOW-1),dict(auditStatus="审核中"),dict(fastFlipRate=None),
+                      dict(accepted=True,fullPlayRate=False),dict(scheduleTime=NOW+10)):
+            self.assertNotEqual(normalize(dict(row,**extra),WORK,now=NOW)["status"],"published")
+
     def test_rendered_schedule_requires_unique_cover(self):
         frame=SimpleNamespace(url="https://channels.weixin.qq.com/platform/post/list",
             evaluate=AsyncMock(return_value=[["unique-cover-key-001","定时发布 2026年12月30日 19:00"]]))

@@ -244,7 +244,7 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                        !otherScope.test(next.innerText) && !notThisWork.test(next.innerText+' '+(next.getAttribute('aria-label')||'')) &&
                        (sourceName.test(tidy(next.innerText).replace(/(?:加载中|正在加载)(?:\.{3})?$/,'')) ||
                         (!tidy(next.innerText) && sourceName.test(tidy(next.getAttribute('aria-label')||''))))){
-                        next.scrollIntoView({block:'nearest',behavior:'instant'});
+                        next.scrollIntoView({block:'center',behavior:'instant'});
                         result.sourceRevealed=true;
                     }
                     if(next && siblings.includes(group) && after(next) && next.innerText.length<=2500 &&
@@ -313,16 +313,36 @@ _CARD_PROBE=r"""({home,labels,traffic,reveal=false})=>{
                         }
                     }
                 }
+                const sourceTitles=[];
                 for(const e of [...root.querySelectorAll('h2,h3,h4,[role=heading],span,div,p')].slice(0,2400)){
                     if(e.textContent.length>20 || !sourceName.test(tidy(e.textContent)) || !visible(e) ||
                        !after(e) || group.contains(e) || e.closest('table,[role=table]'))continue;
                     if(result.sourceLayout==='marker_text')result.sourceLayout='exact_after_tab';
+                    if(reveal && !result.sourceRevealed && !result.paidMarker)sourceTitles.push(e);
                     for(let p=e.parentElement,d=0;p && p!==root && d<5;p=p.parentElement,d++){
                         if(!after(p) || p.contains(group) || p.innerText.length>2500 || p.closest(foreign) ||
                            p.querySelector('[data-aweme-id],[data-item-id],[data-work-id],[data-video-id]') ||
                            notThisWork.test(p.innerText+' '+(p.getAttribute('aria-label')||'')) ||
                            p.querySelector('[role=tab],form,[role=dialog],table,[role=table]') || otherScope.test(p.innerText))break;
                         if(/DOU\s*[+＋]/i.test(p.innerText)){sources.add(p);break;}
+                    }
+                }
+                // The source card can be nested after a trend section. Bring
+                // its unique heading and the space below it into view once.
+                // Scrolling is not evidence of either a count or a zero.
+                const titles=sourceTitles.filter(e=>!sourceTitles.some(n=>n!==e && e.contains(n)));
+                if(titles.length===1){
+                    const title=titles[0];
+                    let local=!!(group.compareDocumentPosition(title)&Node.DOCUMENT_POSITION_FOLLOWING) &&
+                        sameSection(title,true) && !title.closest(foreign+',button,[role=button],[role=dialog]');
+                    for(let n=title;local && n && n!==root && !n.contains(group);n=n.parentElement){
+                        const label=n.innerText+' '+(n.getAttribute('aria-label')||'');
+                        if(notThisWork.test(label) || otherScope.test(label) || label.length>2500 ||
+                           n.querySelector('[data-item-id],[data-aweme-id],[data-work-id],[data-video-id],[role=tab],[role=tabpanel]'))local=false;
+                    }
+                    if(local && title.getBoundingClientRect().top>innerHeight*0.55){
+                        title.scrollIntoView({block:'start',behavior:'instant'});
+                        result.sourceRevealed=true;
                     }
                 }
                 // A separate compact DOU+ card sometimes has no section heading.
@@ -1777,6 +1797,18 @@ def _viewport_items(payload):
         paid_table_checked=payload.get("paid_view_checked",[])))
 
 
+def _source_items(payload):
+    """One migration for already visited flat views, limited to unresolved rows."""
+    visited=payload.get("paid_view_checked")
+    tables=payload.get("paid_table_checked")
+    if not visited or not isinstance(tables,list) or not isinstance(visited,list) or len(visited)>30:
+        return []
+    if any(not isinstance(i,str) or i not in tables for i in visited):
+        return []
+    return _viewport_items(dict(payload,paid_table_checked=visited,
+                                paid_view_checked=payload.get("paid_source_checked",[])))
+
+
 def _latest_table_period(db,account,first,last,now):
     # Reopening an older report may give it a newer checked timestamp.
     row=db.execute("""SELECT first,last FROM creator_reports WHERE account=? AND last<=?
@@ -1847,7 +1879,7 @@ def resume_recent(wb):
                 blocked.add(account)
             table_gap=(account not in blocked and _PAID_RECHECK_AGE<=now-checked<=7*86400
                        and payload.get("state") in ("period","verified") and "retry_at" not in payload
-                       and bool(_table_recheck_items(payload) or _viewport_items(payload)))
+                       and bool(_table_recheck_items(payload) or _viewport_items(payload) or _source_items(payload)))
             table_pending=payload.get("paid_table_retry") is True
             recent.add(account)
             other_upgrade=legacy or stranded or basic_only or incomplete or missing_summary or paid_gap
@@ -1936,8 +1968,12 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                     view_retry=table_retry and (previous.get("paid_view_retry") is True or
                         (previous.get("state") in ("period","verified") and not _table_recheck_items(previous)
                          and bool(_viewport_items(previous))))
-                    reservation="paid_view_checked" if view_retry else "paid_table_checked"
-                    if view_retry:
+                    source_retry=table_retry and not view_retry and (previous.get("paid_source_retry") is True or
+                        (previous.get("state") in ("period","verified") and not _table_recheck_items(previous)
+                         and bool(_source_items(previous))))
+                    reservation=("paid_source_checked" if source_retry else
+                                 "paid_view_checked" if view_retry else "paid_table_checked")
+                    if view_retry or source_retry:
                         table_checked=previous.get(reservation,[])
                     if table_retry and not _latest_table_period(db,*args,now):
                         continue
@@ -1960,7 +1996,7 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                             attempted=[]
                         items=[i for i in items if not all(k in known.get(i,{}) for k in TRAFFIC)]
                         if paid_retry:
-                            wanted=(_viewport_items(previous) if view_retry else
+                            wanted=(_source_items(previous) if source_retry else _viewport_items(previous) if view_retry else
                                     _table_recheck_items(previous) if table_retry else _missing_paid(previous))
                             checked=table_checked if table_retry else paid_checked
                             if table_retry:
@@ -1975,6 +2011,7 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                                 with db:
                                     previous[reservation if table_retry else "paid_checked"]=(checked+wanted)[:30]
                                     previous.pop("paid_view_retry",None)
+                                    previous.pop("paid_source_retry",None)
                                     previous.pop("paid_retry",None)
                                     previous.pop("paid_table_retry",None)
                                     if previous.get("state") in ("reading","batch","waiting","guarded","interrupted"):
@@ -1994,6 +2031,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                         reading[reservation]=table_checked+items[:3]
                         if view_retry:
                             reading["paid_view_retry"]=True
+                        if source_retry:
+                            reading["paid_source_retry"]=True
                     reading_raw=json.dumps(reading)
                     with db:
                         if table_retry:
@@ -2037,14 +2076,20 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                         table_checked=list(dict.fromkeys(table_checked+[i for i in items[:3] if i in paid_checked and incoming.get(i)]))[:30]
                     if paid_checked:
                         payload["paid_checked"]=paid_checked
-                    if view_retry:
+                    if source_retry:
+                        payload["paid_table_checked"]=previous["paid_table_checked"]
+                        payload["paid_view_checked"]=previous["paid_view_checked"]
+                        payload["paid_source_checked"]=table_checked
+                    elif view_retry:
                         payload["paid_table_checked"]=previous["paid_table_checked"]
                         payload["paid_view_checked"]=table_checked
+                        payload["paid_source_checked"]=table_checked
                     elif table_checked:
                         payload["paid_table_checked"]=table_checked
                         # This build already probes the viewport during any
                         # normal paid retry. Do not schedule the upgrade too.
                         payload["paid_view_checked"]=table_checked
+                        payload["paid_source_checked"]=table_checked
                     # Keep the three-work limit per visit. Only continue after
                     # verified progress, once per work and at most 30 per cycle.
                     if state in ("verified","period") and (paid_retry or any(incoming.get(i) for i in items[:3])):
@@ -2064,6 +2109,8 @@ def request_insights(wb,report,*,resume=None,table_upgrades=()):
                             payload["paid_table_retry"]=True
                             if view_retry:
                                 payload["paid_view_retry"]=True
+                            if source_retry:
+                                payload["paid_source_retry"]=True
                     with db:
                         sql="UPDATE creator_reports SET checked=?,payload=? WHERE account=? AND first=? AND last=?"
                         params=(finished,json.dumps(payload),*args)

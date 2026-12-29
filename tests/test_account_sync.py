@@ -33,6 +33,25 @@ class AccountSyncTest(unittest.TestCase):
                 with closing(svc.connect()) as db:
                     self.assertEqual(db.execute("SELECT due FROM account_sync_plan").fetchone()[0],now+7200)
 
+    def test_channels_change_of_id_gets_one_short_follow_up_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"up.sqlite"
+            svc=AccountSync(Path(tmp)/"notify.sqlite",source=source)
+            stamp=1704067200
+            with closing(sqlite3.connect(source)) as db,db:
+                db.execute("""CREATE TABLE accountwork(platform,account_id,item_id,desc,cover_url,
+                    create_time,status,fetched_at,play_count,comment_count,like_count,share_count,collect_count)""")
+                for item,ts,state,seen in [("old",stamp,"scheduled","2023-12-31"),
+                                           ("new",0,"publication_unknown","2024-01-01")]:
+                    db.execute("""INSERT INTO accountwork VALUES('shipinhao',1,?,'title',?,?,?,?,0,0,0,0,0)""",
+                               ("export/"+item,"https://finder.video.qq.com/?encfilekey=unique-cover-key-001",ts,state,seen))
+            for elapsed,expected in [(105,405),(405,3600)]:
+                with closing(svc.connect()) as db,db:
+                    db.execute("INSERT OR REPLACE INTO account_sync_plan VALUES(1,'shipinhao',1,1,?)",(stamp+3600,))
+                svc._align_channels_check(1,stamp+elapsed)
+                with closing(svc.connect()) as db:
+                    self.assertEqual(db.execute("SELECT due FROM account_sync_plan").fetchone()[0],stamp+expected)
+
     def test_work_commit_hint_only_advances_one_local_status_check(self):
         for changed in (False,True):
             with self.subTest(changed=changed),tempfile.TemporaryDirectory() as tmp:

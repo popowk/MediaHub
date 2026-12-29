@@ -44,6 +44,16 @@ def _seconds(value):
     return 0
 
 
+def _live_analytics(item,work,now):
+    # Fresh post_list entries can have a complete live analytics block but
+    # zero reads. Neither status=1 nor the uploader's creation time suffices.
+    created=_seconds(item.get("createTime"))
+    return (str(item.get("status"))=="1" and str(work.get("item_id","")).startswith("export/")
+            and 0<created<=now and created==work.get("create_time")
+            and all(type(item.get(k)) in (int,float) and 0<=item[k]<float("inf")
+                    for k in ("yesterdayReadCount","avgPlayTimeSec","fastFlipRate","fullPlayRate")))
+
+
 def normalize(item,work,*,now=None):
     """Only read publication metadata, never titles, hashtags or media descriptions."""
     if not work:
@@ -85,7 +95,9 @@ def normalize(item,work,*,now=None):
         return dict(work,status="publication_unknown",create_time=0)
     if waiting or actual>now or (not live and plan>now):
         return dict(work,status="scheduled",create_time=plan or (actual if actual>now else 0))
-    if live or actual or any(work.get(k,0)>0 for k in _METRICS):
+    if (live or actual or any(work.get(k,0)>0 for k in _METRICS)
+            or (not plan and not any(get(k) for k in (*_TIMED,"effectiveTime"))
+                and _live_analytics(item,work,now))):
         return dict(work,status="published",create_time=actual or work["create_time"])
     if plan or str(work.get("item_id","")).startswith("export/"):
         # Creation alone does not establish a release. Clear it in the
@@ -105,7 +117,7 @@ def _cover(url):
         return ""
 
 
-def overrides(db):
+def overrides(db,*,follow_up=None):
     """Recover legacy placeholders without mutating or removing original records."""
     cols={x[1] for x in db.execute("PRAGMA table_info(accountwork)")}
     if not {"platform","account_id","item_id","status","desc","cover_url","create_time",
@@ -130,8 +142,14 @@ def overrides(db):
         if len(pair)!=2:
             continue
         old,new=sorted(pair,key=lambda r:r[3])
-        if (old[0]!=new[0] and old[3]<new[3] and not old[4]
-                and (new[4] or new[1] in _LIVE) and new[5]=="published"
+        if old[0]==new[0] or old[3]>=new[3] or old[4]:
+            continue
+        if (follow_up is not None and old[5]=="scheduled" and type(old[2]) is int
+                and new[1]=="publication_unknown" and not new[4]):
+            # A changed export ID alone is not publication proof. Give this
+            # exact reservation one opportunity to acquire the live fields.
+            follow_up.add((old[0][0],old[2]))
+        if ((new[4] or new[1] in _LIVE) and new[5]=="published"
                 and (old[0] in result or old[5] in ("scheduled","unconfirmed"))
                 and (not old[2] or old[2]<=new[2])):
             result[old[0]]="superseded"

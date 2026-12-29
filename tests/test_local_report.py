@@ -307,6 +307,20 @@ class LocalReportTests(unittest.TestCase):
                 clock.return_value+=12*3600
                 self.assertIsNone(ri.resume_recent(wb))
                 self.assertEqual(call.call_count,4)
+                # Only pre-upgrade, already visited, still unresolved source
+                # views qualify. The upgraded pass cannot re-enter itself.
+                legacy=saved()
+                legacy.pop("paid_source_checked")
+                with closing(wb.history.connect()) as db,db:
+                    db.execute("UPDATE creator_reports SET payload=? WHERE account='2/0' AND first=?",
+                               (ri.json.dumps(legacy),first))
+                ri.resume_recent(wb).join(5)
+                self.assertEqual(call.call_args.args[2]["items"],ids[1:4])
+                self.assertEqual(saved()["paid_source_checked"],ids[13:]+ids[1:4])
+                self.assertEqual(saved()["paid_view_checked"],legacy["paid_view_checked"])
+                clock.return_value+=12*3600
+                self.assertIsNone(ri.resume_recent(wb))
+                self.assertEqual(call.call_count,5)
 
     def test_table_recheck_rejects_unknown_evidence_and_consumed_reservations(self):
         from mediahub import report_insights as ri
