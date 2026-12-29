@@ -1531,6 +1531,7 @@ async def _select_video(page,params,stats,check,chooser=None):
         stats["picker"]="absent"
         return ""
     stats["picker"]="open"
+    waiting_for_stamp=False
     await button.click(timeout=1400)
     for turn,delay in enumerate((350,600,700,750)):
         await page.wait_for_timeout(delay)
@@ -1556,20 +1557,23 @@ async def _select_video(page,params,stats,check,chooser=None):
             if more is False:
                 stats["picker"]="conflict"
                 return "ks_comments_scope"
-            if (not more and not params["when"] and info.get("listId")==info.get("listTitle")==1
-                    and _origin(page.url) and _origin(page.url).path.rstrip("/")=="/article/comment"):
-                # Some chooser lists return the photo ID and title only.
-                # Read the single safe visible timestamp, then reselect and
-                # revalidate that row. Never write this hint as publication.
-                shown=await page.evaluate(_PICK,dict(params,listBound=True,mode="stamp"))
-                if isinstance(shown,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{4}:[0-9]{2}(?::[0-9]{2})?",shown):
-                    stamp=_work_seconds(shown[:10]+" "+shown[10:])
-                    if stamp and stamp<=time.time():
-                        more=shown
-                        stats["visibleTime"]=1
+            waiting_for_stamp=bool(not more and not params["when"]
+                                   and info.get("listId")==info.get("listTitle")==1)
             if more:
                 stats["exactTime"]=int(len(more)==18)
                 params=dict(params,when=more,listBound=True)
+        # The chooser response can arrive before its cards mount. Recheck
+        # the DOM only on the existing bounded turns. A replacement list
+        # invalidates the hint. Never use this as a publication timestamp.
+        if (waiting_for_stamp and _origin(page.url)
+                and _origin(page.url).path.rstrip("/")=="/article/comment"):
+            shown=await page.evaluate(_PICK,dict(params,listBound=True,mode="stamp"))
+            if isinstance(shown,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{4}:[0-9]{2}(?::[0-9]{2})?",shown):
+                stamp=_work_seconds(shown[:10]+" "+shown[10:])
+                if stamp and stamp<=time.time():
+                    waiting_for_stamp=False
+                    stats.update(visibleTime=1,exactTime=int(len(shown)==18))
+                    params=dict(params,when=shown,listBound=True)
         node=await find("row") if params["when"] else None
         if node is None:
             if (turn<3 and stats.get("scrolls",0)<2 and (fresh or not stats.get("scrolls"))

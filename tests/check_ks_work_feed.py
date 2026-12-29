@@ -547,6 +547,24 @@ def verify(root):
     for conflict in ("scheduled","cancelled"):
         assert _apply_releases([undated],release,{"fixture":conflict})==(1,0)
     assert _apply_releases([undated,dict(undated,item_id="other")],release,{})==(0,0)
+    from mediahub.ks_creator_works import _picker_caption
+    newer=dict(undated,like_count=2,comment_count=1)
+    older=dict(newer,item_id="other",play_count=125,like_count=3)
+    known={"other":stamp-86400}
+    same_title=[newer,older]
+    assert not _picker_caption(newer,same_title,known)
+    assert not _release_targets(same_title,{})
+    assert not _release_targets([newer,dict(older,like_count=2)],{},known)
+    assert not _release_targets([newer,dict(older,play_count=73)],{},known)
+    assert not _release_targets(same_title,{"other":"fixture"},known)
+    candidate,=_release_targets(same_title,{},known)
+    assert candidate["key"]=="fixture" and candidate["peer"]["minute"]=="2024-01-01 08:00"
+    assert _apply_releases(same_title,release,{"fixture":"scheduled"},known)==(1,0)
+    assert _apply_releases(same_title,release,{},{"other":stamp+33})==(1,0)
+    assert _apply_releases(same_title,release,{},known)==(1,1)
+    assert newer["create_time"]==stamp and not older.get("create_time")
+    assert _picker_caption(newer,same_title,known)=="完整作品标题#标签"
+    assert not _picker_caption(newer,same_title,{"other":stamp+30})
     for stamps in ({future},{"2024-01-02 08:00","2024-01-02 09:00"},{"invalid"}):
         assert _apply_releases([undated],{next(iter(release)):stamps},{})==(1,0)
     states={}

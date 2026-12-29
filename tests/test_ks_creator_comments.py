@@ -171,10 +171,14 @@ class CreatorComments(unittest.TestCase):
             page.unroute=AsyncMock()
             page.get_by_text.return_value.first.is_visible=AsyncMock(return_value=False)
             scrolls=[]
+            stamp_checks=[]
             async def evaluate(script,*args):
                 if script==reader._PICK:
                     if args[0]["mode"]=="stamp" and undated:
                         self.assertTrue(args[0]["listBound"])
+                        stamp_checks.append(1)
+                        if chooser=="delayed" and len(stamp_checks)==2:
+                            return "2024-01-0208:00"
                         return "2024-01-0208:00" if chooser=="visible" else None
                     if args[0]["mode"]=="diagnose" and undated:
                         return None
@@ -283,7 +287,10 @@ class CreatorComments(unittest.TestCase):
                 local.assert_called_once_with(3,aliases)
             else:
                 local.assert_not_called()
-            if undated and chooser not in ("exact","visible"):
+            if chooser=="delayed":
+                self.assertEqual(len(stamp_checks),2)
+                row.click.assert_awaited_once()
+            if undated and chooser not in ("exact","visible","delayed"):
                 row.click.assert_not_awaited()
                 self.assertEqual((records,reason),([],"ks_comments_entry"))
                 return
@@ -335,6 +342,7 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run(chooser="exact"))
         asyncio.run(run(chooser="exact",visible=1,undated=True))
         asyncio.run(run(chooser="visible",visible=1,undated=True))
+        asyncio.run(run(chooser="delayed",visible=1,undated=True,hidden=True))
         asyncio.run(run(chooser="minute",visible=1,undated=True))
         asyncio.run(run(chooser="exact",visible=1,undated=True,hidden=True))
         asyncio.run(run(chooser="minute",visible=1,undated=True,hidden=True))

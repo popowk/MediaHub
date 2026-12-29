@@ -1808,6 +1808,18 @@ async def creator_report_smoke():
                             (published.replace("完整测试标题","非完整测试标题"),False)):
                 await page.set_content(html)
                 assert await page.evaluate(_RELEASE_ROWS,[target])==([["abc","2025-01-03 17:12"]] if ok else []),html
+            # Reposted caption with one independently dated sibling. Neither
+            # a stale counter nor the sibling's time can date the new work.
+            other=published.replace("01-03","01-02").replace("1,234","876").replace(">13<",">31<")
+            paired=dict(target,peer=dict(ids=["older"],minute="2025-01-02 17:12",plays="876",pair="2/31"))
+            for html,ok in ((published+other,True),(other+published,True),(published,False),
+                            (other,False),(published.replace("01-03","01-02")+other,False),
+                            (published+other+other,False),(published+other.replace("876","875"),False),
+                            (published.replace("已发布","预约发布")+other,False),
+                            (published.replace("<div>",'<div data-photo-id="older">',1)+other,False),
+                            (published.replace("<div>",'<div data-photo-id="abc">',1),True)):
+                await page.set_content(html)
+                assert await page.evaluate(_RELEASE_ROWS,[paired])==([["abc","2025-01-03 17:12"]] if ok else []),html
             from mediahub.ks_creator_comments import _ENTRY,_PICK,_VISIBLE_COMMENTS
             choice=dict(ids=["abc"],caption="完整测试标题#场景",when="2025-01-0317:12",mode="row")
             prompt='<button>选择视频</button>'
