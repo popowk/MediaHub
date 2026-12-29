@@ -17,6 +17,8 @@ HOURS=(1,3,6,12,24)
 DEFAULT_HOURS=1
 FOLLOW_SECONDS=90
 PROGRESS_SECONDS=4
+# Leave a quiet period on both sides of automatic, browser-heavy reads.
+VIDEO_COMMENT_GAP=120
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
@@ -174,11 +176,14 @@ class AccountSync:
         self.path=Path(path)
         self.lock=threading.RLock()
         self.comment_readers=set()
+        self.background_comment=None
         self.progress_wake=threading.Event()
         self._following=None
         self._snapshot_retry=None
         with closing(self.connect()) as db,db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS account_sync_comment_gap(
+                id INTEGER PRIMARY KEY CHECK(id=1),until REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS account_sync_plan(
                 account_id INTEGER PRIMARY KEY, platform TEXT NOT NULL,
                 hours INTEGER NOT NULL, enabled INTEGER NOT NULL, due REAL NOT NULL);
@@ -229,16 +234,24 @@ class AccountSync:
         if not self.source or not self.port:
             return {}
         try:
-            rows=catalog.rows(self.source,"""SELECT a.id,a.platform,r.cooldown_until,
-                r.manual_review_required,
+            columns={r["name"] for r in catalog.rows(self.source,"PRAGMA table_info(accountriskstate)")}
+            level="r.risk_level" if "risk_level" in columns else "0"
+            rows=catalog.rows(self.source,f"""SELECT a.id,a.platform,r.cooldown_until,
+                r.manual_review_required,{level} AS risk_level,
                 r.last_risk_reason LIKE '共享网络出口%已触发出口组熔断' AS shared
                 FROM accountriskstate r JOIN douyinaccount a ON a.id=r.account_id
-                WHERE a.status='active' AND (r.cooldown_until IS NOT NULL OR r.manual_review_required=1)""")
+                WHERE a.status='active' AND (r.cooldown_until IS NOT NULL OR r.manual_review_required=1
+                    OR {level}>0)""")
             active={}
             for row in rows:
                 if row["manual_review_required"]:
                     active[row["id"]]={"platform":row["platform"],"manual":True,"until":None,"shared":False}
                     continue
+                # A timestamp in the past is not permission for a heavy read.
+                # Only CreatorHub's successful light probes can lower this level.
+                if (row["risk_level"] or 0)>0:
+                    active[row["id"]]={"platform":row["platform"],"manual":False,"until":None,
+                                       "shared":False,"recovering":True}
                 raw=row["cooldown_until"]
                 if not isinstance(raw,str):
                     continue
@@ -547,7 +560,18 @@ class AccountSync:
                 task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
                             account_id=row["account_id"],snapshot_ready_ms=ready_ms)
 
-    def begin_comment_read(self,account_id):
+    def _video_due(self,db,now):
+        return (db.execute("""SELECT 1 FROM account_sync_run
+                    WHERE status IN ('submitting','running') OR
+                      (status<>'skipped' AND finished>?) LIMIT 1""",(now-VIDEO_COMMENT_GAP,)).fetchone()
+                or db.execute("""SELECT 1 FROM account_sync_plan WHERE enabled=1
+                    AND due BETWEEN ? AND ? LIMIT 1""",(now-VIDEO_COMMENT_GAP,now+VIDEO_COMMENT_GAP)).fetchone())
+
+    def _comments_busy(self,db,now):
+        return self.background_comment is not None or db.execute(
+            "SELECT 1 FROM account_sync_comment_gap WHERE until>?",(now,)).fetchone() is not None
+
+    def begin_comment_read(self,account_id,*,automatic=False):
         # Serialize admission, not the entire HTTP/browser read. A work
         # submission outlives the submit call, so inspect persisted runs.
         with self.lock,closing(self.connect()) as db:
@@ -555,12 +579,22 @@ class AccountSync:
                     "SELECT 1 FROM account_sync_run WHERE account_id=? AND status IN ('submitting','running') LIMIT 1",
                     (account_id,)).fetchone():
                 return False
+            if automatic:
+                if self.background_comment is not None or self._video_due(db,time.time()):
+                    return False
+                self.background_comment=account_id
             self.comment_readers.add(account_id)
             return True
 
-    def end_comment_read(self,account_id):
+    def end_comment_read(self,account_id,*,dispatched=False):
         with self.lock:
             self.comment_readers.discard(account_id)
+            if self.background_comment==account_id:
+                self.background_comment=None
+                if dispatched:
+                    with closing(self.connect()) as db,db:
+                        db.execute("INSERT OR REPLACE INTO account_sync_comment_gap VALUES(1,?)",
+                                   (time.time()+VIDEO_COMMENT_GAP,))
 
     def submit(self,wb,account_id,trigger="manual",now=None,progress=None,*,_accounts=None):
         now=time.time() if now is None else now
@@ -568,6 +602,10 @@ class AccountSync:
         with self.lock:
             if type(account_id) is int and account_id in self.comment_readers:
                 return {"accepted":False,"status":"busy","message":"该账号正在读取评论，稍后再同步作品"}
+            if trigger in ("auto","report"):
+                with closing(self.connect()) as db:
+                    if self._comments_busy(db,now):
+                        return {"accepted":False,"status":"busy","message":"评论读取与作品同步错开，稍后自动重试"}
             wb.upstream_status.require()
             accounts=catalog.accounts(wb.source) if _accounts is None else _accounts
             account=next((a for a in accounts if a["id"]==account_id and a["status"]=="active"),None)
@@ -577,6 +615,8 @@ class AccountSync:
             if hold and hold["platform"]==account["platform"]:
                 if hold["manual"]:
                     return {"accepted":False,"status":"skipped","message":"暂缓同步，平台要求人工验证"}
+                if hold.get("recovering"):
+                    return {"accepted":False,"status":"skipped","message":"账号恢复中，仅允许轻量检查，恢复后再同步作品"}
                 reason="共享网络出口冷却" if hold["shared"] else "平台风险冷却"
                 return {"accepted":False,"status":"skipped","retry_at":hold["until"],
                         "message":reason+"，预计至 "+datetime.fromtimestamp(hold["until"],timezone.utc).astimezone(
@@ -639,6 +679,8 @@ class AccountSync:
                 candidates=[plan for plan in db.execute(
                     "SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id",(now,))
                     if plan["account_id"] not in self.comment_readers]
+                if candidates and self._comments_busy(db,now):
+                    candidates=[]
             # Preserve original due times. A cleared or extended hold takes
             # effect on the next tick without starving unrelated accounts.
             holds=self.cooldowns(now) if candidates else {}

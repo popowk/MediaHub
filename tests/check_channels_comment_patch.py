@@ -430,11 +430,14 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
     sidebar_cases=("sidebar","sidebar_menu","sidebar_hash","sidebar_expand","sidebar_wrong")
     calls=[]; scrolls=[]; clicks=[]
     wait_ticks=0
-    delayed_cases=("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline")
+    delayed_cases=("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline","interrupted_list")
     release_response=asyncio.Event()
     async def route(req):
         calls.append(req.request.url)
         if '/cgi-bin/mmfinderassistant-bin/post/post_list' in req.request.url:
+            if late_post=="interrupted_list" and sum("/post/post_list" in u for u in calls)==1:
+                await req.abort("connectionreset")
+                return
             if late_post=="wait_pending":
                 await release_response.wait()
             older=("?first" in req.request.url or (late_post in ("pager_return","pager_no_return") and "?page=2" in req.request.url))
@@ -476,6 +479,10 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                     markup+=native_pager_fixture(late_post)
                 if late_post in delayed_cases:
                     markup+='<nav><button id="mount">动态管理</button></nav>'
+                    if late_post=="interrupted_list":
+                        markup+='''<script>fetch("/cgi-bin/mmfinderassistant-bin/auth/auth_data")
+                        .then(()=>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list"))
+                        .then(r=>r.json()).then(loaded).catch(()=>{})</script>'''
                     if late_post=="wait_pending":
                         markup+='<script>fetch("/cgi-bin/mmfinderassistant-bin/post/post_list").then(r=>r.json()).then(loaded)</script>'
                     if late_post=="wait_comment":
@@ -578,7 +585,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
                    _close_channels_page=close)
     code=source.decode(); start=code.index('async def fetch_channels_comments(')
     exec("from __future__ import annotations\n"+code[start:code.index("_COMMENT_INPUT =",start)],imports)
-    direct_budget=8 if late_post in ("wait_list","wait_wrong","wait_pending") else .1
+    direct_budget=8 if late_post in ("wait_list","wait_wrong","wait_pending","interrupted_list") else .1
     with patch.multiple("mediahub.channels_comment_patch",_POST_WINDOW=direct_budget,_MOUNT_WINDOW=.8,
                         _COMMENT_WINDOW=.8 if late_post=="wait_comment" else .1,
                         _READ_WINDOW=.1 if late_post=="deadline" else 60),patch.object(imports["_log"],"info") as logged:
@@ -609,7 +616,9 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             assert not rows and "总时限" in err and summary["read_timeout"] and not clicks
             return
         expected=(["动态管理","评论管理"] if late_post=="wait_sidebar" else ["评论管理"])
-        assert clicks==expected and sum("/platform/post/list" in u for u in calls)==1,(calls,clicks)
+        retries=int(late_post=="interrupted_list")
+        assert summary["post_reloads"]==retries and summary["post_request_failures"]==retries,summary
+        assert clicks==expected and sum("/platform/post/list" in u for u in calls)==1+retries,(calls,clicks)
         assert sum("/comment/list?" in u for u in calls)==1
         assert bool(rows)==expect_rows and bool(err)!=expect_rows,(rows,err)
         if expect_rows:
@@ -618,7 +627,7 @@ async def exercise_patched_entry(browser,source,*,expect_rows,appear_after=1,dir
             assert summary["native_wait"]["comment"]["stop"]=="verified" and summary["post_requests"]==0,summary
         else:
             stage="video_sidebar" if late_post=="wait_sidebar" else "video_direct"
-            assert summary["post_requests"]==summary["post_responses"]==1,summary
+            assert summary["post_requests"]==1+retries and summary["post_responses"]==1,summary
             assert summary["native_wait"][stage]["stop"] in ("response","rows_visible"),summary
             if late_post!="wait_sidebar":
                 assert summary["post_sidebar_opens"]==0,summary
@@ -848,7 +857,7 @@ async def check_entry():
         for case in ("sidebar","sidebar_menu","sidebar_hash","sidebar_expand"):
             await exercise_patched_entry(browser,fixed,expect_rows=True,late_post=case)
         await exercise_patched_entry(browser,fixed,expect_rows=False,late_post="sidebar_wrong")
-        for case in ("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline"):
+        for case in ("wait_list","wait_pending","wait_sidebar","wait_comment","wait_wrong","deadline","interrupted_list"):
             await exercise_patched_entry(browser,fixed,expect_rows=case not in ("wait_wrong","deadline"),late_post=case)
         await reject_unsafe_work_pagers(page)
         for case in PAGER_CASES:

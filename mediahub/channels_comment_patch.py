@@ -1261,6 +1261,8 @@ class CommentCapture:
         self.pager_results={}
         self.post_menu_candidates=0
         self.post_request_failures=0
+        self.video_list_interrupted=False
+        self.post_reloads=0
         self._post_pending={}
         self.extra_wait=0.0
         self.wait_stages={}
@@ -1291,6 +1293,7 @@ class CommentCapture:
     def enter_route(self,route):
         self.route_started=time.monotonic()
         self.post_route=route if route in _NATIVE_POST_LISTS else ""
+        self.video_list_interrupted=False
         self.route_target=False
         self.route_indexed=False
         self.route_receipts=0
@@ -1323,7 +1326,25 @@ class CommentCapture:
     def post_failed(self,request):
         if request in self._post_pending:
             self.post_request_failures+=1
-            self._post_pending.pop(request)
+            route=self._post_pending.pop(request)
+            if (route==self.post_route=="https://channels.weixin.qq.com/platform/post/list"
+                    and _assistant_path(request.url)[1].startswith("post/")
+                    and getattr(request,"failure",None) in (
+                        "net::ERR_ABORTED","net::ERR_CONNECTION_RESET","net::ERR_TIMED_OUT",
+                        "net::ERR_CONNECTION_CLOSED","net::ERR_NETWORK_CHANGED")):
+                self.video_list_interrupted=True
+
+    def _can_reopen_video(self,page,route):
+        # A transport interruption in the official video list is distinct
+        # from a real empty response or a server refusal. Never reissue a
+        # comment request or infer a work from a DOM row number.
+        return (self.video_list_interrupted and not self.post_reloads
+                and self.post_route==route and on_post_list(page.url,route)
+                and self.post_request_failures==1 and not self.post_responses
+                and not self._post_pending and not self.seen and not self.verified
+                and not self.hard_error and not self.overflow
+                and set(self.auth_results)=={"ok"}
+                and self.entry_status in ("missing","unscoped","identity_mismatch","no_control"))
 
     def response_read(self,request,outcome=None):
         route=self._post_pending.pop(request,None)
@@ -1388,6 +1409,13 @@ class CommentCapture:
                     if stage!="comment" and self.post_route in self._post_pending.values():
                         reason="request_pending"
                     break
+                if (stage=="direct" and ticks and remaining>=2
+                        and self._can_reopen_video(page,route)):
+                    # One clean navigation inside the original time budget.
+                    # All post indexing and response-scope checks still apply.
+                    self.post_reloads+=1
+                    await page.goto(route,wait_until="domcontentloaded",timeout=min(5000,int(remaining*1000)))
+                    continue
                 ticks+=1
                 await wait(page,max(1,min(600,int(remaining*1000))))
         except asyncio.CancelledError:
@@ -1688,7 +1716,7 @@ class CommentCapture:
                 "management_rescans":self.management_rescans,"option_peak":self.option_peak,
                 "post_responses":self.post_responses,"post_peak":self.post_row_peak,"post_scrolls":self.post_scrolls,
                 "post_indexed":self.indexed_target(),"preview_count":len(self.previews()),
-                "post_requests":self.post_requests,"post_request_failures":self.post_request_failures,
+                "post_requests":self.post_requests,"post_reloads":self.post_reloads,"post_request_failures":self.post_request_failures,
                 "other_list_api":dict(self.other_list_api),"post_menu_candidates":self.post_menu_candidates,
                 "content_lists":self.content_lists,"auth_results":dict(self.auth_results),
                 "response_status":dict(self.response_status),"post_results":dict(self.post_results),

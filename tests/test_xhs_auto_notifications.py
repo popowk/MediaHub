@@ -305,10 +305,35 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             worker.tick(wb)
             self.assertEqual(worker.due[5],clock.return_value+auto.READ_GUARD)
 
+    async def test_douyin_light_preflight_uses_only_explicit_recovery_deadline(self):
+        from datetime import datetime,timedelta,timezone
+        account=SimpleNamespace(platform="douyin",status="active",storage_state="private")
+        self.probe.configure(True,douyin_auto=True)
+        runtime=SimpleNamespace(open_browsers={},engine=Mock(),browser=Mock())
+        leases=Mock()
+        leases._lease_is_alive.return_value=False
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()))
+        for signal,secs in (("cooldown",890),("probe_gap",240),("manual_review_required",700),
+                            ("cooldown",-30),("cooldown",3600)):
+            decision=SimpleNamespace(allowed=False,signal=signal,
+                next_allowed_at=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(seconds=secs))
+            runtime.engine.risk.preflight.return_value=decision
+            with patch.dict(os.environ,{"MEDIAHUB_NOTIFICATION_DB":str(self.path)}):
+                result=await auto.read_account(5,runtime,lambda:nullcontext(SimpleNamespace(get=lambda *_:account)),
+                    object,Mock(),leases,"READ_LIGHT",platform="douyin")
+            runtime.engine.operation_guard.assert_not_called()
+            worker=auto.DouyinAuto()
+            with patch.object(auto.time,"monotonic",return_value=100),patch("mediahub.catalog.accounts",
+                    return_value=[{"id":5,"status":"active"}]),patch("mediahub.catalog.call",return_value=result):
+                worker.tick(wb)
+            delay=secs if secs>0 and signal!="manual_review_required" else auto.READ_GUARD
+            self.assertAlmostEqual(worker.due[5],100+delay,delta=1)
+
     def test_verified_rows_wake_delivery_and_auth_keeps_long_guard(self):
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
                            source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()),
-                           interaction_notify_wake=Mock())
+                           interaction_notify_wake=Mock(),comment_notify_wake=Mock())
         for reply,delay in (({"state":"partial","categories":1,"verified_rows":2},auto.INTERVAL),
                             ({"state":"auth_required","reason":"login_missing"},auto.READ_GUARD),
                             ({"state":"guarded","reason":"account_guard","defer_reason":"busy"},auto.LOCAL_RECHECK),
@@ -319,6 +344,7 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
                 worker.tick(wb)
                 self.assertEqual(worker.due[5],100+delay)
         wb.interaction_notify_wake.set.assert_called_once_with()
+        wb.comment_notify_wake.set.assert_called_once_with()
 
     def test_diagnostics_distinguish_local_403_404_platform_rejection_and_normal_idle(self):
         logger=Mock()

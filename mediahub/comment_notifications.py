@@ -3,7 +3,7 @@ from contextlib import closing
 import sqlite3
 import time
 
-from .comment_inbox import WORK_SQL
+from .comment_inbox import NATIVE_COMMENT,WORK_SQL
 from .notifications import deliver,beijing_time,PLATFORM_NAMES
 from .diagnostics import record, task_detail
 from .interaction_probe import InteractionProbe,comment_removed
@@ -79,19 +79,19 @@ class CommentNotifications:
                 db.execute("ATTACH DATABASE ? AS mh",(self.path.resolve().as_uri()+"?mode=ro",))
                 if db.execute("SELECT 1 FROM mh.comment_notice_route_pause WHERE route_id=? AND due>?",(route_id,now)).fetchone():
                     continue
-                # Native XHS notices carry the actual comment ID and note ID.
-                # Use the same delivery claim as historical comments, so the
-                # two collection paths cannot send duplicate notifications.
+                # Exact message-centre comments are deliverable before a work
+                # scan. Shares, mentions, counts and ambiguous owners never
+                # create claims. Both paths claim the same owned comment.
                 native=[]
                 columns={r[1] for r in db.execute("PRAGMA mh.table_info(interaction_event)")}
                 if {"comment_id","handled_at"}<=columns:
                     enabled=db.execute("SELECT enabled FROM mh.interaction_config WHERE id=1").fetchone()
                     if enabled and enabled[0]:
                         native=[dict(r) for r in db.execute("""SELECT w.platform,w.account_id,w.item_id,w.account_name,w.title,
-                            e.comment_id,e.body AS text,e.actor AS user_nickname,e.event_time AS create_time,e.rowid AS source_id
+                            e.comment_id,e.body AS text,e.actor AS user_nickname,e.event_time AS create_time,e.rowid AS source_id,'native' AS origin
                             FROM ("""+WORK_SQL+""" AND a.status='active') w JOIN mh.interaction_event e
                             ON e.platform=w.platform AND e.account_id=w.account_id AND e.note_id=w.item_id
-                            WHERE e.platform='xhs' AND e.category='mentions' AND e.comment_id<>'' AND e.body<>''
+                            WHERE """ + NATIVE_COMMENT + """
                             AND e.handled_at IS NULL AND e.event_time>=? AND e.event_time<=?
                             AND (?='' OR CAST(w.account_id AS TEXT)=?)
                             AND NOT EXISTS (SELECT 1 FROM mh.comment_notice_delivery d
@@ -137,6 +137,13 @@ class CommentNotifications:
                     key=(route_id,c["platform"],c["account_id"],c["item_id"],c["comment_id"])
                     with closing(self.connect()) as db,db:
                         db.execute("BEGIN IMMEDIATE")
+                        if c.get("origin")=="native" and not db.execute("""SELECT 1 FROM interaction_config cfg
+                                JOIN interaction_event e ON e.rowid=? WHERE cfg.id=1 AND cfg.enabled=1
+                                AND e.platform=? AND e.account_id=? AND e.note_id=? AND e.comment_id=?
+                                AND e.category='mentions' AND e.handled_at IS NULL AND e.event_time=?
+                                AND e.body=? AND e.actor=? AND (e.platform='xhs' OR e.title='评论')""",
+                                (c["source_id"],*key[1:],c["create_time"],c["text"],c["user_nickname"])).fetchone():
+                            continue
                         if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
                             WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
                             continue
@@ -179,7 +186,7 @@ class CommentNotifications:
                         elapsed=round((time.monotonic()-started)*1000)
                         event_time=c.get("create_time")
                         delay=max(0,round(time.time()-event_time)) if type(event_time) in (int,float) else None
-                        task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,delay_seconds=delay,next_due=retry_due)
+                        task_detail(wb.logger,"comment_delivery","finished",platform=c["platform"],account_id=c["account_id"],source=c.get("origin","collection"),incident=incident,state="deferred" if state=="retry" else state,elapsed_ms=elapsed,delay_seconds=delay,next_due=retry_due)
                         with closing(self.connect()) as db,db:
                             db.execute("""UPDATE comment_notice_delivery SET state=?,finished_at=?,elapsed_ms=?,next_attempt=?
                                 WHERE route_id=? AND platform=? AND account_id=? AND item_id=? AND comment_id=?""",
