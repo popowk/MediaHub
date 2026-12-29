@@ -2650,8 +2650,20 @@ REPLY_DELTA_EDITS=(
 )
 
 
+PUBLICATION_EDITS=((
+    "                    def _route_complete() -> bool:",
+    """                    if current_route["ids"] and not post_errors:
+                        try:
+                            from mediahub.channels_publication import read_labels
+                            await read_labels(page, [collected[k] for k in current_route["ids"] if k in collected])
+                        except Exception:
+                            _log.debug("Channels status labels unavailable")
+
+                    def _route_complete() -> bool:"""),)
+
+
 def transform(raw):
-    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS,REPLY_DELTA_EDITS),PATH)
+    return transform_staged(raw,SHA,(EDITS,LEGACY_ENTRY_EDITS,READY_EDITS,ENTRY_RESULT_EDITS,MANAGEMENT_EDITS,RENDER_EDITS,SECOND_RENDER_EDITS,DIRECT_ROUTE_EDITS,EVIDENCE_EDITS,POST_RENDER_EDITS,POST_PAGE_EDITS,POST_PROGRESS_EDITS,POST_SIDEBAR_EDITS,POST_MENU_EDITS,POST_WAIT_EDITS,PAGER_EDITS,INDEXED_PAGE_EDITS,RESPONSE_STATUS_EDITS,DEEP_INDEX_EDITS,REPLY_DELTA_EDITS,PUBLICATION_EDITS),PATH)
 
 def repair(source):
     target=source_file(source,PATH)

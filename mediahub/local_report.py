@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import re
 import sqlite3
-from . import catalog
+from . import catalog, channels_publication
 from .comment_inbox import COMMENT_EVENTS
 from .metrics import publication_state
 
@@ -66,8 +66,11 @@ def published(source,start,end,accounts):
         return []
     seen=set()
     out=[]
+    holds=channels_publication.legacy(source,accounts)
     for w in rows:
         key=(w["platform"],str(w["account_id"]))
+        if key[0]=="shipinhao" and (key[1],w["item_id"]) in holds:
+            continue
         identity=(*key,str(w["item_id"]))
         if key not in accounts or identity in seen:
             continue
@@ -94,6 +97,7 @@ def _inventory(source,accounts):
         if "no such" not in str(exc):
             raise
         return result
+    holds=channels_publication.legacy(source,accounts)
     owners={}
     for work in works:
         key=work["platform"],str(work["account_id"])
@@ -103,6 +107,8 @@ def _inventory(source,accounts):
         owners.setdefault((key[0],item),set()).add(key[1])
         if key in result and item not in result[key]:
             work["state"]=publication_state(work["create_time"],work["status"],work["fetched_at"])
+            if key[0]=="shipinhao":
+                work["state"]=holds.get((key[1],item),work["state"])
             result[key][item]=work
     for key,library in result.items():
         for item,work in library.items():
@@ -152,7 +158,7 @@ def _library_notes(key,library,acc,excluded):
         lines.append(f"当前预约待发布 {pending} 条，单独列示，不计入作品数和各项指标。")
     unconfirmed=sum(w["state"]=="unconfirmed" for w in library.values())
     if unconfirmed:
-        lines.append(f"已到预约时间，待确认发布 {unconfirmed} 条，发布后重新采集才计入。")
+        lines.append(f"发布待核实 {unconfirmed} 条，确认实际发布时间后才计入。")
     if key[0]!="kuaishou":
         return lines
     if excluded:
