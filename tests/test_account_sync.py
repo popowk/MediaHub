@@ -11,6 +11,31 @@ from unittest.mock import Mock,patch
 from mediahub.account_sync import AccountSync
 
 class AccountSyncTest(unittest.TestCase):
+    def test_due_work_rotates_around_notice_read_then_resumes_without_replanning(self):
+        from mediahub.account_sync import NOTICE_GAP
+        with tempfile.TemporaryDirectory() as tmp:
+            service=AccountSync(Path(tmp)/"state.db")
+            wb=SimpleNamespace(source=Path(tmp)/"db",upstream_port=8000,logger=Mock(),
+                               stop_event=threading.Event(),upstream_status=Mock())
+            wb.upstream_status.status.return_value={"ready":True}
+            accounts=[{"id":k,"platform":"xhs","status":"active"} for k in (5,6)]
+            with closing(service.connect()) as db,db:
+                db.executemany("INSERT INTO account_sync_plan VALUES(?,'xhs',1,1,?)",[(5,990),(6,995)])
+            with patch("mediahub.account_sync.time.monotonic",return_value=100) as clock,patch(
+                    "mediahub.account_sync.catalog.accounts",return_value=accounts),patch(
+                    "mediahub.account_sync.tasks",return_value={}),patch.object(service,"submit") as send:
+                self.assertTrue(service.begin_notification_read(5))
+                service.tick(wb,1000)
+                self.assertEqual(send.call_args.args[1],6)
+                service.end_notification_read(5,read=True)
+                clock.return_value+=NOTICE_GAP
+                service.tick(wb,1000+NOTICE_GAP)
+                self.assertEqual(send.call_args.args[1],5)
+                with closing(service.connect()) as db,db:
+                    db.execute("""INSERT INTO account_sync_run(account_id,platform,trigger,started,status)
+                        VALUES(5,'xhs','auto',1000,'running')""")
+                self.assertFalse(service.begin_notification_read(5))
+
     def test_channels_next_hourly_check_follows_appointment_without_repeating(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"up.sqlite"

@@ -330,6 +330,32 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             delay=secs if secs>0 and signal!="manual_review_required" else auto.READ_GUARD
             self.assertAlmostEqual(worker.due[5],100+delay,delta=1)
 
+    def test_live_notification_reserves_only_its_account_and_preserves_due_video(self):
+        from mediahub.account_sync import AccountSync,NOTICE_GAP
+        sync=AccountSync(self.path)
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           account_sync=sync,source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()))
+        with closing(sync.connect()) as db,db:
+            db.execute("INSERT INTO account_sync_plan VALUES(5,'xhs',1,1,990)")
+        def read(*args,**kwargs):
+            self.assertEqual(sync.submit(wb,5,"auto",now=1000)["status"],"busy")
+            self.assertFalse(sync.begin_comment_read(5,automatic=True))
+            self.assertTrue(sync.begin_notification_read(6))
+            sync.end_notification_read(6,read=False)
+            return {"state":"ok","categories":3,"verified_rows":0}
+        with patch.object(auto.time,"monotonic",return_value=100) as clock,patch("mediahub.catalog.accounts",
+                return_value=[{"id":5,"status":"active"}]),patch("mediahub.catalog.call",side_effect=read):
+            auto.XHSAuto().tick(wb)
+            clock.return_value=100+NOTICE_GAP-1
+            self.assertEqual(sync.submit(wb,5,"report",now=1001)["status"],"busy")
+            with closing(sync.connect()) as db:
+                self.assertEqual(db.execute("SELECT due FROM account_sync_plan WHERE account_id=5").fetchone()[0],990)
+                self.assertEqual(db.execute("SELECT count(*) FROM account_sync_run").fetchone()[0],0)
+            clock.return_value+=1
+            self.assertTrue(sync.begin_notification_read(5))
+            sync.end_notification_read(5,read=False)
+            self.assertFalse(sync._notification_busy(5))
+
     def test_recent_comment_accelerates_only_its_owner_and_duplicates_stay_quiet(self):
         from mediahub.interaction_probe import save_observation,douyin_events
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,

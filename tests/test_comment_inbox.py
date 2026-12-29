@@ -1285,6 +1285,41 @@ class CommentInboxTests(unittest.TestCase):
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
 
+    def test_old_work_uses_local_history_and_complete_notices_before_requesting_replies(self):
+        from mediahub.interaction_probe import InteractionProbe
+        now=2_000_000_000
+        InteractionProbe(self.path)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+            db.execute("UPDATE accountwork SET item_id='77',comment_count=1")
+            db.execute("UPDATE commentrecord SET aweme_id='77' WHERE platform='douyin'")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'77',?,1,'collected')",(now-5000,))
+            for event,cid,actor in (("one","99","客户"),("duplicate","99","客户")):
+                db.execute("""INSERT INTO interaction_event(platform,account_id,event_id,category,event_time,actor,title,
+                    body,note_id,note_title,comment_id) VALUES('douyin',1,?,'mentions',?,?,'评论','咨询','77','',?)""",
+                    (event,now-1000,actor,cid))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=2")
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        # Duplicates and monitored comments cannot cover a third comment.
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=3")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=2,create_time=?",(now-86400,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET create_time=100")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE interaction_event SET comment_id='' WHERE event_id='duplicate'")
+        self.assertEqual(self.inbox.next_work(self.source,now)["collection_trigger"],"notice")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("DELETE FROM interaction_event WHERE comment_id=''")
+            db.execute("UPDATE interaction_event SET account_id=4")
+        self.assertEqual(self.inbox.next_work(self.source,now)["collection_trigger"],"growth")
+
     def test_late_notice_survives_prior_scan_and_keeps_first_arrival(self):
         import time
         from mediahub.interaction_probe import InteractionProbe,douyin_events,save_observation
