@@ -412,6 +412,7 @@ class CommentInbox:
                     SELECT w.*,c.comment_id,c.text,c.user_nickname,c.create_time AS comment_time,c.reply_to,c.id AS source_id,
                     c.event_id,z.origin AS deleted_origin,
                     CASE WHEN h.comment_id IS NOT NULL OR c.handled_at IS NOT NULL THEN 'handled'
+                         WHEN z.origin IS NOT NULL THEN 'deleted'
                          WHEN c.create_time>0 AND c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1) THEN 'pending'
                          ELSE 'history' END AS status,
                     CASE WHEN d.comment_id IS NULL THEN 0 ELSE 1 END AS has_draft,
@@ -430,7 +431,7 @@ class CommentInbox:
                     SELECT * FROM ranked WHERE rn=1 AND (?='' OR status=? OR (?='deleted' AND deleted_origin IS NOT NULL)
                         OR (?='root' AND event_id IS NULL AND coalesce(reply_to,'') IN ('','0'))
                         OR (?='reply' AND coalesce(reply_to,'') NOT IN ('','0'))
-                        OR (?='draft' AND has_draft=1 AND status<>'handled'))
+                        OR (?='draft' AND has_draft=1 AND deleted_origin IS NULL AND status<>'handled'))
                     AND instr(lower(coalesce(text,'')||char(10)||coalesce(user_nickname,'')||char(10)||
                         coalesce(title,'')||char(10)||comment_id),lower(?))>0
                     ORDER BY comment_time DESC,source_id DESC LIMIT 201 OFFSET ?""",(*params,*([status]*6),search,offset))]
@@ -463,6 +464,8 @@ class CommentInbox:
                 FROM ("""+WORK_SQL+""") w JOIN ("""+_comment_rows(db,summary=True)+""") c
                 ON c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                 WHERE c.handled_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=w.platform
+                    AND z.account_id=w.account_id AND z.item_id=w.item_id AND z.comment_id=c.comment_id)
                 AND c.create_time>=(SELECT started FROM mh.comment_inbox_baseline WHERE id=1)
                 AND NOT EXISTS (SELECT 1 FROM mh.comment_inbox_handled h
                     WHERE h.platform=w.platform AND h.account_id=w.account_id

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mediahub.interaction_probe import (
-    describe, douyin_shape, douyin_unread, save_observation,
+    describe, douyin_events, douyin_shape, douyin_unread, save_observation,
 )
 from mediahub.web import Workbench, create_server
 from test_unified_gateway import OPENER, running, FixtureHandler
@@ -119,6 +119,46 @@ class DouyinInteractionEntryTest(unittest.TestCase):
         result=self.inbox("platform=douyin")
         self.assertFalse(result["douyin_comments"]["available"])
         self.assertEqual(result["source_status"][0]["state"],"list_empty")
+
+    def test_timeline_deduplicates_before_pagination_without_creating_notifications(self):
+        self.probe.configure(True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.executemany("INSERT INTO commentrecord VALUES(NULL,'douyin',0,'one',?,'正常','演示',?,'')",
+                           [(str(i),self.now-i) for i in range(100)])
+        save_observation(self.path,"douyin",2,"notifications",200,"notice_list",1,
+            [("nid","mentions",self.now-150,"昵称","评论","通知内容","two","作品乙","a")])
+        first=self.inbox("timeline=1")
+        self.assertEqual((first["total"],len(first["rows"]),first["pending"]),(102,100,14))
+        second=self.inbox("timeline=1&offset=100")
+        self.assertEqual(len(second["rows"]),2)
+        self.assertEqual(second["rows"][-1]["event_id"],"nid")
+        self.assertFalse(any(r["body"]=="第二个账号" for r in first["rows"]+second["rows"]))
+        self.assertEqual(self.inbox("timeline=1&account=1&state=pending")["total"],13)
+        self.assertEqual(self.inbox()["total"],1)
+
+    def test_confirmed_deletion_preserves_history_without_pending_or_duplicate(self):
+        self.probe.configure(True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET item_id='99' WHERE id=2")
+            db.execute("UPDATE commentrecord SET aweme_id='99',comment_id='88' WHERE aweme_id='two'")
+        row={"nid":"50","create_time":self.now,"aweme_id":"99","comment":{"comment":{
+            "cid":"88","text":"已删除","user":{"nickname":"客户"}}}}
+        def observe(status=200):
+            save_observation(self.path,"douyin",2,"notifications",status,"notice_list",1,douyin_events([row]))
+        observe()
+        before=self.wb.comment_inbox.summary(self.source)["pending"]
+        comment=row["comment"]["comment"]
+        comment.clear()
+        comment.update(cid="88",is_deleted=True,aweme_id="98")
+        observe()
+        comment["aweme_id"]="99"
+        observe(403)
+        self.assertEqual(self.inbox("timeline=1&state=pending")["total"],1)
+        observe()
+        self.assertEqual(self.inbox("timeline=1&state=pending")["total"],0)
+        self.assertEqual(self.inbox("timeline=1&account=2")["rows"][0]["deleted_origin"],"platform")
+        self.assertEqual(self.wb.comment_inbox.summary(self.source)["pending"],before-1)
+        self.assertEqual(len(self.wb.comment_inbox.list(self.source,status="deleted")["comments"]),1)
 
     def test_counts_are_structural_only_and_prior_run_is_not_live(self):
         counts={"interactive_group":[{"count":321,"type":232,"tracking":"PRIVATE"}],"count":313}

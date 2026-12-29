@@ -112,7 +112,8 @@ def douyin_description(payload):
 
 class DouyinNotices(list):
     """Only verified events are iterable or eligible for notification delivery."""
-    def __init__(self,events,previews):
+    def __init__(self,events,previews,deleted=()):
+        self.deleted=tuple(deleted)
         super().__init__(events.values())
         self.previews=[(key,*row) for key,row in previews.items() if key not in events][:20]
 
@@ -139,6 +140,7 @@ def douyin_events(rows,now=None):
 
     events={}
     previews={}
+    deleted=set()
     for row in rows[:500]:
         if not isinstance(row,dict):
             continue
@@ -167,6 +169,25 @@ def douyin_events(rows,now=None):
         comment=notice.get("comment") if kind=="comment" else {}
         if not isinstance(comment,dict):
             continue
+        aweme=notice.get("aweme") or notice.get("item")
+        # Bind only a consistent work identity to a comment. Never borrow
+        # the ID of a quoted comment or fall back to an unrelated work.
+        work_keys=("aweme_id","item_id","aweme_id_str","item_id_str")
+        work_ids={identifier(obj,*work_keys) for obj in (row,notice,aweme,comment)
+                  if isinstance(obj,dict) and any(key in obj for key in work_keys)}
+        if len(work_ids-{""})>1:
+            continue
+        work=next(iter(work_ids)) if len(work_ids)==1 else ""
+        caption=clean(aweme.get("desc"),160) if work and isinstance(aweme,dict) else ""
+        cid=identifier(comment,"cid","comment_id","cid_str","comment_id_str") if work else ""
+        if any(type(comment.get(k)) in (bool,int) and comment[k]==1 for k in ("is_deleted","isDeleted","deleted")):
+            if (work and cid and all(type(comment[k]) in (bool,int) and comment[k]==1
+                    for k in ("is_deleted","isDeleted","deleted") if k in comment)
+                    and all(str(comment[k])==cid for k in ("cid","cid_str","comment_id","comment_id_str","commentId") if k in comment)
+                    and all(str(obj[k])==work for obj in (row,notice,aweme,comment) if isinstance(obj,dict)
+                            for k in (*work_keys,"awemeId","itemId") if k in obj)):
+                deleted.add((work,cid))
+            continue
         body=clean(comment.get("text"),2000)
         if kind=="comment" and not body:
             continue
@@ -187,19 +208,8 @@ def douyin_events(rows,now=None):
         if len(actors)!=1 or "" in actors or len(user_ids)>1:
             continue
         actor=actors.pop()
-        aweme=notice.get("aweme") or notice.get("item")
-        # Bind only a consistent work identity to a comment. Never borrow
-        # the ID of a quoted comment or fall back to an unrelated work.
-        work_keys=("aweme_id","item_id","aweme_id_str","item_id_str")
-        work_ids={identifier(obj,*work_keys) for obj in (row,notice,aweme,comment)
-                  if isinstance(obj,dict) and any(key in obj for key in work_keys)}
-        if len(work_ids-{""})>1:
-            continue
-        work=next(iter(work_ids)) if len(work_ids)==1 else ""
-        caption=clean(aweme.get("desc"),160) if work and isinstance(aweme,dict) else ""
-        cid=identifier(comment,"cid","comment_id","cid_str","comment_id_str") if work else ""
         events.setdefault(key,(key,category,stamp,actor,title,body,work,caption,cid))
-    return DouyinNotices(events,previews)
+    return DouyinNotices(events,previews,sorted(deleted))
 
 
 def douyin_previews(db,source,names,account):
@@ -456,7 +466,7 @@ def observation_due(cache,key,stamp,signature):
     return True
 
 
-def recent_douyin_comments(source,path,account,state,accounts):
+def recent_douyin_comments(source,path,account,state,accounts,*,timeline=False):
     """Read a bounded view of verified own-work comments, never native events.
 
     This is a local projection only: do not mirror comment bodies into the
@@ -475,7 +485,7 @@ def recent_douyin_comments(source,path,account,state,accounts):
             deadline=time.monotonic()+.25
             db.set_progress_handler(lambda:time.monotonic()>deadline,10000)
             rows=db.execute("""WITH recent AS (
-                SELECT w.account_id,w.item_id,c.comment_id,c.create_time AS stamp,c.id AS source_id,
+                SELECT w.work_id,w.account_id,w.item_id,c.comment_id,c.create_time AS stamp,c.id AS source_id,
                   substr(CAST(c.text AS TEXT),1,240) AS body,substr(CAST(c.user_nickname AS TEXT),1,80) AS actor,
                   substr(CAST(w.title AS TEXT),1,120) AS title,
                   CASE WHEN h.comment_id IS NOT NULL THEN 'handled'
@@ -490,8 +500,8 @@ def recent_douyin_comments(source,path,account,state,accounts):
                 WHERE (?='' OR CAST(w.account_id AS TEXT)=?) AND trim(w.item_id)<>''
                   AND trim(c.comment_id)<>'' AND typeof(c.create_time)='integer'
                   AND c.create_time BETWEEN ? AND ?)
-                SELECT account_id,item_id,comment_id,stamp,body,actor,title,status FROM recent
-                WHERE rn=1 AND (?='' OR status=?) ORDER BY stamp DESC,source_id DESC LIMIT 5""",
+                SELECT work_id,account_id,item_id,comment_id,stamp,body,actor,title,status FROM recent
+                WHERE rn=1 AND (?='' OR status=?) ORDER BY stamp DESC,source_id DESC"""+("" if timeline else " LIMIT 5"),
                 ("douyin","douyin",account,account,now-30*86400,now,state,state))
             return {"enabled":bool(setting and setting[0]),"rows":[
                 {**dict(r),"account_name":accounts[r["account_id"]]} for r in rows if r["account_id"] in accounts]}
@@ -499,6 +509,13 @@ def recent_douyin_comments(source,path,account,state,accounts):
         # Missing legacy tables, lock contention or a cancelled scan are not
         # evidence of an empty response. Native diagnostics stay available.
         return {"available":False}
+
+
+def comment_removed(db,key):
+    return bool(key[-1] and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone()
+        and db.execute("""SELECT 1 FROM comment_deleted
+            WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?""",key).fetchone())
 
 
 class InteractionProbe:
@@ -678,6 +695,8 @@ class InteractionProbe:
                         enabled=db.execute("SELECT enabled FROM interaction_config WHERE id=1").fetchone()
                         if not enabled or not enabled[0]:
                             return False
+                        if category=="mentions" and comment_removed(db,(*key,event["note_id"],event["comment_id"])):
+                            continue
                         claimed=db.execute("""INSERT INTO interaction_delivery
                             (route_id,platform,account_id,event_id,category,target,stamp,state,attempts,event_time)
                             SELECT ?,platform,account_id,event_id,category,?,?,'uncertain',1,event_time FROM interaction_event
@@ -806,6 +825,8 @@ class InteractionProbe:
         key=(platform,account,event["note_id"],event["comment_id"])
         # Shared local draft with the historical comment workflow. No platform send.
         with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+            if comment_removed(db,key):
+                raise ValueError("评论已删除")
             if content is not None:
                 if content.strip():
                     db.execute("INSERT OR REPLACE INTO comment_reply_draft VALUES(?,?,?,?,?,?)",(*key,content,time.time()))
@@ -814,7 +835,7 @@ class InteractionProbe:
             row=db.execute("SELECT content FROM comment_reply_draft WHERE platform=? AND account_id=? AND item_id=? AND comment_id=?",key).fetchone()
         return {"target":target,"draft":row[0] if row else ""}
 
-    def list(self,source,platform="",account="",category="",offset=0,state="",*,include_work_comments=True):
+    def list(self,source,platform="",account="",category="",offset=0,state="",*,include_work_comments=True,timeline=False):
         from . import catalog
         if platform not in ("","douyin","xhs") or category not in ("","mentions","likes","connections"):
             raise ValueError("无效互动通知筛选")
@@ -832,23 +853,46 @@ class InteractionProbe:
             # The per-account retention cap is enforced at ingestion, not here.
             db.execute("CREATE TEMP TABLE active_interaction_accounts(platform TEXT,account_id INTEGER,PRIMARY KEY(platform,account_id)) WITHOUT ROWID")
             db.executemany("INSERT OR IGNORE INTO active_interaction_accounts VALUES(?,?)",names)
-            scope=""" FROM interaction_event e JOIN active_interaction_accounts a
-                ON a.platform=e.platform AND a.account_id=e.account_id WHERE e.event_time>=?
-                AND (?='' OR e.platform=?) AND (?='' OR CAST(e.account_id AS TEXT)=?)
-                AND (?='' OR e.category=?)"""
-            params=(int(time.time())-30*86400,platform,platform,account,account,category,category)
-            offset=max(0,min(2**63-1,int(offset)))
-            total,pending=db.execute("SELECT COUNT(*),COUNT(CASE WHEN e.handled_at IS NULL THEN 1 END)"+scope,params).fetchone()
-            filtered= pending if state=="pending" else total-pending if state=="handled" else total
-            offset=min(offset,max(0,((filtered-1)//100)*100))
-            condition={"":"", "pending":" AND e.handled_at IS NULL", "handled":" AND e.handled_at IS NOT NULL"}[state]
-            deletion=""
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
-                deletion=""", (SELECT origin FROM comment_deleted z WHERE z.platform=e.platform
-                    AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id
-                    AND e.category='mentions') AS deleted_origin"""
-            rows=db.execute("SELECT e.*"+deletion+scope+condition+
-                " ORDER BY e.event_time DESC,e.event_id DESC,e.platform,e.account_id LIMIT 101 OFFSET ?",(*params,offset)).fetchall()
+            cutoff=int(time.time())-30*86400
+            projected=None
+            if (timeline and include_work_comments and enabled and enabled[0] and
+                    platform in ("","douyin") and category in ("","mentions")):
+                projected=recent_douyin_comments(source,self.path,account,"",
+                    {i:n for (p,i),n in names.items() if p=="douyin"},timeline=True)
+            # The projection lives only on this connection. Never create event IDs,
+            # deliveries or duplicate work comments on another page.
+            db.execute("""CREATE TEMP TABLE work_rows AS SELECT *,NULL AS work_id,
+                NULL AS local_status FROM interaction_event WHERE 0""")
+            if projected:
+                db.executemany("""INSERT INTO work_rows
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,
+                     comment_id,work_id,local_status,handled_at)
+                    VALUES('douyin',:account_id,'','mentions',:stamp,:actor,'',:body,:item_id,:title,
+                     :comment_id,:work_id,:status,CASE WHEN :status='handled' THEN 1 END)""",projected.get("rows",[]))
+            archived=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone()
+            deletion="""LEFT JOIN comment_deleted z ON z.platform=e.platform AND z.account_id=e.account_id
+                    AND z.item_id=e.note_id AND z.comment_id=e.comment_id AND e.category='mentions'""" if archived else ""
+            origin="z.origin" if archived else "NULL"
+            scope="""WITH feed AS (
+                SELECT *,NULL AS work_id,NULL AS local_status FROM interaction_event
+                UNION ALL SELECT * FROM work_rows w WHERE NOT EXISTS (
+                    SELECT 1 FROM interaction_event n WHERE n.platform=w.platform AND n.account_id=w.account_id
+                    AND n.category='mentions' AND n.note_id=w.note_id AND n.comment_id=w.comment_id AND n.event_time>=?)),
+                scoped AS (SELECT e.*,"""+origin+""" AS deleted_origin,
+                    CASE WHEN """+origin+""" IS NOT NULL THEN 'deleted'
+                         WHEN e.handled_at IS NOT NULL THEN 'handled'
+                         ELSE coalesce(e.local_status,'pending') END AS processing
+                FROM feed e JOIN active_interaction_accounts a ON a.platform=e.platform AND a.account_id=e.account_id
+                """+deletion+""" WHERE e.event_time>=? AND (?='' OR e.platform=?)
+                AND (?='' OR CAST(e.account_id AS TEXT)=?) AND (?='' OR e.category=?)) """
+            params=(cutoff,cutoff,platform,platform,account,account,category,category)
+            total,pending,handled=db.execute(scope+"""SELECT COUNT(*),COUNT(CASE WHEN processing='pending' THEN 1 END),
+                COUNT(CASE WHEN processing='handled' THEN 1 END) FROM scoped""",params).fetchone()
+            filtered={"pending":pending,"handled":handled,"":total}[state]
+            offset=min(max(0,int(offset)),max(0,((filtered-1)//100)*100))
+            rows=db.execute(scope+"""SELECT * FROM scoped WHERE (?='' OR processing=?)
+                ORDER BY event_time DESC,event_id DESC,platform,account_id,note_id,comment_id LIMIT 101 OFFSET ?""",
+                (*params,state,state,offset)).fetchall()
             rows=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]} for row in rows]
             status=[{**dict(row),"account_name":names[(row["platform"],row["account_id"])]}
                     for row in db.execute("""SELECT p.* FROM interaction_probe p JOIN active_interaction_accounts a
@@ -876,7 +920,7 @@ class InteractionProbe:
         receiving=bool(enabled and enabled[0]);cutoff=int(time.time())-86400
         douyin_sources=[]
         source_status=[]
-        douyin_comments=None
+        douyin_comments={"available":False} if projected and projected.get("available") is False else None
         for name in ("douyin","xhs"):
             if platform and name!=platform:
                 continue
@@ -917,7 +961,7 @@ class InteractionProbe:
                         elif panel and panel["state"]=="closed" and result in ("count_only","douyin_count_unknown"):
                             result="douyin_count_panel_closed"
                         douyin_sources.append({"account_id":ident,"account_name":names[(name,ident)],"state":result})
-                    if include_work_comments and category in ("","mentions") and offset==0:
+                    if not timeline and include_work_comments and category in ("","mentions") and offset==0:
                         douyin_comments=recent_douyin_comments(source,self.path,account,state,
                             {a["id"]:names[(name,a["id"])] for a in candidates})
                 hint="douyin_cached" if cached_only else interaction_source_state(name,receiving,scoped,snapshots)
@@ -925,7 +969,7 @@ class InteractionProbe:
                     hint=xhs_resident_source_state(hint,[r["page_state"] for r in resident])
                 source_status.append({"platform":name,"state":hint})
         return {"enabled":receiving,"douyin_auto":bool(enabled and enabled["douyin_auto"]),"xhs_auto":bool(enabled and enabled["xhs_auto"]),"rows":rows[:100],"has_more":len(rows)>100,"unread_snapshots":unread,"source_status":source_status,
-                "pending":pending,"handled":total-pending,"total":filtered,"offset":offset,
+                "pending":pending,"handled":handled,"total":filtered,"offset":offset,
                 "accounts":[{"id":a["id"],"platform":a["platform"],"name":names[(a["platform"],a["id"])]} for a in accounts],
                 "observations":status,"douyin_comments":douyin_comments,"douyin_sources":douyin_sources,
                 "douyin_panels":panels if not state else [],"douyin_previews":previews}
@@ -1486,11 +1530,12 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                             [(platform,account,key,json.dumps(safe,separators=(",",":")),observed) for key in keys])
                     else:
                         db.execute("DELETE FROM interaction_shape WHERE platform=? AND account_id=? AND category=?",(platform,account,category))
-            if platform=="xhs" and category=="mentions" and status in (None,200) and getattr(events,"deleted",()):
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
-                    db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES('xhs',?,?,?,'platform')",
-                        [(account,note,cid) for note,cid in events.deleted])
             verified_douyin=(platform=="douyin" and category=="notifications" and status==200 and schema in LIST_SCHEMAS)
+            if ((platform=="xhs" and category=="mentions" and status in (None,200)) or
+                    (verified_douyin and count and isinstance(events,DouyinNotices))) and getattr(events,"deleted",()):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
+                    db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES(?,?,?,?,'platform')",
+                        [(platform,account,note,cid) for note,cid in events.deleted])
             if verified_douyin and (count==0 or isinstance(events,DouyinNotices)):
                 db.execute("DELETE FROM interaction_douyin_preview WHERE account_id=?",(account,))
                 if count:

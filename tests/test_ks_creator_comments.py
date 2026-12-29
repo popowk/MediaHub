@@ -123,9 +123,16 @@ class CreatorComments(unittest.TestCase):
         self.assertIsNone(stamp(dict(row,commentId=123,content="另一条评论")))
         self.assertIsNone(reader._picker_stamp(dict(code=5,photos=[row]),params))
         self.assertIsNone(reader._picker_stamp(dict(code=0,photos=[row],items=[row]),params))
+        params["when"]=""
+        self.assertEqual(stamp(row),"2024-01-0208:00:41")
+        self.assertEqual(stamp(dict(row,publishTime=1704153600)),"2024-01-0208:00:00")
+        self.assertEqual(stamp(sparse),"")
+        for case in (dict(row,publishTime=4102444800),dict(row,publishStatus="scheduled"),
+                     dict(row,photoId="another"),dict(row,caption="另一作品")):
+            self.assertIs(stamp(case),False)
 
     def test_creator_picker_ignores_default_work_before_verified_selection(self):
-        async def run(held=False,chooser=False,visible=None,expected=1,*,batch="",edits=None,prior=None):
+        async def run(held=False,chooser=False,visible=None,expected=1,*,batch="",edits=None,prior=None,undated=False):
             selected="123" if visible is None else "3x0000000000001"
             aliases=IDS if visible is None else {selected}
             page=Mock(url="https://cp.kuaishou.com/article/manage/video",frames=[])
@@ -136,6 +143,8 @@ class CreatorComments(unittest.TestCase):
             scrolls=[]
             async def evaluate(script,*args):
                 if script==reader._PICK:
+                    if args[0]["mode"]=="diagnose" and undated:
+                        return None
                     self.assertEqual(args[0]["mode"],"advance")
                     scrolls.append(1)
                     await choose()
@@ -190,6 +199,15 @@ class CreatorComments(unittest.TestCase):
                 self.assertEqual(url,"https://cp.kuaishou.com/article/comment")
                 page.url=url
                 emit("other",429 if held else 200)
+                if undated:
+                    # Even a scoped response opened before the picker must
+                    # not replace the response for the verified selection.
+                    url="https://cp.kuaishou.com/rest/creator/comment/list"
+                    request=SimpleNamespace(url=url,resource_type="xhr",method="POST",post_data="{}",
+                                            post_data_json={"photoId":selected})
+                    payload=dict(result=1,comments=[dict(ROOT,commentId="stale",photoId=selected)])
+                    page.on.call_args.args[1](SimpleNamespace(request=request,url=url,status=200,
+                        json=AsyncMock(return_value=payload)))
             page.goto=AsyncMock(side_effect=navigate)
             row=Mock(evaluate=AsyncMock(return_value=True),click=AsyncMock(side_effect=lambda **kw:emit(selected,200)))
             async def choose(**kwargs):
@@ -216,7 +234,7 @@ class CreatorComments(unittest.TestCase):
                         return h
                     self.assertEqual(bool(args.get("listBound")),bool(chooser))
                 seconds=":41" if chooser=="exact" and args["mode"]=="row" else ""
-                self.assertEqual(args["when"],"2024-01-0208:00"+seconds)
+                self.assertEqual(args["when"],"" if undated and args["mode"]!="row" else "2024-01-0208:00"+seconds)
                 handle=Mock()
                 handle.as_element.return_value={"active":None,"open":button,"row":row}[args["mode"]]
                 return handle
@@ -224,7 +242,13 @@ class CreatorComments(unittest.TestCase):
             with self.assertLogs(reader.__name__,level="INFO") as captured, patch.object(reader,"_live_number",new=AsyncMock(return_value="7")), \
                     patch.object(reader,"_prior_roots",return_value=prior) as lookup:
                 records,reason=await reader.read_manager_comments(page,"7",aliases,expected,
-                    caption="完整测试标题",published=1704153600,minute=True,account_id=3)
+                    caption="完整测试标题",published=0 if undated else 1704153600,minute=True,account_id=3)
+            if undated and chooser!="exact":
+                row.click.assert_not_awaited()
+                self.assertEqual((records,reason),([],"ks_comments_entry"))
+                return
+            if undated:
+                self.assertIn("'chooserTime': 1",captured.output[-1])
             if batch:
                 if batch in ("ok","counts","picker_metadata","compound","versioned","scoped","namespaced"):
                     lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
@@ -269,6 +293,8 @@ class CreatorComments(unittest.TestCase):
         asyncio.run(run())
         asyncio.run(run(True))
         asyncio.run(run(chooser="exact"))
+        asyncio.run(run(chooser="exact",visible=1,undated=True))
+        asyncio.run(run(chooser="minute",visible=1,undated=True))
         asyncio.run(run(chooser="minute"))
         asyncio.run(run(chooser="minute",visible=1))
         asyncio.run(run(chooser="minute",visible=0))
@@ -300,7 +326,7 @@ class CreatorComments(unittest.TestCase):
             return reader._root_route(SimpleNamespace(url="https://"+host+path,method=method,resource_type=kind))
         for suffix in ("comment/list","photo/comment/root/list","getPhotoCommentList","work_comment_list",
                        "comment/query/v2","comment/listByPhotoId","videoComment/page","comments/root/feed",
-                       "comment/getList","comment/getCommentList","comment/getPhotoCommentList",
+                       "comment/commentList","comment/getList","comment/getCommentList","comment/getPhotoCommentList",
                        "comment/rootCommentList","comment/queryCommentList/v2","comments/getListByPhotoId"):
             self.assertTrue(allowed("/rest/creator/"+suffix),suffix)
         for suffix in ("history/comment/list","reply/comment/list","comment/deleted/list","moderation/comment/list",

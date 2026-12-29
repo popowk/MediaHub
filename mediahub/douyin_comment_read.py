@@ -8,6 +8,55 @@ class _PageRejected(Exception):
     pass
 
 
+def _deleted(row):
+    return any(type(row.get(k)) in (bool,int) and row[k]==1 for k in ("is_deleted","isDeleted","deleted"))
+
+
+def _native_id(value):
+    return (type(value) in (str,int) and 0<len(str(value))<=80 and str(value).isascii()
+            and str(value).isdecimal() and bool(str(value).strip("0")))
+
+
+def _verified_deletion(row,work_id,parent):
+    # A tombstone needs its own work and comment IDs. Never infer a
+    # deletion from a missing row, a status code or the comment text.
+    cid=str(row["cid"])
+    work_keys=("aweme_id","item_id","aweme_id_str","item_id_str","awemeId","itemId")
+    if (not _native_id(work_id) or not _native_id(cid) or
+            not any(k in row for k in work_keys) or
+            any(str(row[k])!=str(work_id) for k in work_keys if k in row) or
+            any(str(row[k])!=cid for k in ("cid_str","comment_id","comment_id_str","commentId") if k in row) or
+            any(type(row[k]) not in (bool,int) or row[k]!=1 for k in ("is_deleted","isDeleted","deleted") if k in row)):
+        return False
+    links=[str(row[k]) for k in ("reply_id","root_comment_id","parent_comment_id") if k in row]
+    if parent is None:
+        return all(v in ("0","",cid) for v in links) and str(row.get("reply_id","")) in ("","0")
+    return _native_id(parent) and cid!=str(parent) and bool(links) and all(v==str(parent) for v in links)
+
+
+def save_deleted_comments(account_id,item_id,deleted,existing):
+    """Only annotate existing local records in a revalidated own-work scope."""
+    import logging
+    import os
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    path=os.environ.get("MEDIAHUB_NOTIFICATION_DB")
+    if not path or type(account_id) is not int or account_id<=0 or not _native_id(item_id):
+        return
+    keys={(account_id,str(item_id),row.comment_id) for row in existing
+          if row.platform=="douyin" and row.watch_id==0 and str(row.aweme_id)==str(item_id)
+          and _native_id(row.comment_id) and deleted.get(row.comment_id)==(row.reply_to or "")}
+    if not keys:
+        return
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw",uri=True,timeout=.5)) as db,db:
+            db.executemany("INSERT OR REPLACE INTO comment_deleted VALUES('douyin',?,?,?,'platform')",keys)
+    except (OSError,sqlite3.Error):
+        logging.getLogger(__name__).warning("Could not save Douyin deletion markers count=%d",len(keys))
+
+
 def _rows(page, work_id, parent=None):
     if not isinstance(page,dict) or type(page.get("status_code")) not in (str,int):
         raise _PageRejected("invalid_response")
@@ -29,6 +78,11 @@ def _rows(page, work_id, parent=None):
     for row in comments:
         if type(row.get("cid")) not in (int,str) or not str(row["cid"] or "").strip():
             raise _PageRejected("invalid_response")
+        if _deleted(row):
+            if not _verified_deletion(row,work_id,parent):
+                raise _PageRejected("scope_mismatch")
+            if parent is not None:
+                row=dict(row,reply_id=str(parent))
         # Some detail rows and root previews identify their thread only
         # through root_comment_id. An explicit reply_id, including zero,
         # cannot be overridden. Require independent work and body evidence.
@@ -77,6 +131,8 @@ def _usable_preview(row,work_id):
 
 
 def _conflicting_rows(previous,current,*,check_text=True):
+    if _deleted(previous)!=_deleted(current):
+        return True
     for key in ("create_time","text") if check_text else ("create_time",):
         left,right=previous.get(key),current.get(key)
         if left and right and str(left)!=str(right):
@@ -231,11 +287,11 @@ class OwnWorkPages:
                 # the child independently names this exact parent.
                 if str(child.get("root_comment_id",parent))!=parent:
                     continue
-                if ("aweme_id" not in child and "item_id" not in child and
+                if (not _deleted(child) and "aweme_id" not in child and "item_id" not in child and
                         str(root.get("aweme_id",root.get("item_id"))) == str(aweme_id) and
                         str(child.get("reply_id",""))==parent and str(child.get("parent_comment_id",parent))==parent):
                     child=dict(child,aweme_id=aweme_id)
-                if not _convertible(child) or not _usable_preview(child,aweme_id):
+                if not _convertible(child) or not (_deleted(child) or _usable_preview(child,aweme_id)):
                     continue
                 try:
                     child=_rows({"status_code":0,"comments":[child]},aweme_id,parent)[0]
@@ -283,7 +339,7 @@ class OwnWorkPages:
                 continue
             observed.append(row)
             if cid in self._preview_ids:
-                if _convertible(row) and _usable_preview(row,aweme_id):
+                if _convertible(row) and (_deleted(row) or _usable_preview(row,aweme_id)):
                     if _conflicting_rows(self._confirmed[cid],row,check_text=False):
                         self._reject_cid(cid)
                         raise _PageRejected("scope_mismatch")
@@ -324,7 +380,7 @@ class OwnWorkPages:
         # A later root page can invalidate a parent's identity, including
         # descendants that an earlier page had already placed in the cache.
         return [row for cid,row in self._confirmed.items()
-                if self._parents[cid]=="" or self._parents.get(self._parents[cid])==""]
+                if not _deleted(row) and (self._parents[cid]=="" or self._parents.get(self._parents[cid])=="")]
 
     def _remember(self,rows):
         for row in rows:
@@ -372,6 +428,7 @@ class OwnWorkPages:
                 pending.append((parent,detail["cursor"]))
 
     async def read_work(self,item_id):
+        self.deleted={}
         self._confirmed={}
         self._parents={}
         self._complete_previews=set()
@@ -403,6 +460,7 @@ class OwnWorkPages:
             return accepted,"invalid_response"
         if self._limit_hit:
             return accepted,"page_limit"
-        counts=Counter(self._parents[str(row["cid"])] for row in accepted)
+        self.deleted={cid:self._parents[cid] for cid,row in self._confirmed.items() if _deleted(row)}
+        counts=Counter(self._parents[cid] for cid in self._confirmed)
         incomplete=bool(self._uncertain) or any(counts.get(parent,0)<n for parent,n in self._expected.items())
         return accepted,"reply_incomplete" if incomplete else ""

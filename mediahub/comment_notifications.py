@@ -6,7 +6,7 @@ import time
 from .comment_inbox import WORK_SQL
 from .notifications import deliver,beijing_time,PLATFORM_NAMES
 from .diagnostics import record, task_detail
-from .interaction_probe import InteractionProbe
+from .interaction_probe import InteractionProbe,comment_removed
 from . import webhook_gate
 
 
@@ -139,6 +139,8 @@ class CommentNotifications:
                         db.execute("BEGIN IMMEDIATE")
                         if {"comment_id","handled_at"}<=columns and db.execute("""SELECT 1 FROM interaction_event
                             WHERE platform=? AND account_id=? AND note_id=? AND comment_id=? AND handled_at IS NOT NULL LIMIT 1""",key[1:]).fetchone():
+                            continue
+                        if comment_removed(db,key[1:]):
                             continue
                         claimed=db.execute("""INSERT INTO comment_notice_delivery
                             (route_id,platform,account_id,item_id,comment_id,stamp,state,target,event_time,attempts)

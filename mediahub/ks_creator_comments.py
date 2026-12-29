@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _ROW_REFS, _live_number, _work_seconds
+from .ks_creator_works import _PHOTO_KEYS, _PHOTO_NODES, _ROW_REFS, _live_number, _reservation_evidence, _work_seconds
 
 
 _ENTRY=r"""input=>{
@@ -479,6 +479,8 @@ def _picker_stamp(payload,params,stats=None):
         ids_seen+=1
         if refs-ids or titles!={params["caption"]}:
             return False
+        if _reservation_evidence(nodes)[0] in ("scheduled","cancelled"):
+            return False
         for keys in (("publishTime","publish_time","photoPublishTime","photo_publish_time","publishedAt","published_at",
                       "publishTimestamp","photoPublishTimestamp","publishTimeMs"),
                      ("createTime","photoCreateTime","photo_create_time","create_time","timestamp","photoTimestamp")):
@@ -498,7 +500,7 @@ def _picker_stamp(payload,params,stats=None):
         label=datetime.fromtimestamp(stamp,timezone(timedelta(hours=8))).strftime("%Y-%m-%d%H:%M:%S")
         if not label.startswith(params["when"]):
             return False
-        matches.append(params["when"] if label.endswith(":00") else label)
+        matches.append(params["when"] if params["when"] and label.endswith(":00") else label)
     if stats is not None:
         stats.update(listId=ids_seen,listTitle=titles_seen)
     if len(matches)>1 or titles_seen>1:
@@ -517,7 +519,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
     const open=labels.length===1?labels[0]:null;
     if(mode==='open')return open;
     const list=/作品列表共\d+个作品/.test(clean(document.body.innerText));
-    if(!caption || !when || (mode==='active' ? (!open || list) : !list))return null;
+    if(!caption || (!when && mode!=='advance') || (mode==='active' ? (!open || list) : !list))return null;
     const matches=new Set();
     const refsFor="""+_ROW_REFS+r""";
     const clock=/^\d{4}-\d\d-\d\d\d\d:\d\d(?::\d\d)?$/;
@@ -539,7 +541,7 @@ _PICK=r"""({caption,when,ids,mode,counters=[],listBound=false})=>{
                 sheet.closest('form,nav,aside,[contenteditable=true]'))break;
             const stamps=dates.filter(n=>sheet.contains(n));
             if(stamps.length<2)continue;
-            if(stamps.some(n=>clean(n.innerText).startsWith(when)))return 'present';
+            if(when && stamps.some(n=>clean(n.innerText).startsWith(when)))return 'present';
             const candidates=[];
             for(let n=stamps[0].parentElement;n && sheet.contains(n);n=n.parentElement){
                 if(n.clientHeight>0 && n.scrollHeight>n.clientHeight+1 && stamps.every(s=>n.contains(s)) &&
@@ -1010,7 +1012,7 @@ def _root_route(request):
             operation=parts[i+1].replace("_","").replace("-","")
             version=len(parts)-i==2 or re.fullmatch(r"v[1-9][0-9]?",parts[-1])
             if version and re.fullmatch(
-                    r"(?:(?:get|query)(?:(?:photo|video|work|root)?comments?)?|(?:photo|video|work|root)comments?)"
+                    r"(?:(?:get|query)(?:(?:photo|video|work|root)?comments?)?|(?:photo|video|work|root)?comments?)"
                     r"list(?:by(?:photo|video|work)(?:id)?)?",operation):
                 return True
         suffix="".join(parts[i:]).replace("_","").replace("-","")
@@ -1437,6 +1439,7 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
 
 
 async def _select_video(page,params,stats,check,chooser=None):
+    original=params
     async def find(mode):
         if not _origin(page.url) or _origin(page.url).path.rstrip("/")!="/article/comment":
             return None
@@ -1485,7 +1488,7 @@ async def _select_video(page,params,stats,check,chooser=None):
             if more:
                 stats["exactTime"]=int(len(more)==18)
                 params=dict(params,when=more,listBound=True)
-        node=await find("row")
+        node=await find("row") if params["when"] else None
         if node is None:
             if (turn<3 and stats.get("scrolls",0)<2 and (fresh or not stats.get("scrolls"))
                     and stats.get("listId")==stats.get("listTitle")==0 and not params.get("listBound")
@@ -1501,6 +1504,10 @@ async def _select_video(page,params,stats,check,chooser=None):
             return "ks_comments_scope"
         stats["picker"]="selecting"
         await node.click(timeout=1400)
+        if not original["when"]:
+            # Carry the verified chooser timestamp into the visible card
+            # and comment chronology checks only after pinning the row.
+            original.update(when=params["when"],listBound=True)
         stats["picker"]="selected"
         break
     else:
@@ -1574,7 +1581,7 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             await route.fallback()
 
     async def read():
-        nonlocal received
+        nonlocal received,published
         if error:=await check():
             return [],error
         await page.route("**/*",creator_only)
@@ -1608,7 +1615,11 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
         if not found or kind!="work":
             if stats.get("work") or stats.get("menu",0)>1 or stats.get("expand",0)>1:
                 return [],"ks_comments_entry"
-            if not found and not (caption and when):
+            # A verified CP work can lack a release date locally. Let the
+            # CP chooser supply it, but never select by caption alone.
+            recover=bool(not published and caption and aliases and type(expected) is int and expected>0)
+            can_select=bool(caption and when) or recover
+            if not found and not can_select:
                 return [],"ks_comments_entry"
             if error:=await check():
                 return [],error
@@ -1620,11 +1631,19 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             if nav and nav.status>=400:
                 return [],{401:"ks_comments_login",403:"ks_comments_hold",429:"ks_comments_hold"}.get(
                     nav.status,"ks_comments_response")
-            if caption and when:
+            if can_select:
+                if recover:
+                    stats["chooserTime"]=0
                 params=dict(caption=caption,when=when,ids=sorted(aliases),counters=counters)
                 error=await _select_video(page,params,stats,check,chooser)
                 if error:
                     return [],error
+                if recover:
+                    stamp=params["when"]
+                    published=_work_seconds(stamp[:10]+" "+stamp[10:])
+                    if not published or not params.get("listBound") or stats.get("picker")!="selected":
+                        return [],"ks_comments_entry"
+                    stats["chooserTime"]=1
         reason="ks_comments_response"
         combined={}
         verified_pair=set()
@@ -1644,6 +1663,9 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
             if response.status==401:
                 return [],"ks_comments_login"
             if response.status!=200 or not _origin(response.request.url):
+                continue
+            if stats.get("chooserTime") and id(response) not in selection_responses:
+                # Ignore the default feed and picker metadata preceding selection.
                 continue
             request=response.request
             target=_ids(parse_qs(urlsplit(request.url).query,keep_blank_values=True))

@@ -1129,10 +1129,34 @@ CHANNELS_REPAIR_EDITS = {
 }
 
 
+# Append after the account-revision checks so upgrades from existing
+# installs can undo every earlier stage before source verification.
+DY_DELETION_EDITS = {
+    "app/engine/work_sync.py": (
+        ('''                eligible = known - repairable if source == "api" and known else known''',
+         '''                deleted = getattr(client, "deleted", {}) if source == "api" and not api_error else {}
+                eligible = known - repairable if source == "api" and known else known'''),
+        ('''            if dy_revision is not None and source == "api" and fresh:''',
+         '''            if dy_revision is not None and source == "api" and (fresh or deleted):'''),
+        ('''                    return {"ok": False, "error": "douyin_comments_scope"}''',
+         '''                    return {"ok": False, "error": "douyin_comments_scope"}
+                matched = known.intersection(deleted)
+                if matched:
+                    from mediahub.douyin_comment_read import save_deleted_comments
+                    existing = s.exec(select(CommentRecord).where(
+                        CommentRecord.watch_id == 0,
+                        CommentRecord.platform == platform,
+                        CommentRecord.aweme_id == item_id,
+                        CommentRecord.comment_id.in_(matched))).all()
+                    save_deleted_comments(account_id, item_id, deleted, existing)'''),
+    ),
+}
+
+
 def all_edits(relative, expected=None):
     base = PATCHES[relative][1]
     from .ks_work_feed import EDITS as KS_OWN_WORK_EDITS
-    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ()) + CHANNELS_REPAIR_EDITS.get(relative, ())
+    return base + UPGRADE_EDITS.get(relative, ()) + tuple(RECOVERY_EDITS.get(relative, ())) + tuple(NATIVE_EDITS.get(relative, ())) + tuple(TRAFFIC_EDITS.get(relative, ())) + tuple(KS_EDITS.get(relative, ())) + tuple(DIRECT_CREATOR_EDITS.get(relative, ())) + tuple(DETAIL_CREATOR_EDITS.get(relative, ())) + tuple(OWN_COMMENT_EDITS.get(relative, ())) + tuple(PASSIVE_DETAIL_EDITS.get(relative, ())) + tuple(OBSERVATION_SAVE_EDITS.get(relative, ())) + tuple(MANAGER_TRAFFIC_EDITS.get(relative, ())) + tuple(KS_OWN_WORK_EDITS.get(relative, ())) + WORK_TIMING_EDITS.get(relative, ()) + COMMENT_PAGE_EDITS.get(relative, ()) + KS_COVERAGE_EDITS.get(relative, ()) + DY_REPAIR_EDITS.get(relative, ()) + CHANNELS_REPAIR_EDITS.get(relative, ()) + DY_DELETION_EDITS.get(relative, ())
 
 
 
