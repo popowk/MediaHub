@@ -1,19 +1,19 @@
-let commentsPending=false,commentsBusy=false,commentsGeneration=0;
+let commentsBusy=false,commentsGeneration=0;
 const commentStates={waiting:"待检查",collected:"已收取",partial:"部分收取，评论或回复未收全",deferred:"平台暂缓",uncertain:"结果待确认",unverified:"未核实评论，稍后重试",failed:"收取失败",busy:"正在收取",unavailable:"后台未连接"};
 function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform==="kuaishou")return "https://cp.kuaishou.com/article/manage/video";if(w.platform==="shipinhao")return "https://channels.weixin.qq.com/platform/comment?objectId="+id;if(w.platform==="douyin")return "https://www.douyin.com/video/"+id;if(w.platform==="xhs")return "https://www.xiaohongshu.com/explore/"+id;return "";}
 function commentLink(w){const a=el("a",w.platform==="kuaishou"?"创作者作品管理":"打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 const commentClock=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 function commentTime(value){return Number.isFinite(value)&&value>0?commentClock.format(new Date(value*1000)):"—";}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
-let commentSummaryPending=false,commentOffset=0;
+let commentSummaryPending=false;
 async function commentSummaryRefresh(){
  if(commentSummaryPending)return;commentSummaryPending=true;
- try{const data=await request("/api/comment-inbox/summary");const badge=$("comment-nav-pending");const n=data.available&&Number.isInteger(data.pending)?Math.max(0,data.pending):0;setChanged(badge,"textContent",n>999?"999+":String(n));setChanged(badge,"hidden",n===0);}
+ try{const data=await request("/api/interaction-inbox/summary");const badge=$("comment-nav-pending");const n=data.available&&Number.isInteger(data.pending)?Math.max(0,data.pending):0;setChanged(badge,"textContent",n>999?"999+":String(n));setChanged(badge,"hidden",n===0);}
  catch(_){}finally{commentSummaryPending=false;}
 }
 setInterval(()=>{if(!document.hidden)commentSummaryRefresh();},30000);
-setInterval(()=>{if(visibleView("view-comments-view")&&!commentOffset&&!commentDraftTarget&&!$("comment-search").value&&!$("comment-rows").contains(document.activeElement))commentsLoad();},10000);
 window.addEventListener("online",commentSummaryRefresh);
+commentSummaryRefresh();
 
 // Reuse the mobile message layout without duplicating markup or button handlers.
 function styleMessageRow(row,fields){
@@ -24,27 +24,6 @@ function styleMessageRow(row,fields){
 // Reuse the current DOM on unchanged polls. Keep comment and work
 // snapshots separate so a new work deadline cannot replace reply controls.
 const commentSnapshots=new WeakMap();
-function renderCommentRows(box,rows){
-  const snapshot=JSON.stringify(rows);
-  if(snapshot===commentSnapshots.get(box)&&box.firstChild)return;
-  commentSnapshots.delete(box);
-  box.replaceChildren();
-  for(const c of rows){
-   const when=c.platform==="shipinhao"&&!c.comment_time?"时间未核实":commentTime(c.comment_time);
-   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),when,(c.event_id?"互动通知 · ":"")+(c.deleted_origin?(c.deleted_origin==="platform"?"平台已删除":"已删除 · 旧标记"):(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":"")),""]);
-   styleMessageRow(row,["content","author","account","work","time","status-cell","actions"]);
-   const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin&&c.comment_id&&c.platform!=="kuaishou")row.lastElementChild.append(reply);
-   if(!c.deleted_origin)row.lastElementChild.append(mark);
-   if(c.event_id){if(!c.deleted_origin)row.lastElementChild.append(commentLink(c));continue;}
-   if(c.deleted_origin==="manual"){
-    const review=el("button","撤销旧删除标记");
-    review.type="button";review.onclick=()=>commentReview("deleted",{work_id:c.work_id,comment_id:c.comment_id,deleted:false});
-    row.lastElementChild.append(review);
-   }
-  }
-  if(!rows.length){const row=tr(box,["暂无匹配评论"]);row.firstElementChild.colSpan=7;row.firstElementChild.classList.add("empty-state");}
-  commentSnapshots.set(box,snapshot);
-}
 function renderCommentWorks(works,list){
   const now=Date.now()/1000;
   const snapshot=JSON.stringify([list,list.map(w=>w.next_due>now)]);
@@ -66,40 +45,19 @@ function renderCommentWorks(works,list){
   commentSnapshots.set(works,snapshot);
 }
 async function commentsLoad(){
- if(commentsPending||commentsBusy)return;
- const platform=$("comment-platform").value,account=$("comment-account").value,filter=$("comment-state").value,search=$("comment-search").value,offset=commentOffset,seq=++commentsGeneration;
- commentsPending=true;
- const current=()=>platform===$("comment-platform").value&&account===$("comment-account").value&&filter===$("comment-state").value&&search===$("comment-search").value&&offset===commentOffset;
+ if(!$("comment-checks").open||commentsBusy)return;
+ const platform=$("interaction-platform").value,account=$("interaction-account").value,seq=++commentsGeneration;
  try{
-  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account,status:filter,search,offset:String(offset)}));
-  if(seq!==commentsGeneration||!current())return;
-  const accounts=(data.accounts||[]).map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
-  syncSelectOptions($("comment-account"),[["全部账号",""],...accounts]);
-  if(account!==$("comment-account").value)return;
-  $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
-  const box=$("comment-rows"),works=$("comment-works");
-  const rows=data.comments||[];
-  const items=rows.filter(c=>!c.event_id&&!c.deleted_origin&&c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
-  const events=rows.filter(c=>c.event_id&&!c.deleted_origin&&c.status!=="handled").map(({platform,account_id,event_id})=>({platform,account_id,event_id}));
-  const total=items.length+events.length;
-  $("comment-handle-page").disabled=!total;
-  $("comment-handle-page").onclick=()=>{
-   if(!current()||commentsPending||commentsBusy||!confirm("将本页 "+total+" 条未处理评论标记为已处理？"))return;
-   commentReview("handle-page",{items},events);
-  };
-  if(!rows.length&&offset>0){commentOffset=Math.max(0,offset-200);return;}
-  $("comment-prev").disabled=offset===0;$("comment-next").disabled=!data.has_more;
-  $("comment-page").textContent="第"+(Math.floor(offset/200)+1)+"页";
-  renderCommentRows(box,rows);
-  renderCommentWorks(works,data.works||[]);
-  const pending=(data.comments||[]).filter(c=>c.status==="pending").length;
-  $("comment-status").textContent=data.available?"本页 "+rows.length+" 条评论 · "+pending+" 条待处理 · "+data.works.length+" 个候选作品":"等待本地作品数据";
+  const data=await request("/api/comment-inbox?"+new URLSearchParams({platform,account}));
+  if(seq!==commentsGeneration)return;
+  renderCommentWorks($("comment-works"),data.works||[]);
   const expired=(data.accounts||[]).filter(a=>a.status==="invalid"&&(!account||String(a.id)===account));
-  if(expired.length)$("comment-status").textContent+=" · "+expired.map(a=>(platforms[a.platform]||a.platform)+"「"+a.name+"」").join("、")+"登录失效，请在账号管理重新登录。已有评论保留。";
-  if(rows.some(c=>c.platform==="shipinhao"&&!c.comment_time))$("comment-status").textContent+=" · 缺少发布时间的视频号评论归入历史，不计入新消息。";
-  if(platform==="kuaishou")$("comment-status").textContent+=" · 作品评论数来自创作者平台，列表仅显示已核实的本地评论正文。";
- }catch(e){if(current())$("comment-status").textContent="读取失败："+e.message;}
- finally{commentsPending=false;if(!current()&&visibleView("view-comments-view"))commentsLoad();}
+  $("comment-status").textContent=(data.works||[]).length+" 个候选作品"+(expired.length?" · "+expired.map(a=>a.name).join("、")+" 登录失效，请在账号管理重新登录。":"");
+ }catch(e){if(seq===commentsGeneration)$("comment-status").textContent="读取失败："+e.message;}
+}
+$("comment-checks").ontoggle=commentsLoad;
+function updateMessages(){
+ interactionRevision++;interactionLoad();commentSummaryRefresh();
 }
 let commentDraftTarget=null,commentDraftBusy=false,commentDraftSeq=0;
 const commentReplyKeys=new Set();
@@ -130,7 +88,7 @@ async function openCommentDraft(c){
  try{
   const result=await commentDraftRequest(c);
   if(seq!==commentDraftSeq)return;
-  const t=result.target;commentDraftTarget={...t,saved:result.draft};if(c.event_id)go("comments-view");$("comment-reply-panel").hidden=false;
+  const t=result.target;commentDraftTarget={...t,saved:result.draft};$("comment-reply-panel").hidden=false;
   const target=$("comment-draft-target");
   target.replaceChildren(el("strong",t.text||"非文本评论"),el("span",(t.user_nickname||"未知评论人")+" · "+(platforms[t.platform]||t.platform)+" / "+t.account_name+" · "+(t.title||t.item_id)));
   target.firstElementChild.classList.add("comment-draft-text");
@@ -138,13 +96,13 @@ async function openCommentDraft(c){
   $("comment-draft-content").value=result.draft;$("comment-draft-open").href=commentWorkLink(t);
   displayReplyStatus(t,result.reply_status);
   $("comment-reply-panel").scrollIntoView({block:"nearest"});
- }catch(e){$(c.event_id?"interaction-status":"comment-status").textContent="打开回复失败："+e.message;}
+ }catch(e){$("interaction-status").textContent="打开回复失败："+e.message;}
  finally{commentDraftControls(false);}
 }
 async function saveCommentDraft(){
  if(!commentDraftTarget||commentDraftBusy)return false;
  const t=commentDraftTarget,content=$("comment-draft-content").value;commentDraftControls(true);
- try{const result=await commentDraftRequest(t,content);t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";await commentsLoad();return true;}
+ try{const result=await commentDraftRequest(t,content);t.saved=result.draft;$("comment-draft-status").textContent="草稿已保存（尚未发送）";updateMessages();return true;}
  catch(e){$("comment-draft-status").textContent="保存失败："+e.message;return false;}
  finally{commentDraftControls(false);}
 }
@@ -175,7 +133,7 @@ $("comment-draft-send").onclick=async()=>{
  $("comment-draft-status").textContent="正在提交并核对结果…";
  try{
   const result=await postJSON("/api/comment-inbox/send",{work_id:t.work_id,comment_id:t.comment_id,content,submission_id:receipt.id});
-  if(result.status==="done"){displayReplyStatus(t,"done");$("comment-draft-status").textContent="发送成功，已标记处理。";await commentsLoad();commentSummaryRefresh();}
+  if(result.status==="done"){displayReplyStatus(t,"done");$("comment-draft-status").textContent="发送成功，已标记处理。";updateMessages();}
   else $("comment-draft-status").textContent=result.message||"发送结果未确认，请在平台核对，勿重复发送。";
  }catch(e){$("comment-draft-status").textContent="未确认发送结果："+e.message+"；请在平台核对。";}
  finally{commentDraftControls(false);}
@@ -183,30 +141,17 @@ $("comment-draft-send").onclick=async()=>{
 $("comment-draft-done").onclick=async()=>{
  if(!commentDraftTarget||commentDraftBusy||!confirm("已在对应平台成功发送回复？此操作仅更新本地处理状态。"))return;
  const t=commentDraftTarget;if(!await saveCommentDraft())return;commentDraftControls(true);
- try{if(t.event_id)await postJSON("/api/interaction-inbox/mark",{platform:t.platform,account_id:t.account_id,event_id:t.event_id,handled:true});else await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";await commentsLoad();commentSummaryRefresh();}
+ try{if(t.event_id)await postJSON("/api/interaction-inbox/mark",{platform:t.platform,account_id:t.account_id,event_id:t.event_id,handled:true});else await postJSON("/api/comment-inbox/mark",{work_id:t.work_id,comment_id:t.comment_id,handled:true});$("comment-draft-status").textContent="已标记处理（人工确认）";updateMessages();}
  catch(e){$("comment-draft-status").textContent="更新状态失败："+e.message;}
  finally{commentDraftControls(false);}
 };
-let commentSearchTimer;
-$("comment-search").oninput=()=>{clearTimeout(commentSearchTimer);commentOffset=0;commentSearchTimer=setTimeout(commentsLoad,250);};
-async function commentReview(action,data,events=[]){
- if(commentsBusy)return;
- commentsBusy=true;let error="";
- try{
-  if(action!=="handle-page"||data.items.length)await postJSON("/api/comment-inbox/"+action,data);
-  for(let i=0;i<events.length;i+=100)await postJSON("/api/interaction-inbox/mark-batch",{events:events.slice(i,i+100),handled:true});
- }
- catch(e){error=e.message;}
- finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
-}
-async function commentMark(c,handled){
- if(commentsBusy)return;commentsBusy=true;let error="";
- try{if(c.event_id)await postJSON("/api/interaction-inbox/mark",{platform:c.platform,account_id:c.account_id,event_id:c.event_id,handled});else await postJSON("/api/comment-inbox/mark",{work_id:c.work_id,comment_id:c.comment_id,handled});}
- catch(e){error="保存失败："+e.message;}
- finally{commentsBusy=false;await commentsLoad();commentSummaryRefresh();if(error)$("comment-status").textContent=error;}
-}
-async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();$("comment-status").textContent=message;}}
-$("comment-platform").onchange=()=>{$("comment-account").value="";commentOffset=0;commentsLoad();};$("comment-account").onchange=$("comment-state").onchange=()=>{commentOffset=0;commentsLoad();};$("comment-prev").onclick=()=>{if(commentsPending||commentsBusy)return;commentOffset=Math.max(0,commentOffset-200);commentsLoad();};$("comment-next").onclick=()=>{if(commentsPending||commentsBusy)return;commentOffset+=200;commentsLoad();};$("comment-refresh").onclick=commentsLoad;$("comment-auto").onchange=async()=>{if(commentsBusy)return;commentsBusy=true;$("comment-auto").disabled=true;try{await postJSON("/api/comment-inbox/configure",{enabled:$("comment-auto").checked});}catch(e){$("comment-status").textContent="保存失败："+e.message;}finally{commentsBusy=false;await commentsLoad();}};
+async function commentSync(work_id){if(commentsBusy)return;commentsBusy=true;$("comment-status").textContent="正在收取作品评论…";let message="";try{const result=await postJSON("/api/comment-inbox/sync",{work_id});message=commentStates[result.state]||"待确认";}catch(e){message="收取失败："+e.message;}finally{commentsBusy=false;await commentsLoad();updateMessages();$("comment-status").textContent=message;}}
+$("comment-auto").onchange=async()=>{
+ const control=$("comment-auto");control.disabled=true;interactionSaving=true;interactionRevision++;
+ try{await postJSON("/api/comment-inbox/configure",{enabled:control.checked});}
+ catch(e){interactionBatchError="保存失败："+e.message;}
+ finally{interactionSaving=false;interactionLoad();}
+};
 let commentDeliveryPending=false;
 async function commentDeliveryLoad(){
  if(commentDeliveryPending)return;
@@ -264,26 +209,33 @@ for(const button of settingsControls)button.onclick=()=>go("settings-view",butto
 $("notify-tab-feishu").onclick=()=>selectNotifications("feishu");$("notify-tab-alert").onclick=()=>selectNotifications("alert");
 let interactionOffset=0,interactionPending=false,interactionRevision=0,interactionSaving=false,interactionRowsSignature=null,interactionMarkPending=false;
 let interactionPageRows=[],interactionSelected=new Set(),interactionBatchError="";
-const interactionKey=x=>JSON.stringify([x.platform,x.account_id,x.event_id]);
+function interactionIdentity(x){
+ const {platform,account_id,work_id,comment_id,event_id}=x;
+ return work_id?{platform,account_id,work_id,item_id:x.note_id,comment_id}:{platform,account_id,event_id};
+}
+const interactionKey=x=>JSON.stringify(interactionIdentity(x));
+const isPending=x=>x.processing?x.processing==="pending":!x.handled_at&&!x.deleted_origin;
 function interactionSelection(){
  const boxes=[...$("interaction-rows").querySelectorAll("input[data-interaction-key]")];
  for(const box of boxes){box.checked=interactionSelected.has(box.dataset.interactionKey);box.disabled=interactionMarkPending;}
+ $("comment-handle-page").disabled=interactionMarkPending||!interactionPageRows.some(isPending);
  const count=interactionSelected.size,all=$("interaction-select-page");
  all.checked=boxes.length>0&&count===boxes.length;all.indeterminate=count>0&&count<boxes.length;all.disabled=!boxes.length||interactionMarkPending;
  $("interaction-selection").textContent="已选"+count+"条";
  $("interaction-batch-done").disabled=!count||interactionMarkPending;
  $("interaction-batch-undo").disabled=!count||interactionMarkPending;
 }
-async function interactionBatch(handled){
- if(interactionMarkPending||interactionPending||interactionSaving)return;
- const events=interactionPageRows.filter(x=>interactionSelected.has(interactionKey(x))).map(x=>({platform:x.platform,account_id:x.account_id,event_id:x.event_id}));
- if(!events.length||!confirm((handled?"标记处理":"撤销处理")+"选中的"+events.length+"条互动消息？仅影响本地状态。"))return;
+async function interactionBatch(handled,rows=interactionPageRows.filter(x=>interactionSelected.has(interactionKey(x))),ask=true){
+ if(interactionMarkPending||interactionSaving)return;
+ const events=rows.map(interactionIdentity);
+ if(!events.length||(ask&&!confirm((handled?"标记处理":"撤销处理")+"这 "+events.length+" 条评论和互动？仅影响本地状态。")))return;
  interactionMarkPending=true;interactionRevision++;interactionBatchError="";interactionSelection();
  try{await postJSON("/api/interaction-inbox/mark-batch",{events,handled});interactionSelected.clear();}
- catch(e){interactionBatchError="批量处理失败："+e.message;}
- finally{interactionMarkPending=false;interactionRevision++;interactionSelection();interactionLoad();}
+ catch(e){interactionBatchError="处理失败："+e.message;}
+ finally{interactionMarkPending=false;interactionSelection();updateMessages();}
 }
-$("interaction-select-page").onchange=()=>{interactionSelected=new Set($("interaction-select-page").checked?interactionPageRows.filter(x=>x.event_id).map(interactionKey):[]);interactionSelection();};
+$("comment-handle-page").onclick=()=>interactionBatch(true,interactionPageRows.filter(isPending));
+$("interaction-select-page").onchange=()=>{interactionSelected=new Set($("interaction-select-page").checked?interactionPageRows.map(interactionKey):[]);interactionSelection();};
 $("interaction-batch-done").onclick=()=>interactionBatch(true);
 $("interaction-batch-undo").onclick=()=>interactionBatch(false);
 const interactionKinds={mentions:"评论和@",likes:"赞和收藏",connections:"新增关注",notifications:"通知列表",unread_count:"未读数"};
@@ -368,20 +320,44 @@ function douyinReadHint(info){
  const detail=info.state==="guarded"&&hold[info.hold]?hold[info.hold]:info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }
-function showWorkComment(x){
- $("comment-platform").value="douyin";
- $("comment-account").value="";
- $("comment-state").value="";
- $("comment-search").value=x.comment_id;
- commentOffset=0;
- document.querySelector('[data-tab="comments-view"]').click();
+function renderInteractionRow(body,x){
+ const work=!!x.work_id,linked=x.category==="mentions"&&x.note_id&&x.comment_id;
+ const kind=work?(x.reply_to&&x.reply_to!=="0"?"楼中楼":"作品评论"):interactionKinds[x.category]||x.category;
+ const label=x.deleted_origin?"已删除":commentHandling[x.processing]||(x.handled_at?"已处理":"待处理");
+ const line=tr(body,[x.body||x.title||"非文本评论",x.actor||(work?"未知评论人":"—"),
+  (platforms[x.platform]||x.platform)+" · "+x.account_name,kind,x.note_title||x.note_id||"—",
+  x.event_time?commentTime(x.event_time):"时间未核实",label]);
+ styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
+ const td=line.lastElementChild;
+ if(x.deleted_origin){
+  if(work&&x.deleted_origin==="manual"){
+   const undo=el("button","撤销旧删除标记");undo.type="button";
+   undo.onclick=async()=>{
+    try{await postJSON("/api/comment-inbox/deleted",{work_id:x.work_id,comment_id:x.comment_id,deleted:false});updateMessages();}
+    catch(e){$("interaction-status").textContent="撤销失败："+e.message;}
+   };
+   td.append(undo);
+  }
+  return;
+ }
+ const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);
+ check.setAttribute("aria-label","选择 "+(x.actor||x.title||"消息"));
+ check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
+ line.firstElementChild.prepend(check,document.createTextNode(" "));
+ const mark=el("button",x.handled_at?"撤销处理":"标记处理");mark.type="button";
+ mark.onclick=()=>interactionBatch(!x.handled_at,[x],false);
+ if(work||(linked&&x.body)){
+  const reply=el("button",x.has_draft?"继续回复":work?"回复":"回复草稿");reply.type="button";
+  reply.onclick=()=>openCommentDraft(interactionIdentity(x));td.append(" ",reply);
+ }else if(x.category==="mentions"&&x.note_id)td.append(commentLink({...x,item_id:x.note_id}));
+ td.append(" ",mark);
 }
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
  const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value,state=$("interaction-state").value;
  try{
-  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset),include_work_comments:"1",timeline:"1"}));
+  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,search:$("interaction-search").value.trim(),offset:String(interactionOffset),include_work_comments:"1",timeline:"1"}));
   if(rev!==interactionRevision)return;
   const select=$("interaction-account");
   const choices=(data.accounts||[]).filter(a=>!platform||a.platform===platform)
@@ -424,7 +400,8 @@ async function interactionLoad(){
    return [li];
   }));
   if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
-  interactionPageRows=(data.rows||[]).filter(x=>x.event_id&&!x.deleted_origin);
+  interactionPageRows=(data.rows||[]).filter(x=>(x.work_id||x.event_id)&&!x.deleted_origin);
+  $("comment-auto").checked=!!data.comment_auto;$("comment-auto").disabled=false;
   const timeline=[...(data.rows||[]),...previews.map(p=>({...p,preview:true,event_time:p.latest}))];
   timeline.sort((a,b)=>b.event_time-a.event_time);
   const currentKeys=new Set(interactionPageRows.map(interactionKey));
@@ -438,36 +415,9 @@ async function interactionLoad(){
     styleMessageRow(tr(body,[x.notices+" 条通知 · 类型待核实","—","抖音 · "+x.account_name,"通知汇总",title,stamp(x.latest),"只读"]),["content","author","account","status-cell","work","time","actions"]);
     continue;
    }
-   const line=tr(body,[(x.deleted_origin?"已删除 · ":"")+(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,x.work_id?"作品评论":interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
-   if(x.deleted_origin||x.work_id){
-    const td=el("td",x.deleted_origin?"已删除":commentHandling[x.local_status]||"历史");
-    if(!x.deleted_origin){
-     const open=el("button","查看评论");open.type="button";open.onclick=()=>showWorkComment(x);
-     const mark=el("button",x.handled_at?"撤销处理":"标记处理");mark.type="button";
-     mark.onclick=async()=>{
-      if(interactionMarkPending)return;
-      interactionMarkPending=true;mark.disabled=true;interactionRevision++;
-      try{await postJSON("/api/comment-inbox/mark",{work_id:x.work_id,comment_id:x.comment_id,handled:!x.handled_at});commentSummaryRefresh();interactionBatchError="";}
-      catch(e){interactionBatchError="处理失败："+e.message;}
-      finally{interactionMarkPending=false;mark.disabled=false;interactionRevision++;interactionLoad();}
-     };
-     td.append(" ",mark,open);
-    }
-    line.append(td);
-    styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
-    continue;
-   }
-   const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);check.setAttribute("aria-label","选择互动消息 "+(x.actor||x.title||""));check.disabled=!x.event_id;check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
-   if(x.event_id){line.firstElementChild.prepend(check,document.createTextNode(" "));}
-   const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
-   button.onclick=async()=>{if(interactionMarkPending)return;interactionMarkPending=true;button.disabled=true;interactionRevision++;try{await postJSON("/api/interaction-inbox/mark",{platform:x.platform,account_id:x.account_id,event_id:x.event_id,handled:!x.handled_at});}catch(e){$("interaction-status").textContent="处理失败："+e.message;}finally{interactionMarkPending=false;button.disabled=false;interactionRevision++;interactionLoad();}};
-   td.append(button);
-   if(!x.deleted_origin&&x.platform==="xhs"&&x.category==="mentions"&&x.note_id&&x.comment_id&&x.event_id&&x.body){
-    const reply=el("button","回复草稿");reply.type="button";reply.onclick=()=>openCommentDraft(x);td.append(reply);
-   }
-   line.append(td);
-   styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
+   renderInteractionRow(body,x);
   }
+  if(!timeline.length){const line=tr(body,["暂无匹配的评论或互动"]);line.firstElementChild.colSpan=7;line.firstElementChild.className="empty-state";}
  }
   interactionSelection();
   const observations=$("interaction-observations");observations.replaceChildren();
@@ -478,7 +428,10 @@ async function interactionLoad(){
   const dy=$("douyin-interaction-auto");
   if(dy){dy.checked=!!data.douyin_auto;dy.disabled=!data.enabled;}
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
-  $("interaction-status").textContent="互动通知 · "+(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":previews.length?"暂无已核实的互动明细":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
+  $("interaction-status").textContent="本页 "+data.rows.length+" 条 · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")
+    +(data.counts?.history?" · 历史 "+data.counts.history:"")+(data.counts?.deleted?" · 已删除 "+data.counts.deleted:"")
+    +(!data.enabled?" · 互动接收已暂停":"")+(interactionBatchError?" · "+interactionBatchError:"");
+  if(data.rows.some(x=>x.work_id&&!x.event_time))$("interaction-status").textContent+=" · 时间未核实的评论归入历史，不计入新消息";
   if(data.douyin_comments?.available===false)$("interaction-status").textContent+=" · 作品评论暂时读取失败";
   if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知按作品汇总，仅供查看";
   if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
@@ -494,11 +447,20 @@ async function interactionLoad(){
  }catch(e){if(rev===interactionRevision){dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
-$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+let interactionSearchTimer;
+function resetInteraction(){
+ clearTimeout(interactionSearchTimer);interactionSelected.clear();interactionBatchError="";
+ interactionOffset=0;interactionRevision++;interactionRowsSignature=null;interactionPageRows=[];
+ $("interaction-rows").replaceChildren();interactionSelection();dyPanelSection.hidden=true;
+ $("interaction-sources").replaceChildren();$("interaction-status").textContent="正在读取…";
+}
+$("interaction-platform").onchange=()=>{$("interaction-account").value="";resetInteraction();interactionLoad();commentsLoad();};
+$("interaction-account").onchange=()=>{resetInteraction();interactionLoad();commentsLoad();};
+$("interaction-category").onchange=$("interaction-state").onchange=()=>{resetInteraction();interactionLoad();};
+$("interaction-search").oninput=()=>{resetInteraction();interactionSearchTimer=setTimeout(interactionLoad,240);};
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
-$("interaction-refresh").onclick=interactionLoad;
+$("interaction-refresh").onclick=()=>{interactionLoad();commentsLoad();};
 for(const platform of ["xhs","douyin"]){
  const toggle=$(platform+"-interaction-auto");
  if(toggle)toggle.onchange=async()=>{
@@ -514,7 +476,7 @@ for(const id of ["interaction-platform","interaction-account","interaction-categ
  $(id).addEventListener("change",()=>{dyPanelSection.hidden=true;});
 }
 // Read the local inbox only. Never reload a platform tab or open a notification.
-setInterval(()=>{if(!document.hidden&&visibleView("view-interaction-view")&&!interactionOpenBusy)interactionLoad();},5000);
+setInterval(()=>{if(!document.hidden&&visibleView("view-interaction-view")&&!interactionOpenBusy&&!interactionSelected.size&&!$("interaction-rows").contains(document.activeElement))interactionLoad();},5000);
 $("interaction-auto").onchange=async()=>{
  if(interactionSaving)return;
  interactionSaving=true;interactionRevision++;
@@ -539,7 +501,6 @@ function go(tab,pane=null,writeHistory=true){
  if(tab==="account-list")accountsLoad();
  if(tab==="work-list")worksPage(true,0,true);
  if(tab==="inbox-view")inboxLoad();
- if(tab==="comments-view"){commentsLoad();commentSummaryRefresh();}
  if(tab==="interaction-view")interactionLoad();
  if(tab==="logs-view")logLoad();
  if(tab==="settings-view")selectSettings(pane||settingsPane);
@@ -549,7 +510,8 @@ function go(tab,pane=null,writeHistory=true){
 }
 function restoreWorkspaceRoute(){
  const route=location.hash.slice(1);
- if(route==="notify-view"||route==="view-notify-view")go("notify-view",null,false);
+ if(route==="comments-view"||route==="view-comments-view"){$("interaction-category").value="comments";resetInteraction();go("interaction-view",null,false);}
+ else if(route==="notify-view"||route==="view-notify-view")go("notify-view",null,false);
  else if(route.startsWith("settings/"))go("settings-view",route.slice(9),false);
  else if(navByTab.has(route))go(route,null,false);
  else if(!route)go("report",null,false);
@@ -719,7 +681,7 @@ $("alert-form").onsubmit=async e=>{e.preventDefault();await alertAction("create"
 $("alert-reload").onclick=alertsLoad;
 const activePolls=new Set();
 function visibleView(id){return !document.hidden&&!nativeMode&&!$(id).closest("[hidden]");}
-function pollVisible(){if(document.hidden)return;if(visibleView("view-logs-view"))logLoad();if(visibleView("view-inbox-view")){inboxCachedRefresh();inboxStatusRefresh();}status();refreshReport();if(visibleView("view-settings-view")&&settingsPane==="network")networkStatusTick();if(visibleView("view-settings-view")&&settingsPane==="model")sharedAIStatus();if(visibleView("view-notify-view")&&notifyPane==="feishu"&&$("dm-history").open)dmLog();if(visibleView("view-comments-view"))commentsLoad();if(visibleView("view-interaction-view"))interactionLoad();if(visibleView("view-account-list"))loadAccountSyncRuns();}
+function pollVisible(){if(document.hidden)return;if(visibleView("view-logs-view"))logLoad();if(visibleView("view-inbox-view")){inboxCachedRefresh();inboxStatusRefresh();}status();refreshReport();if(visibleView("view-settings-view")&&settingsPane==="network")networkStatusTick();if(visibleView("view-settings-view")&&settingsPane==="model")sharedAIStatus();if(visibleView("view-notify-view")&&notifyPane==="feishu"&&$("dm-history").open)dmLog();if(visibleView("view-interaction-view")){commentsLoad();interactionLoad();}if(visibleView("view-account-list"))loadAccountSyncRuns();}
 const initialWorkbenchURL=location.href;
 setReportPeriod("total");load();reportAccountOptions();status().then(()=>{
  if(location.href!==initialWorkbenchURL)return;

@@ -25,17 +25,18 @@ class UpstreamTest(unittest.TestCase):
                   INSERT INTO accountwork VALUES
                    ('douyin',1,'s','2024-01-01 00:00:00',1704153600,'',99,2,1,1,1),
                    ('douyin',1,'c','2024-01-01 00:00:00',0,'已取消预约',777,2,1,1,1),
-                   ('douyin',1,'normal','2024-01-01 00:00:00',0,'',7,2,1,1,1),
+                   ('douyin',1,'normal','2024-01-01 00:00:00',1704067200,'',7,2,1,1,1),
+                   ('douyin',1,'undated','2024-01-01 00:00:00',0,'',555,2,1,1,1),
                    ('douyin',2,'s','2024-01-01 00:00:00',4102444800,'',88,2,1,1,1);
                 """)
             store.observe("douyin","1","s",begin,{"plays":99},"creatorhub_accountwork")
-            self.assertEqual(sync(source,destination)["processed"],1)
+            self.assertEqual(sync(source,destination)["processed"],2)
             report=build_report(store,begin,end,account_keys={("douyin","1")})
             self.assertEqual((report["unconfirmed_count"],report["work_count"],report["totals"]["plays"]["end"]),(1,1,7))
             self.assertEqual(build_report(store,begin,end)["scheduled_count"],1)
             with closing(sqlite3.connect(source)) as db,db:
                 db.execute("UPDATE accountwork SET play_count=123,fetched_at='2024-01-03 00:00:00' WHERE item_id='s' AND account_id=1")
-            self.assertEqual(sync(source,destination)["processed"],2)
+            self.assertEqual(sync(source,destination)["processed"],3)
             report=build_report(store,begin,end,platform="douyin",account="1")
             self.assertEqual((report["scheduled_count"],report["totals"]["plays"]["end"]),(0,130))
             work=next(w for w in report["works"] if w["item_id"]=="s")

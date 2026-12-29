@@ -128,11 +128,16 @@ class DouyinInteractionEntryTest(unittest.TestCase):
         save_observation(self.path,"douyin",2,"notifications",200,"notice_list",1,
             [("nid","mentions",self.now-150,"昵称","评论","通知内容","two","作品乙","a")])
         first=self.inbox("timeline=1")
-        self.assertEqual((first["total"],len(first["rows"]),first["pending"]),(102,100,14))
+        self.assertEqual((first["total"],len(first["rows"]),first["pending"]),(104,100,15))
         second=self.inbox("timeline=1&offset=100")
-        self.assertEqual(len(second["rows"]),2)
-        self.assertEqual(second["rows"][-1]["event_id"],"nid")
-        self.assertFalse(any(r["body"]=="第二个账号" for r in first["rows"]+second["rows"]))
+        self.assertEqual(len(second["rows"]),4)
+        rows=first["rows"]+second["rows"]
+        self.assertEqual(second["rows"][-1]["comment_id"],"old")
+        matching=[r for r in rows if r["note_id"]=="two"]
+        self.assertEqual(len(matching),1)
+        self.assertEqual((matching[0]["event_id"],matching[0]["work_id"],matching[0]["body"]),("nid",2,"第二个账号"))
+        self.assertEqual(self.inbox("timeline=1&platform=xhs")["total"],1)
+        self.assertEqual(self.inbox("timeline=1&search=old")["total"],1)
         self.assertEqual(self.inbox("timeline=1&account=1&state=pending")["total"],13)
         self.assertEqual(self.inbox()["total"],1)
 
@@ -153,12 +158,27 @@ class DouyinInteractionEntryTest(unittest.TestCase):
         observe()
         comment["aweme_id"]="99"
         observe(403)
-        self.assertEqual(self.inbox("timeline=1&state=pending")["total"],1)
+        self.assertEqual(self.inbox("timeline=1&state=pending&account=2")["total"],1)
         observe()
-        self.assertEqual(self.inbox("timeline=1&state=pending")["total"],0)
+        self.assertEqual(self.inbox("timeline=1&state=pending&account=2")["total"],0)
         self.assertEqual(self.inbox("timeline=1&account=2")["rows"][0]["deleted_origin"],"platform")
         self.assertEqual(self.wb.comment_inbox.summary(self.source)["pending"],before-1)
         self.assertEqual(len(self.wb.comment_inbox.list(self.source,status="deleted")["comments"]),1)
+
+    def test_all_platforms_remain_searchable_with_reception_paused(self):
+        with closing(sqlite3.connect(self.source)) as db,db:
+            for i,platform in ((8,"kuaishou"),(9,"shipinhao")):
+                db.execute("INSERT INTO douyinaccount VALUES(?,?,?,?,'active','','',0,1)",(i,platform,"账号",""))
+                db.execute("INSERT INTO accountwork VALUES(?,?,?,'one','作品',1,1)",(i,platform,i))
+                db.execute("INSERT INTO commentrecord VALUES(NULL,?,0,'one','a','正文','演示',?,'parent')",
+                           (platform,self.now if i==8 else 0))
+        self.assertEqual(self.inbox("timeline=1&category=reply")["total"],2)
+        self.assertEqual(self.inbox("timeline=1&category=comments")["total"],6)
+        self.assertEqual(self.inbox("timeline=1&platform=shipinhao&state=history")["total"],1)
+        self.assertEqual(self.inbox("timeline=1&platform=kuaishou&state=pending")["total"],1)
+        self.wb.comment_inbox.draft(self.source,9,"a","草稿")
+        self.assertEqual(self.inbox("timeline=1&state=draft")["rows"][0]["work_id"],9)
+        self.assertEqual(self.inbox("timeline=1&category=likes")["total"],0)
 
     def test_counts_are_structural_only_and_prior_run_is_not_live(self):
         counts={"interactive_group":[{"count":321,"type":232,"tracking":"PRIVATE"}],"count":313}
