@@ -78,6 +78,18 @@ class LocalReportTests(unittest.TestCase):
             self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
+    def test_distinguish_comments_received_and_group_overlapping_advice(self):
+        from mediahub.local_report import _sections
+        rows=[dict(title=t,comments=0,received=n,create_time=1704153700,bounce_pct=42.5) for t,n in
+              (("录像回放 #安装",3),("售后服务",0),("小区门口实测",0),("阳台实测",0))]
+        text="".join(_sections(rows,("douyin","1"),{},{}, {}, "standard"))
+        self.assertIn("平台显示评论 0 条，本期收到 3 条评论",text)
+        self.assertIn("对应时段的录像",text)
+        self.assertIn("售后案例",text)
+        self.assertNotIn("施工过程",text)
+        self.assertEqual(text.count("关键画面"),1)
+        self.assertIn("共性建议",text)
+
     def test_note_reading_after_period_is_dated_and_never_becomes_period_play_count(self):
         from mediahub.metrics import Store
         from contextlib import closing

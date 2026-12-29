@@ -101,7 +101,7 @@ def _comment_rows(db, *, summary=False):
 
 
 def _recent_checks(db,columns,now):
-    """One recently published work per account, even before its counter moves.
+    """One recent post or active discussion per account, even with a stale count.
 
     Require a post-publication observation. A local conversation buys a
     shorter interval, never an exemption from a retry or an account pause.
@@ -115,22 +115,26 @@ def _recent_checks(db,columns,now):
     # A successful scan stores its completion time + 300 s in due. During
     # the first hour or an active thread revisit after 15 min, else 30 min.
     # Stop speculative zero-count reads after three hours.
-    return """SELECT work_id FROM (
+    return """WITH conversation AS (
+        SELECT platform,aweme_id,max(create_time) latest FROM commentrecord
+        WHERE watch_id=0 AND comment_id NOT IN ('','0') AND create_time BETWEEN ? AND ?
+        GROUP BY platform,aweme_id
+    ) SELECT work_id FROM (
         SELECT w.id work_id,row_number() OVER (
-            PARTITION BY w.platform,w.account_id ORDER BY w.create_time DESC,w.id DESC) position,
-            w.create_time,w.comment_count,w.platform,w.item_id,s.state,s.due
+            PARTITION BY w.platform,w.account_id
+            ORDER BY max(w.create_time,coalesce(c.latest,0)) DESC,w.id DESC) position,
+            w.create_time,w.comment_count,c.latest,s.state,s.due
         FROM accountwork w LEFT JOIN mh.comment_inbox_scan s
           ON s.platform=w.platform AND s.account_id=w.account_id AND s.item_id=w.item_id
-        WHERE w.create_time BETWEEN ? AND ? AND trim(w.item_id)<>''
+        LEFT JOIN conversation c ON c.platform=w.platform AND c.aweme_id=w.item_id AND c.latest>=w.create_time
+        WHERE w.create_time>0 AND w.create_time<=? AND (w.create_time>=? OR c.latest IS NOT NULL)
+          AND trim(w.item_id)<>'' AND (s.state IS NULL OR s.state='collected')
           AND (w.platform='douyin' OR (w.platform='shipinhao' AND w.status='published'))
           AND w.fetched_at IS NOT NULL AND trim(w.fetched_at)<>''
           AND publication_state(w.create_time,w.status,w.fetched_at)='published'
-    ) r WHERE position=1 AND (r.comment_count>0 OR r.create_time>=?)
-        AND (r.state IS NULL OR (r.state='collected' AND r.due<=? - CASE
-            WHEN r.create_time>=? OR EXISTS(
-                SELECT 1 FROM commentrecord c WHERE c.platform=r.platform AND c.aweme_id=r.item_id
-                    AND c.watch_id=0 AND c.comment_id NOT IN ('','0') AND c.create_time BETWEEN ? AND ?)
-            THEN 600 ELSE 1500 END))""",(now-86400,now-180,now-3*3600,now,now-3600,now-5400,now)
+    ) r WHERE position=1 AND (r.comment_count>0 OR r.create_time>=? OR r.latest IS NOT NULL)
+        AND (r.state IS NULL OR r.due<=? - CASE WHEN r.create_time>=? OR r.latest IS NOT NULL
+            THEN 600 ELSE 1500 END)""",(now-5400,now,now-180,now-86400,now-3*3600,now,now-3600)
 
 
 def _arrival_delay(source,work,started,finished):
