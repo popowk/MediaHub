@@ -1262,6 +1262,43 @@ class CommentInboxTests(unittest.TestCase):
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
 
+    def test_late_notice_survives_prior_scan_and_keeps_first_arrival(self):
+        import time
+        from mediahub.interaction_probe import InteractionProbe,douyin_events,save_observation
+        now=int(time.time())
+        probe=InteractionProbe(self.path)
+        probe.configure(True,douyin_auto=True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+            db.execute("UPDATE accountwork SET item_id='77' WHERE id=1")
+            db.execute("ALTER TABLE commentrecord ADD COLUMN created_at TEXT")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'77',?,0,'collected')",(now-60,))
+        def receive(nid,stamp):
+            payload=[{"nid":nid,"create_time":now-1200,"aweme_id":"77",
+                "comment":{"comment":{"user":{"nickname":"测试客户"},"cid":"55","text":"咨询"}}}]
+            with patch("mediahub.interaction_probe.time.time",return_value=stamp):
+                self.assertTrue(save_observation(self.path,"douyin",1,"notifications",200,
+                                               "notice_list_v2",1,douyin_events(payload,stamp)))
+        receive(1,now-30)
+        self.assertEqual(self.inbox.next_work(self.source,now)["collection_trigger"],"notice")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_scan SET due=?",(now+300,))
+        receive(1,now+10)
+        self.assertIsNone(self.inbox.next_work(self.source,now+301))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("""INSERT INTO commentrecord VALUES(50,'douyin',0,'77','55','咨询','测试客户',?,
+                '',datetime(?,'unixepoch'))""",(now-1200,now-4))
+        # Even a second envelope with a different notification ID must not
+        # trigger another read of an already stored, exact comment.
+        receive(2,now)
+        self.assertIsNone(self.inbox.next_work(self.source,now+301))
+        accounts=[{"platform":"douyin","id":1,"status":"active","nickname":"测试账号"}]
+        with patch("mediahub.catalog.accounts",return_value=accounts):
+            rows=probe.list(self.source,"douyin","1","comments",timeline=True)["rows"]
+        row,=[r for r in rows if r["comment_id"]=="55"]
+        self.assertEqual((row["event_time"],row["received_at"],row["stored_at"]),(now-1200,now-30,now-4))
+
     def test_douyin_comment_centres_deliver_before_scan_and_claim_once(self):
         import time
         from mediahub.notifications import Notifications

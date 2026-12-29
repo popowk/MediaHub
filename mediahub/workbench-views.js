@@ -4,6 +4,12 @@ function commentWorkLink(w){const id=encodeURIComponent(w.item_id);if(w.platform
 function commentLink(w){const a=el("a",w.platform==="kuaishou"?"创作者作品管理":"打开作品 / 回复");a.href=commentWorkLink(w);a.target="_blank";a.rel="noopener noreferrer";return a;}
 const commentClock=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 function commentTime(value){return Number.isFinite(value)&&value>0?commentClock.format(new Date(value*1000)):"—";}
+function commentInterval(seconds){
+ if(seconds<60)return seconds+" 秒";
+ if(seconds<3600)return Math.floor(seconds/60)+" 分 "+seconds%60+" 秒";
+ if(seconds<86400)return Math.floor(seconds/3600)+" 小时 "+Math.floor(seconds%3600/60)+" 分";
+ return Math.floor(seconds/86400)+" 天 "+Math.floor(seconds%86400/3600)+" 小时";
+}
 const commentHandling={pending:"待处理",handled:"已处理",history:"历史"};
 let commentSummaryPending=false;
 async function commentSummaryRefresh(){
@@ -328,6 +334,18 @@ function renderInteractionRow(body,x){
   (platforms[x.platform]||x.platform)+" · "+x.account_name,kind,x.note_title||x.note_id||"—",
   x.event_time?commentTime(x.event_time):"时间未核实",label]);
  styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
+ if(x.category==="mentions"&&x.event_time>0&&!x.deleted_origin){
+  const moments=[["通知接收",x.received_at],["作品评论入库",x.stored_at]]
+   .filter(([,time])=>Number.isSafeInteger(time)&&time>=x.event_time&&time<=Date.now()/1000+1);
+  if(moments.length){
+   const cell=line.cells[5];
+   cell.title=moments.map(([label,time])=>label+" "+commentTime(time)+"（相隔 "+commentInterval(time-x.event_time)+"）").join("\n");
+   cell.style.textDecoration="underline dotted";
+   cell.style.textUnderlineOffset="3px";
+   cell.style.cursor="help";
+   cell.setAttribute("aria-label",cell.textContent+"，"+cell.title);
+  }
+ }
  const td=line.lastElementChild;
  if(x.deleted_origin){
   if(work&&x.deleted_origin==="manual"){

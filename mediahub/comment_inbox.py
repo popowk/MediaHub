@@ -329,10 +329,28 @@ class CommentInbox:
                 # Batch exact notices for a work behind the first notice.
                 # A burst cannot keep postponing the first missing comment.
                 hint_args=(now-86400,now,now-NOTICE_RECONCILE)
-                hints="""SELECT platform,account_id,note_id,max(event_time) latest FROM mh.interaction_event e
+                # A delayed notification may arrive after a scan even if the
+                # comment was posted before it. Repeated reads do not move
+                # received_at; never use a local timestamp to replay old history.
+                latest="event_time"
+                if any(c[1]=="received_at" for c in db.execute("PRAGMA mh.table_info(interaction_event)")):
+                    latest="""CASE WHEN received_at BETWEEN event_time AND ?
+                        AND event_time>=? THEN received_at ELSE event_time END"""
+                    hint_args=(now,now-3600,*hint_args)
+                missing=""
+                if {"platform","aweme_id","watch_id","comment_id","create_time","text"}<={
+                        c[1] for c in db.execute("PRAGMA main.table_info(commentrecord)")}:
+                    missing=""" AND NOT (("""+NATIVE_COMMENT+""") AND EXISTS (
+                        SELECT 1 FROM main.commentrecord c WHERE c.platform=e.platform
+                          AND c.aweme_id=e.note_id AND c.comment_id=e.comment_id
+                          AND c.watch_id=0 AND c.create_time>0 AND trim(c.text)<>''))"""
+                hints="""SELECT platform,account_id,note_id,max("""+latest+""") latest FROM mh.interaction_event e
                     WHERE category='mentions' AND body<>'' AND note_id<>'' AND event_time BETWEEN ? AND ?
                     AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
                     AND (event_time<=? OR NOT ("""+NATIVE_COMMENT+"""))
+                    AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=e.platform
+                        AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id
+                        AND z.origin='platform')"""+missing+"""
                     GROUP BY platform,account_id,note_id"""
             # Skip busy accounts before rotating. Older standalone inboxes
             # may not have an account sync table yet.

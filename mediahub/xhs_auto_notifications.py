@@ -25,6 +25,8 @@ DOUYIN_ROUTE="/api/mediahub/douyin-notification-read"
 TOKEN_ENV="MEDIAHUB_XHS_AUTO_TOKEN"
 TOKEN_HEADER="X-MediaHub-XHS-Auto"
 INTERVAL=300
+ACTIVE_INTERVAL=180
+ACTIVE_WINDOW=600
 READ_GUARD=1800
 # These retries only revisit the local preflight/lease. They do not shorten
 # the interval between actual platform reads or override an upstream deadline.
@@ -628,6 +630,33 @@ def repair(source):
     changed,status=transform(raw)
     return replace_source(target,raw,changed) if status=="applied" else status
 
+
+def _notification_snapshot(path,platform,account,*,activity=False):
+    """Check local commits only. Unknown state must not suppress delivery."""
+    from .comment_inbox import NATIVE_COMMENT
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=.2)) as db:
+            row=db.execute("SELECT revision FROM interaction_revision WHERE id=1").fetchone()
+            revision=row[0] if row else None
+            if not activity:
+                return revision,False
+            now=int(time.time())
+            visible=""
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_deleted'").fetchone():
+                visible=""" AND NOT EXISTS (SELECT 1 FROM comment_deleted z
+                    WHERE z.platform=e.platform AND z.account_id=e.account_id
+                      AND z.item_id=e.note_id AND z.comment_id=e.comment_id)"""
+            # Only a recent, identifiable comment on this account can keep
+            # the short cadence. Repeated snapshots never extend the window.
+            recent=db.execute("""SELECT 1 FROM interaction_event e
+                WHERE e.platform=? AND e.account_id=? AND e.event_time BETWEEN ? AND ?
+                  AND e.received_at BETWEEN e.event_time AND ? AND """+NATIVE_COMMENT+visible+" LIMIT 1",
+                (platform,account,now-ACTIVE_WINDOW,now,now)).fetchone()
+            return revision,bool(recent)
+    except (OSError,sqlite3.Error):
+        return None,False
+
+
 class NotificationAuto:
     """One scoped account per tick. Never runs in or blocks the inbox loop."""
     def __init__(self):
@@ -677,6 +706,7 @@ class NotificationAuto:
         self.next_account_gap=now+30
         if not enabled(workbench.interaction_probe.path,self.platform):
             return
+        before,_=_notification_snapshot(workbench.interaction_probe.path,self.platform,account)
         state="browser_error";categories=0;retry_after=None
         reason_key=self.platform+"_auto_reason"
         details={reason_key:"bridge_invalid"}
@@ -738,7 +768,16 @@ class NotificationAuto:
             self.due[account]=time.monotonic()+INTERVAL
         elif state in ("auth_required","unsupported","guarded","selector_missing","browser_error"):
             self.due[account]=time.monotonic()+READ_GUARD
-        if details.get("verified_rows",0)>0:
+        rows_seen=details.get("verified_rows",0)>0
+        unchanged=False
+        if state=="ok" and categories and rows_seen and "remote_http" not in details:
+            revision,active=_notification_snapshot(workbench.interaction_probe.path,self.platform,account,activity=True)
+            unchanged=revision is not None and revision==before
+            if active:
+                self.due[account]=now+ACTIVE_INTERVAL
+        # An unchanged success only repeats rows we already know. The local
+        # revision reader and the periodic retry loop remain independent.
+        if rows_seen and not unchanged:
             workbench.interaction_notify_wake.set()
             comments=getattr(workbench,"comment_notify_wake",None)
             if comments is not None:

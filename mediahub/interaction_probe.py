@@ -597,12 +597,15 @@ def _project_work_rows(db,source,platform,account):
         db.execute("ATTACH DATABASE ? AS src",(Path(source).resolve().as_uri()+"?mode=ro",))
         deadline=time.monotonic()+1
         db.set_progress_handler(lambda:time.monotonic()>deadline,10000)
+        inserted="NULL"
+        if any(c[1]=="created_at" for c in db.execute("PRAGMA src.table_info(commentrecord)")):
+            inserted="CAST(strftime('%s',c.created_at) AS INTEGER)"
         db.execute("""INSERT OR IGNORE INTO work_rows
             SELECT w.platform,w.account_id,w.item_id,c.comment_id,w.work_id,c.text,c.user_nickname,w.title,
                 coalesce(c.create_time,0),c.reply_to,h.handled_at,
                 CASE WHEN h.handled_at IS NOT NULL THEN 'handled'
                     WHEN c.create_time>0 AND c.create_time>=(SELECT started FROM main.comment_inbox_baseline WHERE id=1)
-                    THEN 'pending' ELSE 'history' END
+                    THEN 'pending' ELSE 'history' END,"""+inserted+"""
             FROM ("""+WORK_SQL+""" AND a.status='active') w JOIN src.commentrecord c
                 ON c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
             JOIN active_interaction_accounts a ON a.platform=w.platform AND a.account_id=w.account_id
@@ -666,6 +669,9 @@ class InteractionProbe:
                 db.execute("ALTER TABLE interaction_event ADD COLUMN comment_id TEXT NOT NULL DEFAULT ''")
             if "handled_at" not in columns:
                 db.execute("ALTER TABLE interaction_event ADD COLUMN handled_at INTEGER")
+            if "received_at" not in columns:
+                # Existing rows have no reliable first-observation time.
+                db.execute("ALTER TABLE interaction_event ADD COLUMN received_at INTEGER")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_unread(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,category TEXT NOT NULL,
                 count INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(platform,account_id,category))""")
@@ -1006,7 +1012,7 @@ class InteractionProbe:
             available=True
             db.execute("""CREATE TEMP TABLE work_rows(platform TEXT,account_id INTEGER,note_id TEXT,
                 comment_id TEXT,work_id INTEGER,body TEXT,actor TEXT,note_title TEXT,event_time INTEGER,
-                reply_to TEXT,handled_at REAL,local_status TEXT,
+                reply_to TEXT,handled_at REAL,local_status TEXT,stored_at INTEGER,
                 PRIMARY KEY(platform,account_id,note_id,comment_id)) WITHOUT ROWID""")
             if timeline and include_work_comments and category not in ("likes","connections"):
                 available=_project_work_rows(db,source,platform,account)
@@ -1018,7 +1024,7 @@ class InteractionProbe:
                 # by the original notification. No delivery, draft or action ID.
                 db.execute("""INSERT OR IGNORE INTO work_rows
                     SELECT 'douyin',r.account_id,r.work_id,r.comment_id,NULL,r.body,r.actor,r.note_title,
-                        r.event_time,NULL,NULL,'deleted' FROM main.interaction_douyin_removed r
+                        r.event_time,NULL,NULL,'deleted',NULL FROM main.interaction_douyin_removed r
                     JOIN active_interaction_accounts a ON a.platform='douyin' AND a.account_id=r.account_id
                     JOIN main.comment_deleted z ON z.platform='douyin' AND z.account_id=r.account_id
                         AND z.item_id=r.work_id AND z.comment_id=r.comment_id AND z.origin='platform'
@@ -1033,23 +1039,26 @@ class InteractionProbe:
             # Scope native duplicates to verified comment identities. Unidentified
             # notifications retain their own independent event IDs.
             db.execute("""CREATE TEMP TABLE inbox_rows AS WITH native AS (
-                SELECT n.*,row_number() OVER (PARTITION BY n.platform,n.account_id,
-                    CASE WHEN :timeline AND n.category='mentions' AND n.note_id<>'' AND n.comment_id<>''
-                         THEN '' ELSE n.event_id END,n.note_id,n.comment_id
-                    ORDER BY n.event_time DESC,n.event_id DESC) AS rn
+                SELECT n.*,row_number() OVER identity AS rn,
+                    min(n.received_at) OVER (identity ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS first_notice
                 FROM main.interaction_event n JOIN active_interaction_accounts a USING(platform,account_id)
                 WHERE n.event_time>=:cutoff AND (:platform='' OR n.platform=:platform)
-                AND (:account='' OR CAST(n.account_id AS TEXT)=:account)),
+                AND (:account='' OR CAST(n.account_id AS TEXT)=:account)
+                WINDOW identity AS (PARTITION BY n.platform,n.account_id,
+                    CASE WHEN :timeline AND n.category='mentions' AND n.note_id<>'' AND n.comment_id<>''
+                         THEN '' ELSE n.event_id END,n.note_id,n.comment_id
+                    ORDER BY n.event_time DESC,n.event_id DESC)),
                 feed AS (
                 SELECT n.platform,n.account_id,n.event_id,n.category,coalesce(w.event_time,n.event_time) AS event_time,
                     coalesce(nullif(w.actor,''),n.actor) AS actor,n.title,coalesce(nullif(w.body,''),n.body) AS body,
                     n.note_id,coalesce(nullif(w.note_title,''),n.note_title) AS note_title,n.comment_id,
-                    coalesce(w.handled_at,n.handled_at) AS handled_at,w.work_id,w.local_status,w.reply_to
+                    coalesce(w.handled_at,n.handled_at) AS handled_at,w.work_id,w.local_status,w.reply_to,
+                    n.first_notice AS received_at,w.stored_at
                 FROM native n LEFT JOIN work_rows w ON n.category='mentions' AND w.platform=n.platform
                     AND w.account_id=n.account_id AND w.note_id=n.note_id AND w.comment_id=n.comment_id WHERE n.rn=1
                 UNION ALL
                 SELECT w.platform,w.account_id,'','mentions',w.event_time,w.actor,'',w.body,w.note_id,w.note_title,
-                    w.comment_id,w.handled_at,w.work_id,w.local_status,w.reply_to
+                    w.comment_id,w.handled_at,w.work_id,w.local_status,w.reply_to,NULL,w.stored_at
                 FROM work_rows w WHERE NOT EXISTS (SELECT 1 FROM main.interaction_event n
                     WHERE n.platform=w.platform AND n.account_id=w.account_id AND n.note_id=w.note_id
                     AND n.comment_id=w.comment_id AND n.category='mentions' AND n.event_time>=:cutoff))
@@ -1746,14 +1755,15 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                         VALUES(?,?,?,?,?,?,?)""",snapshot)
             if events and (verified_douyin or (platform=="xhs" and status in (None,200))):
                 before=db.total_changes
+                received=int(time.time())
                 db.executemany("""INSERT INTO interaction_event
-                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id,received_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
                     comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''
                     AND interaction_event.note_id=excluded.note_id AND interaction_event.category=excluded.category
                     AND interaction_event.title=excluded.title AND interaction_event.body=excluded.body
                     AND interaction_event.actor=excluded.actor AND interaction_event.event_time=excluded.event_time""",
-                               [(platform,account,*event) for event in events[:500]])
+                               [(platform,account,*event,received) for event in events[:500]])
                 if db.total_changes!=before:
                     # Later native observations of an already handled own-work
                     # comment inherit its verified local handling state.
