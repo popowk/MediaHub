@@ -165,6 +165,43 @@ class DouyinInteractionEntryTest(unittest.TestCase):
         self.assertEqual(self.wb.comment_inbox.summary(self.source)["pending"],before-1)
         self.assertEqual(len(self.wb.comment_inbox.list(self.source,status="deleted")["comments"]),1)
 
+    def test_removed_first_seen_and_unclassified_notices(self):
+        self.probe.configure(True)
+        header={"nid":"50","type":300,"create_time":self.now,"aweme_id":"99"}
+        removed={"cid":"88","is_deleted":True,"text":"原始留言","user":{"nickname":"甲"}}
+        def observe(*items):
+            self.assertTrue(save_observation(self.path,"douyin",2,"notifications",200,
+                "notice_list_v2",len(items),douyin_events(items)))
+        def page(scope=""):
+            return self.inbox("timeline=1&account=2"+scope)
+        def deleted():
+            return page("&state=deleted&category=comments")["rows"]
+        baseline=page()["pending"]
+        observe({**header,"deleted":True,"cid":"88","notice_body":{"text":"作品数据更新"}},
+                {**header,"nid":"52","notice":{"content":"https://example.test/?token=secret"}},
+                {**header,"nid":"53","content":"第二条通知"})
+        self.assertEqual(deleted(),[])
+        self.assertCountEqual([p["display_text"] for p in page()["douyin_previews"]],["作品数据更新","","第二条通知"])
+        observe(header)
+        self.assertEqual(page("&search=99")["douyin_previews"][0]["display_text"],"作品数据更新")
+        observe({**header,"aweme_id":"98"})
+        self.assertEqual(page()["douyin_previews"][0]["display_text"],"")
+        observe({**header,"cid":"89","comment":{"comment":removed}},
+                {**header,"comment":{"comment":{**removed,"deleted":False}}})
+        self.assertEqual(deleted(),[])
+        observe({**header,"comment":{"comment":removed}})
+        observe({**header,"comment":{"comment":{"cid":"88","is_deleted":True}}})
+        observe(header)
+        self.assertEqual(page()["douyin_previews"],[])
+        self.assertEqual(page()["pending"],baseline)
+        self.assertEqual([(x["body"],x["actor"],x["deleted_origin"]) for x in deleted()],
+                         [("原始留言","甲","platform")])
+        self.assertFalse(self.inbox("timeline=1&account=1&state=deleted")["rows"])
+        observe({**header,"nid":"51","is_comment_deleted":True,"comment_id":"89","content":"摘要"})
+        self.assertCountEqual([x["body"] for x in deleted()],["原始留言",""])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM interaction_event").fetchone()[0],0)
+
     def test_all_platforms_remain_searchable_with_reception_paused(self):
         with closing(sqlite3.connect(self.source)) as db,db:
             for i,platform in ((8,"kuaishou"),(9,"shipinhao")):
