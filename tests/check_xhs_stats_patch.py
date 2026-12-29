@@ -595,11 +595,17 @@ def main(root):
     from mediahub.douyin_comment_read import fill_missing_comment
     path="app/engine/work_sync.py"
     old=(root/path).read_bytes().replace(b"\r\n",b"\n")
-    for before,after in all_edits(path)[:-len(CHANNELS_REPAIR_EDITS[path])-len(DY_REPAIR_EDITS[path])]:
+    edits=all_edits(path)
+    for before,after in edits[:edits.index(DY_REPAIR_EDITS[path][0])]:
         assert old.count(before.encode())==1
         old=old.replace(before.encode(),after.encode(),1)
     assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
     for before,after in DY_REPAIR_EDITS[path]:
+        assert old.count(before.encode())==1
+        old=old.replace(before.encode(),after.encode(),1)
+    assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
+    # Also replay upgrades from the last release, with Channels repairs present.
+    for before,after in CHANNELS_REPAIR_EDITS[path]:
         assert old.count(before.encode())==1
         old=old.replace(before.encode(),after.encode(),1)
     assert transform(path,old)==(work_sync.replace(b"\r\n",b"\n"),"applied")
