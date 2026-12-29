@@ -1140,6 +1140,24 @@ class CommentInboxTests(unittest.TestCase):
             with closing(inbox.connect()) as db:
                 self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone()[0],now+600)
 
+    def test_first_empty_history_does_not_restart_cooling_when_account_pause_expires(self):
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+            db.execute("UPDATE accountwork SET comment_count=32,create_time=?",(now-180*86400,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,30,'partial')",(now-3600,))
+            db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work','same','empty_reply',1,?,'same',32)",(now-7200,))
+        restarted=CommentInbox(self.path)
+        self.assertIsNone(restarted.next_work(self.source,now))
+        self.assertIsNone(restarted.next_work(self.source,now+3*86400))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=31")
+        self.assertIsNone(restarted.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=33")
+        self.assertEqual(restarted.next_work(self.source,now)["work_id"],1)
+
     def test_alternating_empty_works_leave_new_comments_and_other_accounts_eligible(self):
         from mediahub.interaction_probe import InteractionProbe
         InteractionProbe(self.path)
@@ -1154,7 +1172,12 @@ class CommentInboxTests(unittest.TestCase):
                 db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,?,0,2,'partial')",(item,))
                 db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work',?,'empty_reply',?,?,?,2)",
                            (item,4 if idx<2 else 1,now-3600*(2-idx),item))
-        self.assertIsNotNone(self.inbox.next_work(self.source,now))
+        # Old works already require new evidence after the first empty
+        # response. Exercise the separate account backoff on a recent one.
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET create_time=? WHERE item_id='other-b'",(now-86400,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],9)
         with closing(self.inbox.connect()) as db,db:
             db.execute("UPDATE comment_read_retry SET level=2 WHERE identity='other-b'")
             db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'fourth',0,2,'partial')")
@@ -1261,6 +1284,43 @@ class CommentInboxTests(unittest.TestCase):
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret",route)),
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
+
+    def test_late_notice_survives_prior_scan_and_keeps_first_arrival(self):
+        import time
+        from mediahub.interaction_probe import InteractionProbe,douyin_events,save_observation
+        now=int(time.time())
+        probe=InteractionProbe(self.path)
+        probe.configure(True,douyin_auto=True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+            db.execute("UPDATE accountwork SET item_id='77' WHERE id=1")
+            db.execute("ALTER TABLE commentrecord ADD COLUMN created_at TEXT")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'77',?,0,'collected')",(now-60,))
+        def receive(nid,stamp):
+            payload=[{"nid":nid,"create_time":now-1200,"aweme_id":"77",
+                "comment":{"comment":{"user":{"nickname":"测试客户"},"cid":"55","text":"咨询"}}}]
+            with patch("mediahub.interaction_probe.time.time",return_value=stamp):
+                self.assertTrue(save_observation(self.path,"douyin",1,"notifications",200,
+                                               "notice_list_v2",1,douyin_events(payload,stamp)))
+        receive(1,now-30)
+        self.assertEqual(self.inbox.next_work(self.source,now)["collection_trigger"],"notice")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE comment_inbox_scan SET due=?",(now+300,))
+        receive(1,now+10)
+        self.assertIsNone(self.inbox.next_work(self.source,now+301))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("""INSERT INTO commentrecord VALUES(50,'douyin',0,'77','55','咨询','测试客户',?,
+                '',datetime(?,'unixepoch'))""",(now-1200,now-4))
+        # Even a second envelope with a different notification ID must not
+        # trigger another read of an already stored, exact comment.
+        receive(2,now)
+        self.assertIsNone(self.inbox.next_work(self.source,now+301))
+        accounts=[{"platform":"douyin","id":1,"status":"active","nickname":"测试账号"}]
+        with patch("mediahub.catalog.accounts",return_value=accounts):
+            rows=probe.list(self.source,"douyin","1","comments",timeline=True)["rows"]
+        row,=[r for r in rows if r["comment_id"]=="55"]
+        self.assertEqual((row["event_time"],row["received_at"],row["stored_at"]),(now-1200,now-30,now-4))
 
     def test_douyin_comment_centres_deliver_before_scan_and_claim_once(self):
         import time

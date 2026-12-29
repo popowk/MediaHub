@@ -1212,13 +1212,16 @@ def main():
                     "unread_snapshots":[{"platform":"douyin","account_id":6,"account_name":"抖音测试账号","category":"unreadCount","count":4,"stamp":1760000000}],
                     "rows":[{"platform":"xhs","account_id":5,"account_name":"运营账号",
                         "category":"mentions","body":"测试互动正文","actor":"客户","title":"评论了你的笔记",
-                        "note_title":"作品标题","event_time":1760000000,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False,"pending":1,"handled":0,"total":1,"offset":0}))
+                        "note_title":"作品标题","event_time":1760000000,"received_at":1760000012,"event_id":"native-1","note_id":"fixture-work","comment_id":"native-comment"}],"observations":[],"has_more":False,"pending":1,"handled":0,"total":1,"offset":0}))
                 page.route("**/api/interaction-inbox/draft",lambda route:route.fulfill(json={
                     "target":{"platform":"xhs","account_id":5,"account_name":"运营账号","work_id":7,"item_id":"fixture-work",
                         "comment_id":"native-comment","event_id":"native-1","text":"测试互动正文","user_nickname":"客户","title":"作品标题"},
                     "draft":"本地回复草稿"}))
                 page.locator('.nav-button[data-tab="interaction-view"]').click()
                 expect(page.locator("#interaction-rows")).to_contain_text("测试互动正文")
+                clock=page.locator("#interaction-rows tr").first.locator("td").nth(5)
+                expect(clock).to_have_attribute("title",re.compile("通知接收 .*相隔 12 秒"))
+                expect(clock).not_to_contain_text("通知接收")
                 expect(page.locator("#interaction-auto")).to_be_checked()
                 expect(page.get_by_role("region",name="抖音作品评论",include_hidden=True)).to_have_count(0)
                 expect(page.locator("#interaction-work-rows")).to_have_count(0)

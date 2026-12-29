@@ -330,6 +330,38 @@ class AutoNotificationRecovery(unittest.IsolatedAsyncioTestCase):
             delay=secs if secs>0 and signal!="manual_review_required" else auto.READ_GUARD
             self.assertAlmostEqual(worker.due[5],100+delay,delta=1)
 
+    def test_recent_comment_accelerates_only_its_owner_and_duplicates_stay_quiet(self):
+        from mediahub.interaction_probe import save_observation,douyin_events
+        wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
+                           source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()),
+                           interaction_notify_wake=Mock(),comment_notify_wake=Mock())
+        start=int(time.time())
+        payload=[{"nid":1,"create_time":start-1,"aweme_id":"81",
+                  "comment":{"comment":{"user":{"nickname":"测试客户"},"cid":"90","text":"咨询"}}}]
+        def read(*args,**kwargs):
+            self.assertTrue(save_observation(self.path,"douyin",5,"notifications",200,
+                "notice_list_v2",1,douyin_events(payload,int(time.time()))))
+            return {"state":"ok","categories":1,"verified_rows":1}
+        worker=auto.DouyinAuto()
+        with patch.object(auto.time,"time",return_value=start) as wall,patch.object(auto.time,"monotonic",
+                return_value=100) as clock,patch("mediahub.catalog.accounts",return_value=[
+                {"id":5,"status":"active"}]),patch("mediahub.catalog.call",side_effect=read) as call:
+            worker.tick(wb)
+            self.assertEqual(worker.due[5],100+auto.ACTIVE_INTERVAL)
+            self.assertFalse(auto._notification_snapshot(self.path,"douyin",6,activity=True)[1])
+            self.assertFalse(auto._notification_snapshot(self.path,"xhs",5,activity=True)[1])
+            clock.return_value=worker.due[5]+1
+            wall.return_value=start+auto.ACTIVE_INTERVAL+1
+            worker.tick(wb)
+            self.assertEqual(call.call_count,2)
+            wb.interaction_notify_wake.set.assert_called_once()
+            wb.comment_notify_wake.set.assert_called_once()
+            clock.return_value=100+auto.ACTIVE_WINDOW+5
+            wall.return_value=start+auto.ACTIVE_WINDOW+5
+            worker.tick(wb)
+            self.assertEqual(worker.due[5],clock.return_value+auto.INTERVAL)
+            wb.comment_notify_wake.set.assert_called_once()
+
     def test_verified_rows_wake_delivery_and_auth_keeps_long_guard(self):
         wb=SimpleNamespace(xhs_auto_token="secret",interaction_probe=self.probe,upstream_port=9999,
                            source=None,logger=Mock(),upstream_status=SimpleNamespace(require=Mock()),

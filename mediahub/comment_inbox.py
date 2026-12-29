@@ -116,8 +116,9 @@ def automatic_retry_filter(db,now):
     """An old, unchanged empty reply must not keep restarting account recovery.
 
     Both automatic queues alias the verified work and scan as w and s. A
-    changed counter or newer, exactly matched notice releases this filter
-    only. Existing work, account and upstream deadlines remain in force.
+    rising counter or a new comment notice for the same work releases
+    this filter only. Existing work, account and upstream deadlines remain
+    in force. A lower total is not evidence of a new reply.
     """
     notice=""
     if _has_events(db):
@@ -125,15 +126,18 @@ def automatic_retry_filter(db,now):
             SELECT 1 FROM mh.interaction_event e
             WHERE e.platform=w.platform AND e.account_id=w.account_id AND e.note_id=w.item_id
               AND e.category='mentions' AND e.title='评论' AND trim(e.body)<>''
-              AND e.event_time>blocked.attempted_at AND e.event_time<=?)"""
+              AND e.event_time>max(blocked.attempted_at,?) AND e.event_time<=?
+              AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=e.platform
+                  AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id
+                  AND z.origin='platform'))"""
     sql=""" AND NOT EXISTS (
         SELECT 1 FROM mh.comment_read_retry blocked
         WHERE w.platform='douyin' AND w.create_time>0 AND w.create_time<?
           AND s.state='partial' AND blocked.platform=w.platform
           AND blocked.account_id=w.account_id AND blocked.scope='work' AND blocked.identity=w.item_id
-          AND blocked.reason='empty_reply' AND blocked.level>=3
-          AND blocked.work_count=w.comment_count"""+notice+")"
-    return sql,(now-7*86400,now) if notice else (now-7*86400,)
+          AND blocked.reason='empty_reply' AND blocked.level>=1
+          AND blocked.work_count>=w.comment_count"""+notice+")"
+    return sql,(now-7*86400,now-86400,now) if notice else (now-7*86400,)
 
 
 def _recent_checks(db,columns,now):
@@ -329,10 +333,28 @@ class CommentInbox:
                 # Batch exact notices for a work behind the first notice.
                 # A burst cannot keep postponing the first missing comment.
                 hint_args=(now-86400,now,now-NOTICE_RECONCILE)
-                hints="""SELECT platform,account_id,note_id,max(event_time) latest FROM mh.interaction_event e
+                # A delayed notification may arrive after a scan even if the
+                # comment was posted before it. Repeated reads do not move
+                # received_at; never use a local timestamp to replay old history.
+                latest="event_time"
+                if any(c[1]=="received_at" for c in db.execute("PRAGMA mh.table_info(interaction_event)")):
+                    latest="""CASE WHEN received_at BETWEEN event_time AND ?
+                        AND event_time>=? THEN received_at ELSE event_time END"""
+                    hint_args=(now,now-3600,*hint_args)
+                missing=""
+                if {"platform","aweme_id","watch_id","comment_id","create_time","text"}<={
+                        c[1] for c in db.execute("PRAGMA main.table_info(commentrecord)")}:
+                    missing=""" AND NOT (("""+NATIVE_COMMENT+""") AND EXISTS (
+                        SELECT 1 FROM main.commentrecord c WHERE c.platform=e.platform
+                          AND c.aweme_id=e.note_id AND c.comment_id=e.comment_id
+                          AND c.watch_id=0 AND c.create_time>0 AND trim(c.text)<>''))"""
+                hints="""SELECT platform,account_id,note_id,max("""+latest+""") latest FROM mh.interaction_event e
                     WHERE category='mentions' AND body<>'' AND note_id<>'' AND event_time BETWEEN ? AND ?
                     AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
                     AND (event_time<=? OR NOT ("""+NATIVE_COMMENT+"""))
+                    AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=e.platform
+                        AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id
+                        AND z.origin='platform')"""+missing+"""
                     GROUP BY platform,account_id,note_id"""
             # Skip busy accounts before rotating. Older standalone inboxes
             # may not have an account sync table yet.
@@ -393,8 +415,8 @@ class CommentInbox:
                             (coalesce(c.create_time,0)=0 AND length(trim(coalesce(c.text,''),char(9,10,13,32,12288)))>0))))"""
             # Interleaved historical empty bodies can otherwise put one
             # account back into recovery every hour. Limit only automatic
-            # retries on unchanged, repeatedly empty works. A real new
-            # comment signal or count change keeps the ordinary schedule.
+            # retries after the first empty response on an inactive old
+            # work. Recent works retain bounded recovery and rotation.
             recent,recent_params=_recent_checks(db,columns,now)
             retry_filter,retry_params=automatic_retry_filter(db,now)
             row=db.execute("""WITH hints AS ("""+hints+"""), recent AS ("""+recent+"""), stalled AS (
