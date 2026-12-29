@@ -130,8 +130,12 @@ class WorkLabels:
                 ORDER BY {WORK_ORDERS[sort]} LIMIT 101 OFFSET ?""",
                 (platform,platform,account,account,search,search,search,group,group,tag,tag,max(0,int(offset)))).fetchall()
             import json
+            from .channels_publication import overrides
+            channel_states=overrides(db) if any(r["platform"]=="shipinhao" for r in found) else {}
             return [{**dict(r),"tags":sorted(json.loads(r["tags"] or "[]")),
-                     "publication_state":r["creator_state"] or publication_state(r["create_time"],r["status"],r["fetched_at"])}
+                     "publication_state":r["creator_state"] or (
+                         channel_states.get((str(r["account_id"]),r["item_id"])) if r["platform"]=="shipinhao" else None
+                     ) or publication_state(r["create_time"],r["status"],r["fetched_at"])}
                     for r in found]
 
     def group(self,source,name,offset=0):

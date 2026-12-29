@@ -52,7 +52,9 @@ def publication_state(created, status="", fetched=None, *, now=None):
     if state in {"已取消预约","预约已取消","取消预约","已取消定时发布","schedule_canceled","schedule_cancelled",
                  "已取消定时","定时已取消","取消定时","已取消","cancelled","canceled"}:
         return "cancelled"
-    if state in {"draft","reviewing","under_review","pending_review","rejected","failed","publishing",
+    if state=="publication_unknown":
+        return "unconfirmed"
+    if state in {"unpublished_review","draft","reviewing","under_review","pending_review","rejected","failed","publishing",
                  "草稿","草稿箱","审核中","待审核","审核未通过","发布中","发布失败"}:
         return "unpublished"
     if type(created) is not int or not 0<created<10**10:

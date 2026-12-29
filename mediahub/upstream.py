@@ -64,6 +64,8 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
         db.row_factory = sqlite3.Row
         columns={c[1] for c in db.execute("PRAGMA table_info(accountwork)")}
         extra=", ".join(name if name in columns else "NULL AS "+name for name in ("create_time","status"))
+        from .channels_publication import overrides
+        channel_states=overrides(db)
         rows = db.execute(
             f"SELECT platform, account_id, item_id, fetched_at, {extra}, {fields} FROM accountwork"
         )
@@ -73,6 +75,8 @@ def sync(source: Path, destination: Path, *, cache=None) -> dict:
                 continue
             identity=(row["platform"],str(row["account_id"]),row["item_id"],row["fetched_at"])
             state=publication_state(row["create_time"],row["status"],row["fetched_at"],now=now)
+            if row["platform"]=="shipinhao":
+                state=channel_states.get(identity[1:3],state)
             published=instant(datetime.fromtimestamp(row["create_time"],timezone.utc)) if state=="published" else ""
             if "create_time" in columns or "status" in columns:
                 publications.append((*identity[:3],state,published))
