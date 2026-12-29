@@ -110,6 +110,62 @@ class AccountSyncTest(unittest.TestCase):
                 reconcile.assert_called_once()
                 self.assertEqual(clock.return_value,112)
 
+    def test_recovered_account_waits_without_spending_hourly_plan_or_blocking_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.db"
+            with closing(sqlite3.connect(source)) as db,db:
+                db.executescript("""
+                    CREATE TABLE douyinaccount(id,platform,status);
+                    INSERT INTO douyinaccount VALUES(2,'douyin','active'),(6,'douyin','active');
+                    CREATE TABLE accountriskstate(account_id,risk_level,last_recovery_at,operation_not_before,
+                        session_rest_until,cooldown_until,manual_review_required,last_risk_reason);
+                    INSERT INTO accountriskstate VALUES(2,0,'1970-01-01 00:16:40.713',NULL,NULL,NULL,0,NULL);
+                """)
+            svc=AccountSync(Path(tmp)/"state.db",source=source,port=8000)
+            wb=SimpleNamespace(source=source,upstream_port=8000,logger=Mock(),upstream_status=Mock(),
+                               stop_event=threading.Event())
+            wb.upstream_status.status.return_value={"ready":True}
+            accounts=[{"id":k,"platform":"douyin","status":"active"} for k in (2,6)]
+            with closing(svc.connect()) as db,db:
+                db.executemany("INSERT INTO account_sync_plan VALUES(?,'douyin',1,1,?)",[(2,990),(6,995)])
+            with patch("mediahub.account_sync.catalog.accounts",return_value=accounts),patch(
+                    "mediahub.account_sync.tasks",return_value={}),patch("mediahub.account_sync.catalog.sync_account") as read:
+                self.assertEqual(svc.submit(wb,2,"report",1012)["status"],"busy")
+                self.assertEqual(svc.submit(wb,2,"auto",1045)["status"],"busy")
+                self.assertEqual(svc.public()["cooldowns"],{})
+                self.assertEqual(svc.public()["plans"][0]["due"],990)
+                with patch.object(svc,"submit") as send:
+                    svc.tick(wb,1012)
+                    self.assertEqual(send.call_args.args[1],6)
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("""UPDATE accountriskstate SET operation_not_before='1970-01-01 00:17:30',
+                                  session_rest_until='1970-01-01 00:17:40'""")
+                for stamp in (1046,1051):
+                    self.assertEqual(svc.submit(wb,2,"auto",stamp)["status"],"busy")
+                read.assert_not_called()
+                svc.tick(wb,1060)
+                read.assert_called_once_with(source,8000,2)
+
+    def test_only_exact_local_pacing_rechecks_once_and_keeps_reconfigured_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc=AccountSync(Path(tmp)/"state.db")
+            def skip(start,error,due=None):
+                with closing(svc.connect()) as db,db:
+                    db.execute("INSERT OR REPLACE INTO account_sync_plan VALUES(2,'douyin',1,1,?)",
+                               (due or start+3600,))
+                    db.execute("""INSERT INTO account_sync_run(account_id,platform,trigger,started,status)
+                                VALUES(2,'douyin','auto',?,'running')""",(start,))
+                svc.reconcile({"works_sync:2":{"started_at":str(start),"status":"skipped","error":error}},
+                              start+3,Mock())
+                return svc.public()["plans"][0]["due"]
+            self.assertEqual(skip(1000,"尚未达到该操作最小间隔"),1093)
+            self.assertEqual(skip(1093,"账号操作节奏等待中"),4693)
+            for error,due in (("账号操作节奏等待中",9050),("账号操作节奏等待中 private",None),("平台风险冷却",None)):
+                with closing(svc.connect()) as db,db:
+                    db.execute("DELETE FROM account_sync_run")
+                self.assertEqual(skip(5000,error,due),due or 8600)
+                self.assertNotIn("private",str(svc.public()))
+
     def test_shared_cooldown_defers_only_due_plans_and_rechecks_before_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.db"
