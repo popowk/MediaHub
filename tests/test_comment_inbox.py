@@ -1140,6 +1140,24 @@ class CommentInboxTests(unittest.TestCase):
             with closing(inbox.connect()) as db:
                 self.assertEqual(db.execute("SELECT due FROM comment_account_pause WHERE account_id=3").fetchone()[0],now+600)
 
+    def test_first_empty_history_does_not_restart_cooling_when_account_pause_expires(self):
+        now=2_000_000_000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+            db.execute("UPDATE accountwork SET comment_count=32,create_time=?",(now-180*86400,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,30,'partial')",(now-3600,))
+            db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work','same','empty_reply',1,?,'same',32)",(now-7200,))
+        restarted=CommentInbox(self.path)
+        self.assertIsNone(restarted.next_work(self.source,now))
+        self.assertIsNone(restarted.next_work(self.source,now+3*86400))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=31")
+        self.assertIsNone(restarted.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=33")
+        self.assertEqual(restarted.next_work(self.source,now)["work_id"],1)
+
     def test_alternating_empty_works_leave_new_comments_and_other_accounts_eligible(self):
         from mediahub.interaction_probe import InteractionProbe
         InteractionProbe(self.path)
@@ -1154,7 +1172,12 @@ class CommentInboxTests(unittest.TestCase):
                 db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,?,0,2,'partial')",(item,))
                 db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work',?,'empty_reply',?,?,?,2)",
                            (item,4 if idx<2 else 1,now-3600*(2-idx),item))
-        self.assertIsNotNone(self.inbox.next_work(self.source,now))
+        # Old works already require new evidence after the first empty
+        # response. Exercise the separate account backoff on a recent one.
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET create_time=? WHERE item_id='other-b'",(now-86400,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],9)
         with closing(self.inbox.connect()) as db,db:
             db.execute("UPDATE comment_read_retry SET level=2 WHERE identity='other-b'")
             db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'fourth',0,2,'partial')")

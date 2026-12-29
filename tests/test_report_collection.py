@@ -152,6 +152,9 @@ class ReportCollectionTest(unittest.TestCase):
         with patch.object(collect.time,"time",return_value=NOW),patch.object(
                 self.inbox,"sync",return_value={"state":"collected"}) as sync:
             self.assertEqual(collect._run_job(self.wb,task,NOW),"no_due_comments")
+            with closing(self.inbox.connect()) as db,db:
+                db.execute("UPDATE comment_read_retry SET level=1 WHERE identity='mine'")
+            self.assertEqual(collect._run_job(self.wb,task,NOW),"no_due_comments")
             sync.assert_not_called()
             with closing(sqlite3.connect(self.source)) as db,db:
                 db.execute("UPDATE accountwork SET comment_count=3 WHERE id=10")
