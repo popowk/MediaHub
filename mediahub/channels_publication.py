@@ -63,7 +63,10 @@ def normalize(item,work,*,now=None):
     labels={str(get(k)).strip().lower() for k in _STATES if get(k)}
     states={publication_state(1,label,now=now) for label in labels}
     actual=stamp(_ACTUAL)
-    plan=stamp(_TIMED)
+    # Channels post_list supplies a top-level effectiveTime for queued posts.
+    # createTime is then the upload time. Both queued and live rows use status=1.
+    effective=_seconds(item.get("effectiveTime")) or _seconds(item.get("effective_time"))
+    plan=effective or stamp(_TIMED)
     live=bool(labels & _LIVE) or str(get("isPublished")).lower() in ("true","1")
     waiting=("scheduled" in states or any(str(get(k)).lower() in ("true","1") for k in _FLAGS)
              or any(re.match(r"^(预约待发布|定时发布|预约发布|待定时发布|定时发表|待发表|预约发表|定时中|待发布|定时待发表|已定时发布|已定时发表)(?:$|[ ：:（(于])",x)
@@ -72,6 +75,12 @@ def normalize(item,work,*,now=None):
         return dict(work,status="cancelled",create_time=0)
     if "unpublished" in states:
         return dict(work,status="unpublished_review",create_time=0)
+    if effective>now and not live:
+        return dict(work,status="scheduled",create_time=effective)
+    if effective and not actual and not waiting and (work.get("create_time") or 0)<effective:
+        # The appointment elapsed, but this is still the upload record.
+        # Wait for the actual post or its platform publication timestamp.
+        return dict(work,status="publication_unknown",create_time=0)
     if waiting and live:
         return dict(work,status="publication_unknown",create_time=0)
     if waiting or actual>now or (not live and plan>now):
