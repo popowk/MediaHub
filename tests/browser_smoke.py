@@ -1905,6 +1905,16 @@ async def creator_report_smoke():
                 dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
             rows=('<div><div><a href="/user">作者甲</a><p>第一条内容</p></div>'
                   '<div><span>作者乙</span><p>第二条内容</p></div></div>')
+            # A truncated body needs an exact accessible label and its own
+            # metadata. Do not confuse a common prefix with a full comment.
+            for markup,ok in (('<p title="第一条内容">第一条内…</p>',True),
+                              ('<p aria-label="第一条内容">第一条内...</p>',True),
+                              ('<p title="第一条内容">其他内容…</p>',False),
+                              ('<p title="第一条内容" aria-label="另一条">第一条内…</p>',False),
+                              ('<p>第一条内…</p>',False),('<p title="第一条内容">第一…</p>',False)):
+                await page.set_content(selected+rows.replace("<p>第一条内容</p>",markup))
+                check=await page.evaluate(_VISIBLE_COMMENTS,dict(proof,measure=True))
+                assert (check["matched"]==2 and not check["issue"])==ok,(markup,check)
             # Exercise the entire disclosure and visible-panel proof on a
             # local fixture. A reparented panel cannot attest the reply.
             await page.set_content(selected+disclosure)
@@ -1926,7 +1936,10 @@ async def creator_report_smoke():
             # must corroborate every exact child ID, including duplicate bodies.
             strict=dict(panelProof,items=[dict(item,body="相同回复",requireId=True) for item in proof["items"]])
             replies='<div data-comment-id="r1"><span>作者甲</span><p>相同回复</p></div><div data-comment-id="r2"><span>作者乙</span><p>相同回复</p></div>'
-            for body,ok in ((replies,True),(replies.replace('data-comment-id="r1"',''),False),
+            for body,ok in ((replies,True),(replies.replace("data-comment-id","data-comment-id-str"),True),
+                            (replies.replace("data-comment-id","data-comment_id"),True),
+                            (replies.replace('data-comment-id="r1"','data-comment_id="r1" data-comment-id-str="other"'),False),
+                            (replies.replace('data-comment-id="r1"',''),False),
                             (replies.replace("r1","r2"),False),(replies.replace("相同回复","另一条",1),False),
                             (replies.replace("r2","missing"),False)):
                 await page.set_content(selected+expanded.replace(rows,body))

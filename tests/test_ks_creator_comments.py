@@ -52,6 +52,22 @@ class CreatorComments(unittest.TestCase):
         self.assertEqual(read(total=2)[1],"ks_comments_partial")
         self.assertEqual(read(replies=[child])[1],"")
 
+    def test_wrapped_replies_need_one_verified_work_and_one_parent(self):
+        root=dict(ROOT,photoId=123,replyCount=1)
+        child=dict(CHILD,photoId=123,rootCommentId="a")
+        for key in (*reader._SCOPED_CHILD_LISTS,"subComments"):
+            def read(native,**kwargs):
+                entry=dict(comment=native,**kwargs)
+                return reader.parse_page(dict(result=1,comments=[dict(root,**{key:[entry]})]),{"123"},IDS,2)
+            rows,error=read(child,commentId="b")
+            self.assertEqual(([(r["comment_id"],r["reply_to"]) for r in rows],error),([("a",""),("b","a")],""))
+            for extra in (dict(commentId="c"),dict(hidden=True),dict(photoId=456),dict(parentCommentId="x")):
+                rows,error=read(child,**extra)
+                self.assertEqual(([v["comment_id"] for v in rows],error),(["a"],"ks_comments_partial"))
+            for conflict in (dict(rootCommentId="x"),dict(isDeleted=True),dict(photoId=456),dict(createTime=42)):
+                rows,error=read(dict(child,**conflict),photoId=123,rootCommentId="a")
+                self.assertEqual(([v["comment_id"] for v in rows],error),(["a"],"ks_comments_partial"))
+
     def test_scoped_manager_pairs_require_a_same_object_witness(self):
         key="3x0000000000001"
         num="123456789012"
@@ -448,6 +464,12 @@ class CreatorComments(unittest.TestCase):
             case={}
             self.assertEqual(len(await confirm(**short,rows=[dict(first,replyCount=1),second],report=case)),2)
             self.assertEqual(case["childHint"],"positive")
+            self.assertEqual(case["childShape"],"count_only")
+            case={}
+            extra=dict(first,replyCount=1,privateChildField={"private":"private"})
+            self.assertEqual(len(await confirm(**short,rows=[extra,second],report=case)),2)
+            self.assertEqual(case["childShape"],"object")
+            self.assertNotIn("private",str(case))
             self.assertEqual(len(await confirm(listed=True,expected=100,seen=proof)),2)
             for change in (dict(listed=False),dict(state="current"),dict(hasMore=True),
                            dict(seen={"matched":1,"issue":"body"}),dict(seen={"matched":2,"issue":"reuse"}),
