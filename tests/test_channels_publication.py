@@ -31,6 +31,18 @@ class ChannelsPublicationTest(unittest.TestCase):
         self.assertEqual(normalize({"description":"预约待发布"},WORK,now=NOW)["status"],"publication_unknown")
         self.assertEqual(normalize({"statusText":"已发布"},WORK,now=NOW)["status"],"published")
 
+    def test_channels_effective_time_is_not_upload_or_proof_of_publication(self):
+        raw=dict(status=1,handleStatus=2,createTime=WORK["create_time"],effectiveTime=NOW+60)
+        for key,value in (("effectiveTime",NOW+60),("effective_time",str((NOW+60)*1000))):
+            row=normalize({**dict(status=1,handleStatus=2),key:value},WORK,now=NOW)
+            self.assertEqual((row["status"],row["create_time"]),("scheduled",NOW+60))
+        self.assertEqual(normalize(raw,WORK,now=NOW+70)["status"],"publication_unknown")
+        live=normalize(dict(raw,actualPublishTime=NOW+65),WORK,now=NOW+70)
+        self.assertEqual((live["status"],live["create_time"]),("published",NOW+65))
+        self.assertEqual(normalize(dict(raw,postStatus="已取消预约"),WORK,now=NOW)["status"],"cancelled")
+        for item in (dict(status=1,handleStatus=2),dict(desc=dict(effectiveTime=NOW+60))):
+            self.assertEqual(normalize(item,WORK,now=NOW)["status"],"publication_unknown")
+
     def test_rendered_schedule_requires_unique_cover(self):
         frame=SimpleNamespace(url="https://channels.weixin.qq.com/platform/post/list",
             evaluate=AsyncMock(return_value=[["unique-cover-key-001","定时发布 2026年12月30日 19:00"]]))
