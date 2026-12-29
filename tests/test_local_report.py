@@ -78,6 +78,28 @@ class LocalReportTests(unittest.TestCase):
             self.assertEqual(printable_html(rec).count(b"<button"),1)
             self.assertTrue(docx_bytes(rec).startswith(b"PK"))
 
+    def test_note_reading_after_period_is_dated_and_never_becomes_period_play_count(self):
+        from mediahub.metrics import Store
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"creator.db"
+            store=Store(Path(tmp)/"metrics.db")
+            with closing(sqlite3.connect(path)) as db,db:
+                db.executescript("""
+                    CREATE TABLE accountwork(id INTEGER,platform,account_id,item_id,desc,create_time,fetched_at,
+                                             play_count,like_count,comment_count,collect_count,share_count,status);
+                    INSERT INTO accountwork VALUES(1,'xhs',1,'note','笔记',1704153700,NULL,888,1,0,0,0,'');
+                """)
+            report={"start":"2024-01-02T00:00:00+00:00","end":"2024-01-03T00:00:00+00:00",
+                    "accounts":[{"platform":"xhs","account_id":1}]}
+            for account,day,n in (("1",1,120),("1",4,137),("2",5,999)):
+                store.observe("xhs",account,"note",datetime.fromisoformat(f"2024-01-0{day}T00:00:00+00:00"),
+                              {"reads":n},"xhs_creator_note_manager")
+            result=generate(report,SimpleNamespace(source=path,store=store))
+            self.assertIn("截至 2024 年 1 月 4 日累计阅读 137 次",result)
+            for term in ("888","999","播放","覆盖","120","新增阅读"):
+                self.assertNotIn(term,result)
+
     def test_old_comments_local_notices_and_ks_inventory_not_period_growth(self):
         from contextlib import closing
         from mediahub.comment_inbox import CommentInbox

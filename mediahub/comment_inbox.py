@@ -204,10 +204,12 @@ class CommentInbox:
                 self.next_tick=0.0
         return {"enabled":enabled}
 
-    def tick(self,wb,*,events_changed=False):
+    def wake(self):
         with self.worker_lock:
-            if events_changed:
-                self.next_tick=0  # local queue only, never reset persistent deadlines
+            self.next_tick=0  # local queue only, never reset persistent deadlines
+
+    def tick(self,wb):
+        with self.worker_lock:
             if self.running or wb.stop_event.is_set() or time.monotonic()<self.next_tick:
                 return
             self.next_tick=time.monotonic()+30

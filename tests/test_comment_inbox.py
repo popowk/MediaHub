@@ -382,7 +382,8 @@ class CommentInboxTests(unittest.TestCase):
         with patch("mediahub.comment_inbox.threading.Thread") as worker:
             self.inbox.tick(self.wb)
             worker.assert_not_called()
-            self.inbox.tick(self.wb,events_changed=True)
+            self.inbox.wake()
+            self.inbox.tick(self.wb)
             worker.return_value.start.assert_called_once()
 
     def test_delay_measures_only_this_works_committed_native_rows(self):

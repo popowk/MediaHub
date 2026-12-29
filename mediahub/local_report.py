@@ -6,7 +6,7 @@ import re
 import sqlite3
 from . import catalog, channels_publication
 from .comment_inbox import COMMENT_EVENTS
-from .metrics import publication_state
+from .metrics import instant, publication_state
 
 MODEL="本地自动报告"
 STYLES=("standard","brief","review")
@@ -150,6 +150,28 @@ def _ks_supplement(store,libraries,works):
                 row[columns[metric]]=value
                 if (key,item) in published_rows:
                     published_rows[key,item][metric]=value
+
+
+def _note_lifetime_reads(db,works):
+    # The calendar report and its deltas retain their historical endpoints.
+    # Only the published-work narrative may use a later, explicitly dated
+    # cumulative reading from the same creator and note.
+    now=instant(datetime.now(timezone.utc))
+    for w in works:
+        if w["key"][0]!="xhs":
+            continue
+        released=instant(datetime.fromtimestamp(w["create_time"],timezone.utc))
+        row=db.execute("""SELECT value,observed_at FROM observation
+              WHERE platform='xhs' AND account_id=? AND item_id=? AND metric='reads'
+              AND source='xhs_creator_note_manager' AND value IS NOT NULL
+              AND observed_at BETWEEN ? AND ? ORDER BY observed_at DESC LIMIT 1""",
+              (w["key"][1],str(w["item_id"]),released,now)).fetchone()
+        if row:
+            try:
+                stamp=datetime.fromisoformat(row[1]).astimezone(ZONE)
+            except (ValueError,TypeError,OverflowError):
+                continue
+            w.update(reads=row[0],reads_at=stamp)
 
 
 def _local_feedback(db,libraries,start,end,path):
@@ -363,7 +385,9 @@ def _metrics(w,fields):
     for field,label in fields:
         value=w.get(field)
         if _known(value):
-            parts.append(("累计" if field in ("plays","reads") else "")+label+" "+num(value," 次" if field in ("plays","reads") else ""))
+            stamp=w.get("reads_at") if field=="reads" else None
+            prefix=f"截至 {stamp.year} 年 {stamp.month} 月 {stamp.day} 日" if stamp else ""
+            parts.append(prefix+("累计" if field in ("plays","reads") else "")+label+" "+num(value," 次" if field in ("plays","reads") else ""))
     if _known(w.get("followers")) and w["followers"]:
         parts.append("涨粉 "+num(w["followers"]," 人"))
     return "，".join(parts)+"。" if parts else ""
@@ -413,7 +437,12 @@ def _sections(rows,key,acc,home,feedback_lines,style):
             counts+=f"，其中共创 {len(collabs)} 条"
         totals={f:sum(w[f] for w in rows) for f,_ in fields if all(_known(w.get(f)) for w in rows)}
         if field in totals:
-            counts+=f"，累计{label} "+num(totals[field]," 次")
+            stamps={w["reads_at"].date() for w in rows if w.get("reads_at")}
+            if field!="reads" or not stamps:
+                counts+=f"，累计{label} "+num(totals[field]," 次")
+            elif len(stamps)==1 and all(w.get("reads_at") for w in rows):
+                stamp=next(iter(stamps))
+                counts+=f"，截至 {stamp.year} 年 {stamp.month} 月 {stamp.day} 日累计阅读 "+num(totals[field]," 次")
         counts+="。"
         if collabs and len(collabs)<len(rows) and all(_known(w.get(field)) for w in collabs):
             counts+="共创作品累计"+label+" "+num(sum(w[field] for w in collabs)," 次。")
@@ -477,6 +506,7 @@ def generate(report,wb,style="standard"):
     _ks_supplement(store,libraries,works)
     if store and any(key[0]=="xhs" for key in libraries):
         with closing(store.connect()) as db:
+            _note_lifetime_reads(db,works)
             for owner,item in db.execute("""SELECT account_id,item_id FROM work_publication
                     WHERE platform='xhs' AND state='superseded'"""):
                 row=libraries.get(("xhs",owner),{}).get(item)
@@ -505,7 +535,7 @@ def generate(report,wb,style="standard"):
                       for v in report.get("works",[]) if (v["platform"],str(v["account_id"]))==key}
         for w in rows:
             if key[0]=="xhs":
-                w["reads"]=readings.get(str(w["item_id"]))
+                w.setdefault("reads",readings.get(str(w["item_id"])))
             w.update(details.get(str(w["item_id"]),{}))
         sections=_sections(rows,key,acc,home if aligned else {},comments[key],style)
         if sections and len(accounts)>1:

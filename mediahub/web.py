@@ -215,16 +215,15 @@ class Workbench:
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","定时私信同步")
                 task_detail(self.logger,"dm_collect","failed",incident=detail.get("incident"),state="uncertain")
-            events_changed=False
             try:
                 if self.interaction_probe.tick(self.logger) is True:
-                    events_changed=True
                     self.comment_notify_wake.set()
                     self.interaction_notify_wake.set()
+                    self.comment_inbox.wake()
             except Exception as exc:
                 log_error(self.logger,exc,"CreatorHub","互动通知响应诊断")
             try:
-                self.comment_inbox.tick(self,events_changed=events_changed)
+                self.comment_inbox.tick(self)
             except Exception as exc:
                 detail=log_error(self.logger,exc,"CreatorHub","作品评论接收")
                 task_detail(self.logger,"comment_collect","failed",incident=detail.get("incident"),state="failed")
