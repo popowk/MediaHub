@@ -293,6 +293,7 @@ _RELEASE_ROWS=r"""targets=>{
         .filter(n=>n.textContent.length<72 && n.textContent.includes('已发布') && visible(n) &&
             /^已发布(?:\d{4}[-/.年]|$)/.test(clean(n.innerText||'')));
     const hits=new Map(), lookup=new Map(targets.map(t=>[t.title,t]));
+    const corroborated=new Set(), needsPeer=new Set(), conflicts=new Set();
     for(const el of marks.slice(0,180)){
         if(marks.some(m=>m!==el && el.contains(m)))continue;
         for(let row=el,d=0;row && row!==document.body && d<10;row=row.parentElement,d++){
@@ -317,14 +318,27 @@ _RELEASE_ROWS=r"""targets=>{
                 if(/^\d{1,15}$/.test(value) && visible(node.parentElement))counters.push(value);
             }
             if(!found.length && counters.length<3)continue;
-            const valid=found.length ? found.every(id=>target.ids.includes(id)) :
-                target.plays && target.plays===counters[0] && target.pair &&
-                target.pair===[counters[1],counters[2]].sort().join('/');
+            const sameMetrics=t=>t.plays && t.plays===counters[0] && t.pair &&
+                t.pair===[counters[1],counters[2]].sort().join('/');
+            const valid=found.length ? found.every(id=>target.ids.includes(id)) : sameMetrics(target);
+            if(target.peer){
+                // The two releases have identical captions. Require the other
+                // verified row and its own minute when the new row has no ID.
+                const peer=target.peer, minute=match[1]+' '+match[2].slice(0,5);
+                const other=found.length ? found.every(id=>peer.ids.includes(id)) : sameMetrics(peer);
+                if(other && !valid && minute===peer.minute && !corroborated.has(target.key)){
+                    corroborated.add(target.key);
+                    break;
+                }
+                if(!valid || other || minute===peer.minute)conflicts.add(target.key);
+                if(!found.length)needsPeer.add(target.key);
+            }
             hits.set(target.key,!valid || hits.has(target.key)?'':match[1]+' '+match[2]);
             break;
         }
     }
-    return [...hits].filter(([,stamp])=>stamp);
+    return [...hits].filter(([key,stamp])=>stamp && !conflicts.has(key) &&
+        (!needsPeer.has(key) || corroborated.has(key)));
 }"""
 
 
@@ -332,35 +346,68 @@ def _caption_key(work):
     return re.sub(r"[\s\u200b-\u200d\ufeff]","",work.get("desc",""))
 
 
-def _release_targets(works,links):
-    from collections import Counter
-    counts=Counter(map(_caption_key,works))
-    targets=[]
+def _release_targets(works,links,known_times=None):
+    known_times=known_times or {}
+    groups={}
     for work in works:
-        title=_caption_key(work)
-        if work.get("create_time") or not 6<=len(title)<2000 or counts[title]!=1:
-            continue
+        groups.setdefault(_caption_key(work),[]).append(work)
+
+    def identity(work,title):
         item=work["item_id"]
         ids={item}
         for number,public in links.items():
             if item in (number,public):
                 ids.update((number,public))
         pair=[str(work[k]) for k in ("like_count","comment_count") if k in work]
-        targets.append(dict(key=item,title=title,ids=sorted(ids),plays=str(work.get("play_count") or ""),
-                            pair="/".join(sorted(pair)) if len(pair)==2 else ""))
+        return dict(key=item,title=title,ids=sorted(ids),plays=str(work.get("play_count") or ""),
+                    pair="/".join(sorted(pair)) if len(pair)==2 else "")
+
+    targets=[]
+    for title,group in groups.items():
+        missing=[w for w in group if not w.get("create_time") and w["item_id"] not in known_times]
+        if not 6<=len(title)<2000 or len(missing)!=1 or len(group)>2:
+            continue
+        target=identity(missing[0],title)
+        if len(group)==2:
+            other=next(w for w in group if w is not missing[0])
+            stamp=other.get("create_time") or known_times.get(other["item_id"],0)
+            peer=identity(other,title)
+            if (not 0<stamp<=time.time() or set(peer["ids"]) & set(target["ids"])
+                    or any(type(w.get(k)) is not int or w[k]<0 for w in group
+                           for k in ("play_count","like_count","comment_count"))
+                    or any(not peer[k] or not target[k] or peer[k]==target[k] for k in ("plays","pair"))):
+                continue
+            peer["minute"]=datetime.fromtimestamp(stamp,timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+            target["peer"]=peer
+        targets.append(target)
     return targets
 
 
-def _apply_releases(works,observed,publications):
+def _picker_caption(target,works,known_times):
+    title=_caption_key(target)
+    if not 6<=len(title)<2000:
+        return ""
+    group=[w for w in works if _caption_key(w)==title]
+    if len(group)==1:
+        return title
+    minutes=[(w.get("create_time") or known_times.get(w["item_id"],0))//60 for w in group]
+    return title if len(group)==2 and min(minutes)>0 and minutes[0]!=minutes[1] else ""
+
+
+def _apply_releases(works,observed,publications,known_times=None):
     """Recheck against the complete catalog. Preserve better API precision."""
     applied=0
-    eligible={t["key"]:t["title"] for t in _release_targets(works,{})}
+    eligible={t["key"]:t for t in _release_targets(works,{},known_times)}
     for work in works:
         key=work["item_id"]
         if key not in eligible or publications.get(key) in ("scheduled","cancelled"):
             continue
-        stamps=observed.get((key,eligible[key]),set())
+        target=eligible[key]
+        stamps=observed.get((key,target["title"]),set())
         if len(stamps)==1 and (stamp:=_work_seconds(next(iter(stamps)))) and stamp<=time.time():
+            peer=target.get("peer")
+            if peer and stamp//60==_work_seconds(peer["minute"])//60:
+                continue
             work.update(create_time=stamp,status="published")
             publications[key]="published"
             applied+=1
@@ -1187,7 +1234,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             # Capture before pagination, then validate once more after all
             # ownership, late-response and appointment checks have passed.
             if feed.session_bound and not waiting and current_works:
-                targets=[t for t in _release_targets(current_works,feed._work_links() or {}) if t["key"] not in known_times]
+                targets=_release_targets(current_works,feed._work_links() or {},known_times)
                 if targets:
                     try:
                         titles={t["key"]:t["title"] for t in targets}
@@ -1251,7 +1298,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             return [],("ks_manager_unlinked" if feed.pending else
                        "ks_manager_row_unlinked" if feed.unlinked else "ks_manager_unidentified")
         if feed.session_bound and works:
-            missing,applied=_apply_releases([w for w in works if w["item_id"] not in known_times],releases,feed.publications)
+            missing,applied=_apply_releases(works,releases,feed.publications,known_times)
             if missing:
                 logging.getLogger(__name__).info("KS creator publication missing=%d matched=%d applied=%d",
                                                  missing,len(releases),applied)
@@ -1275,9 +1322,7 @@ async def read_creator_works(mgr,identity,uid,*,comment_item=None):
             cover,title=target.get("cover_url",""),target.get("desc","")
             if not cover or not title or sum((w.get("cover_url"),w.get("desc"))==(cover,title) for w in works)!=1:
                 cover=title=""
-            caption=_caption_key(target)
-            if not 6<=len(caption)<2000 or sum(_caption_key(w)==caption for w in works)!=1:
-                caption=""
+            caption=_picker_caption(target,works,known_times)
             reserved=(feed.existing|set(links)|set(links.values())|{w["item_id"] for w in works})-aliases
             counts=[target.get(k) for k in ("play_count","like_count","comment_count")]
             counters=[str(n) for n in counts] if all(type(n) is int for n in counts) and counts[0]>0 else []
