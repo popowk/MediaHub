@@ -340,17 +340,24 @@ class CommentInboxTests(unittest.TestCase):
         self.assertIsNone(self.inbox.next_work(self.source,now))
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET status='published' WHERE id=3")
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=1 WHERE id=3")
         self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],3)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0 WHERE id=3")
+            db.execute("UPDATE accountwork SET fetched_at='1970-01-24 03:33:19' WHERE id=1")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
         with closing(self.inbox.connect()) as db,db:
-            db.execute("INSERT INTO comment_inbox_scan VALUES('shipinhao',3,'c',?,0,'collected')",(now+300,))
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,0,'collected')",(now+300,))
         self.assertIsNone(self.inbox.next_work(self.source,now+899))
-        self.assertEqual(self.inbox.next_work(self.source,now+900)["work_id"],3)
+        self.assertEqual(self.inbox.next_work(self.source,now+900)["work_id"],1)
         self.assertIsNone(self.inbox.next_work(self.source,now+3*3600))
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE accountwork SET status='',fetched_at='1970-01-24 03:33:19' WHERE id=1")
             db.execute("UPDATE accountwork SET create_time=?,comment_count=8 WHERE id=1",(now-20*3600,))
         with closing(self.inbox.connect()) as db,db:
-            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,8,'collected')",(now-601,))
+            db.execute("UPDATE comment_inbox_scan SET due=?,seen_count=8 WHERE account_id=1",(now-601,))
         self.assertIsNone(self.inbox.next_work(self.source,now))
         with closing(sqlite3.connect(self.source)) as db,db:
             db.execute("UPDATE commentrecord SET create_time=? WHERE id IN (3,6)",(now-30,))
@@ -384,6 +391,36 @@ class CommentInboxTests(unittest.TestCase):
         with closing(self.inbox.connect()) as db,db:
             db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+1200,))
         self.assertIsNone(self.inbox.next_work(self.source,now))
+
+    def test_repeated_risky_history_waits_for_fresh_evidence_not_a_timer(self):
+        from mediahub.interaction_probe import InteractionProbe
+        InteractionProbe(self.path)
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'same',?,2,'partial')",(now-10,))
+            db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work','same','empty_reply',4,?,'same',2)",(now-21610,))
+            for account,item,stamp in ((1,"same",now-30000),(2,"same",now-1),(1,"different",now-1)):
+                db.execute("""INSERT INTO interaction_event
+                    (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
+                    VALUES('douyin',?,?,'mentions',?,'','评论','咨询',?,'','42')""",
+                    (account,str(stamp)+item,stamp,item))
+        self.assertIsNone(self.inbox.next_work(self.source,now,rotate=True))
+        self.assertIsNone(CommentInbox(self.path).next_work(self.source,now+3*86400))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=3")
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=2,create_time=?",(now-86400,))
+        self.assertEqual(self.inbox.next_work(self.source,now)["work_id"],1)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET create_time=100")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("UPDATE interaction_event SET event_time=? WHERE account_id=1 AND note_id='same'",(now-1,))
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+300,))
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+300)["work_id"],1)
 
     def test_fast_notice_and_count_increase_win_rotation_but_keep_deadlines(self):
         from mediahub.interaction_probe import InteractionProbe

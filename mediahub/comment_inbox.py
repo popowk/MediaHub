@@ -100,6 +100,30 @@ def _comment_rows(db, *, summary=False):
     return sql
 
 
+def automatic_retry_filter(db,now):
+    """An old, unchanged empty reply must not keep restarting account recovery.
+
+    Both automatic queues alias the verified work and scan as w and s. A
+    changed counter or newer, exactly matched notice releases this filter
+    only. Existing work, account and upstream deadlines remain in force.
+    """
+    notice=""
+    if _has_events(db):
+        notice=""" AND NOT EXISTS (
+            SELECT 1 FROM mh.interaction_event e
+            WHERE e.platform=w.platform AND e.account_id=w.account_id AND e.note_id=w.item_id
+              AND e.category='mentions' AND e.title='评论' AND trim(e.body)<>''
+              AND e.event_time>blocked.attempted_at AND e.event_time<=?)"""
+    sql=""" AND NOT EXISTS (
+        SELECT 1 FROM mh.comment_read_retry blocked
+        WHERE w.platform='douyin' AND w.create_time>0 AND w.create_time<?
+          AND s.state='partial' AND blocked.platform=w.platform
+          AND blocked.account_id=w.account_id AND blocked.scope='work' AND blocked.identity=w.item_id
+          AND blocked.reason='empty_reply' AND blocked.level>=3
+          AND blocked.work_count=w.comment_count"""+notice+")"
+    return sql,(now-7*86400,now) if notice else (now-7*86400,)
+
+
 def _recent_checks(db,columns,now):
     """One recent post or active discussion per account, even with a stale count.
 
@@ -114,7 +138,9 @@ def _recent_checks(db,columns,now):
         return empty
     # A successful scan stores its completion time + 300 s in due. During
     # the first hour or an active thread revisit after 15 min, else 30 min.
-    # Stop speculative zero-count reads after three hours.
+    # Stop speculative Douyin zero-count reads after three hours. The
+    # Channels web UI may show no scoped control at zero, so require a
+    # positive count or a recent native comment before opening that row.
     return """WITH conversation AS (
         SELECT platform,aweme_id,max(create_time) latest FROM commentrecord
         WHERE watch_id=0 AND comment_id NOT IN ('','0') AND create_time BETWEEN ? AND ?
@@ -129,7 +155,8 @@ def _recent_checks(db,columns,now):
         LEFT JOIN conversation c ON c.platform=w.platform AND c.aweme_id=w.item_id AND c.latest>=w.create_time
         WHERE w.create_time>0 AND w.create_time<=? AND (w.create_time>=? OR c.latest IS NOT NULL)
           AND trim(w.item_id)<>'' AND (s.state IS NULL OR s.state='collected')
-          AND (w.platform='douyin' OR (w.platform='shipinhao' AND w.status='published'))
+          AND (w.platform='douyin' OR (w.platform='shipinhao' AND w.status='published'
+              AND (w.comment_count>0 OR c.latest IS NOT NULL)))
           AND w.fetched_at IS NOT NULL AND trim(w.fetched_at)<>''
           AND publication_state(w.create_time,w.status,w.fetched_at)='published'
     ) r WHERE position=1 AND (r.comment_count>0 OR r.create_time>=? OR r.latest IS NOT NULL)
@@ -349,6 +376,7 @@ class CommentInbox:
             # retries on unchanged, repeatedly empty works. A real new
             # comment signal or count change keeps the ordinary schedule.
             recent,recent_params=_recent_checks(db,columns,now)
+            retry_filter,retry_params=automatic_retry_filter(db,now)
             row=db.execute("""WITH hints AS ("""+hints+"""), recent AS ("""+recent+"""), stalled AS (
                 SELECT account_id FROM mh.comment_read_retry
                 WHERE platform='douyin' AND scope='work' AND reason='empty_reply' AND level>=2
@@ -365,7 +393,7 @@ class CommentInbox:
                     AND f.scope='work' AND f.identity=w.item_id
                 WHERE (r.work_id IS NOT NULL OR w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
                     OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
-                  AND COALESCE(s.due,0)<=? """+idle+"""
+                  AND COALESCE(s.due,0)<=? """+idle+retry_filter+"""
                   AND NOT EXISTS (SELECT 1 FROM stalled h
                       WHERE w.platform='douyin' AND w.account_id=h.account_id
                         -- Once three other works have repeatedly failed, a
@@ -414,7 +442,7 @@ class CommentInbox:
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
                 (*recent_params,now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],
-                 "","",now-86400,now,*risk_params,now,now-86400,now-7*86400,now-6*3600,now-86400,rotate,
+                 "","",now-86400,now,*risk_params,*retry_params,now,now-86400,now-7*86400,now-6*3600,now-86400,rotate,
                  now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
