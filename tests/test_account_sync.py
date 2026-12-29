@@ -128,6 +128,14 @@ class AccountSyncTest(unittest.TestCase):
                 self.assertTrue(service.public()["cooldowns"][3]["manual"])
                 with closing(sqlite3.connect(source)) as db,db:
                     db.execute("UPDATE accountriskstate SET manual_review_required=0")
+                    db.execute("ALTER TABLE accountriskstate ADD COLUMN risk_level INTEGER DEFAULT 1")
+                service.tick(wb,14402)
+                self.assertTrue(service.public()["cooldowns"][3]["recovering"])
+                self.assertFalse(service.submit(wb,3,now=14402)["accepted"])
+                self.assertEqual(service.public()["plans"][0]["due"],13600)
+                send.assert_not_called()
+                with closing(sqlite3.connect(source)) as db,db:
+                    db.execute("UPDATE accountriskstate SET risk_level=0")
                 service.tick(wb,14403)
                 send.assert_called_once()
                 self.assertEqual(service.public()["runs"][0]["status"],"running")

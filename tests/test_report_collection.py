@@ -121,7 +121,7 @@ class ReportCollectionTest(unittest.TestCase):
         with patch.object(collect.time,"time",return_value=NOW), patch.object(
                 self.inbox,"sync",return_value={"state":"partial"}) as sync:
             self.assertEqual(collect._run_job(self.wb,task,(NOW-86400,NOW)),"partial")
-            sync.assert_called_once_with(self.wb,20)
+            sync.assert_called_once_with(self.wb,20,origin="report")
             self.assertEqual(collect._run_job(self.wb,task,(NOW-86400,NOW)),"no_due_comments")
 
     def test_comment_gap_is_exact_and_respects_completed_scans_and_account_pause(self):
@@ -132,7 +132,7 @@ class ReportCollectionTest(unittest.TestCase):
             self.assertEqual(collect._run_job(self.wb, task, (1,100)), "no_due_comments")
             self.assertEqual(collect._run_job(self.wb, task, NOW), "collected")
             self.assertEqual(collect._run_job(self.wb, task, NOW), "no_due_comments")
-            sync.assert_called_once_with(self.wb, 10)
+            sync.assert_called_once_with(self.wb, 10, origin="report")
             with closing(self.inbox.connect()) as db, db:
                 db.execute("DELETE FROM comment_account_pause")
                 db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'mine',0,2,'collected')")
@@ -156,7 +156,7 @@ class ReportCollectionTest(unittest.TestCase):
             with closing(sqlite3.connect(self.source)) as db,db:
                 db.execute("UPDATE accountwork SET comment_count=3 WHERE id=10")
             self.assertEqual(collect._run_job(self.wb,task,NOW),"collected")
-            sync.assert_called_once_with(self.wb,10)
+            sync.assert_called_once_with(self.wb,10,origin="report")
 
     def test_local_exact_notice_closes_gap_without_network(self):
         with closing(self.inbox.connect()) as db,db:
@@ -175,7 +175,7 @@ class ReportCollectionTest(unittest.TestCase):
             with closing(self.inbox.connect()) as db,db:
                 db.execute("UPDATE interaction_event SET account_id=2 WHERE comment_id='b'")
             self.assertEqual(collect._run_job(self.wb,task,NOW),"collected")
-            sync.assert_called_once_with(self.wb,10)
+            sync.assert_called_once_with(self.wb,10,origin="report")
 
     def test_risk_identity_and_recent_native_dispatch_prevent_new_reads(self):
         with patch.object(collect.time, "time", return_value=NOW), patch.object(self.inbox, "sync") as comments:

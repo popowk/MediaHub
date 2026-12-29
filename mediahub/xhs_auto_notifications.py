@@ -33,6 +33,9 @@ LOCAL_RECHECK=60
 QUEUE_SECONDS=10
 BRIDGE_SECONDS=65
 PACING_SIGNALS={"kind_gap","operation_pacing"}
+# These are local preflight denials, not network responses. Only a
+# platform-supplied future deadline can schedule the next light preflight.
+RECOVERY_SIGNALS={"cooldown","probe_gap"}
 LABELS={"mentions":("评论和@","评论和＠","评论和@消息"),
         "likes":("赞和收藏","赞与收藏"),"connections":("新增关注","新增粉丝")}
 OUTCOMES={"ok","partial","selector_missing","no_detail","auth_required","manual_window","guarded","unsupported","disabled","browser_error"}
@@ -475,6 +478,10 @@ def pacing_delay(decision,now=None):
     """
     if getattr(decision,"signal",None) not in PACING_SIGNALS:
         return None
+    return _deadline_seconds(decision,now)
+
+
+def _deadline_seconds(decision,now=None,*,future=False):
     due=getattr(decision,"next_allowed_at",None)
     if not isinstance(due,datetime):
         return None
@@ -482,6 +489,8 @@ def pacing_delay(decision,now=None):
         if due.tzinfo is None:
             due=due.replace(tzinfo=timezone.utc)
         seconds=math.ceil((due-(now or datetime.now(timezone.utc))).total_seconds())
+        if future and seconds<=0:
+            return None
         return max(LOCAL_RECHECK,seconds) if seconds<=7*86400 else None
     except (ValueError,TypeError,OverflowError):
         return None
@@ -494,6 +503,8 @@ async def read_account(account_id,runtime,get_session,model,profiles,leases,kind
 
     def deferred(decision):
         delay=pacing_delay(decision)
+        if platform=="douyin" and getattr(decision,"signal",None) in RECOVERY_SIGNALS:
+            delay=_deadline_seconds(decision,future=True)
         return {**outcome("guarded","preflight"),"defer_reason":getattr(decision,"signal","unknown"),
                 **({"retry_after_seconds":delay} if delay is not None else {})}
 
@@ -684,7 +695,9 @@ class NotificationAuto:
                         details["douyin_read_source"]=result["douyin_read_source"]
                 delay=result.get("retry_after_seconds")
                 if (state=="guarded" and details[reason_key]=="preflight" and
-                        details["defer_reason"] in PACING_SIGNALS and type(delay) is int
+                        (details["defer_reason"] in PACING_SIGNALS or
+                         (self.platform=="douyin" and details["defer_reason"] in RECOVERY_SIGNALS))
+                        and type(delay) is int
                         and LOCAL_RECHECK<=delay<=7*86400):
                     retry_after=delay
                 elif state=="guarded" and details[reason_key]=="account_guard" and details["defer_reason"]=="busy":
@@ -727,6 +740,9 @@ class NotificationAuto:
             self.due[account]=time.monotonic()+READ_GUARD
         if details.get("verified_rows",0)>0:
             workbench.interaction_notify_wake.set()
+            comments=getattr(workbench,"comment_notify_wake",None)
+            if comments is not None:
+                comments.set()
         if state=="unsupported" and details.get(reason_key)==COVERED:
             self._passive[account]=self.due[account]+60
         elif state!="manual_window" and retry_after is None:

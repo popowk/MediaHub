@@ -21,6 +21,8 @@ WORK_RETRY_SECONDS=(3600,7200,14400,21600)
 ENTRY_ACCOUNT_RETRY=(300,900,1800,3600)
 READ_ACCOUNT_RETRY=ENTRY_ACCOUNT_RETRY[1:]
 RETRY_MEMORY=2*86400
+SWEEP_GAP=30*60
+NOTICE_RECONCILE=15*60
 WORK_SQL="""SELECT w.id AS work_id,w.platform,w.account_id,w.item_id,
     w.desc AS title,w.comment_count,w.create_time,
     COALESCE(NULLIF(a.alias,''),NULLIF(a.nickname,''),'未知账号') AS account_name
@@ -75,6 +77,16 @@ def _has_events(db):
 
 COMMENT_EVENTS="""category='mentions' AND note_id<>'' AND body<>'' AND event_time>0
             AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))"""
+
+
+# Shared by notification delivery and the catch-up queue. An exact notice
+# can be shown now, without immediately opening a whole work's comments.
+NATIVE_COMMENT="""e.category='mentions' AND trim(e.comment_id) NOT IN ('','0')
+    AND trim(e.body)<>'' AND trim(e.note_id)<>''
+    AND (e.platform='xhs' OR (e.platform='douyin' AND e.title='评论'
+        AND trim(e.actor)<>'' AND e.comment_id NOT GLOB '*[^0-9]*'
+        AND trim(e.comment_id,'0')<>'' AND e.note_id NOT GLOB '*[^0-9]*'
+        AND trim(e.note_id,'0')<>''))"""
 
 
 def _comment_rows(db, *, summary=False):
@@ -196,6 +208,9 @@ class CommentInbox:
                 account_id INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(account_id,item_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS channel_count_review(
                 account_id INTEGER NOT NULL,item_id TEXT NOT NULL,PRIMARY KEY(account_id,item_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS comment_sweep_pause(
+                platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
+                PRIMARY KEY(platform,account_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS comment_account_pause(
                 platform TEXT NOT NULL,account_id INTEGER NOT NULL,due REAL NOT NULL,
                 PRIMARY KEY(platform,account_id))""")
@@ -274,7 +289,7 @@ class CommentInbox:
                                (candidate["platform"],candidate["account_id"],now+300,now)).rowcount
                 if not admitted:
                     return
-                outcome=self.sync(wb,candidate["work_id"])
+                outcome=self.sync(wb,candidate["work_id"],origin=candidate["collection_trigger"])
                 if outcome.get("state") in ("busy","unavailable"):
                     # This scheduler did not dispatch. Never remove a newer pause.
                     with closing(self.connect()) as db,db:
@@ -309,10 +324,15 @@ class CommentInbox:
             # An explicit comment notification is a stronger hint than a
             # stale work count. Respect existing account and work cooldowns.
             hints="""SELECT NULL platform,NULL account_id,NULL note_id,NULL latest WHERE 0"""
+            hint_args=()
             if _has_events(db):
-                hints="""SELECT platform,account_id,note_id,max(event_time) latest FROM mh.interaction_event
-                    WHERE category='mentions' AND body<>'' AND note_id<>''
+                # Batch exact notices for a work behind the first notice.
+                # A burst cannot keep postponing the first missing comment.
+                hint_args=(now-86400,now,now-NOTICE_RECONCILE)
+                hints="""SELECT platform,account_id,note_id,max(event_time) latest FROM mh.interaction_event e
+                    WHERE category='mentions' AND body<>'' AND note_id<>'' AND event_time BETWEEN ? AND ?
                     AND ((platform='douyin' AND title='评论') OR (platform='xhs' AND comment_id<>''))
+                    AND (event_time<=? OR NOT ("""+NATIVE_COMMENT+"""))
                     GROUP BY platform,account_id,note_id"""
             # Skip busy accounts before rotating. Older standalone inboxes
             # may not have an account sync table yet.
@@ -382,7 +402,14 @@ class CommentInbox:
                 WHERE platform='douyin' AND scope='work' AND reason='empty_reply' AND level>=2
                       AND attempted_at BETWEEN ? AND ?
                 GROUP BY account_id HAVING count(*)>=3 AND max(attempted_at)>?
-                ) SELECT w.* FROM ("""+WORK_SQL+""" AND a.status='active'
+                ) SELECT w.*,CASE
+                    WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN 'notice'
+                    WHEN s.state='collected' AND w.comment_count>s.seen_count THEN 'growth'
+                    WHEN s.state IN ('interrupted','retry_later') THEN 'resume'
+                    WHEN r.work_id IS NOT NULL OR (s.state IS NULL AND w.comment_count>0
+                        AND w.create_time BETWEEN ? AND ?) THEN 'recent'
+                    ELSE 'sweep' END AS collection_trigger
+                FROM ("""+WORK_SQL+""" AND a.status='active'
                 AND (w.platform<>'kuaishou' OR publication_state(w.create_time,"""+status+","+fetched+""")
                     IN ('published','undated'))) w
                 LEFT JOIN recent r ON r.work_id=w.work_id
@@ -394,6 +421,9 @@ class CommentInbox:
                 WHERE (r.work_id IS NOT NULL OR w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
                     OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
                   AND COALESCE(s.due,0)<=? """+idle+retry_filter+"""
+                  AND (collection_trigger<>'sweep' OR NOT EXISTS (
+                      SELECT 1 FROM mh.comment_sweep_pause sweep WHERE sweep.platform=w.platform
+                        AND sweep.account_id=w.account_id AND sweep.due>?))
                   AND NOT EXISTS (SELECT 1 FROM stalled h
                       WHERE w.platform='douyin' AND w.account_id=h.account_id
                         -- Once three other works have repeatedly failed, a
@@ -405,10 +435,7 @@ class CommentInbox:
                   AND (s.state IS NULL OR s.state<>'collected' OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0))
                        OR s.seen_count<>w.comment_count OR r.work_id IS NOT NULL
                        OR (w.create_time>=? AND s.due<=?) OR """+review+""")
-                ORDER BY CASE
-                    WHEN n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)) THEN -2
-                    WHEN s.state='collected' AND w.comment_count>s.seen_count THEN -1
-                    ELSE 0 END,
+                ORDER BY CASE collection_trigger WHEN 'notice' THEN -2 WHEN 'growth' THEN -1 ELSE 0 END,
                     CASE WHEN ? THEN COALESCE((SELECT p.due FROM mh.comment_account_pause p
                     WHERE p.platform=w.platform AND p.account_id=w.account_id),0) ELSE 0 END, CASE
                     WHEN s.state='interrupted' THEN -1
@@ -441,8 +468,8 @@ class CommentInbox:
                     ELSE 3 END,
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
-                (*recent_params,now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],
-                 "","",now-86400,now,*risk_params,*retry_params,now,now-86400,now-7*86400,now-6*3600,now-86400,rotate,
+                (*hint_args,*recent_params,now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],now-86400,now-86400,now,
+                 "","",now-86400,now,*risk_params,*retry_params,now,now,now-86400,now-7*86400,now-6*3600,rotate,
                  now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 
@@ -703,7 +730,7 @@ class CommentInbox:
             set_comment_handled(db,key,handled,time.time())
         return {"handled":handled}
 
-    def sync(self,wb,work_id):
+    def sync(self,wb,work_id,*,origin="manual"):
         if type(work_id) is not int or work_id<=0:
             raise ValueError("无效作品")
         if not self.gate.acquire(blocking=False):
@@ -711,6 +738,7 @@ class CommentInbox:
             return {"state":"busy"}
         sync=getattr(wb,"account_sync",None)
         reserved=None
+        dispatched=False
         try:
             rows=catalog.rows(wb.source,WORK_SQL+" AND w.id=? AND a.status='active'",("", "",work_id))
             if len(rows)!=1:
@@ -718,10 +746,10 @@ class CommentInbox:
             w=rows[0]
             key=(w["platform"],w["account_id"],w["item_id"])
             now=time.time()
-            context={"platform":w["platform"],"account_id":w["account_id"],"work_id":work_id}
+            context={"platform":w["platform"],"account_id":w["account_id"],"work_id":work_id,"comment_trigger":origin}
             started=time.monotonic()
             if sync is not None:
-                if not sync.begin_comment_read(w["account_id"]):
+                if not sync.begin_comment_read(w["account_id"],automatic=origin!="manual"):
                     task_detail(wb.logger,"comment_collect","deferred",**context,state="busy")
                     return {"state":"busy"}
                 reserved=w["account_id"]
@@ -739,11 +767,20 @@ class CommentInbox:
                 if w["platform"] in ("douyin","shipinhao","kuaishou") and callable(cooldowns):
                     hold=cooldowns(now).get(w["account_id"])
                     if isinstance(hold,dict) and hold.get("platform")==w["platform"]:
-                        reason="manual_review_required" if hold.get("manual") else "cooldown"
+                        reason=("manual_review_required" if hold.get("manual") else
+                                "probe_only" if hold.get("recovering") else "cooldown")
                         until=hold.get("until")
                         task_detail(wb.logger,"comment_collect","deferred",**context,state="deferred",
                                     defer_reason=reason,next_due=until)
                         return {"state":"deferred","reason":reason,"next_due":until}
+                # Reports and the inbox spend the same historical-read budget.
+                # A local message, rising counter or active thread never needs it.
+                if origin in ("sweep","report"):
+                    admitted=db.execute("""INSERT INTO comment_sweep_pause VALUES(?,?,?)
+                        ON CONFLICT(platform,account_id) DO UPDATE SET due=excluded.due
+                        WHERE comment_sweep_pause.due<=?""",(*key[:2],now+SWEEP_GAP,now)).rowcount
+                    if not admitted:
+                        return {"state":"busy"}
                 # Persist admission before dispatch; an interrupted request is
                 # uncertain and must not cause immediate duplicate reads.
                 db.execute("INSERT OR REPLACE INTO comment_inbox_scan VALUES(?,?,?,?,?,?)",
@@ -753,6 +790,7 @@ class CommentInbox:
                     db.rollback()
                     task_detail(wb.logger,"comment_collect","unavailable",**context,state="cancelled")
                     return {"state":"unavailable"}
+            dispatched=True
             task_detail(wb.logger,"comment_collect","dispatch",**context)
             try:
                 # Only the creator-only endpoint exists on a compatible KS bridge.
@@ -832,6 +870,9 @@ class CommentInbox:
             finished=time.time()
             with closing(self.connect()) as db,db:
                 db.execute("BEGIN IMMEDIATE")
+                if origin in ("sweep","report") and metrics.get("skipped"):
+                    db.execute("DELETE FROM comment_sweep_pause WHERE platform=? AND account_id=? AND due=?",
+                               (*key[:2],now+SWEEP_GAP))
                 pause=300 if interrupted and not pending else 900
                 cause=""
                 signal=str(metrics.get("error") or "")
@@ -894,6 +935,8 @@ class CommentInbox:
             task_detail(wb.logger,"comment_collect","finished",**context,state=state,delay_seconds=delay,elapsed_ms=round((time.monotonic()-started)*1000),fetched=metrics.get("fetched"),added=metrics.get("added"),source=metrics.get("source"),configured_mode=metrics.get("configured_mode"),partial=state=="partial",defer_reason=defer_reason,next_due=int(due),comment_reason=cause or None)
             return {"state":state,"next_due":due}
         finally:
-            if reserved is not None:
-                sync.end_comment_read(reserved)
-            self.gate.release()
+            try:
+                if reserved is not None:
+                    sync.end_comment_read(reserved,dispatched=dispatched)
+            finally:
+                self.gate.release()

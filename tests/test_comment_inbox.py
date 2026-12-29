@@ -199,7 +199,8 @@ class CommentInboxTests(unittest.TestCase):
         with patch("mediahub.comment_inbox.time.time",return_value=10000),patch.object(
                 self.inbox,"sync",return_value={"state":"busy"}) as sync:
             self.inbox.run(self.wb)
-            def later_pause(wb,work):
+            def later_pause(wb,work,*,origin):
+                self.assertEqual(origin,"recent")
                 with closing(self.inbox.connect()) as db,db:
                     db.execute("UPDATE comment_account_pause SET due=19000 WHERE account_id=3")
                 return {"state":"unavailable"}
@@ -460,7 +461,7 @@ class CommentInboxTests(unittest.TestCase):
         self.inbox.configure(True)
         with patch.object(self.inbox,"sync") as sync:
             self.inbox.run(self.wb)
-            sync.assert_called_once_with(self.wb,3)
+            sync.assert_called_once_with(self.wb,3,origin="sweep")
         self.assertFalse(self.inbox.running)
 
     def test_account_filter_and_local_handled_status_survive_restart(self):
@@ -735,7 +736,7 @@ class CommentInboxTests(unittest.TestCase):
 
     def test_automatic_collection_failure_has_structured_safe_diagnostics(self):
         self.inbox.configure(True)
-        candidate={"work_id":1,"platform":"douyin","account_id":1,"next_due":0,"scan_state":"waiting","count_changed":False}
+        candidate={"work_id":1,"platform":"douyin","account_id":1,"next_due":0,"scan_state":"waiting","count_changed":False,"collection_trigger":"sweep"}
         with patch.object(self.inbox,"next_work",return_value=candidate),patch.object(
                 self.inbox,"sync",side_effect=RuntimeError("secret customer payload")):
             self.inbox.run(self.wb)
@@ -1260,6 +1261,91 @@ class CommentInboxTests(unittest.TestCase):
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret",route)),
                          "上游评论采集失败（未识别的原因）")
         self.assertEqual(upstream_error_reason(exc("抓评论失败:secret","POST /api/dm")),"")
+
+    def test_douyin_comment_centres_deliver_before_scan_and_claim_once(self):
+        import time
+        from mediahub.notifications import Notifications
+        from mediahub.comment_notifications import CommentNotifications
+        from mediahub.interaction_probe import InteractionProbe,douyin_events,save_observation
+        now=int(time.time())
+        probe=InteractionProbe(self.path)
+        probe.configure(True,douyin_auto=True)
+        notifications=self.wb.notifications=Notifications()
+        notifications.add("评论","https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh")
+        with patch("mediahub.notifications.time.time",return_value=now-60):
+            notifications.configure_comments("评论",True)
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET item_id='77',comment_count=0 WHERE id=1")
+        def event(key,cid):
+            return {"nid":key,"create_time":now-10,"aweme_id":"77",
+                    "comment":{"comment":{"user":{"nickname":"客户"},"cid":cid,"text":"问题"+cid}}}
+        rows=[event(1,"55"),event(2,"55"),event(3,"56"),event(4,"57"),event(5,"0")]
+        for owner,payload in ((1,rows),(6,[event(6,"58")])):
+            self.assertTrue(save_observation(self.path,"douyin",owner,"notifications",200,
+                                           "notice_list_v2",len(payload),douyin_events(payload,now)))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_deleted VALUES('douyin',1,'77','56','platform')")
+            db.execute("UPDATE interaction_event SET handled_at=? WHERE comment_id='57'",(now,))
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+1800,))
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("DELETE FROM comment_account_pause")
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'77',?,0,'collected')",(now-500,))
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("UPDATE accountwork SET comment_count=0")
+        # A partial notice has no actionable ID and still needs a read.
+        self.assertEqual(self.inbox.next_work(self.source,now)["collection_trigger"],"notice")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("DELETE FROM interaction_event WHERE comment_id=''")
+        self.assertIsNone(self.inbox.next_work(self.source,now))
+        self.assertEqual(self.inbox.next_work(self.source,now+900)["collection_trigger"],"notice")
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_account_pause VALUES('douyin',1,?)",(now+1800,))
+        with patch("mediahub.comment_notifications.deliver") as send,patch("mediahub.comment_inbox.catalog.call") as request:
+            CommentNotifications(self.path).tick(self.wb)
+            send.assert_called_once()
+            self.assertIn("问题55",send.call_args.args[1])
+            self.assertIn('"source":"native"',str(self.wb.logger.info.call_args_list))
+            request.assert_not_called()
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("INSERT INTO commentrecord VALUES(50,'douyin',0,'77','55','补录','客户',?,'')",(now-14,))
+            CommentNotifications(self.path).tick(self.wb)
+            send.assert_called_once()
+
+    def test_sweep_budget_preserves_growth_and_staggers_automatic_video_reads(self):
+        from mediahub.account_sync import AccountSync,VIDEO_COMMENT_GAP
+        from mediahub.comment_inbox import SWEEP_GAP
+        sync=self.wb.account_sync=AccountSync(self.path)
+        now=2000000
+        with closing(sqlite3.connect(self.source)) as db,db:
+            db.execute("DELETE FROM accountwork WHERE id<>1")
+            db.execute("INSERT INTO accountwork VALUES(8,'douyin',1,'second','另一条',2,10)")
+        with closing(sync.connect()) as db,db:
+            db.execute("INSERT INTO account_sync_plan VALUES(2,'xhs',1,1,?)",(now+60,))
+        self.inbox.configure(True)
+        with patch("mediahub.comment_inbox.time.time",return_value=now) as clock,patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0}) as request:
+            self.inbox.run(self.wb)
+            request.assert_not_called()
+            with closing(sync.connect()) as db,db:
+                db.execute("UPDATE account_sync_plan SET due=?",(now+3600,))
+                db.execute("INSERT INTO account_sync_run(account_id,platform,trigger,started,status,finished) VALUES(2,'xhs','auto',?,'completed',?)",(now-20,now-10))
+            self.inbox.run(self.wb)
+            request.assert_not_called()
+            clock.return_value=now+VIDEO_COMMENT_GAP
+            def checking(*args,**kwargs):
+                self.assertEqual(sync.submit(self.wb,2,"report")["status"],"busy")
+                return {"ok":True,"added":0}
+            request.side_effect=checking
+            self.inbox.run(self.wb)
+            request.assert_called_once()
+            self.assertEqual(sync.submit(self.wb,2,"auto")["status"],"busy")
+            self.assertEqual(AccountSync(self.path).submit(self.wb,2,"report")["status"],"busy")
+            later=clock.return_value+301
+            self.assertIsNone(self.inbox.next_work(self.source,later))
+            self.assertEqual(self.inbox.next_work(self.source,clock.return_value+SWEEP_GAP)["work_id"],8)
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("UPDATE accountwork SET comment_count=3 WHERE id=1")
+            self.assertEqual(self.inbox.next_work(self.source,later)["collection_trigger"],"growth")
 
     def test_native_xhs_comment_push_is_scoped_and_deduped_with_history(self):
         from mediahub.notifications import Notifications

@@ -222,14 +222,18 @@ def douyin_events(rows,now=None):
         aweme=notice.get("aweme") or notice.get("item")
         # Bind only a consistent work identity to a comment. Never borrow
         # the ID of a quoted comment or fall back to an unrelated work.
-        work_keys=("aweme_id","item_id","aweme_id_str","item_id_str")
+        work_keys=("aweme_id","item_id","aweme_id_str","item_id_str","awemeId","itemId")
         work_ids={identifier(obj,*work_keys) for obj in (row,notice,aweme,comment)
                   if isinstance(obj,dict) and any(key in obj for key in work_keys)}
-        if len(work_ids-{""})>1:
+        if len(work_ids)>1:
             continue
         work=next(iter(work_ids)) if len(work_ids)==1 else ""
         caption=clean(aweme.get("desc"),160) if work and isinstance(aweme,dict) else ""
-        cid=identifier(comment,"cid","comment_id","cid_str","comment_id_str") if work else ""
+        cid=identifier(comment,*cid_keys) if work else ""
+        # The envelope cannot supply a missing comment ID. Disagreement
+        # with the actual message must not acquire a delivery claim.
+        if cid and any(str(obj[k])!=cid for obj in (row,notice) for k in cid_keys if k in obj):
+            cid=""
         flags=[comment[k] for k in ("is_deleted","isDeleted","deleted") if k in comment]
         if kind=="comment":
             flags.extend(obj[k] for obj in (row,notice) for k in comment_flags if k in obj)
@@ -1745,7 +1749,10 @@ def save_observation(path,platform,account,category,status,schema,count,events=(
                 db.executemany("""INSERT INTO interaction_event
                     (platform,account_id,event_id,category,event_time,actor,title,body,note_id,note_title,comment_id)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(platform,account_id,event_id) DO UPDATE SET
-                    comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''""",
+                    comment_id=excluded.comment_id WHERE interaction_event.comment_id='' AND excluded.comment_id<>''
+                    AND interaction_event.note_id=excluded.note_id AND interaction_event.category=excluded.category
+                    AND interaction_event.title=excluded.title AND interaction_event.body=excluded.body
+                    AND interaction_event.actor=excluded.actor AND interaction_event.event_time=excluded.event_time""",
                                [(platform,account,*event) for event in events[:500]])
                 if db.total_changes!=before:
                     # Later native observations of an already handled own-work

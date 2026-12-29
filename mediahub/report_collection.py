@@ -155,6 +155,11 @@ def _comment_job(wb, platform, account, end, now):
             (platform, platform, account, start, end, now, now, *retry_params)).fetchone()
     if not target:
         return "no_due_comments"
+    # Let the inbox handle new signals during a background sweep pause.
+    with closing(inbox.connect()) as db:
+        if db.execute("SELECT 1 FROM comment_sweep_pause WHERE platform=? AND account_id=? AND due>?",
+                      (platform,account,now)).fetchone():
+            return "deferred"
     # Share the same durable per-account pause as the automatic inbox worker.
     due = now + 300
     with closing(inbox.connect()) as db, db:
@@ -163,7 +168,7 @@ def _comment_job(wb, platform, account, end, now):
             WHERE comment_account_pause.due<=?""", (platform, account, due, now)).rowcount
     if not admitted:
         return "deferred"
-    state = inbox.sync(wb, target[0]).get("state")
+    state = inbox.sync(wb, target[0], origin="report").get("state")
     if state in ("busy", "unavailable"):
         with closing(inbox.connect()) as db, db:
             db.execute("DELETE FROM comment_account_pause WHERE platform=? AND account_id=? AND due=?",

@@ -4,6 +4,32 @@ from mediahub.channels_comment_patch import CommentCapture
 URL="https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/comment/list"
 
 class ChannelsCommentScopeTest(unittest.TestCase):
+    def test_only_one_broken_authenticated_video_list_may_reopen(self):
+        from types import SimpleNamespace
+        video="https://channels.weixin.qq.com/platform/post/list"
+        class Request:
+            url=URL.replace("comment/list","post/post_list")
+            failure="net::ERR_ABORTED"
+        def capture(failure=Request.failure):
+            cap=CommentCapture("A")
+            cap.enter_route(video)
+            cap.record_entry("unscoped")
+            cap.auth_results["ok"]=1
+            req=Request()
+            req.failure=failure
+            cap.post_requested(req)
+            cap.post_failed(req)
+            return cap
+        page=SimpleNamespace(url=video)
+        self.assertTrue(capture()._can_reopen_video(page,video))
+        self.assertFalse(capture("net::ERR_BLOCKED_BY_CLIENT")._can_reopen_video(page,video))
+        self.assertFalse(capture()._can_reopen_video(SimpleNamespace(url=video+"?other"),video))
+        for attr,value in (("overflow",True),("hard_error","risk_http"),("seen",1),("post_reloads",1),
+                           ("auth_results",{"rejected":1}),("post_responses",1),("entry_status","ambiguous")):
+            cap=capture()
+            setattr(cap,attr,value)
+            self.assertFalse(cap._can_reopen_video(page,video),attr)
+
     def test_201_requires_success_and_independent_work_identity(self):
         post=URL.replace("comment/list","post/post_list")
         for code in ({},{"errCode":-1},{"errCode":0,"success":False},{"ret":False},

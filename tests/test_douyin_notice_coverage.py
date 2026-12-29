@@ -154,7 +154,10 @@ class DouyinNoticeCoverage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events.previews,[])
         alternate={"text":inner["text"],"user":actor,"cid_str":"55","aweme_id_str":"77"}
         self.assertEqual(douyin_events([{**row,"comment":{**outer,"comment":alternate}}]),events)
-        for change in ({"comment":{**outer,"comment":None}},{"aweme_id":"88"},
+        camel={"text":inner["text"],"user":actor,"commentId":"55","awemeId":"77"}
+        self.assertEqual(douyin_events([{**row,"comment":{**outer,"comment":camel}}]),events)
+        self.assertEqual(douyin_events([{**row,"cid":"56"}])[0][-1],"")
+        for change in ({"comment":{**outer,"comment":None}},{"aweme_id":"88"},{"awemeId":"88"},
                        {"comment":{**outer,"user":{**actor,"uid":"11"}}},
                        {"digg":{"user":actor}},{"nid_str":"9"}):
             self.assertFalse(douyin_events([{**row,**change}]))
