@@ -31,14 +31,14 @@ function renderCommentRows(box,rows){
   box.replaceChildren();
   for(const c of rows){
    const when=c.platform==="shipinhao"&&!c.comment_time?"时间未核实":commentTime(c.comment_time);
-   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),when,(c.event_id?"互动通知 · ":"")+(c.deleted_origin?"已删除 · ":"")+(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":""),""]);
+   const row=tr(box,[c.text||"非文本评论",c.user_nickname||"未知评论人",(platforms[c.platform]||c.platform)+" / "+c.account_name,(c.title||c.item_id).slice(0,100),when,(c.event_id?"互动通知 · ":"")+(c.deleted_origin?(c.deleted_origin==="platform"?"平台已删除":"已删除 · 旧标记"):(commentHandling[c.status]||"历史")+(c.has_draft&&c.status!=="handled"?" · 有草稿":"")),""]);
    styleMessageRow(row,["content","author","account","work","time","status-cell","actions"]);
    const mark=el("button",c.status==="handled"?"取消已处理":"标记已处理");mark.type="button";mark.onclick=()=>commentMark(c,c.status!=="handled");const reply=el("button",c.has_draft?"继续回复":"回复");reply.type="button";reply.onclick=()=>openCommentDraft(c);if(!c.deleted_origin&&c.comment_id&&c.platform!=="kuaishou")row.lastElementChild.append(reply);
-   row.lastElementChild.append(mark);
-   if(c.event_id){row.lastElementChild.append(commentLink(c));continue;}
-   if(c.deleted_origin!=="platform"){
-    const review=el("button",c.deleted_origin?"撤销删除标记":"标为已删除");
-    review.type="button";review.onclick=()=>{if(c.deleted_origin||confirm("已在平台核实评论删除？仅更改本地标记。"))commentReview("deleted",{work_id:c.work_id,comment_id:c.comment_id,deleted:!c.deleted_origin});};
+   if(!c.deleted_origin)row.lastElementChild.append(mark);
+   if(c.event_id){if(!c.deleted_origin)row.lastElementChild.append(commentLink(c));continue;}
+   if(c.deleted_origin==="manual"){
+    const review=el("button","撤销旧删除标记");
+    review.type="button";review.onclick=()=>commentReview("deleted",{work_id:c.work_id,comment_id:c.comment_id,deleted:false});
     row.lastElementChild.append(review);
    }
   }
@@ -79,8 +79,8 @@ async function commentsLoad(){
   $("comment-auto").checked=!!data.enabled;$("comment-auto").disabled=!data.available;
   const box=$("comment-rows"),works=$("comment-works");
   const rows=data.comments||[];
-  const items=rows.filter(c=>!c.event_id&&c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
-  const events=rows.filter(c=>c.event_id&&c.status!=="handled").map(({platform,account_id,event_id})=>({platform,account_id,event_id}));
+  const items=rows.filter(c=>!c.event_id&&!c.deleted_origin&&c.status!=="handled").map(({platform,account_id,item_id,work_id,comment_id})=>({platform,account_id,item_id,work_id,comment_id}));
+  const events=rows.filter(c=>c.event_id&&!c.deleted_origin&&c.status!=="handled").map(({platform,account_id,event_id})=>({platform,account_id,event_id}));
   const total=items.length+events.length;
   $("comment-handle-page").disabled=!total;
   $("comment-handle-page").onclick=()=>{
@@ -337,24 +337,13 @@ dyPanelSection.hidden=true;
 dyPanelSection.setAttribute("aria-label","抖音互动面板明细");
 $("view-interaction-view").append(dyPanelSection);
 let dyPanelSignature="";
-function renderDyPanels(panels,previews){
+function renderDyPanels(panels){
  const visible=(panels||[]).filter(p=>p.snapshot_at && Array.isArray(p.rows)&&p.rows.length);
- dyPanelSection.hidden=!visible.length&&!previews.length;
- const sig=JSON.stringify([visible.map(p=>[p.account_id,p.account_name,p.state,p.snapshot_at,p.rows]),previews]);
+ dyPanelSection.hidden=!visible.length;
+ const sig=JSON.stringify([visible.map(p=>[p.account_id,p.account_name,p.state,p.snapshot_at,p.rows])]);
  if(sig===dyPanelSignature)return;
  dyPanelSignature=sig;
  dyPanelSection.replaceChildren();
- if(previews.length){
-  dyPanelSection.append(el("h2","抖音通知预览"),el("p","仅显示近期列表中有编号和时间、但未能确认类型的通知。按账号和作品汇总，不计入待处理，不推送。","small muted"));
-  const wrap=el("div","","table-wrap"),table=el("table","","comment-table");
-  const head=table.createTHead().insertRow(),body=table.createTBody();
-  for(const label of ["账号","关联作品","通知数","最近通知"])head.append(el("th",label));
-  for(const item of previews){
-   const title=item.work_title||(item.work_id?"作品 ID "+item.work_id:"未关联作品");
-   styleMessageRow(tr(body,[item.account_name,title,item.notices+" 条",stamp(item.latest)]),["author","content","status-cell","time"]);
-  }
-  wrap.append(table);dyPanelSection.append(wrap);
- }
  if(visible.length)dyPanelSection.append(el("h2","抖音互动面板明细（只读）"));
  for(const group of visible){
   dyPanelSection.append(el("p",group.account_name+" · 上次读取 "+stamp(group.snapshot_at),"small muted"));
@@ -379,52 +368,29 @@ function douyinReadHint(info){
  const detail=info.state==="guarded"&&hold[info.hold]?hold[info.hold]:info.state==="ok"?(info.read_source==="supplement"?"补读核实 ":"核实 ")+info.verified+" 条通知":reasons[info.reason]||states[info.state]||"等待轮询";
  return detail+(info.at?" · "+stamp(info.at):"")+(info.next_at?" · 下次检查 "+stamp(info.next_at):"");
 }
-$("interaction-all-comments").onclick=()=>{
+function showWorkComment(x){
  $("comment-platform").value="douyin";
  $("comment-account").value="";
  $("comment-state").value="";
- $("comment-search").value="";
+ $("comment-search").value=x.comment_id;
  commentOffset=0;
  document.querySelector('[data-tab="comments-view"]').click();
-};
-function renderInteractionWorks(data,platform,account,category,state){
- const panel=$("interaction-works"),box=$("interaction-work-rows");
- panel.hidden=true;box.replaceChildren();$("interaction-work-count").textContent="";
- if(data.offset||!["","douyin"].includes(platform)||!["","mentions"].includes(category))return;
- const source=data.douyin_comments;
- if(!source)return;
- if(source.available===false){
-  box.textContent="作品评论暂时读取失败，请到评论管理查看。";
-  panel.hidden=false;return;
- }
- let pending=0;
- for(const c of source.rows||[]){
-  if(!c.item_id||!c.comment_id||!c.account_id||!c.stamp||(account&&String(c.account_id)!==account)||(state&&state!==c.status))continue;
-  if((data.rows||[]).some(e=>e.platform==="douyin"&&e.account_id===c.account_id&&e.note_id===c.item_id&&e.comment_id===c.comment_id))continue;
-  const row=el("p","");
-  row.append(el("strong",(c.actor||"未知评论人")+"  "),document.createTextNode(c.body||"非文本评论"),
-   el("div",[c.account_name,c.title,commentTime(c.stamp),commentHandling[c.status]].filter(Boolean).join(" · "),"muted"));
-  if(c.status==="pending")pending++;
-  box.append(row);
- }
- $("interaction-work-count").textContent="· 预览 "+box.childElementCount+" 条 · 其中待处理 "+pending+" 条";
- panel.hidden=!box.childElementCount;
 }
 async function interactionLoad(){
  if(interactionPending||interactionSaving||interactionMarkPending)return;
  interactionPending=true;
  const rev=interactionRevision,platform=$("interaction-platform").value,account=$("interaction-account").value,category=$("interaction-category").value,state=$("interaction-state").value;
  try{
-  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset),include_work_comments:"1"}));
+  const data=await request("/api/interaction-inbox?"+new URLSearchParams({platform,account,category,state,offset:String(interactionOffset),include_work_comments:"1",timeline:"1"}));
   if(rev!==interactionRevision)return;
   const select=$("interaction-account");
   const choices=(data.accounts||[]).filter(a=>!platform||a.platform===platform)
     .map(a=>[(platforms[a.platform]||a.platform)+" · "+a.name,String(a.id)]);
   syncSelectOptions(select,[["全部账号",""],...choices]);
   if(account&&select.value!==account){dyPanelSection.hidden=true;interactionOffset=0;interactionRevision++;return;}
-  renderInteractionWorks(data,platform,account,category,state);
+
   const previews=data.enabled&&Array.isArray(data.douyin_previews)?data.douyin_previews:[];
-  renderDyPanels(data.enabled&&data.douyin_panels,previews);
+  renderDyPanels(data.enabled&&data.douyin_panels);
   const sources=$("interaction-sources");
   const sourceRows=Array.isArray(data.source_status)?data.source_status:[];
   sources.replaceChildren(...sourceRows.flatMap(x=>{
@@ -458,14 +424,39 @@ async function interactionLoad(){
    return [li];
   }));
   if(Number.isSafeInteger(data.offset)&&data.offset>=0)interactionOffset=data.offset;
-  interactionPageRows=data.rows||[];
+  interactionPageRows=(data.rows||[]).filter(x=>x.event_id&&!x.deleted_origin);
+  const timeline=[...(data.rows||[]),...previews.map(p=>({...p,preview:true,event_time:p.latest}))];
+  timeline.sort((a,b)=>b.event_time-a.event_time);
   const currentKeys=new Set(interactionPageRows.map(interactionKey));
   interactionSelected=new Set([...interactionSelected].filter(k=>currentKeys.has(k)));
-  const body=$("interaction-rows"),signature=JSON.stringify(interactionPageRows);
+  const body=$("interaction-rows"),signature=JSON.stringify(timeline);
   if(signature!==interactionRowsSignature){
   interactionRowsSignature=signature;body.replaceChildren();
-  for(const x of data.rows||[]){
-   const line=tr(body,[(x.deleted_origin?"已删除 · ":"")+(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+  for(const x of timeline){
+   if(x.preview){
+    const title=x.work_title||(x.work_id?"作品 ID "+x.work_id:"未关联作品");
+    styleMessageRow(tr(body,[x.notices+" 条通知 · 类型待核实","—","抖音 · "+x.account_name,"通知汇总",title,stamp(x.latest),"只读"]),["content","author","account","status-cell","work","time","actions"]);
+    continue;
+   }
+   const line=tr(body,[(x.deleted_origin?"已删除 · ":"")+(x.body||x.title)+(x.body&&x.title?" · "+x.title:""),x.actor||"—",(platforms[x.platform]||x.platform)+" · "+x.account_name,x.work_id?"作品评论":interactionKinds[x.category]||x.category,x.note_title||"—",stamp(x.event_time)]);
+   if(x.deleted_origin||x.work_id){
+    const td=el("td",x.deleted_origin?"已删除":commentHandling[x.local_status]||"历史");
+    if(!x.deleted_origin){
+     const open=el("button","查看评论");open.type="button";open.onclick=()=>showWorkComment(x);
+     const mark=el("button",x.handled_at?"撤销处理":"标记处理");mark.type="button";
+     mark.onclick=async()=>{
+      if(interactionMarkPending)return;
+      interactionMarkPending=true;mark.disabled=true;interactionRevision++;
+      try{await postJSON("/api/comment-inbox/mark",{work_id:x.work_id,comment_id:x.comment_id,handled:!x.handled_at});commentSummaryRefresh();interactionBatchError="";}
+      catch(e){interactionBatchError="处理失败："+e.message;}
+      finally{interactionMarkPending=false;mark.disabled=false;interactionRevision++;interactionLoad();}
+     };
+     td.append(" ",mark,open);
+    }
+    line.append(td);
+    styleMessageRow(line,["content","author","account","status-cell","work","time","actions"]);
+    continue;
+   }
    const check=document.createElement("input");check.type="checkbox";check.dataset.interactionKey=interactionKey(x);check.setAttribute("aria-label","选择互动消息 "+(x.actor||x.title||""));check.disabled=!x.event_id;check.onchange=()=>{if(check.checked)interactionSelected.add(check.dataset.interactionKey);else interactionSelected.delete(check.dataset.interactionKey);interactionSelection();};
    if(x.event_id){line.firstElementChild.prepend(check,document.createTextNode(" "));}
    const td=el("td"),button=el("button",x.handled_at?"撤销处理":"标记处理");button.type="button";button.disabled=!x.event_id;
@@ -488,7 +479,8 @@ async function interactionLoad(){
   if(dy){dy.checked=!!data.douyin_auto;dy.disabled=!data.enabled;}
   $("interaction-auto").checked=!!data.enabled;$("interaction-auto").disabled=false;const xa=$("xhs-interaction-auto");if(xa){xa.checked=!!data.xhs_auto;xa.disabled=!data.enabled;}
   $("interaction-status").textContent="互动通知 · "+(data.enabled?"":"接收未启用 · ")+((data.rows||[]).length?"本页 "+data.rows.length+" 条":previews.length?"暂无已核实的互动明细":"暂无匹配的本地通知")+" · 待处理 "+(data.pending??"—")+" · 已处理 "+(data.handled??"—")+(interactionBatchError?" · "+interactionBatchError:"");
-  if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知可在下方预览";
+  if(data.douyin_comments?.available===false)$("interaction-status").textContent+=" · 作品评论暂时读取失败";
+  if(previews.length)$("interaction-status").textContent+=" · 另有 "+previews.reduce((n,x)=>n+x.notices,0)+" 条抖音通知按作品汇总，仅供查看";
   if(data.enabled&&data.douyin_auto&&Array.isArray(data.douyin_sources)&&data.douyin_sources.length){
    const accounts=data.douyin_sources;
    const ok=accounts.filter(x=>x.automatic?.state==="ok").length;
@@ -499,11 +491,11 @@ async function interactionLoad(){
   }
   $("interaction-page").textContent="第"+(Math.floor(interactionOffset/100)+1)+"页"+(Number.isInteger(data.total)?" / "+Math.max(1,Math.ceil(data.total/100))+"页 · "+data.total+"条":"");
   $("interaction-prev").disabled=interactionOffset===0;$("interaction-next").disabled=!data.has_more;
- }catch(e){if(rev===interactionRevision){$("interaction-works").hidden=true;dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
+ }catch(e){if(rev===interactionRevision){dyPanelSection.hidden=true;$("interaction-auto").disabled=true;$("interaction-status").textContent="读取失败："+e.message;$("interaction-sources").replaceChildren();}}
  finally{interactionPending=false;if(rev!==interactionRevision&&visibleView("view-interaction-view"))interactionLoad();}
 }
-$("interaction-platform").onchange=()=>{$("interaction-works").hidden=true;$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
-$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{$("interaction-works").hidden=true;interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+$("interaction-platform").onchange=()=>{$("interaction-account").value="";interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
+$("interaction-account").onchange=$("interaction-category").onchange=$("interaction-state").onchange=()=>{interactionSelected.clear();interactionBatchError="";interactionSelection();interactionOffset=0;interactionRevision++;$("interaction-sources").replaceChildren();interactionLoad();};
 $("interaction-prev").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset=Math.max(0,interactionOffset-100);interactionLoad();}};
 $("interaction-next").onclick=()=>{if(!interactionPending&&!interactionMarkPending&&!interactionSaving){interactionSelected.clear();interactionSelection();interactionOffset+=100;interactionLoad();}};
 $("interaction-refresh").onclick=interactionLoad;

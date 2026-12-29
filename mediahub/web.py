@@ -706,7 +706,8 @@ def create_server(workbench: Workbench, port: int, access: Access | None = None,
                     selected=q.get("account",[""])[0]
                     result=workbench.interaction_probe.list(workbench.source,platform,selected,
                         q.get("category",[""])[0],int(q.get("offset",["0"])[0]),q.get("state",[""])[0],
-                        include_work_comments=q.get("include_work_comments",["1"])[0]!="0")
+                        include_work_comments=q.get("include_work_comments",["1"])[0]!="0",
+                        timeline=q.get("timeline",["0"])[0]=="1")
                     if result["enabled"] and result["douyin_auto"]:
                         for entry in result["douyin_sources"]:
                             entry["automatic"]=workbench.douyin_auto.latest.get(entry["account_id"])
