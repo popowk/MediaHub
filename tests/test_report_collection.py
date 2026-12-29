@@ -144,6 +144,20 @@ class ReportCollectionTest(unittest.TestCase):
             self.assertEqual(collect._run_job(self.wb, task, NOW), "no_due_comments")
             sync.assert_called_once()
 
+    def test_report_does_not_rearm_repeated_empty_reply_with_unchanged_count(self):
+        task=("comments","douyin",1)
+        with closing(self.inbox.connect()) as db,db:
+            db.execute("INSERT INTO comment_inbox_scan VALUES('douyin',1,'mine',0,1,'partial')")
+            db.execute("INSERT INTO comment_read_retry VALUES('douyin',1,'work','mine','empty_reply',3,?,'mine',2)",(NOW-86400,))
+        with patch.object(collect.time,"time",return_value=NOW),patch.object(
+                self.inbox,"sync",return_value={"state":"collected"}) as sync:
+            self.assertEqual(collect._run_job(self.wb,task,NOW),"no_due_comments")
+            sync.assert_not_called()
+            with closing(sqlite3.connect(self.source)) as db,db:
+                db.execute("UPDATE accountwork SET comment_count=3 WHERE id=10")
+            self.assertEqual(collect._run_job(self.wb,task,NOW),"collected")
+            sync.assert_called_once_with(self.wb,10)
+
     def test_local_exact_notice_closes_gap_without_network(self):
         with closing(self.inbox.connect()) as db,db:
             db.executescript("""

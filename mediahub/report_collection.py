@@ -10,7 +10,7 @@ import threading
 import time
 
 from . import catalog
-from .comment_inbox import PLATFORMS as COMMENT_PLATFORMS, WORK_SQL, _comment_rows
+from .comment_inbox import PLATFORMS as COMMENT_PLATFORMS, WORK_SQL, _comment_rows, automatic_retry_filter
 from .metrics import PLATFORMS, publication_state
 
 
@@ -135,6 +135,7 @@ def _comment_job(wb, platform, account, end, now):
         # Positive work totals only indicate candidates. Use distinct, owned
         # local comment IDs (including verified notifications), and leave an already completed scan at the same
         # native count alone even if comments were removed on the platform.
+        retry_filter,retry_params=automatic_retry_filter(db,now)
         target = db.execute("""SELECT w.work_id FROM (""" + WORK_SQL + """
             AND a.status='active' AND w.account_id=? AND w.comment_count>0
             AND w.create_time>0 AND (w.create_time>=? OR w.platform='kuaishou') AND w.create_time<?
@@ -146,11 +147,12 @@ def _comment_job(wb, platform, account, end, now):
                 OR s.seen_count IS NULL OR s.seen_count<>w.comment_count)
             AND NOT EXISTS (SELECT 1 FROM mh.comment_account_pause p
                 WHERE p.platform=w.platform AND p.account_id=w.account_id AND p.due>?)
+            """ + retry_filter + """
             AND (SELECT count(DISTINCT c.comment_id) FROM (""" + _comment_rows(db,summary=True) + """) c
                 WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND (c.owner IS NULL OR c.owner=w.account_id)
                 AND c.comment_id<>'' AND c.create_time>0) < w.comment_count
             ORDER BY w.create_time DESC,w.work_id DESC LIMIT 1""",
-            (platform, platform, account, start, end, now, now)).fetchone()
+            (platform, platform, account, start, end, now, now, *retry_params)).fetchone()
     if not target:
         return "no_due_comments"
     # Share the same durable per-account pause as the automatic inbox worker.
