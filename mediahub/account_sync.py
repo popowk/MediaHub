@@ -19,6 +19,7 @@ FOLLOW_SECONDS=90
 PROGRESS_SECONDS=4
 # Leave a quiet period on both sides of automatic, browser-heavy reads.
 VIDEO_COMMENT_GAP=120
+NOTICE_GAP=45
 AUTO_PLATFORMS={"douyin","xhs","kuaishou","shipinhao","tiktok"}
 ACTIVE={"queued","running","waiting_user","blocked","waiting","paused"}
 TERMINAL={"completed","failed","skipped","canceled"}
@@ -176,6 +177,7 @@ class AccountSync:
         self.path=Path(path)
         self.lock=threading.RLock()
         self.comment_readers=set()
+        self.notification_until={}
         self.background_comment=None
         self.progress_wake=threading.Event()
         self._following=None
@@ -571,6 +573,29 @@ class AccountSync:
         return self.background_comment is not None or db.execute(
             "SELECT 1 FROM account_sync_comment_gap WHERE until>?",(now,)).fetchone() is not None
 
+    def _notification_busy(self,account_id):
+        return self.notification_until.get(account_id,0)>time.monotonic()
+
+    def begin_notification_read(self,account_id):
+        # Hold only the admission lock. Other accounts and local delivery
+        # remain independent of the duration of a browser read.
+        with self.lock,closing(self.connect()) as db:
+            if account_id in self.comment_readers or self._notification_busy(account_id):
+                return False
+            if db.execute("""SELECT 1 FROM account_sync_run WHERE account_id=?
+                    AND (status IN ('submitting','running') OR (status<>'skipped' AND finished>?))
+                    LIMIT 1""",(account_id,time.time()-NOTICE_GAP)).fetchone():
+                return False
+            self.notification_until[account_id]=float("inf")
+            return True
+
+    def end_notification_read(self,account_id,*,read):
+        with self.lock:
+            if read:
+                self.notification_until[account_id]=time.monotonic()+NOTICE_GAP
+            else:
+                self.notification_until.pop(account_id,None)
+
     def begin_comment_read(self,account_id,*,automatic=False):
         # Serialize admission, not the entire HTTP/browser read. A work
         # submission outlives the submit call, so inspect persisted runs.
@@ -580,7 +605,7 @@ class AccountSync:
                     (account_id,)).fetchone():
                 return False
             if automatic:
-                if self.background_comment is not None or self._video_due(db,time.time()):
+                if self._notification_busy(account_id) or self.background_comment is not None or self._video_due(db,time.time()):
                     return False
                 self.background_comment=account_id
             self.comment_readers.add(account_id)
@@ -603,6 +628,8 @@ class AccountSync:
             if type(account_id) is int and account_id in self.comment_readers:
                 return {"accepted":False,"status":"busy","message":"该账号正在读取评论，稍后再同步作品"}
             if trigger in ("auto","report"):
+                if type(account_id) is int and self._notification_busy(account_id):
+                    return {"accepted":False,"status":"busy","message":"正在接收互动，稍后自动同步作品"}
                 with closing(self.connect()) as db:
                     if self._comments_busy(db,now):
                         return {"accepted":False,"status":"busy","message":"评论读取与作品同步错开，稍后自动重试"}
@@ -678,7 +705,7 @@ class AccountSync:
                 pending=db.execute("SELECT 1 FROM account_sync_run WHERE status IN ('submitting','running') LIMIT 1").fetchone()
                 candidates=[plan for plan in db.execute(
                     "SELECT * FROM account_sync_plan WHERE enabled=1 AND due<=? ORDER BY due,account_id",(now,))
-                    if plan["account_id"] not in self.comment_readers]
+                    if plan["account_id"] not in self.comment_readers and not self._notification_busy(plan["account_id"])]
                 if candidates and self._comments_busy(db,now):
                     candidates=[]
             # Preserve original due times. A cleared or extended hold takes

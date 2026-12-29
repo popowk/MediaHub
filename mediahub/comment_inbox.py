@@ -140,6 +140,40 @@ def automatic_retry_filter(db,now):
     return sql,(now-7*86400,now-86400,now) if notice else (now-7*86400,)
 
 
+def _covered_history(db,now):
+    """Exclude only old Douyin works whose local records plus exact notices suffice.
+
+    Keep unsolicited reads away from historical reply threads. A recent
+    ambiguous notification or a count the known IDs cannot explain still
+    gets the normal, guarded catch-up path.
+    """
+    if not _has_events(db) or not {"platform","watch_id","aweme_id","comment_id","text","create_time"}<={
+            r[1] for r in db.execute("PRAGMA main.table_info(commentrecord)")}:
+        return "",()
+    sql=""" AND NOT (w.platform='douyin' AND w.create_time>0 AND w.create_time<?
+        AND (s.state='collected' OR (s.state='partial' AND coalesce(f.reason,'')='empty_reply'))
+        AND coalesce(s.seen_count,0)>0 AND w.comment_count>=s.seen_count
+        AND NOT EXISTS (SELECT 1 FROM mh.interaction_event e WHERE e.platform=w.platform
+            AND e.account_id=w.account_id AND e.note_id=w.item_id AND e.category='mentions'
+            AND e.title='评论' AND e.event_time BETWEEN ? AND ? AND NOT ("""+NATIVE_COMMENT+"""))
+        AND EXISTS (SELECT count(DISTINCT e.comment_id) FROM mh.interaction_event e
+            WHERE e.platform=w.platform AND e.account_id=w.account_id AND e.note_id=w.item_id
+              AND e.event_time BETWEEN ? AND ? AND """+NATIVE_COMMENT+"""
+              AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=e.platform
+                  AND z.account_id=e.account_id AND z.item_id=e.note_id AND z.comment_id=e.comment_id)
+              AND NOT EXISTS (SELECT 1 FROM main.commentrecord c WHERE c.platform=e.platform
+                  AND c.aweme_id=e.note_id AND c.watch_id=0 AND c.comment_id=e.comment_id)
+            HAVING count(DISTINCT e.comment_id)>0
+               AND count(DISTINCT e.comment_id)+s.seen_count>=w.comment_count)
+        AND (SELECT count(DISTINCT c.comment_id) FROM main.commentrecord c
+            WHERE c.platform=w.platform AND c.aweme_id=w.item_id AND c.watch_id=0
+              AND trim(c.comment_id) NOT IN ('','0') AND trim(c.text)<>'' AND c.create_time>0
+              AND NOT EXISTS (SELECT 1 FROM mh.comment_deleted z WHERE z.platform=w.platform
+                AND z.account_id=w.account_id AND z.item_id=w.item_id AND z.comment_id=c.comment_id)
+            )>=s.seen_count)"""
+    return sql,(now-7*86400,now-86400,now,now-30*86400,now)
+
+
 def _recent_checks(db,columns,now):
     """One recent post or active discussion per account, even with a stale count.
 
@@ -419,6 +453,7 @@ class CommentInbox:
             # work. Recent works retain bounded recovery and rotation.
             recent,recent_params=_recent_checks(db,columns,now)
             retry_filter,retry_params=automatic_retry_filter(db,now)
+            covered,coverage_params=_covered_history(db,now)
             row=db.execute("""WITH hints AS ("""+hints+"""), recent AS ("""+recent+"""), stalled AS (
                 SELECT account_id FROM mh.comment_read_retry
                 WHERE platform='douyin' AND scope='work' AND reason='empty_reply' AND level>=2
@@ -442,7 +477,7 @@ class CommentInbox:
                     AND f.scope='work' AND f.identity=w.item_id
                 WHERE (r.work_id IS NOT NULL OR w.comment_count>0 OR s.seen_count>0 OR s.state IN ('partial','interrupted','retry_later')
                     OR n.latest>max(?,coalesce(f.attempted_at,s.due-300,0)))
-                  AND COALESCE(s.due,0)<=? """+idle+retry_filter+"""
+                  AND COALESCE(s.due,0)<=? """+idle+retry_filter+covered+"""
                   AND (collection_trigger<>'sweep' OR NOT EXISTS (
                       SELECT 1 FROM mh.comment_sweep_pause sweep WHERE sweep.platform=w.platform
                         AND sweep.account_id=w.account_id AND sweep.due>?))
@@ -491,7 +526,7 @@ class CommentInbox:
                     CASE WHEN w.platform='shipinhao' AND f.level=1 THEN w.create_time ELSE 0 END DESC,
                     COALESCE(s.due,0),w.create_time DESC,w.work_id DESC LIMIT 1""",
                 (*hint_args,*recent_params,now-RETRY_MEMORY,now,now-WORK_RETRY_SECONDS[2],now-86400,now-86400,now,
-                 "","",now-86400,now,*risk_params,*retry_params,now,now,now-86400,now-7*86400,now-6*3600,rotate,
+                 "","",now-86400,now,*risk_params,*retry_params,*coverage_params,now,now,now-86400,now-7*86400,now-6*3600,rotate,
                  now-6*3600,now-7*86400,now-7*86400,now,now-86400,now-7*86400)).fetchone()
             return dict(row) if row else None
 

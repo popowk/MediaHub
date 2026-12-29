@@ -701,16 +701,26 @@ class NotificationAuto:
         ready=sorted((a for a in current if self.due.get(a,0)<=now),key=lambda a:(self.due.get(a,0),a))
         if not ready:
             return
-        account=ready[0]
-        self.due[account]=now+INTERVAL
-        self.next_account_gap=now+30
         if not enabled(workbench.interaction_probe.path,self.platform):
             return
-        before,_=_notification_snapshot(workbench.interaction_probe.path,self.platform,account)
+        sync=getattr(workbench,"account_sync",None)
+        reserve=getattr(sync,"begin_notification_read",None)
+        for account in ready:
+            if not callable(reserve) or reserve(account):
+                break
+            # Only retry local admission. Do not spend this account's
+            # read interval or delay another account behind a work sync.
+            self.due[account]=now+LOCAL_RECHECK
+        else:
+            return
+        self.due[account]=now+INTERVAL
+        self.next_account_gap=now+30
         state="browser_error";categories=0;retry_after=None
         reason_key=self.platform+"_auto_reason"
         details={reason_key:"bridge_invalid"}
+        before=None
         try:
+            before,_=_notification_snapshot(workbench.interaction_probe.path,self.platform,account)
             result=catalog.call(workbench.upstream_port,self.route+"?account_id="+str(account),{},
                                 timeout=BRIDGE_SECONDS,xhs_auto_token=workbench.xhs_auto_token)
             if isinstance(result,dict) and isinstance(result.get("state"),str) and result["state"] in OUTCOMES:
@@ -747,6 +757,9 @@ class NotificationAuto:
             details={reason_key:"bridge_failed"}
         except ValueError:
             pass
+        finally:
+            if callable(reserve):
+                sync.end_notification_read(account,read=state in ("ok","partial","no_detail","selector_missing"))
         # A single local navigation failure should not suppress a whole
         # half-hour of Douyin notifications. Never shorten a platform guard.
         load_failure=(self.platform=="douyin" and state=="browser_error"
