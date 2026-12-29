@@ -289,7 +289,9 @@ def _record(row,root=""):
 
 
 _COMMENT_LISTS=("commentList","comments","list","items","records","rootComments","rootCommentsV2")
-_CHILD_LISTS=("subCommentsV2","subComments","subComment","replies","replyList","subCommentList")
+_SCOPED_CHILD_LISTS=("subCommentList","subCommentListV2","subCommentV2List","replyCommentList",
+                     "replyComments","childComments","childCommentList")
+_CHILD_LISTS=("subCommentsV2","subComments","subComment","replies","replyList",*_SCOPED_CHILD_LISTS)
 _CHILD_COUNTS=("subCommentCount","replyCount","subCommentsCount")
 
 
@@ -380,7 +382,8 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
         cid=record["comment_id"]
         nodes=(row,) if row is entry else (row,entry)
         variants=[(k,d[k]) for d in nodes for k in _CHILD_LISTS if isinstance(d.get(k),list)]
-        explicit=any(k=="subCommentList" for k,_ in variants)
+        explicit=any(k in _SCOPED_CHILD_LISTS or any(isinstance(v,dict) and isinstance(v.get("comment"),dict)
+                        for v in values[:100]) for k,values in variants)
         if explicit and (_restriction(payload,data,*nodes) or record["reply_to"] or
                          _one(entry,("id","commentId","comment_id","commentIdStr")) not in ("",cid) or
                          _one(entry,_REPLY_PARENTS)!=""):
@@ -406,12 +409,19 @@ def parse_page(payload,requested,aliases,expected,*,prior=None,reserved=frozense
             if not isinstance(child,dict) or _ids(child,response=True)-aliases:
                 incomplete=True
                 continue
-            if explicit and (_one(child,_REPLY_PARENTS)!=cid or not _ids(child,response=True)
-                             or _restriction(child)):
-                incomplete=True
-                continue
-            reply=_record(child,cid)
-            if not reply or (explicit and reply["create_time"]<record["create_time"]):
+            # CP may wrap the child just as it wraps the top-level comment.
+            # Reject conflicting identifiers and hidden rows in either layer.
+            native=child["comment"] if isinstance(child.get("comment"),dict) else child
+            if explicit:
+                refs=_ids(child,response=True)|_ids(native,response=True)
+                parents={_one(o,_REPLY_PARENTS) for o in (child,native)}-{""}
+                if not refs or refs-aliases or parents!={cid} or _restriction(child,native):
+                    incomplete=True
+                    continue
+            reply=_record(native,cid)
+            if (not reply or (explicit and reply["create_time"]<record["create_time"]) or
+                    (native is not child and _one(child,("id","commentId","comment_id","commentIdStr"))
+                     not in ("",reply["comment_id"]))):
                 incomplete=True
                 continue
             key=reply["comment_id"]
@@ -628,13 +638,15 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         '[aria-hidden=true],[hidden],[inert],[role=dialog],[role=listbox]';
     const visible=n=>n.getClientRects().length && !n.closest(hidden) &&
         getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
+    const keys=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'];
+    const key=keys.map(k=>'['+k+']').join(',');
+    const hasId=(n,id)=>keys.some(k=>n.getAttribute(k)===id);
     let scope=document;
     if(replyPanel){
-        const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]';
         const panels=document.querySelectorAll('#'+CSS.escape(replyPanel.id));
         if(panels.length!==1 || !visible(panels[0]))return -1;
         const row=panels[0].parentElement?.closest(key);
-        const roots=row?['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k)):[];
+        const roots=row?keys.filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k)):[];
         if(!roots.length || roots.some(v=>!v || v!==replyPanel.root) ||
            workRefs(row).some(v=>v!==number && !params.ids.includes(v)))return -1;
         scope=panels[0];
@@ -687,13 +699,25 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         counts.inlineActions++;
         return clean(children[0].data);
     };
+    // A folded plain-text row may carry the entire comment as its
+    // accessible title. The prefix alone cannot match. The full label
+    // must match a returned body, still subject to author/time/ID proof.
+    const unfolded=(n,t)=>{
+        if(!t || n.childElementCount || !/^(?:.{4,})(?:…|\.{3})$/u.test(t))return t;
+        const prefix=t.replace(/(?:…+|\.{3})$/u,'').trimEnd();
+        const labels=['title','aria-label'].map(k=>clean(n.getAttribute(k))).filter(Boolean);
+        if(prefix.length<4 || new Set(labels).size!==1 || !labels[0].startsWith(prefix) ||
+           labels[0].length<=prefix.length || !bodies.has(labels[0]) ||
+           [...bodies].filter(v=>v.startsWith(prefix)).length!==1)return t;
+        return labels[0];
+    };
+    const bodies=new Set(items.map(x=>clean(x.body)));
     for(const n of nodes){
         if(!visible(n) || n.contains(selected) || n.textContent.length>2600)continue;
         const t=n.querySelector('img')?inline(n):
             (n.querySelector(':scope > button,:scope > [role=button]') && isolated(n))||clean(n.innerText);
-        if(t)texts.set(n,t);
+        if(t)texts.set(n,unfolded(n,t));
     }
-    const bodies=new Set(items.map(x=>clean(x.body)));
     for(const [el,t] of texts){
         if(bodies.has(t) && ![...el.children].some(n=>texts.get(n)===t))leaves.set(el,t);
     }
@@ -701,11 +725,9 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
     for(const [index,{id,body,name,minute}] of items.entries()){
         const message=clean(body), author=clean(name), hits=new Set(), supported=new Set();
         let anchor=null;
-        const keys=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'];
         if(items[index].requireId){
             if(!replyPanel)return finish('metadata');
-            const marked=[...scope.querySelectorAll('[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')]
-                .filter(e=>keys.some(k=>e.getAttribute(k)===id));
+            const marked=[...scope.querySelectorAll(key)].filter(e=>hasId(e,id));
             if(marked.length!==1 || !visible(marked[0]) ||
                keys.some(k=>marked[0].hasAttribute(k) && marked[0].getAttribute(k)!==id))return finish('metadata');
             anchor=marked[0];
@@ -715,7 +737,6 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         for(const [el,t] of leaves){
             if(t!==message)continue;
             if(++bodiesSeen>60)return finish('overflow');
-            const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]';
             const owner=el.closest(key);
             let seekOwner=false;
             for(let n=el,d=0;n && n!==document.body && (!replyPanel || scope.contains(n)) && d<8;n=n.parentElement,d++){
@@ -741,7 +762,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                     getComputedStyle(k).visibility==='visible' && !k.closest('[hidden],[aria-hidden=true]'));
                 const dated=parts.some(k=>k!==el && !k.contains(el) && !el.contains(k) && visible(k) && inRow(k) &&
                     clean(k.innerText).replace(/\//g,'-').replace(/(\d{2}:\d{2}):\d{2}$/, '$1')===minute);
-                const exact=refs.length && tags.some(e=>e.contains(el) && (e.dataset.commentId===id || e.dataset.commentid===id));
+                const exact=refs.length && tags.some(e=>e.contains(el) && hasId(e,id));
                 // A reused phrase requires independent metadata that uniquely
                 // matches one of the returned comments, or its exact ID.
                 const metadata=(named && !same.some(x=>clean(x.name)===author)) ||
@@ -753,7 +774,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                     // is in scope. Inspect only that same, unambiguous row.
                     if(exact && !metadata && !seekOwner && owner && n!==owner && owner.contains(n) &&
                        (!replyPanel || scope.contains(owner)) && !owner.querySelector(key) &&
-                       ['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].every(k=>!owner.hasAttribute(k) || owner.getAttribute(k)===id)){
+                       keys.every(k=>!owner.hasAttribute(k) || owner.getAttribute(k)===id)){
                         seekOwner=true;
                         continue;
                     }
@@ -763,7 +784,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         }
         if(!hits.size && !bodiesSeen && measure){
             // Classify the gap without logging comment IDs, bodies or names.
-            if([...nodes].some(n=>visible(n) && id && (n.dataset.commentId===id || n.dataset.commentid===id)))
+            if([...nodes].some(n=>visible(n) && id && hasId(n,id)))
                 counts.missingWithId++;
             if(/\[[^\s[\]]{1,18}\]|\p{Extended_Pictographic}/u.test(message))counts.missingWithToken++;
             absent=true;
@@ -1377,6 +1398,24 @@ async def _confirmed_visible(page,params,payload,target,aliases,expected,publish
                 if isinstance(node,dict) for k in _CHILD_COUNTS if k in node]
         stats["childHint"]=("absent" if not counts else "none" if set(counts)=={"0"} else
                             "positive" if any(re.fullmatch("[1-9][0-9]{0,11}",v) for v in counts) else "unknown")
+        if stats["childHint"]=="positive":
+            # Only shape information from this scoped response. An unknown
+            # container is not a reply and must not supply a work or parent.
+            shapes=set()
+            for entry in lists[0]:
+                for node in (entry,entry.get("comment")):
+                    if not isinstance(node,dict):
+                        continue
+                    for k,v in node.items():
+                        if not isinstance(k,str) or k in _CHILD_COUNTS or not re.search(r"repl|sub_?comment|child",k,re.I):
+                            continue
+                        if isinstance(v,list):
+                            shapes.add("rows" if v else "empty_list")
+                        elif isinstance(v,dict):
+                            shapes.add("object" if v else "empty_object")
+                        else:
+                            shapes.add("scalar" if v else "empty")
+            stats["childShape"]="/".join(sorted(shapes)) or "count_only"
     # A work counter can include replies absent from the visible list.
     # Salvage a short batch only for an explicit chooser selection followed by
     # one matching request. Every returned root must be valid, distinct and
