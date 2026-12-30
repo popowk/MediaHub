@@ -638,7 +638,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
         '[aria-hidden=true],[hidden],[inert],[role=dialog],[role=listbox]';
     const visible=n=>n.getClientRects().length && !n.closest(hidden) &&
         getComputedStyle(n).visibility==='visible' && getComputedStyle(n).opacity!=='0';
-    const keys=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'];
+    const keys=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id','data-cid'];
     const key=keys.map(k=>'['+k+']').join(',');
     const hasId=(n,id)=>keys.some(k=>n.getAttribute(k)===id);
     let scope=document;
@@ -651,7 +651,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
            workRefs(row).some(v=>v!==number && !params.ids.includes(v)))return -1;
         scope=panels[0];
     }
-    const nodes=scope.querySelectorAll('li,tr,td,p,span,div,section,article,strong,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]');
+    const nodes=scope.querySelectorAll('li,tr,td,p,pre,span,div,section,article,strong,b,em,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id],[data-cid]');
     if(nodes.length>9000)return -2;
     const texts=new Map(), used=new Set(), leaves=new Map();
     const counts={repeated:0,emojiRows:0,inlineActions:0,missingWithId:0,missingWithToken:0};
@@ -692,7 +692,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
            !children.slice(1).every(k=>k.nodeType===Node.ELEMENT_NODE &&
               k.matches('button,[role=button]') && k.getClientRects().length &&
               /^(?:回复|复制|收起|展开|展开全文)$/.test(clean(k.innerText)) &&
-              !k.querySelector('a,img,input,textarea,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')))return null;
+              !k.querySelector('a,img,input,textarea,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id],[data-cid]')))return null;
         const range=n.ownerDocument.createRange();
         range.selectNodeContents(children[0]);
         if(!range.getClientRects().length || !clean(n.innerText).startsWith(clean(children[0].data)))return null;
@@ -718,6 +718,33 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
             (n.querySelector(':scope > button,:scope > [role=button]') && isolated(n))||clean(n.innerText);
         if(t)texts.set(n,unfolded(n,t));
     }
+    // In compact CP rows the body can be a bare text node alongside
+    // author and time. Require both metadata fields and the entire visible
+    // body in a single row before considering this additional layout.
+    const compact=new Set();
+    if(measure && !replyPanel && items.length<=30){
+        for(const n of nodes){
+            if(!visible(n) || n.contains(selected) || n.childNodes.length>12 || n.textContent.length>2600 ||
+               !n.matches('li,tr,article,[role=listitem],[data-comment-id],[data-cid],[class*="comment-item"],[class*="commentItem"]') ||
+               n.querySelector('li,tr,article,[role=listitem],form,input,textarea,[contenteditable=true]'))continue;
+            const words=[...n.childNodes].filter(c=>c.nodeType===Node.TEXT_NODE && clean(c.data));
+            if(words.length!==1 || !bodies.has(clean(words[0].data)))continue;
+            const range=document.createRange();
+            range.selectNodeContents(words[0]);
+            if(!range.getClientRects().length || !clean(n.innerText).includes(clean(words[0].data)))continue;
+            const body=clean(words[0].data);
+            const matches=items.filter(x=>clean(x.body)===body);
+            if(matches.length!==1 || !clean(matches[0].name) || clean(matches[0].name)===body)continue;
+            const parts=[...n.children].filter(k=>visible(k) && !k.querySelector('button,a,img') &&
+                k.matches('span,strong,small,time,b,em'));
+            if(parts.some(k=>clean(k.innerText)===clean(matches[0].name)) &&
+               parts.some(k=>k.matches('time') && clean(k.innerText).replace(/\//g,'-')
+                    .replace(/(\d{2}:\d{2}):\d{2}$/, '$1')===matches[0].minute && clean(k.innerText)!==clean(matches[0].name))){
+                texts.set(n,body);
+                compact.add(n);
+            }
+        }
+    }
     for(const [el,t] of texts){
         if(bodies.has(t) && ![...el.children].some(n=>texts.get(n)===t))leaves.set(el,t);
     }
@@ -740,6 +767,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
             const owner=el.closest(key);
             let seekOwner=false;
             for(let n=el,d=0;n && n!==document.body && (!replyPanel || scope.contains(n)) && d<8;n=n.parentElement,d++){
+                if(compact.has(el) && n!==el)break;
                 if(seekOwner && !owner.contains(n))break;
                 if(n.contains(selected) || n.textContent.length>4000 || !visible(n) ||
                     workRefs(n).some(v=>v!==number && !params.ids.includes(v)))break;
@@ -749,7 +777,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 const subrows=n.querySelectorAll('li,tr,[role=listitem],[class*="comment-item"],[class*="commentItem"]');
                 if(subrows.length>1 || (seekOwner && [...subrows].some(r=>!r.contains(el))))break;
                 if(seekOwner && n!==owner)continue;
-                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]')];
+                const parts=[...n.querySelectorAll('span,p,div,a,strong,small,time,td,li,tr,section,article,[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id],[data-cid]')];
                 if(parts.length>70)break;
                 // One visible message per proof. Two identical bodies may
                 // occur in distinct rows, never borrow a sibling's author.
@@ -765,7 +793,7 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
                 const exact=refs.length && tags.some(e=>e.contains(el) && hasId(e,id));
                 // A reused phrase requires independent metadata that uniquely
                 // matches one of the returned comments, or its exact ID.
-                const metadata=(named && !same.some(x=>clean(x.name)===author)) ||
+                const metadata=(compact.has(el) && n===el) || (named && !same.some(x=>clean(x.name)===author)) ||
                     (dated && !same.some(x=>x.minute===minute));
                 if(anchor ? exact && anchor.contains(el) : exact || metadata){
                     hits.add(el);
@@ -804,11 +832,11 @@ _VISIBLE_COMMENTS=r"""({params,items,number,measure=false,replyPanel=null})=>{
 _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
     if(!("""+_PICK+r""")({...params,mode:'active'}))return measure?'selection':null;
     const refsFor="""+_ROW_REFS+r""";
-    const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]',hits=[];
+    const key='[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id],[data-cid]',hits=[];
     const clean=v=>(v||'').replace(/[\s\u200b\ufeff]+/g,'');
     const labelled=n=>{
         const text=clean(n.innerText),aria=clean(n.getAttribute('aria-label')),title=clean(n.title),label=text||aria;
-        if(!/^(?:展开|查看更多|查看全部|查看)(?:\d+条)?回复$/.test(label) || n.hasAttribute('aria-labelledby') ||
+        if(!/^(?:(?:展开|查看更多|查看全部|查看)(?:共?\d+条)?回复|共\d+条回复|(?:展开|查看)回复(?:\(\d+\)|（\d+）))$/.test(label) || n.hasAttribute('aria-labelledby') ||
            (aria && aria!==label) || (title && title!==label))return false;
         for(const child of n.querySelectorAll('[aria-label],[aria-labelledby],[title],img[alt],svg title')){
             if(child.hasAttribute('aria-labelledby'))return false;
@@ -840,7 +868,7 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
         const panel=document.getElementById(id);
         if(!row || row.querySelector(key) || panel===b || !row.contains(panel) ||
            panel.getClientRects().length || row.closest('nav,aside,[role=listbox]'))continue;
-        const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+        const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id','data-cid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
         if(ids.length && ids.every(id=>id && id===ids[0] && roots.includes(id)) &&
            refsFor(row).every(id=>params.ids.includes(id)||numbers.includes(id)))hits.push(b);
     }
@@ -857,7 +885,7 @@ _REPLY_DISCLOSURE=r"""({params,roots,numbers,measure=false})=>{
             const found=new Set(),seen=new Set(),rows=document.querySelectorAll(key);
             if(rows.length>500)return {kind:'absent',layout:'limited'};
             for(const row of rows){
-                const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
+                const ids=['data-comment-id','data-commentid','data-comment-id-str','data-comment_id','data-cid'].filter(k=>row.hasAttribute(k)).map(k=>row.getAttribute(k));
                 if(!ids.length || ids.some(v=>v!==ids[0] || !roots.includes(v)) || !row.getClientRects().length ||
                    row.closest('[hidden],[inert],[aria-hidden=true]') || getComputedStyle(row).visibility!=='visible' ||
                    refsFor(row).some(v=>!numbers.includes(v) && !params.ids.includes(v)))continue;
@@ -1100,12 +1128,26 @@ def _first_page_issue(fields,aliases):
         elif name in ("pagesize","limit","count"):
             if not re.fullmatch(r"[1-9][0-9]{0,2}",str(value)):
                 issues.add("limit")
-        elif name in ("filter","status","commentstatus","commenttype","type","keyword","visibility","tab"):
+        elif name in ("commentid","commentidstr","startcommentid","mincommentid","commentcursor",
+                      "lastcommenttime","beforecommentid","aftercommentid"):
+            # Empty locator fields are used on an initial, unpositioned
+            # creator list. Any nonzero ID or cursor still disqualifies it.
+            if value is not None and (type(value) not in (str,int) or str(value) not in ("","0")):
+                issues.add("cursor")
+        elif name in ("keyword","searchword","searchkeyword","commentkeyword","commentcontent"):
+            if value is not None and value!="":
+                issues.add("filter")
+        elif name in ("filter","status","commentstatus","commenttype","type","visibility","tab"):
             issues.add("filter")
         elif name in ("sort","order","orderby","sorttype","sortorder","ordertype","sortby"):
             # Ordering the verified first page does not change its scope.
-            if type(value) not in (str,int) or str(value).lower() not in (
-                    "0","1","2","asc","desc","time","hot","latest","newest","default","createtime","timestamp"):
+            if value is None or value=="":
+                continue
+            order=str(value).lower().replace("_","")
+            if type(value) not in (str,int) or order not in (
+                    "0","1","2","asc","desc","ascend","descend","time","hot","latest","newest","default",
+                    "createtime","timestamp","timedesc","timeasc","createtimedesc","createtimeasc",
+                    "commenttime","commenttimedesc","commenttimeasc"):
                 issues.add("sort")
         elif name in ("isfirst","isfirstpage","firstpage"):
             if str(value).lower() not in ("1","true"):
@@ -1126,6 +1168,33 @@ def _first_page_issue(fields,aliases):
 
 def _ordinary_first_page(request,aliases):
     return not _first_page_issue(_reply_fields(request,root_list=True),aliases)
+
+
+async def _inline_replies(page,params,roots,numbers,aliases,entries,batch,stats):
+    """CP may load replies with the selection. Do not open a second control.
+    Only accept a single independently bound, visible thread for this work.
+    """
+    if len(batch)!=1:
+        return [],False
+    response,fields=batch[0]
+    root=_one(fields,_REPLY_PARENTS)
+    parent=next((r for r in roots if r["comment_id"]==root and not r["reply_to"]),None)
+    if not parent or response.url!=response.request.url or response.status!=200:
+        return [],False
+    replies,terminal=_native_replies(await response.json(),fields,root,aliases,numbers,parent["create_time"])
+    if (not replies or not terminal or not _all_replies_accounted(entries,replies)
+            or any(r["comment_id"] in {v["comment_id"] for v in roots} for r in replies)):
+        return [],False
+    items=_visible_items([*roots,*replies])
+    origin=_origin(page.url)
+    if not origin or origin.path.rstrip("/")!="/article/comment":
+        return [],False
+    seen=await page.evaluate(_VISIBLE_COMMENTS,dict(params=params,items=items,number=next(iter(numbers)),measure=True))
+    if (not isinstance(seen,dict) or seen.get("issue")!="" or seen.get("matched")!=len(items)
+            or seen.get("positions")!=list(range(len(items)))):
+        return [],False
+    stats["replyState"]="inline_verified"
+    return replies,True
 
 
 async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,stats=None):
@@ -1162,8 +1231,8 @@ async def _expand_confirmed_replies(page,params,roots,numbers,aliases,published,
         stats["replyState"]="no_control"
         return [],False
     proof=await button.evaluate("(b,args)=>{if(("+_REPLY_DISCLOSURE+")(args)!==b)return null;"
-                               "const r=b.closest('[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id]');"
-                               "return {root:r.dataset.commentId||r.dataset.commentid||r.dataset.commentIdStr||r.getAttribute('data-comment_id'),id:b.getAttribute('aria-controls')};}",arguments)
+                               "const r=b.closest('[data-comment-id],[data-commentid],[data-comment-id-str],[data-comment_id],[data-cid]');"
+                               "return {root:r.dataset.commentId||r.dataset.commentid||r.dataset.commentIdStr||r.getAttribute('data-comment_id')||r.getAttribute('data-cid'),id:b.getAttribute('aria-controls')};}",arguments)
     if not isinstance(proof,dict) or proof.get("root") not in arguments["roots"] or not proof.get("id"):
         stats["replyState"]="control_changed"
         return [],False
@@ -1615,10 +1684,21 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
     chooser=[]
     selection_responses=set()
     root_requests=[]
+    inline_requests={}
+    inline_responses=[]
     def started(request):
         if stats.get("picker") not in ("selecting","selected"):
             return
         if not _root_route(request):
+            # Observe only reads initiated by the picker, never construct
+            # a reply URL or click an unverified reply action.
+            origin=_origin(request.url)
+            if (origin and request.method in ("GET","POST") and request.resource_type in ("xhr","fetch")
+                    and re.search(r"/(?:get)?(?:repl(?:y|ies)|sub[-_]?comments?|child[-_]?comments?)[/_-]?(?:list|page|query|feed)/?$",
+                                  origin.path,re.I) and not re.search(r"history|review|audit|hidden|moderation",origin.path,re.I)):
+                fields=_reply_fields(request)
+                if _ids(fields)==aliases and _one(fields,_REPLY_PARENTS) and len(inline_requests)<4:
+                    inline_requests[id(request)]=(request,fields)
             return
         fields=_reply_fields(request,root_list=True)
         if _ids(fields)==aliases and _one(fields,_REPLY_PARENTS)=="":
@@ -1635,12 +1715,17 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
 
     def capture(response):
         nonlocal blocked
-        if not _response(response):
+        inline=inline_requests.get(id(response.request))
+        if not _response(response,replies=bool(inline)):
             return
         if response.status in (403,429,461,471):
             blocked="ks_comments_hold"
         elif response.status==401:
             blocked="ks_comments_login"
+        if inline and inline[0] is response.request:
+            if len(inline_responses)<4:
+                inline_responses.append((response,inline[1]))
+            return
         if not queue.full():
             queue.put_nowait(response)
             if stats.get("picker") in ("selecting","selected"):
@@ -1872,9 +1957,19 @@ async def read_manager_comments(page,binding,aliases,expected,*,cover="",title="
                         numbers-=aliases
                         if len(numbers)==1 and not numbers & reserved:
                             try:
-                                replies,terminal=await asyncio.wait_for(
-                                    _expand_confirmed_replies(page,params,confirmed,numbers,aliases,published,stats),
-                                    timeout=min(remaining,1.65))
+                                if inline_requests and stats.get("childHint")=="positive":
+                                    stats["replyState"]="inline_unconfirmed"
+                                    replies,terminal=[],False
+                                    if len(inline_requests)==1:
+                                        replies,terminal=await asyncio.wait_for(
+                                            _inline_replies(page,params,confirmed,numbers,aliases,lists[0],inline_responses,stats),
+                                            timeout=min(remaining,1.65))
+                                        if len(inline_requests)!=1 or len(inline_responses)!=1:
+                                            replies,terminal=[],False
+                                else:
+                                    replies,terminal=await asyncio.wait_for(
+                                        _expand_confirmed_replies(page,params,confirmed,numbers,aliases,published,stats),
+                                        timeout=min(remaining,1.65))
                             except asyncio.TimeoutError:
                                 stats["replyTimeout"]=1
                                 if stats.get("replyState")=="waiting":

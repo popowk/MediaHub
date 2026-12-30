@@ -596,10 +596,14 @@ class AccountSync:
                 task_detail(logger,"work_sync","snapshot_ready",task_id=row["id"],platform=row["platform"],
                             account_id=row["account_id"],snapshot_ready_ms=ready_ms)
 
-    def _video_due(self,db,now):
+    def _video_due(self,db,now,followup=None):
+        # A concrete Douyin notification or counter increase needs just one
+        # work. Shorten only the gap after that account's successful sync.
         return (db.execute("""SELECT 1 FROM account_sync_run
                     WHERE status IN ('submitting','running') OR
-                      (status<>'skipped' AND finished>?) LIMIT 1""",(now-VIDEO_COMMENT_GAP,)).fetchone()
+                      (status<>'skipped' AND finished>? AND
+                       (account_id IS NOT ? OR platform<>'douyin' OR status<>'completed' OR finished>?))
+                    LIMIT 1""",(now-VIDEO_COMMENT_GAP,followup,now-NOTICE_GAP)).fetchone()
                 or db.execute("""SELECT 1 FROM account_sync_plan WHERE enabled=1
                     AND due BETWEEN ? AND ? LIMIT 1""",(now-VIDEO_COMMENT_GAP,now+VIDEO_COMMENT_GAP)).fetchone())
 
@@ -630,7 +634,7 @@ class AccountSync:
             else:
                 self.notification_until.pop(account_id,None)
 
-    def begin_comment_read(self,account_id,*,automatic=False):
+    def begin_comment_read(self,account_id,*,automatic=False,targeted=False):
         # Serialize admission, not the entire HTTP/browser read. A work
         # submission outlives the submit call, so inspect persisted runs.
         with self.lock,closing(self.connect()) as db:
@@ -639,7 +643,10 @@ class AccountSync:
                     (account_id,)).fetchone():
                 return False
             if automatic:
-                if self._notification_busy(account_id) or self.background_comment is not None or self._video_due(db,time.time()):
+                now=time.time()
+                if (self._notification_busy(account_id) or self.background_comment is not None
+                        or self._video_due(db,now,account_id if targeted else None)
+                        or targeted and (account_id,"douyin") in self._work_waits(now)):
                     return False
                 self.background_comment=account_id
             self.comment_readers.add(account_id)

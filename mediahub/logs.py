@@ -183,12 +183,17 @@ def log_issue_summary(lines, max_groups=20):
     groups={}
     seen_incidents=set()
     seen_observations=set()
+    verified_lists={}
 
     def ranked(line):
         match=_ISSUE_LINE.match(line)
         if not match:
             return False
-        return match.group(2) == "ERROR" and match.group(3).startswith("failure ")
+        if match.group(2)=="ERROR" and match.group(3).startswith("failure "):
+            return 2
+        # HTTP observations can be emitted on the next tick and exported
+        # newest first. Process automation results before those observations.
+        return int(match.group(3).startswith("detail ") and '"interaction_auto"' in line)
 
     # A structured failure and its corresponding task can report the same incident.
     for line in sorted(lines,key=ranked,reverse=True):
@@ -245,6 +250,11 @@ def log_issue_summary(lines, max_groups=20):
             reason=_LAUNCH_ISSUES[launch]
         elif task=="interaction_collect" and event.get("interaction_phase")=="automation":
             auto=event.get("interaction_auto")
+            owner,verified=event.get("account_id"),event.get("verified_rows")
+            if (platform_id=="douyin" and auto=="ok" and event.get("stage")=="finished"
+                    and level=="INFO" and type(owner) is int and owner>0
+                    and type(verified) is int and verified>0):
+                verified_lists[owner,stamp]=verified
             if isinstance(auto,str):
                 reason={"selector_missing":"自动接收未识别通知分类","no_detail":"自动接收未确认通知明细",
                         "partial":"自动接收仅确认部分分类","auth_required":"自动接收需要主站登录",
@@ -260,6 +270,8 @@ def log_issue_summary(lines, max_groups=20):
                     if detail=="panel_only":
                         continue
                 signal=event.get("defer_reason")
+                if detail=="account_guard" and signal=="busy" and auto=="guarded":
+                    continue  # A local slot is occupied. No site request was made.
                 if detail=="preflight" and isinstance(signal,str) and signal in PACING_SIGNALS:
                     continue  # ordinary local scheduling, not a platform incident
                 if isinstance(detail,str) and detail in issues:
@@ -292,6 +304,12 @@ def log_issue_summary(lines, max_groups=20):
                 reason="通知页已打开，读取失败"
             else:
                 reason=_PAGE_ISSUES.get(page)
+        elif (task=="dm_collect" and platform_id=="shipinhao" and event.get("remote_stage")=="get-finder-username"
+              and event.get("state") in ("login_required","upstream_error") and code==400
+              and event.get("remote_http") in (200,201) and type(event.get("business_code")) is int
+              and event["business_code"] in (300334,300342)):
+            reason=("视频号登录已失效" if event["state"]=="login_required" else "视频号身份读取失败，请检查登录状态")
+            reason+="（"+str(event["business_code"])+"）"
         elif type(code) is int and 400<=code<=599 and prefix:
             reason="HTTP "+str(code)
         elif task=="interaction_collect" and platform_id=="douyin" and isinstance(event.get("douyin_panel_state"),str):
@@ -314,6 +332,16 @@ def log_issue_summary(lines, max_groups=20):
                 else:
                     reason=_HTTP_ISSUES[schema]
             elif event.get("http_observation")=="list_preview":
+                owner,observed,count=event.get("account_id"),event.get("observed_at"),event.get("rows_count")
+                # A shape sample alone is inconclusive. Only a matching
+                # successful parser result can rule out a wholly unread list.
+                if (platform_id=="douyin" and event.get("category")=="notifications" and code==200
+                        and event.get("observation_origin")=="current_observation" and level=="INFO"
+                        and type(owner) is int and type(count) is int and count>0
+                        and type(observed) is int and 0<observed<4102444800 and
+                        any(0<verified_lists.get((owner,time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(t))),0)<=count
+                            for t in (observed,observed+1))):
+                    continue
                 reason="仅观察到通知列表结构，未识别通知正文"
             elif isinstance(schema,str):
                 reason=_HTTP_ISSUES.get(schema)

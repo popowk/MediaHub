@@ -1406,6 +1406,34 @@ class CommentInboxTests(unittest.TestCase):
             CommentNotifications(self.path).tick(self.wb)
             send.assert_called_once()
 
+    def test_only_targeted_douyin_followup_uses_short_gap_after_success(self):
+        from mediahub.account_sync import AccountSync,NOTICE_GAP
+        self.wb.account_sync=sync=AccountSync(self.path)
+        now=1800000000
+        with closing(sync.connect()) as db,db:
+            db.execute("""INSERT INTO account_sync_run(account_id,platform,trigger,started,status,finished)
+                VALUES(1,'douyin','auto',?,'completed',?)""",(now-45,now))
+        with patch("mediahub.comment_inbox.time.time",return_value=now+NOTICE_GAP-1) as clock,patch(
+                "mediahub.comment_inbox.catalog.call",return_value={"ok":True,"added":0}) as request:
+            def attempt(origin):
+                return self.inbox.sync(self.wb,1,origin=origin)["state"]
+            self.assertEqual(attempt("growth"),"busy")
+            clock.return_value+=1
+            for origin in ("recent","sweep","report","resume"):
+                self.assertEqual(attempt(origin),"busy")
+            with closing(sync.connect()) as db:
+                db.isolation_level=None
+                for account,status in ((2,"completed"),(1,"failed"),(1,"running")):
+                    db.execute("UPDATE account_sync_run SET account_id=?,status=?",(account,status))
+                    self.assertEqual(attempt("notice"),"busy")
+                db.execute("UPDATE account_sync_run SET account_id=1,status='completed'")
+                db.execute("INSERT INTO account_sync_plan VALUES(2,'xhs',1,1,?)",(now+90,))
+                self.assertEqual(attempt("growth"),"busy")
+                db.execute("DELETE FROM account_sync_plan")
+            request.assert_not_called()
+            self.assertEqual(attempt("growth"),"collected")
+            request.assert_called_once()
+
     def test_sweep_budget_preserves_growth_and_staggers_automatic_video_reads(self):
         from mediahub.account_sync import AccountSync,VIDEO_COMMENT_GAP
         from mediahub.comment_inbox import SWEEP_GAP
