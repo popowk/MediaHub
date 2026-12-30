@@ -276,10 +276,22 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
         wb=Mock(xhs_auto_token="token",upstream_port=1,source=None,interaction_probe=self.probe)
         self.assertTrue(auto.enabled(self.path,"douyin"))
         self.assertFalse(auto.enabled(self.path,"xhs"))
+        from mediahub.interaction_probe import douyin_events,save_observation
+        stamp=int(auto.time.time())
+        def collect(port,route,*args,**kwargs):
+            if route.endswith("account_id=2"):
+                return {"state":"no_detail","reason":"count_only"}
+            if route.endswith("account_id=6"):
+                return {"state":"guarded","reason":"platform_http","blocked_status":429}
+            # The real bridge commits before returning its count. Returning
+            # a count alone leaves the revision unchanged and cannot wake delivery.
+            self.assertEqual(route,auto.DOUYIN_ROUTE+"?account_id=4")
+            rows=douyin_events([{"nid":1,"create_time":stamp,"aweme_id":"77",
+                "comment":{"comment":{"user":{"nickname":"测试客户"},"cid":"55","text":"咨询"}}}],stamp)
+            self.assertTrue(save_observation(self.path,"douyin",4,"notifications",200,"notice_list_v2",1,rows))
+            return {"state":"ok","verified_rows":1,"categories":1}
         with patch.object(auto.time,"monotonic",return_value=100) as clock,patch("mediahub.catalog.call",
-                side_effect=[{"state":"no_detail","reason":"count_only"},
-                             {"state":"ok","verified_rows":1,"categories":1},
-                             {"state":"guarded","reason":"platform_http","blocked_status":429}]) as call:
+                side_effect=collect) as call:
             for t in (100,120,140,160,180):
                 clock.return_value=t
                 scheduler.tick(wb)
@@ -288,12 +300,19 @@ class AutomaticPanel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scheduler.latest[2]["reason"],"count_only")
             self.assertEqual(scheduler.due[6],180+auto.READ_GUARD)
             wb.interaction_notify_wake.set.assert_called_once()
+            wb.comment_notify_wake.set.assert_called_once()
+            self.assertEqual(scheduler.due[4],140+auto.ACTIVE_INTERVAL)
+            clock.return_value=scheduler.due[4]
+            scheduler.tick(wb)
+            self.assertEqual(call.call_count,4)
+            wb.interaction_notify_wake.set.assert_called_once()
+            wb.comment_notify_wake.set.assert_called_once()
             self.probe.configure(True,douyin_auto=False,xhs_auto=True)
             self.assertTrue(auto.enabled(self.path))
             self.assertFalse(auto.enabled(self.path,"douyin"))
             clock.return_value=600
             scheduler.tick(wb)
-            self.assertEqual(call.call_count,3)
+            self.assertEqual(call.call_count,4)
             self.assertFalse(scheduler.latest)
             self.probe.configure(False,douyin_auto=True)
             self.assertFalse(auto.enabled(self.path,"douyin"))

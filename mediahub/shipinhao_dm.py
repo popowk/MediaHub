@@ -45,7 +45,9 @@ class CollectionBatch(list):
 
 
 class ReadError(ValueError):
-    pass
+    def __init__(self,message,*,business_code=""):
+        super().__init__(message)
+        self.business_code=business_code
 
 
 def identifier(value):
@@ -87,7 +89,7 @@ def unwrap(raw):
             if any(x in message for x in ("登录态失效","登录态已失效","登录失效","登录过期","未登录","请登录","重新登录",
                                           "login expired","login required","not logged in","please login","session expired","unauthenticated","authentication expired")):
                 raise ReadError("logged_out:视频号登录态失效"+suffix)
-            raise ReadError("upstream_error:视频号读取接口返回错误"+suffix)
+            raise ReadError("upstream_error:视频号读取接口返回错误"+suffix,business_code=code)
     return data
 
 
@@ -191,7 +193,15 @@ def normalize(rows,profiles,self_uid):
     return sorted(output,key=lambda c:c["last_time"],reverse=True)[:MAX_THREADS]
 
 
+def _login_page(url):
+    target=urlsplit(url)
+    return (target.scheme=="https" and target.netloc=="channels.weixin.qq.com" and
+            ("login" in target.path.lower().split("/") or target.path.lower().rstrip("/")=="/login.html"))
+
+
 async def read(page,name,payload):
+    if name in READS and _login_page(page.url):
+        raise ReadError("logged_out:视频号跳转至登录页; stage="+name)
     if name not in READS or urlsplit(page.url).netloc!="channels.weixin.qq.com" or not page.url.startswith(ORIGIN+"/"):
         raise ReadError("unavailable:视频号页面或读取接口未确认")
     try:
@@ -208,6 +218,8 @@ async def read(page,name,payload):
         } finally {clearTimeout(timeout);}
     }""",{"url":ORIGIN+PREFIX+name,"payload":payload,"maxBytes":MAX_BYTES})
     except Exception:
+        if _login_page(page.url):
+            raise ReadError("logged_out:视频号跳转至登录页; stage="+name) from None
         raise ReadError("not_captured:视频号浏览器请求失败; stage="+name) from None
     if not isinstance(result,dict):
         raise ReadError("invalid_response:视频号读取响应异常; stage="+name)
@@ -225,6 +237,16 @@ async def read(page,name,payload):
         return unwrap(json.loads(result["body"]))
     except (ValueError,TypeError) as exc:
         if isinstance(exc,ReadError):
+            # These identity failures sometimes precede a login redirect.
+            # Observe the existing page only. A business code alone cannot
+            # invalidate an account or justify another platform request.
+            if name=="get-finder-username" and exc.business_code in ("300342","300334"):
+                for _ in range(4):
+                    if _login_page(page.url) or not page.url.startswith(PAGE):
+                        break
+                    await asyncio.sleep(.25)
+                if _login_page(page.url):
+                    raise ReadError("logged_out:视频号跳转至登录页; business_code="+exc.business_code+suffix) from None
             raise ReadError(str(exc)+suffix) from None
         raise ReadError("invalid_response:视频号读取响应异常"+suffix) from None
 
@@ -276,8 +298,7 @@ async def collect(mgr,identity):
                 await page.goto(PAGE,wait_until="domcontentloaded",timeout=30000)
             if not page.url.startswith(ORIGIN+"/platform/private_msg"):
                 # Unexpected navigation alone is not proof of expired login.
-                target=urlsplit(page.url)
-                if target.scheme=="https" and target.netloc=="channels.weixin.qq.com" and "login" in target.path.lower().split("/"):
+                if _login_page(page.url):
                     return [],"logged_out:视频号跳转至登录页; stage=navigate"
                 return [],"invalid_response:视频号私信页面未就绪; stage=navigate"
             own=await read(page,"get-finder-username",{})

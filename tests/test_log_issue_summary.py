@@ -8,6 +8,34 @@ def event(stamp, record, level="INFO", kind="detail"):
 
 
 class LogIssueSummaryTest(unittest.TestCase):
+    def test_preview_needs_same_account_parser_success_in_the_observed_second(self):
+        import time
+        stamp=int(time.mktime(time.strptime("2026-12-16 17:00:00","%Y-%m-%d %H:%M:%S")))
+        common=dict(task="interaction_collect",platform="douyin",stage="finished",account_id=6)
+        preview=event("17:00:10",dict(common,http_status=200,category="notifications",rows_count=20,
+            http_observation="list_preview",observation_origin="current_observation",observed_at=stamp),
+            kind="interaction detail")
+        ok=dict(common,interaction_phase="automation",interaction_auto="ok",verified_rows=18)
+        for offset,record,count in ((0,ok,0),(1,ok,0),(2,ok,1),(0,dict(ok,account_id=2),1),
+                                    (0,dict(ok,verified_rows=0),1),(0,dict(ok,verified_rows=21),1)):
+            lines=[preview,event("17:00:0"+str(offset),record)]
+            for order in (lines,lines[::-1]):
+                self.assertEqual(log_issue_summary(order)["issue_groups"],count)
+        self.assertEqual(log_issue_summary([preview])["issue_groups"],1)
+
+    def test_identity_read_and_login_are_distinct_and_local_queue_is_quiet(self):
+        dm=dict(task="dm_collect",platform="shipinhao",stage="finished",remote_stage="get-finder-username",
+                http_status=400,remote_http=200,business_code=300342,state="upstream_error")
+        busy=dict(task="interaction_collect",platform="douyin",interaction_phase="automation",
+                  interaction_auto="guarded",douyin_auto_reason="account_guard",defer_reason="busy")
+        events=[dm,dict(dm,state="login_required",business_code=300334),busy,
+                dict(busy,douyin_auto_reason="preflight",defer_reason="cooldown")]
+        report=log_issue_summary([event("17:00:0"+str(i),item) for i,item in enumerate(events)])
+        self.assertEqual(report["issue_groups"],3)
+        self.assertIn("检查登录状态",str(report))
+        self.assertIn("登录已失效",str(report))
+        self.assertIn("平台风险冷却",str(report))
+
     def test_repeated_unobservable_page_and_unrelated_http_failures_stay_separate(self):
         xhs={"task":"interaction_collect","stage":"finished","platform":"xhs","page_state":"no_notification_page","native_rows":0}
         comment={"component":"CreatorHub","operation":"作品评论接收","platform":"shipinhao","http_status":400}

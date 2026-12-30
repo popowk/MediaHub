@@ -186,6 +186,8 @@ class CreatorComments(unittest.TestCase):
                     scrolls.append(1)
                     await choose()
                     return "moved"
+                if batch=="inline" and script==reader._VISIBLE_COMMENTS and len(args[0]["items"])==3:
+                    return dict(matched=3,issue="",positions=[0,1,2])
                 return visible if script==reader._VISIBLE_COMMENTS else dict(work=0,menu=0,expand=0)
             page.evaluate=AsyncMock(side_effect=evaluate)
             def emit(photo,status):
@@ -202,6 +204,8 @@ class CreatorComments(unittest.TestCase):
                     import json
                     if batch=="ordered":
                         request.post_data_json.update(sortType=1,orderType="desc",lastId=0,subCommentCount=2)
+                    if batch=="neutral":
+                        request.post_data_json.update(commentId=0,commentCursor="",searchWord="",sortType="TIME_DESC")
                     if batch=="filtered":
                         request.post_data_json["status"]="hidden"
                     if batch=="id_conflict":
@@ -226,6 +230,17 @@ class CreatorComments(unittest.TestCase):
                     payload.update(hasMore=False,comments=[comment,
                         dict(comment,commentId="b",content="第二条",user={"name":"乙"},timestamp=1704153678),
                         dict(comment,commentId="c",content="第三条",user={"name":"丙"},timestamp=1704153679,**(edits or {}))])
+                    if batch=="inline":
+                        child=payload["comments"].pop()
+                        payload["comments"][0]["replyCount"]=1
+                        payload["comments"][1]["replyCount"]=0
+                        url2="https://cp.kuaishou.com/rest/comment/reply/list"
+                        req=SimpleNamespace(url=url2,resource_type="xhr",method="POST",
+                            post_data=json.dumps(dict(photoId=selected,rootCommentId="a")))
+                        started(req)
+                        child.update(rootCommentId="a",photoId=selected)
+                        page.on.call_args.args[1](SimpleNamespace(request=req,url=url2,status=200,
+                            json=AsyncMock(return_value=dict(result=1,replyList=[child],hasMore=False))))
                     if batch=="open":
                         payload.pop("hasMore")
                     if batch=="restricted_envelope":
@@ -297,7 +312,12 @@ class CreatorComments(unittest.TestCase):
             if undated:
                 self.assertIn("'chooserTime': 1",captured.output[-1])
             if batch:
-                if batch in ("ok","ordered","counts","picker_metadata","compound","versioned","scoped","namespaced"):
+                if batch=="inline":
+                    self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
+                    self.assertEqual(records[-1]["reply_to"],"a")
+                    self.assertIn("'replyState': 'inline_verified'",captured.output[-1])
+                    self.assertFalse(any(c.args[0]==reader._REPLY_DISCLOSURE for c in page.evaluate_handle.await_args_list))
+                elif batch in ("ok","ordered","neutral","counts","picker_metadata","compound","versioned","scoped","namespaced"):
                     lookup.assert_called_once_with(3,selected,"123456789012",["a","b","c"])
                     self.assertIn("'localProof': 'matched'",captured.output[-1])
                     self.assertEqual(([r["comment_id"] for r in records],reason),(["a","b","c"],""))
@@ -356,9 +376,10 @@ class CreatorComments(unittest.TestCase):
         partial=dict(matched=2,issue="body",repeated=0,positions=[0,1],corroborated=[0,1],missingWithId=0)
         def attempt(kind,known=history,visible=partial,**edits):
             asyncio.run(run(chooser="exact",expected=3,visible=visible,batch=kind,prior=known,edits=edits))
-        for kind in ("ok","ordered","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope",
+        for kind in ("ok","ordered","neutral","counts","picker_metadata","overlap","stale","open","filtered","restricted_envelope",
                      "mixed","foreign_count","compound","versioned","scoped","moderated","id_conflict","namespaced","unknown"):
             attempt(kind)
+        attempt("inline",visible=dict(matched=2,issue="",positions=[0,1]))
         attempt("next",visible=dict(matched=2,issue="",positions=[0,1]))
         attempt("ok",known=history+[(key,"c","第三条","丙",1704153679,"")])
         for wrong in (None,history[:1],[history[0]]*2,history+[(key,"c","冲突内容","丙",1704153679,"")]):
@@ -402,6 +423,9 @@ class CreatorComments(unittest.TestCase):
                             (dict(photoId=key,commentType="private",sortType="private"),"filter/sort"),
                             (dict(photoId=key,sortType=True),"sort"),(dict(photoId=key,sort="blocked"),"sort"),
                             (dict(photoId=key,sortType=1,lastCommentId=15),"cursor"),
+                            (dict(photoId=key,commentId="45",sortType="time_desc"),"cursor"),
+                            (dict(photoId=key,searchWord="query",commentCursor="later"),"cursor/filter"),
+                            (dict(photoId=key,keyword="",commentIdStr=None,sortOrder=""),""),
                             (dict(photoId=key,sortOrder="desc",status="hidden"),"filter"),
                             (dict(photoId=key,secretField="private"),"other"),(dict(photoId="foreign"),"scope")):
             self.assertEqual(reader._first_page_issue(fields,{key}),want)
@@ -501,6 +525,32 @@ class CreatorComments(unittest.TestCase):
             page.url="https://cp.kuaishou.com/article/manage"
             self.assertEqual(await confirm(),[])
         asyncio.run(run())
+
+    def test_inline_creator_reply_needs_exact_parent_terminal_response_and_rendered_body(self):
+        async def check():
+            key="3x0000000000001"
+            page=Mock(url=reader._MANAGE)
+            page.evaluate=AsyncMock(return_value=dict(matched=2,positions=[0,1],issue=""))
+            fields=dict(photoId=key,rootCommentId="a")
+            request=SimpleNamespace(url="https://cp.kuaishou.com/rest/comment/reply/list")
+            reply=dict(CHILD,photoId=key,rootCommentId="a",user={"name":"用户"})
+            async def run(child=reply,more=False,req=fields):
+                response=SimpleNamespace(url=request.url,request=request,status=200,
+                    json=AsyncMock(return_value=dict(result=1,replyList=[child],hasMore=more)))
+                return await reader._inline_replies(page,{},[reader._record(ROOT)],{"123456789012"},
+                    {key},[dict(ROOT,replyCount=1)],[(response,req)],{})
+            rows,done=await run()
+            self.assertTrue(done)
+            self.assertEqual([(r["comment_id"],r["reply_to"]) for r in rows],[("b","a")])
+            for edits in (dict(photoId="other"),dict(rootCommentId="other"),dict(hidden=True),
+                          dict(createTime=1699999999),dict(commentId="a")):
+                self.assertEqual(await run(dict(reply,**edits)),([],False))
+            self.assertEqual(await run(more=True),([],False))
+            self.assertEqual(await run(req=dict(fields,rootCommentId="foreign")),([],False))
+            page.evaluate.return_value=dict(matched=1,positions=[0],issue="body")
+            self.assertEqual(await run(),([],False))
+            page.evaluate_handle.assert_not_called()
+        asyncio.run(check())
 
     def test_disclosed_replies_require_work_parent_record_and_unambiguous_request(self):
         key="3x0000000000001"

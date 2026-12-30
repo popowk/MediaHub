@@ -1898,6 +1898,9 @@ async def creator_report_smoke():
                         '<div id="kr1" hidden></div></li>')
             for markup,ok in ((disclosure,True),(disclosure.replace("data-comment-id","data-comment-id-str"),True),
                               (disclosure.replace("data-comment-id","data-comment_id"),True),
+                              (disclosure.replace("data-comment-id","data-cid").replace("展开1条回复","共1条回复"),True),
+                              (disclosure.replace("展开1条回复","查看回复（1）"),True),
+                              (disclosure.replace("<li ",'<li data-cid="other" '),False),
                               (disclosure.replace("<li ",'<li data-comment-id-str="other" '),False),
                               (disclosure*2,False),(disclosure.replace('rootA','other'),False),
                               (disclosure.replace('>展开1条回复<',' aria-label="展开1条回复"><'),True),
@@ -1926,6 +1929,13 @@ async def creator_report_smoke():
                 dict(id="r2",body="第二条内容",name="作者乙",minute="2025-01-04 08:11")])
             rows=('<div><div><a href="/user">作者甲</a><p>第一条内容</p></div>'
                   '<div><span>作者乙</span><p>第二条内容</p></div></div>')
+            compact='<li><span>作者甲</span>第一条内容<time>2025-01-04 08:10</time></li>'
+            for part,ok in ((compact,True),(compact.replace("作者甲","作者乙"),False),
+                            (compact.replace("08:10","08:11"),False),(compact.replace("第一条内容","第一条"),False),
+                            (compact.replace("<li>",'<li data-cid="another">'),False)):
+                await page.set_content(selected+part+'<div><span>作者乙</span><p>第二条内容</p></div>')
+                check=await page.evaluate(_VISIBLE_COMMENTS,dict(proof,measure=True))
+                assert (check["matched"]==2 and not check["issue"])==ok,(part,check)
             # A truncated body needs an exact accessible label and its own
             # metadata. Do not confuse a common prefix with a full comment.
             for markup,ok in (('<p title="第一条内容">第一条内…</p>',True),

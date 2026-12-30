@@ -806,7 +806,8 @@ class CommentInbox:
             context={"platform":w["platform"],"account_id":w["account_id"],"work_id":work_id,"comment_trigger":origin}
             started=time.monotonic()
             if sync is not None:
-                if not sync.begin_comment_read(w["account_id"],automatic=origin!="manual"):
+                targeted=w["platform"]=="douyin" and origin in ("notice","growth")
+                if not sync.begin_comment_read(w["account_id"],automatic=origin!="manual",targeted=targeted):
                     task_detail(wb.logger,"comment_collect","deferred",**context,state="busy")
                     return {"state":"busy"}
                 reserved=w["account_id"]

@@ -134,6 +134,30 @@ class VideoChannelAdapterTest(unittest.TestCase):
         self.assertTrue(threads[0]["collection_limited"])
         self.assertFalse(any(c.args[1]["url"].endswith("get-new-msg") for c in page.evaluate.call_args_list))
 
+    def test_identity_business_error_needs_first_party_login_evidence(self):
+        from unittest.mock import patch
+        from mediahub.native_gateway import dm_sync_result
+        for code,redirect,state in ((300342,"/login.html?next=private","login_required"),
+                                    (300334,"/platform/private_msg","upstream_error"),
+                                    (300334,"/login.html","login_required"),
+                                    (300342,"/docs/login.html","upstream_error")):
+            page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock(return_value={
+                "status":200,"body":json.dumps({"errCode":code,"message":"private"})}))
+            async def navigate(_):
+                page.url=dm.ORIGIN+redirect
+            with patch.object(dm.asyncio,"sleep",side_effect=navigate),self.assertRaises(dm.ReadError) as error:
+                asyncio.run(dm.read(page,"get-finder-username",{}))
+            info=dm_sync_result(400,json.dumps({"detail":str(error.exception)}))
+            self.assertEqual((info["state"],info["business_code"]),(state,code))
+            self.assertNotIn("private",str(error.exception))
+            page.evaluate.assert_awaited_once()
+        self.assertFalse(dm._login_page("https://elsewhere.invalid/login.html"))
+        page.url=dm.ORIGIN+"/login.html"
+        page.evaluate.reset_mock()
+        with self.assertRaisesRegex(dm.ReadError,"logged_out"):
+            asyncio.run(dm.read(page,"get-history-msg",{}))
+        page.evaluate.assert_not_awaited()
+
     def test_http_and_business_diagnostics_are_safe_and_scoped(self):
         from mediahub.native_gateway import dm_sync_result
         page=SimpleNamespace(url=dm.PAGE,evaluate=AsyncMock(return_value={"status":400}))
